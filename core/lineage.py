@@ -14,7 +14,7 @@
    - 支持挑战-应答与带时间戳防重放的 `jseal1:` Ed25519 签名验真。
 3. 纯内存态开发者共鸣会话与权限对等原则：
    - 每个实例的当前使用者（Boss）永远拥有 100% 最高控制权与习性定制权；
-   - 校验通过后仅在进程内存中激活默认 2 小时的 `creator_verified` 共鸣态（绝不落盘明文标志位），
+   - 校验通过后仅在进程内存中激活持续至撤销或进程退出的 `creator_verified` 共鸣态（绝不落盘明文标志位），
      纯粹做原作者归属印记与老搭档平视交流体感切换，不做权限高低区分，在非本人实例下严禁跨界读取他人隐私。
 """
 
@@ -71,7 +71,6 @@ TOTP_DIGITS = 6
 TOTP_WINDOW = 1  # ±1 时间片容差
 
 # 会话与风控参数
-CREATOR_SESSION_TTL_SEC = 7200.0  # 纯内存态 2 小时有效期
 PENDING_ENROLL_TTL_SEC = 600.0  # 待确认扫码绑定 10 分钟有效
 CHALLENGE_TTL_SEC = 300.0  # 挑战随机数 5 分钟有效
 SEAL_TIMESTAMP_SKEW_SEC = 120  # 自包含 jseal1 时间戳容差 ±120s
@@ -81,8 +80,7 @@ BACKOFF_MAX_SEC = 300.0
 _STATE_LOCK = threading.RLock()
 
 # 纯内存态开发者共鸣会话（绝不写盘）
-_CREATOR_VERIFIED_UNTIL_MONO: float = 0.0
-_CREATOR_VERIFIED_UNTIL_WALL: float | None = None
+_CREATOR_VERIFIED_ACTIVE: bool = False
 
 # 待确认绑定池：key = str(resolved_seal_path) -> {"secret_b32": str, "expires_mono": float}
 _PENDING_ENROLLMENTS: dict[str, dict[str, Any]] = {}
@@ -712,20 +710,54 @@ def _reset_failures_unlocked() -> None:
     _LOCKOUT_UNTIL_MONO = 0.0
 
 
-def _activate_creator_session_unlocked(ttl_sec: float = CREATOR_SESSION_TTL_SEC) -> float:
-    global _CREATOR_VERIFIED_UNTIL_MONO, _CREATOR_VERIFIED_UNTIL_WALL
-    _CREATOR_VERIFIED_UNTIL_MONO = time.monotonic() + ttl_sec
-    _CREATOR_VERIFIED_UNTIL_WALL = round(time.time() + ttl_sec, 3)
-    return _CREATOR_VERIFIED_UNTIL_WALL
+def _activate_creator_session_unlocked() -> None:
+    global _CREATOR_VERIFIED_ACTIVE
+    _CREATOR_VERIFIED_ACTIVE = True
 
 
-def _is_creator_session_active_unlocked() -> tuple[bool, float | None]:
-    global _CREATOR_VERIFIED_UNTIL_MONO, _CREATOR_VERIFIED_UNTIL_WALL
-    if _CREATOR_VERIFIED_UNTIL_MONO > 0.0 and time.monotonic() < _CREATOR_VERIFIED_UNTIL_MONO:
-        return True, _CREATOR_VERIFIED_UNTIL_WALL
-    _CREATOR_VERIFIED_UNTIL_MONO = 0.0
-    _CREATOR_VERIFIED_UNTIL_WALL = None
-    return False, None
+def is_friend_instance(seal_path: Path | str | None = None) -> bool:
+    return (
+        (ROOT_DIR / "memory" / ".friend_instance").exists()
+        or _resolve_seal_path(seal_path).with_name(".friend_instance").exists()
+    )
+
+
+def _unseal_matching_root(target: Path) -> Ed25519PrivateKey:
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    seed = dpapi_unprotect(target.read_bytes(), _SOVEREIGN_ROOT_DPAPI_ENTROPY)
+    private_key = Ed25519PrivateKey.from_private_bytes(seed)
+    public_hex = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    if not hmac.compare_digest(public_hex, GENESIS_ROOT_PUBKEY_HEX.strip().lower()):
+        raise ValueError("本地根私钥与当前代码内嵌根公钥不匹配。")
+    return private_key
+
+
+def auto_activate_local_sovereign(
+    seal_path: Path | str | None = None,
+    root_key_dpapi_path: Path | str | None = None,
+) -> bool:
+    """在原始 Windows 实例中验证本地密封凭据，成功后激活进程会话。"""
+    with _STATE_LOCK:
+        try:
+            if sys.platform != "win32" or not is_genesis_intact() or is_friend_instance(seal_path):
+                return False
+            root = Path(root_key_dpapi_path) if root_key_dpapi_path is not None else DEFAULT_SOVEREIGN_ROOT_DPAPI
+            try:
+                _unseal_matching_root(root)
+            except Exception:
+                record = _load_seal_record_unlocked(_resolve_seal_path(seal_path))
+                if (
+                    not record or record.get("version") != 1
+                    or record.get("genesis_commit_prefix") != _GENESIS_EXPECTED_COMMITMENT_HEX[:16]
+                    or not _normalize_b32_secret(record["secret_b32"])
+                ):
+                    return False
+        except Exception:
+            # Startup may continue without creator recognition if local storage or DPAPI is unavailable.
+            return False
+        _activate_creator_session_unlocked()
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -769,16 +801,7 @@ def authorize_enrollment_with_local_root(
         )
 
     try:
-        seed_bytes = dpapi_unprotect(target_key.read_bytes(), _SOVEREIGN_ROOT_DPAPI_ENTROPY)
-        if len(seed_bytes) != 32:
-            return False, "本地根私钥密封数据长度异常。"
-        priv_obj = Ed25519PrivateKey.from_private_bytes(seed_bytes)
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
-        derived_pub_hex = priv_obj.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
-        if not hmac.compare_digest(derived_pub_hex.lower(), GENESIS_ROOT_PUBKEY_HEX.strip().lower()):
-            return False, "本地根私钥与当前代码内嵌根公钥不匹配，拒绝签发。"
-
+        priv_obj = _unseal_matching_root(target_key)
         clean_chal = (challenge or "").strip()
         if clean_chal and not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", clean_chal):
             return False, "挑战码格式无效（需为 16~128 位十六进制或安全字符）。"
@@ -939,13 +962,12 @@ def get_lineage_status(
         intact = True if eff_pub else is_genesis_intact()
         label = LINEAGE_LABEL_INTACT if intact else LINEAGE_LABEL_FORKED
         rec = _load_seal_record_unlocked(target, pubkey_hex=eff_pub)
-        verified, verified_until = _is_creator_session_active_unlocked()
         return {
             "genesis_intact": intact,
             "lineage_label": label,
             "totp_bound": rec is not None,
-            "creator_verified": verified,
-            "verified_until": verified_until,
+            "creator_verified": _CREATOR_VERIFIED_ACTIVE,
+            "verified_until": "session" if _CREATOR_VERIFIED_ACTIVE else None,
         }
 
 
@@ -1115,7 +1137,7 @@ def confirm_totp_enrollment(
         _PENDING_ENROLLMENTS.pop(str(target), None)
         _reset_failures_unlocked()
         _activate_creator_session_unlocked()
-        return True, "动态口令验证器已完成本机加密绑定，开发者共鸣态已激活（2 小时有效）。"
+        return True, "动态口令验证器已完成本机加密绑定，开发者共鸣态已激活（持续至撤销或进程退出）。"
 
 
 def verify_creator_code(
@@ -1142,7 +1164,7 @@ def verify_creator_code(
             if ok:
                 _reset_failures_unlocked()
                 _activate_creator_session_unlocked()
-                return True, f"{msg} 开发者共鸣态已在内存中激活（2 小时有效）。"
+                return True, f"{msg} 开发者共鸣态已在内存中激活（持续至撤销或进程退出）。"
             delay = _record_failure_unlocked()
             suffix = f"（冷却 {delay}s）" if delay > 0 else ""
             return False, f"{msg}{suffix}"
@@ -1164,7 +1186,7 @@ def verify_creator_code(
         if ok:
             _reset_failures_unlocked()
             _activate_creator_session_unlocked()
-            return True, f"{msg} 开发者共鸣态已在内存中激活（2 小时有效）。"
+            return True, f"{msg} 开发者共鸣态已在内存中激活（持续至撤销或进程退出）。"
 
         delay = _record_failure_unlocked()
         suffix = f"（连续输错，冷却 {delay}s）" if delay > 0 else ""
@@ -1173,10 +1195,9 @@ def verify_creator_code(
 
 def revoke_creator_session() -> None:
     """立即结束内存中的开发者共鸣会话状态。"""
-    global _CREATOR_VERIFIED_UNTIL_MONO, _CREATOR_VERIFIED_UNTIL_WALL
+    global _CREATOR_VERIFIED_ACTIVE
     with _STATE_LOCK:
-        _CREATOR_VERIFIED_UNTIL_MONO = 0.0
-        _CREATOR_VERIFIED_UNTIL_WALL = None
+        _CREATOR_VERIFIED_ACTIVE = False
 
 
 # 自然语言身份校验触发正则（同时覆盖日常低调口令与各类口头冒充话术拦截）：

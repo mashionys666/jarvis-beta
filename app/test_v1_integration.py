@@ -274,9 +274,9 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
 
                     # 5. Valid 6-digit TOTP -> activates RAM creator resonance session & greets warmly
                     valid_code = lineage.compute_totp_code(secret_b32, step_offset=0)
-                    with mock.patch.dict(os.environ, {"JARVIS_CREATOR_ALIAS": ""}):
+                    with mock.patch.dict(os.environ, {"JARVIS_CREATOR_ALIAS": "Orion"}):
                         r_ok = self._ask_sync(orch, f"Jarvis，是我 {valid_code}")
-                    self.assertEqual(r_ok, "验证通过，好久不见，mashionys。")
+                    self.assertEqual(r_ok, "身份核验通过。欢迎回来，我的创造者 Orion。")
                     self.assertTrue(lineage.get_lineage_status(seal_path=self.seal_path)["creator_verified"])
                     self.assertEqual(len(payloads_seen), 0)
 

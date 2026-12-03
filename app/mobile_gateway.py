@@ -35,6 +35,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.i18n import get_lang  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_ssh_key_path  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
@@ -42,6 +43,7 @@ from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 MOBILE_PORT = 47292
+WECHAT_SYNC_WAIT_SEC = 55.0
 MOBILE_SYNC_WAIT_SEC = 50.0  # iPhone 快捷指令同步等待上限；超时自动无感转微信交付结果，绝不丢单
 MAX_ASK_BODY_BYTES = 36 * 1024 * 1024  # 支持多附件批量 Base64 透传（兼容 25MB 原始附件膨胀后 <=36MB）
 OUTBOX_DIR = ROOT_DIR / "app" / ".outbox"
@@ -532,8 +534,7 @@ class MobileGatewayServer:
                     attachments=attachments,
                     channel="mobile",
                 )
-                # 微信回调本身是后台异步线程，直接等完整结果一次性干净回复；仅 iPhone 快捷指令启用 50s 防弹窗超时转交
-                wait_limit = 245.0 if source == "wechat" else MOBILE_SYNC_WAIT_SEC
+                wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
                 if not done_evt.wait(timeout=wait_limit):
                     with handoff_lock:
                         if not done_evt.is_set():
@@ -546,7 +547,12 @@ class MobileGatewayServer:
                                 {
                                     "ok": True,
                                     "async_handoff": True,
-                                    "reply": "" if source == "wechat" else "收到，Sir，正在后台深算，算完直接发到您微信。",
+                                    "reply": (
+                                        "This task has some weight — I'm working through it in the background "
+                                        "and will send the finished result right over."
+                                        if get_lang() == "en" else
+                                        "这活儿体量不小，我正在后台持续处理，全部做好后直接发给您。"
+                                    ) if source == "wechat" else "收到，Sir，正在后台深算，算完直接发到您微信。",
                                 },
                             )
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:

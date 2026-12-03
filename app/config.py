@@ -42,6 +42,9 @@ IPC_PORT = 47291
 
 RESET_TRIGGERS = {"新话题", "/new", "/reset", "重置会话", "new topic"}
 VALID_MODES = ("auto", "gemini", "claude", "gpt")
+CLI_IDLE_TIMEOUT_SEC = 900.0
+CLI_WALL_TIMEOUT_SEC = 7200.0
+CLI_MIDTASK_THRESHOLD_SEC = 45.0
 
 
 def load_dotenv(env_path: Path = ENV_FILE) -> dict[str, str]:

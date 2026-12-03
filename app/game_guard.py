@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from app.cli_stream import CliResult, drain_cli_process
 from core.isolation_guard import WinJobProcessGuard
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -830,6 +831,8 @@ async def run_agy_async(
     cwd: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = 240.0,
+    idle_timeout: float | None = None,
+    on_conversation: Callable[[str], None] | None = None,
     on_proc: Callable[[asyncio.subprocess.Process | None], None] | None = None,
     state_file: Path = AGY_AUTH_STATE_FILE,
     cred_mtime_fn: Callable[[], float] = get_agy_credential_mtime,
@@ -871,93 +874,81 @@ async def run_agy_async(
         if on_proc is not None:
             on_proc(proc)
 
+        streamed = CliResult("agy", on_conversation) if "stream-json" in cmd else None
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
-        auth_hit: list[str] = []
+        rolling = {"stdout": "", "stderr": ""}
+        auth_hit = False
+        invalid_model = False
 
-        async def _feed_stdin() -> None:
-            if proc.stdin is None:
-                return
-            try:
-                if input_bytes:
-                    proc.stdin.write(input_bytes)
-                    await proc.stdin.drain()
-            except Exception:
-                pass
-            finally:
+        def terminate() -> None:
+            job_guard.terminate_and_close()
+            if proc.returncode is None:
+                kill_process_tree(proc.pid)
                 try:
-                    proc.stdin.close()
-                except Exception:
+                    proc.kill()
+                except ProcessLookupError:
                     pass
 
-        async def _pump_stream(stream: asyncio.StreamReader | None, sink: list[bytes]) -> None:
-            if stream is None:
-                return
-            rolling = ""
-            while True:
-                chunk = await stream.read(1024)
-                if not chunk:
-                    break
-                sink.append(chunk)
-                rolling = (rolling + chunk.decode("utf-8", errors="replace"))[-1200:]
-                if not auth_hit and is_agy_auth_error_text(rolling):
-                    auth_hit.append(rolling.strip())
-                    job_guard.terminate_and_close()
-                    kill_process_tree(proc.pid)
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    break
+        def consume(chunk: bytes, pipe: str) -> None:
+            nonlocal auth_hit, invalid_model
+            if streamed is not None and pipe == "stdout":
+                streamed.feed(chunk)
+                if streamed.has_frames:
+                    # User input, tool calls and thinking may quote login errors.
+                    text = streamed.error
+                else:
+                    text = rolling[pipe] + chunk.decode("utf-8", errors="replace")
+            else:
+                text = rolling[pipe] + chunk.decode("utf-8", errors="replace")
+            rolling[pipe] = text[-1200:]
+            if not auth_hit and is_agy_auth_error_text(text):
+                auth_hit = True
+                terminate()
+            if "invalid model" in text.lower():
+                invalid_model = True
+            if streamed is None:
+                (stdout_chunks if pipe == "stdout" else stderr_chunks).append(chunk)
 
         try:
-            await asyncio.wait_for(
-                asyncio.gather(
-                    _feed_stdin(),
-                    _pump_stream(proc.stdout, stdout_chunks),
-                    _pump_stream(proc.stderr, stderr_chunks),
-                    proc.wait(),
-                ),
-                timeout=timeout,
+            await drain_cli_process(
+                proc, input_bytes, lambda b: consume(b, "stdout"), lambda b: consume(b, "stderr"),
+                idle=timeout if idle_timeout is None else idle_timeout,
+                wall=timeout, terminate=terminate,
             )
-        except asyncio.TimeoutError:
-            job_guard.terminate_and_close()
-            kill_process_tree(proc.pid)
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
-            raise
         finally:
-            job_guard.terminate_and_close()
             if on_proc is not None:
                 on_proc(None)
 
-    out_str = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
-    err_str = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+    if streamed is not None:
+        out_str = json.dumps({
+            "response": streamed.finish(),
+            "conversation_id": streamed.conversation_id,
+            "status": "ERROR" if streamed.failed else "OK",
+        }, ensure_ascii=False)
+        err_str = "invalid model" if invalid_model else ""
+        auth_hit = auth_hit or is_agy_auth_error_text(streamed.error)
+    else:
+        out_str = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
+        err_str = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
 
-    if auth_hit or (proc.returncode != 0 and is_agy_auth_error_text(f"{err_str}\n{out_str}")):
+    if auth_hit or (streamed is None and proc.returncode != 0 and is_agy_auth_error_text(f"{err_str}\n{out_str}")):
         is_off, off_reason = _should_treat_auth_fail_as_offline(
             child_env, enforce_network_guard=net_guard, cred_mtime_fn=cred_mtime_fn
         )
         if is_off:
             raise AgyOfflineError(f"OfflineGuard: agy 刷新时网络中断 ({off_reason})，保留原凭据不熔断。")
-        snippet = auth_hit[0] if auth_hit else (err_str or out_str)
-        trip_agy_auth_breaker(snippet, state_file=state_file, cred_mtime_fn=cred_mtime_fn)
+        trip_agy_auth_breaker("Authentication required", state_file=state_file, cred_mtime_fn=cred_mtime_fn)
         raise AgyAuthCircuitOpenError(f"Authentication required: {AGY_REAUTH_HINT}")
 
     # 若 JSON 输出为 status=ERROR 且含认证失败文案，同样触发熔断
-    if is_agy_auth_error_text(out_str) and '"status"' in out_str and '"ERROR"' in out_str:
+    if streamed is None and is_agy_auth_error_text(out_str) and '"status"' in out_str and '"ERROR"' in out_str:
         is_off, off_reason = _should_treat_auth_fail_as_offline(
             child_env, enforce_network_guard=net_guard, cred_mtime_fn=cred_mtime_fn
         )
         if is_off:
             raise AgyOfflineError(f"OfflineGuard: agy 刷新时网络中断 ({off_reason})，保留原凭据不熔断。")
-        trip_agy_auth_breaker(out_str, state_file=state_file, cred_mtime_fn=cred_mtime_fn)
+        trip_agy_auth_breaker("Authentication required", state_file=state_file, cred_mtime_fn=cred_mtime_fn)
         raise AgyAuthCircuitOpenError(f"Authentication required: {AGY_REAUTH_HINT}")
 
     return int(proc.returncode or 0), out_str, err_str

@@ -886,7 +886,7 @@ function renderDevVerifyModal() {
       </div>` : `
       <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
         <button class="cbtn" style="font-size:11.5px;padding:4px 10px;" onclick="devVerifyState.rebindExpanded=true;renderDevVerifyModal()">更换验证器设备</button>
-        <span style="font-size:11px;color:var(--mut);">纯内存态 2 小时有效</span>
+        <span style="font-size:11px;color:var(--mut);">持续至撤销或进程退出</span>
       </div>`;
 
     bodyHtml = `

@@ -23,6 +23,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app.config import (  # noqa: E402
+    CLI_IDLE_TIMEOUT_SEC,
+    CLI_MIDTASK_THRESHOLD_SEC,
+    CLI_WALL_TIMEOUT_SEC,
     THESIS_DIR,
     VALID_MODES,
     HudSettings,
@@ -42,6 +45,7 @@ from app.context_ledger import (  # noqa: E402
     estimate_tokens,
 )
 from app.eq import build_time_context  # noqa: E402
+from app.cli_stream import CliResult, drain_cli_process  # noqa: E402
 from app.game_guard import (  # noqa: E402
     AGY_REAUTH_HINT,
     AgyAuthCircuitOpenError,
@@ -51,6 +55,7 @@ from app.game_guard import (  # noqa: E402
     is_agy_auth_error_text,
     is_agy_auth_tripped,
     is_fullscreen_or_game_active,
+    kill_process_tree,
     resolve_working_proxy_env,
     run_agy_async,
     win_subprocess_kwargs,
@@ -75,8 +80,7 @@ from app.router import (  # noqa: E402
     build_escalated_route,
     decide_route,
     extract_explicit_effort,
-    extract_explicit_mode,
-    extract_switch_intent,
+    has_attached_switch_task,
     format_reset_reply,
     format_switch_reply,
     get_mode_label,
@@ -84,10 +88,10 @@ from app.router import (  # noqa: E402
     is_route_matching_mode,
     match_vault_cards,
     parse_new_topic_intent,
-    parse_standalone_mode_switch,
     parse_standalone_switch,
     resolve_configured_slot_route,
 )
+from app.semantic_router import classify_turn_intent  # noqa: E402
 from app.tools import build_unlit_skill_hint  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
@@ -168,9 +172,12 @@ def _l(zh: str, en: str) -> str:
     return en if get_lang() == "en" else zh
 
 
-def _is_boss_creator() -> bool:
+def _is_boss_creator(seal_path: Path | None = None) -> bool:
     """判断当前运行环境是否为创造者本人实例（好友独立实例含 `.friend_instance` 标记时返回 False）。"""
-    return not (ROOT_DIR / "memory" / ".friend_instance").exists()
+    if lineage.is_friend_instance(seal_path):
+        return False
+    seal = Path(seal_path or lineage.DEFAULT_SEAL_PATH)
+    return seal.is_file() or lineage.DEFAULT_SOVEREIGN_ROOT_DPAPI.is_file()
 
 
 def _active_creator_prompt_block(seal_path: Path | None = None) -> str:
@@ -178,7 +185,7 @@ def _active_creator_prompt_block(seal_path: Path | None = None) -> str:
     try:
         st = lineage.get_lineage_status(seal_path=seal_path)
         if st.get("creator_verified"):
-            return lineage.build_creator_mode_prompt(boss_is_creator=_is_boss_creator())
+            return lineage.build_creator_mode_prompt(boss_is_creator=_is_boss_creator(seal_path))
     except Exception:
         pass
     return ""
@@ -385,7 +392,8 @@ def _find_codex_cmd() -> list[str] | None:
 class AgyRunner:
     """驱动本机 Antigravity CLI（Gemini 3.8 Flash / Gemini 4 Neon / Claude Opus 5.5 账号态）。"""
 
-    def __init__(self, ring0_guard: Ring0IntegrityGuard | None = None) -> None:
+    def __init__(self, ring0_guard: Ring0IntegrityGuard | None = None, *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
         self._conversation_id: str | None = None
         self._model_family: str = "gemini"
         self._active_in_ram: bool = False
@@ -424,7 +432,7 @@ class AgyRunner:
 
         attachments = attachments or []
         att_block = _format_attachment_prompt(attachments)
-        tail_block = f"{att_block}{_runtime_identity_note(route)}"
+        tail_block = f"{att_block}{_runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
         is_fresh = self._conversation_id is None
         new_cards = [(f, c) for f, c in vault_cards if f not in self._loaded_cards]
 
@@ -450,7 +458,9 @@ class AgyRunner:
         cmd = [
             exe,
             "--output-format",
-            "json",
+            "stream-json",
+            "--print-timeout",
+            "0",
             "--dangerously-skip-permissions",
         ]
         if route.model:
@@ -485,17 +495,20 @@ class AgyRunner:
         def _track_proc(p: asyncio.subprocess.Process | None) -> None:
             self._active_proc = p
 
+        def _track_conversation(conv: str) -> None:
+            self._conversation_id = conv
+
         try:
             rc, out, err = await run_agy_async(
                 cmd,
                 payload.encode("utf-8"),
                 cwd=ROOT_DIR,
                 env=child_env,
-                timeout=240.0,
+                timeout=CLI_WALL_TIMEOUT_SEC,
+                idle_timeout=CLI_IDLE_TIMEOUT_SEC,
                 on_proc=_track_proc,
+                on_conversation=_track_conversation,
             )
-        except asyncio.TimeoutError:
-            raise RuntimeError(f"Antigravity ({route.tag}) 响应超时（>240s）。")
         finally:
             if active_guard is not None:
                 active_guard.exit_subprocess_guard()
@@ -506,31 +519,24 @@ class AgyRunner:
                     except Exception:
                         pass
 
+        result = CliResult("agy", _track_conversation)
+        result.feed(out.encode("utf-8"))
+        answer = result.finish()
         if rc != 0:
-            detail = err or out or f"exit={rc}"
-            if "invalid model" in detail.lower():
+            if "invalid model" in err.lower():
                 # 官方模型名称变更时自动刷新本地目录缓存
                 try:
                     get_model_tiers(force_refresh=True)
                 except Exception:
                     pass
-            raise RuntimeError(f"Antigravity ({route.tag}) 失败：{detail[:240]}")
+            raise RuntimeError(f"Antigravity ({route.tag}) 失败（exit={rc}）。")
 
+        if result.failed:
+            raise RuntimeError(f"Antigravity ({route.tag}) 执行失败。")
         for f, _ in new_cards:
             self._loaded_cards.add(f)
-
-        try:
-            data = json.loads(out)
-            if data.get("status") == "ERROR":
-                raise RuntimeError(str(data.get("error") or "未知错误"))
-            conv_id = data.get("conversation_id")
-            if conv_id:
-                self._conversation_id = str(conv_id)
-            self._active_in_ram = True
-            return str(data.get("response") or "").strip() or "已完成，无额外输出。"
-        except json.JSONDecodeError:
-            self._active_in_ram = True
-            return out or "已完成。"
+        self._active_in_ram = True
+        return answer or "已完成，无额外输出。"
 
     async def destroy(self, reason: str) -> None:
         if self._active_proc and self._active_proc.returncode is None:
@@ -550,7 +556,8 @@ class AgyRunner:
 class CodexRunner:
     """驱动本机 Codex CLI（--ephemeral 无痕模式，绝不污染 Codex 桌面端会话列表）。"""
 
-    def __init__(self, ring0_guard: Ring0IntegrityGuard | None = None) -> None:
+    def __init__(self, ring0_guard: Ring0IntegrityGuard | None = None, *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
         self._active = False
         self._recent_turns: list[tuple[str, str]] = []
         self._active_proc: asyncio.subprocess.Process | None = None
@@ -588,7 +595,7 @@ class CodexRunner:
             recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
 
         payload = build_cold_start_prompt(
-            f"{recent_block}{prompt}{att_block}{_runtime_identity_note(route)}",
+            f"{recent_block}{prompt}{att_block}{_runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))}",
             vault_cards=vault_cards,
             guard_alerts=guard_alerts,
             include_agents=True,
@@ -597,6 +604,7 @@ class CodexRunner:
         cmd = [
             *base_cmd,
             "exec",
+            "--json",
             "--ephemeral",
             "--skip-git-repo-check",
             "-s",
@@ -619,7 +627,6 @@ class CodexRunner:
                 extra_dirs.append(parent)
         for d in extra_dirs:
             cmd.extend(["--add-dir", d])
-        cmd.append("-")
 
         # 强制通过 isolation_guard 剥离 .env 全部后台机密，并在 WinJobProcessGuard 进程树围栏内执行
         proxy_env = resolve_working_proxy_env(os.environ)
@@ -636,45 +643,49 @@ class CodexRunner:
                 pass
             active_guard.enter_subprocess_guard()
 
-        with WinJobProcessGuard() as job_guard:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(ROOT_DIR),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=child_env,
-                **win_subprocess_kwargs(below_normal=True),
-            )
-            if getattr(proc, "pid", None):
-                job_guard.assign_pid(int(proc.pid))
-            self._active_proc = proc
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(payload.encode("utf-8")),
-                    timeout=240,
+        try:
+            with tempfile.TemporaryDirectory(prefix="jarvis-codex-") as tmp, WinJobProcessGuard() as job_guard:
+                final_file = Path(tmp) / "last-message.txt"
+                cmd.extend(["-o", str(final_file), "-"])
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, cwd=str(ROOT_DIR), env=child_env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **win_subprocess_kwargs(below_normal=True),
                 )
-            except asyncio.TimeoutError:
-                job_guard.terminate_and_close()
-                proc.kill()
-                raise RuntimeError(f"GPT ({route.tag}) 响应超时（>240s）。")
-            finally:
-                job_guard.terminate_and_close()
-                self._active_proc = None
-                if active_guard is not None:
-                    active_guard.exit_subprocess_guard()
-                    if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                self._active_proc = proc
+                job_guard.assign_pid(proc.pid)
+
+                def terminate() -> None:
+                    job_guard.terminate_and_close()
+                    if proc.returncode is None:
+                        kill_process_tree(proc.pid)
                         try:
-                            v_res = active_guard.verify_and_restore(restore=True)
-                            self.last_ring0_restored = list(v_res.get("tampered_files") or [])
-                        except Exception:
+                            proc.kill()
+                        except ProcessLookupError:
                             pass
 
-        out = stdout_b.decode("utf-8", errors="replace").strip()
-        err = stderr_b.decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
-            detail = err or out or f"exit={proc.returncode}"
-            raise RuntimeError(f"GPT ({route.tag}) 失败：{detail[:240]}")
+                result = CliResult("codex")
+                await drain_cli_process(
+                    proc, payload.encode("utf-8"), result.feed, lambda _: None,
+                    idle=CLI_IDLE_TIMEOUT_SEC, wall=CLI_WALL_TIMEOUT_SEC, terminate=terminate,
+                )
+                out = result.finish()
+                if proc.returncode != 0 or result.failed:
+                    raise RuntimeError(f"GPT ({route.tag}) 失败（exit={proc.returncode}）。")
+                if not result.answer.strip() and final_file.is_file():
+                    out = final_file.read_text(encoding="utf-8").strip() or out
+        finally:
+            self._active_proc = None
+            if active_guard is not None:
+                active_guard.exit_subprocess_guard()
+                if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                    try:
+                        v_res = active_guard.verify_and_restore(restore=True)
+                        self.last_ring0_restored = list(v_res.get("tampered_files") or [])
+                    except Exception:
+                        pass
 
         self._active = True
         self._recent_turns.append((prompt, out))
@@ -703,7 +714,8 @@ class CodexRunner:
 class DomesticOpenAIRunner:
     """国内免 VPN 兜底引擎（纯标准库 urllib，兼容 DeepSeek / 智谱 / 硅基流动 / 通义千问 / Ollama）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
         self._recent_turns: list[tuple[str, str]] = []
 
     @property
@@ -760,7 +772,7 @@ class DomesticOpenAIRunner:
                     att_notes.append(f"\n[附件：{p.name}（二进制格式 {suf or 'unknown'} 暂无法由纯文本兜底直读）]")
 
         sys_prompt, user_turn_msg = build_cold_start_prompt(
-            prompt + "".join(att_notes) + _runtime_identity_note(route),
+            prompt + "".join(att_notes) + _runtime_identity_note(route, seal_path=self._lineage_seal_path),
             vault_cards=vault_cards,
             guard_alerts=guard_alerts,
             include_agents=False,
@@ -787,7 +799,8 @@ class DomesticOpenAIRunner:
 class OpenAIWatergateRunner:
     """OpenAI $40 API 赠金水闸顶班引擎（平时零消耗待命，仅当 OAuth 订阅滚动配额触顶/429/超时时在切 DeepSeek 前无缝接管）。"""
 
-    def __init__(self, policy_getter: Callable[[], ButlerPolicy]) -> None:
+    def __init__(self, policy_getter: Callable[[], ButlerPolicy], *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
         self._policy_getter = policy_getter
         self._recent_turns: list[tuple[str, str]] = []
 
@@ -827,7 +840,7 @@ class OpenAIWatergateRunner:
             recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
 
         sys_prompt, user_turn_msg = build_cold_start_prompt(
-            f"{recent_block}{prompt}{''.join(att_notes)}{_runtime_identity_note(route)}",
+            f"{recent_block}{prompt}{''.join(att_notes)}{_runtime_identity_note(route, seal_path=self._lineage_seal_path)}",
             vault_cards=vault_cards,
             guard_alerts=guard_alerts,
             include_agents=False,
@@ -866,11 +879,12 @@ class _ChannelState:
         name: str,
         policy_getter: Callable[[], ButlerPolicy],
         ring0_guard: Ring0IntegrityGuard | None = None,
+        seal_path: Path | None = None,
     ) -> None:
         self.name = name
         self._policy_getter = policy_getter
-        agy_r = AgyRunner(ring0_guard=ring0_guard)
-        codex_r = CodexRunner(ring0_guard=ring0_guard)
+        agy_r = AgyRunner(ring0_guard=ring0_guard, seal_path=seal_path)
+        codex_r = CodexRunner(ring0_guard=ring0_guard, seal_path=seal_path)
         agy_r._defer_ring0_to_orchestrator = True  # type: ignore[attr-defined]
         codex_r._defer_ring0_to_orchestrator = True  # type: ignore[attr-defined]
         self.runners: dict[
@@ -879,8 +893,8 @@ class _ChannelState:
         ] = {
             "agy": agy_r,
             "codex": codex_r,
-            "watergate": OpenAIWatergateRunner(policy_getter),
-            "domestic": DomesticOpenAIRunner(),
+            "watergate": OpenAIWatergateRunner(policy_getter, seal_path=seal_path),
+            "domestic": DomesticOpenAIRunner(seal_path=seal_path),
         }
         self.lock: asyncio.Lock | None = None
         self.turn_count: int = 0
@@ -895,6 +909,14 @@ class _ChannelState:
         self.last_actual_tag: str = ""
         self.last_actual_model: str = ""
         self.last_actual_reason: str = ""
+        self.last_route: RouteDecision | None = None
+        self.last_slot = "fast"
+        self.recent_dialogue: list[tuple[str, str]] = []
+
+    def clear_routing_context(self) -> None:
+        self.last_route = None
+        self.last_slot = "fast"
+        self.recent_dialogue.clear()
 
     def get_runner(
         self, provider: str
@@ -947,6 +969,8 @@ class SessionOrchestrator:
         self.policy = policy if policy is not None else ButlerPolicy()
         self.orchestra = orchestra if orchestra is not None else OrchestraEngine(default_policy=self.policy)
         self._lineage_seal_path: Path | None = Path(lineage_seal_path) if lineage_seal_path is not None else None
+        if not _is_test_runtime():
+            lineage.auto_activate_local_sovereign(seal_path=self._lineage_seal_path)
         self._memory_tree_engine: memory_tree.MemoryTreeEngine | None = memory_tree_engine
         self._memory_tree_ref_date: str | None = memory_tree_ref_date
         self._ring0_guard: Ring0IntegrityGuard | None = _resolve_active_ring0_guard(ring0_guard)
@@ -958,8 +982,8 @@ class SessionOrchestrator:
 
         self._mode = settings.mode if settings.mode in VALID_MODES else "auto"
         self._channels: dict[str, _ChannelState] = {
-            "desktop": _ChannelState("desktop", lambda: self.policy, ring0_guard=self._ring0_guard),
-            "mobile": _ChannelState("mobile", lambda: self.policy, ring0_guard=self._ring0_guard),
+            "desktop": _ChannelState("desktop", lambda: self.policy, ring0_guard=self._ring0_guard, seal_path=self._lineage_seal_path),
+            "mobile": _ChannelState("mobile", lambda: self.policy, ring0_guard=self._ring0_guard, seal_path=self._lineage_seal_path),
         }
         # 向后兼容属性引用（指向桌面主通道）
         self._runners = self._channels["desktop"].runners
@@ -1222,7 +1246,7 @@ class SessionOrchestrator:
         key = (channel or "desktop").strip().lower()
         ch = self._channels.get(key)
         if ch is None:
-            ch = _ChannelState(key, lambda: self.policy, ring0_guard=self._ring0_guard)
+            ch = _ChannelState(key, lambda: self.policy, ring0_guard=self._ring0_guard, seal_path=self._lineage_seal_path)
             ch.lock = asyncio.Lock()
             self._channels[key] = ch
         elif ch.lock is None:
@@ -1320,6 +1344,7 @@ class SessionOrchestrator:
             self._has_session_event.clear()
 
     async def _destroy_channel(self, ch: _ChannelState, reason: str, sweep_done: bool = True) -> None:
+        ch.clear_routing_context()
         for r in ch.runners.values():
             await r.destroy(f"[{ch.name}] {reason}")
         ch.turn_count = 0
@@ -1350,6 +1375,7 @@ class SessionOrchestrator:
 
     async def _destroy_all(self, reason: str, sweep_done: bool = True) -> None:
         for ch in list(self._channels.values()):
+            ch.clear_routing_context()
             for r in ch.runners.values():
                 await r.destroy(f"[{ch.name}] {reason}")
             ch.turn_count = 0
@@ -1561,6 +1587,7 @@ class SessionOrchestrator:
         if mode not in VALID_MODES:
             return
         self._mode = mode
+        self._channels["desktop"].clear_routing_context()
         self._channels["desktop"].sticky_mode = None if mode == "auto" else mode
         self._channels["desktop"].sticky_high_tier = False
         self._channels["desktop"].sticky_effort = None
@@ -1613,6 +1640,7 @@ class SessionOrchestrator:
             return
 
         if act == "set_mode":
+            ch.clear_routing_context()
             target_m = str(ctl.get("mode") or "auto").strip().lower()
             target_e = ctl.get("effort")
             if target_m == "auto":
@@ -1894,6 +1922,7 @@ class SessionOrchestrator:
                 route.provider.startswith("custom:") or route.provider in ("watergate_gemini", "watergate_openai")
             ):
                 call_prompt = f"{call_prompt}\n\n{creator_extra_block}"
+            attempt_started = time.monotonic()
             try:
                 if route.provider == "orchestra":
                     route_handoff = handoff_ctx
@@ -1991,6 +2020,19 @@ class SessionOrchestrator:
                 return reply, route
             except Exception as exc:
                 last_err = exc
+                duration = time.monotonic() - attempt_started
+                if route.provider in ("agy", "codex") and duration >= CLI_MIDTASK_THRESHOLD_SEC:
+                    minutes = max(1, round(duration / 60))
+                    ch.last_route = route
+                    append_blackbox(
+                        f"重度任务中断 [{ch.name}]",
+                        f"- node: `{route.tag}` | elapsed: {duration:.1f}s | error: `{type(exc).__name__}`",
+                    )
+                    return (
+                        f"当前重度任务在执行中途连接中断（已运行约 {minutes} 分钟），"
+                        "已生成的文件已保留在原目录；回我一句「继续」即可接着往下做。",
+                        route,
+                    )
                 if isinstance(exc, AgyOfflineError):
                     agy_offline_seen = True
                 elif (
@@ -2058,10 +2100,14 @@ class SessionOrchestrator:
                             self._emit_status(f"{ch_prefix}开发者身份已校验", channel=ch.name)
                             append_blackbox(
                                 f"开发者身份校验通过 [{ch.name}]",
-                                "- status: `creator_verified=True` (内存共鸣态 2h 有效，凭证已脱敏)",
+                                "- status: `creator_verified=True` (内存共鸣态持续至撤销或进程退出，凭证已脱敏)",
                             )
-                            creator_alias = (os.environ.get("JARVIS_CREATOR_ALIAS") or "").strip() or "mashionys"
-                            on_done(f"验证通过，好久不见，{creator_alias}。")
+                            creator_alias = (os.environ.get("JARVIS_CREATOR_ALIAS") or "").strip()
+                            alias_suffix = f" {creator_alias}" if creator_alias else ""
+                            on_done(_l(
+                                f"身份核验通过。欢迎回来，我的创造者{alias_suffix}。",
+                                f"Identity verified. Welcome back, my creator{alias_suffix}.",
+                            ))
                         else:
                             append_blackbox(
                                 f"开发者身份校验未通过 [{ch.name}]",
@@ -2071,7 +2117,30 @@ class SessionOrchestrator:
                         return
 
                 # 1. 口语化「新话题 / 重开窗口 / 翻篇」识别（仅重置当前通道对话视野，长期记忆档案与 FTS 历史仍完整保留）
-                is_reset_cmd, reset_remainder = parse_new_topic_intent(user_utterance)
+                standalone_target, standalone_eff = (
+                    parse_standalone_switch(user_utterance) if not attachments else (None, None)
+                )
+                slash = re.match(r"^/(\w+)\b", user_utterance, re.IGNORECASE)
+                deterministic_slash = slash and slash[1].lower() in {
+                    "orchestra", "ds", "deepseek", "gpt", "codex", "sonnet", "claude",
+                    "opus", "gemini", "agy", "auto", "new", "reset", "clear", "fresh",
+                    "status", "model", "whoami", "brain",
+                }
+                intent = None
+                if standalone_target is None and not deterministic_slash:
+                    previous = ch.last_route
+                    intent = await asyncio.to_thread(
+                        classify_turn_intent, user_utterance,
+                        current_mode=ch.sticky_mode or self._mode,
+                        last_route_summary=(
+                            {"model": previous.model, "slot": ch.last_slot, "effort": previous.effort}
+                            if previous else None
+                        ),
+                        recent_dialogue=ch.recent_dialogue[-2:],
+                        has_attachments=bool(attachments),
+                    )
+                lexical_reset, reset_remainder = parse_new_topic_intent(user_utterance)
+                is_reset_cmd = intent.action == "reset_topic" if intent else lexical_reset
                 if is_reset_cmd:
                     await self._destroy_channel(ch, "用户指令：新话题/重开窗口", sweep_done=True)
                     if not is_fullscreen_or_game_active()[0]:
@@ -2089,124 +2158,117 @@ class SessionOrchestrator:
                     text = f"{wrapper_prefix}{user_utterance}" if wrapper_prefix else user_utterance
 
                 # 2A. 纯切换模型短指令（0 Token 即刻持久锁定当前通道 sticky_mode / sticky_effort，杜绝下一条掉回 Hydrogen）
-                if not attachments:
-                    standalone_target, standalone_eff = parse_standalone_switch(user_utterance)
-                    if standalone_target is not None:
-                        ch.last_active = time.monotonic()
-                        if standalone_target == "auto":
-                            ch.sticky_mode = None
-                            ch.sticky_high_tier = False
-                            ch.sticky_effort = None
-                            if ch.name == "desktop":
-                                self._mode = "auto"
-                                self._emit_mode("auto")
-                            self._emit_status(f"{ch_prefix}在线 · AUTO 智能调度", channel=ch.name)
-                            on_done(format_switch_reply("auto"))
-                            return
-                        ch.sticky_mode = standalone_target
-                        ch.sticky_effort = standalone_eff
-                        ch.sticky_high_tier = standalone_eff in ("high", "xhigh")
-                        hud_mode = "claude" if standalone_target == "sonnet" else standalone_target
-                        if ch.name == "desktop" and hud_mode in VALID_MODES:
-                            self._mode = hud_mode
-                            self._emit_mode(hud_mode)
-                        lbl = get_mode_label(standalone_target)
-                        locked_probe = decide_route(
-                            "你好",
-                            mode=standalone_target,
-                            force_deep=ch.sticky_high_tier,
-                            explicit_effort=ch.sticky_effort,
-                        )
-                        if is_route_matching_mode(locked_probe, standalone_target) and locked_probe.model:
-                            status_badge = locked_probe.tag or lbl
-                            model_detail = (
-                                f" · {locked_probe.model}"
-                                if locked_probe.model.lower() != lbl.lower()
-                                else ""
-                            )
-                        else:
-                            status_badge = lbl
-                            model_detail = f" · {standalone_eff.upper()}" if standalone_eff else ""
-                        self._emit_status(f"{ch_prefix}在线 · {status_badge}", channel=ch.name)
-                        on_done(format_switch_reply(standalone_target, standalone_eff, locked_probe))
+                if standalone_target is not None:
+                    ch.clear_routing_context()
+                    ch.last_active = time.monotonic()
+                    if standalone_target == "auto":
+                        ch.sticky_mode = None
+                        ch.sticky_high_tier = False
+                        ch.sticky_effort = None
+                        if ch.name == "desktop":
+                            self._mode = "auto"
+                            self._emit_mode("auto")
+                        self._emit_status(f"{ch_prefix}在线 · AUTO 智能调度", channel=ch.name)
+                        on_done(format_switch_reply("auto"))
                         return
+                    ch.sticky_mode = standalone_target
+                    ch.sticky_effort = standalone_eff
+                    ch.sticky_high_tier = standalone_eff in ("high", "xhigh")
+                    hud_mode = "claude" if standalone_target == "sonnet" else standalone_target
+                    if ch.name == "desktop" and hud_mode in VALID_MODES:
+                        self._mode = hud_mode
+                        self._emit_mode(hud_mode)
+                    lbl = get_mode_label(standalone_target)
+                    locked_probe = decide_route(
+                        "你好",
+                        mode=standalone_target,
+                        force_deep=ch.sticky_high_tier,
+                        explicit_effort=ch.sticky_effort,
+                    )
+                    status_badge = (
+                        locked_probe.tag if is_route_matching_mode(locked_probe, standalone_target) else lbl
+                    ) or lbl
+                    self._emit_status(f"{ch_prefix}在线 · {status_badge}", channel=ch.name)
+                    on_done(format_switch_reply(standalone_target, standalone_eff, locked_probe))
+                    return
 
-                    # 2A-2. 纯查询当前大脑/模型状态（0 Token 由代码直接据实作答，杜绝 DeepSeek 照静态提示词虚报 Hydrogen）
-                    if is_model_status_query(user_utterance):
-                        game_active_now, game_reason_now = is_fullscreen_or_game_active()
-                        eff_now = ch.sticky_mode or self._mode
-                        sticky_eff_now = ch.sticky_effort or ("high" if ch.sticky_high_tier else None)
-                        probe = decide_route(
-                            "你好",
-                            mode=eff_now,
-                            force_deep=ch.sticky_high_tier,
-                            explicit_effort=sticky_eff_now,
+                # 2A-2. 纯查询当前大脑/模型状态（0 Token 由代码直接据实作答，杜绝 DeepSeek 照静态提示词虚报 Hydrogen）
+                status_requested = intent.action == "query_status" if intent else is_model_status_query(user_utterance)
+                if status_requested:
+                    game_active_now, game_reason_now = is_fullscreen_or_game_active()
+                    eff_now = ch.sticky_mode or self._mode
+                    sticky_eff_now = ch.sticky_effort or ("high" if ch.sticky_high_tier else None)
+                    probe = decide_route(
+                        "你好",
+                        mode=eff_now,
+                        force_deep=ch.sticky_high_tier,
+                        explicit_effort=sticky_eff_now,
+                    )
+                    en_ui = get_lang() == "en"
+                    if game_active_now:
+                        dom_m = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+                        run_env = (
+                            f"Local fullscreen-game mute ({game_reason_now}, direct DeepSeek)"
+                            if en_ui
+                            else f"本机全屏游戏静音（{game_reason_now}，直连 DeepSeek）"
                         )
-                        en_ui = get_lang() == "en"
-                        if game_active_now:
-                            dom_m = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
-                            run_env = (
-                                f"Local fullscreen-game mute ({game_reason_now}, direct DeepSeek)"
-                                if en_ui
-                                else f"本机全屏游戏静音（{game_reason_now}，直连 DeepSeek）"
-                            )
-                            next_brain = f"{dom_m} (DeepSeek·{'muted' if en_ui else '静音'})"
-                        elif probe.provider == "domestic" and eff_now != "domestic":
-                            run_env = (
-                                "Local offline / overseas unreachable (DeepSeek fallback engaged)"
-                                if en_ui
-                                else "本机断梯/海外不可达（DeepSeek 自动兜底）"
-                            )
-                            next_brain = f"{probe.model or probe.provider} ({probe.tag})"
-                        else:
-                            run_env = "Local, directly online" if en_ui else "本机在线直连"
-                            next_brain = f"{probe.model or probe.provider} ({probe.tag})"
-                        if en_ui:
-                            eff_label_map = {
-                                "low": "Low tier locked",
-                                "medium": "Medium tier locked",
-                                "high": "High tier locked",
-                                "xhigh": "XHigh tier locked",
-                            }
-                            tier_note = (
-                                f" ({eff_label_map[ch.sticky_effort]})"
-                                if ch.sticky_effort in eff_label_map
-                                else (" (High tier locked)" if ch.sticky_high_tier else "")
-                            )
-                        else:
-                            eff_label_map = {"low": "低档锁定", "medium": "中档锁定", "high": "高档锁定", "xhigh": "极高档锁定"}
-                            tier_note = (
-                                f"（{eff_label_map[ch.sticky_effort]}）"
-                                if ch.sticky_effort in eff_label_map
-                                else ("（高档锁定）" if ch.sticky_high_tier else "")
-                            )
-                        mode_lbl = get_mode_label(eff_now) + tier_note
-                        if en_ui:
-                            prev_line = (
-                                f"Last turn executed by: {ch.last_actual_model} ({ch.last_actual_tag})"
-                                if ch.last_actual_tag
-                                else "Last turn executed by: no model inference yet in this session"
-                            )
-                            status_reply = (
-                                f"Runtime: {run_env}\n"
-                                f"Channel mode: {mode_lbl} | Next turn handled by: {next_brain}\n"
-                                f"{prev_line}"
-                            )
-                        else:
-                            prev_line = (
-                                f"上一轮实际执行：{ch.last_actual_model} ({ch.last_actual_tag})"
-                                if ch.last_actual_tag
-                                else "上一轮实际执行：本会话尚未触发模型推理"
-                            )
-                            status_reply = (
-                                f"当前运行端：{run_env}\n"
-                                f"当前通道模式：{mode_lbl} | 下一轮默认接单：{next_brain}\n"
-                                f"{prev_line}"
-                            )
-                        ch.last_active = time.monotonic()
-                        self._emit_status(f"{ch_prefix}在线 · {mode_lbl}", channel=ch.name)
-                        on_done(status_reply)
-                        return
+                        next_brain = f"{dom_m} (DeepSeek·{'muted' if en_ui else '静音'})"
+                    elif probe.provider == "domestic" and eff_now != "domestic":
+                        run_env = (
+                            "Local offline / overseas unreachable (DeepSeek fallback engaged)"
+                            if en_ui
+                            else "本机断梯/海外不可达（DeepSeek 自动兜底）"
+                        )
+                        next_brain = f"{probe.model or probe.provider} ({probe.tag})"
+                    else:
+                        run_env = "Local, directly online" if en_ui else "本机在线直连"
+                        next_brain = f"{probe.model or probe.provider} ({probe.tag})"
+                    if en_ui:
+                        eff_label_map = {
+                            "low": "Low tier locked",
+                            "medium": "Medium tier locked",
+                            "high": "High tier locked",
+                            "xhigh": "XHigh tier locked",
+                        }
+                        tier_note = (
+                            f" ({eff_label_map[ch.sticky_effort]})"
+                            if ch.sticky_effort in eff_label_map
+                            else (" (High tier locked)" if ch.sticky_high_tier else "")
+                        )
+                    else:
+                        eff_label_map = {"low": "低档锁定", "medium": "中档锁定", "high": "高档锁定", "xhigh": "极高档锁定"}
+                        tier_note = (
+                            f"（{eff_label_map[ch.sticky_effort]}）"
+                            if ch.sticky_effort in eff_label_map
+                            else ("（高档锁定）" if ch.sticky_high_tier else "")
+                        )
+                    mode_lbl = get_mode_label(eff_now) + tier_note
+                    if en_ui:
+                        prev_line = (
+                            f"Last turn executed by: {ch.last_actual_model} ({ch.last_actual_tag})"
+                            if ch.last_actual_tag
+                            else "Last turn executed by: no model inference yet in this session"
+                        )
+                        status_reply = (
+                            f"Runtime: {run_env}\n"
+                            f"Channel mode: {mode_lbl} | Next turn handled by: {next_brain}\n"
+                            f"{prev_line}"
+                        )
+                    else:
+                        prev_line = (
+                            f"上一轮实际执行：{ch.last_actual_model} ({ch.last_actual_tag})"
+                            if ch.last_actual_tag
+                            else "上一轮实际执行：本会话尚未触发模型推理"
+                        )
+                        status_reply = (
+                            f"当前运行端：{run_env}\n"
+                            f"当前通道模式：{mode_lbl} | 下一轮默认接单：{next_brain}\n"
+                            f"{prev_line}"
+                        )
+                    ch.last_active = time.monotonic()
+                    self._emit_status(f"{ch_prefix}在线 · {mode_lbl}", channel=ch.name)
+                    on_done(status_reply)
+                    return
 
                 # 2B. 带任务正文的当轮显式指定模型（如“/sonnet 帮我润色...”或“切Claude sonnet 高，帮我审阅...”）
                 raw_utterance_for_effort = user_utterance
@@ -2226,6 +2288,7 @@ class SessionOrchestrator:
                     ("/auto", "auto"),
                 ):
                     if user_utterance.lower() == prefix or user_utterance.lower().startswith(prefix + " "):
+                        ch.clear_routing_context()
                         if mname == "auto":
                             ch.sticky_mode = None
                             ch.sticky_high_tier = False
@@ -2253,30 +2316,17 @@ class SessionOrchestrator:
                         text = f"{wrapper_prefix}{user_utterance}" if wrapper_prefix else user_utterance
                         break
 
-                if force_once_mode is None:
-                    sw_mode, is_persistent, wants_high = extract_switch_intent(user_utterance)
-                    if sw_mode is not None:
-                        sw_eff = extract_explicit_effort(user_utterance)
-                        force_once_mode = sw_mode
-                        force_once_effort = None if sw_mode == "auto" else (sw_eff or ("high" if wants_high else None))
-                        if is_persistent and sw_mode == "auto":
-                            ch.sticky_mode = None
-                            ch.sticky_effort = None
-                            ch.sticky_high_tier = False
-                            if ch.name == "desktop":
-                                self._mode = "auto"
-                                self._emit_mode("auto")
-                        elif is_persistent and (
-                            sw_mode in ("claude", "sonnet", "gpt", "gemini", "orchestra", "domestic")
-                            or sw_mode.startswith("custom:")
-                        ):
-                            ch.sticky_mode = sw_mode
-                            ch.sticky_effort = sw_eff
-                            ch.sticky_high_tier = bool(wants_high or sw_eff in ("high", "xhigh"))
-                            hud_mode = "claude" if sw_mode == "sonnet" else sw_mode
-                            if ch.name == "desktop" and hud_mode in VALID_MODES:
-                                self._mode = hud_mode
-                                self._emit_mode(hud_mode)
+                if intent and intent.action in ("switch_model", "restore_auto"):
+                    force_once_mode = "auto" if intent.action == "restore_auto" else intent.target_mode
+                    force_once_effort = intent.effort
+                    ch.clear_routing_context()
+                    if force_once_mode == "auto" or intent.persistent_lock:
+                        await self._apply_inner_session_ctl(ch, {
+                            "action": "set_mode", "mode": force_once_mode, "effort": force_once_effort,
+                        })
+                        if not attachments and not has_attached_switch_task(user_utterance):
+                            on_done(format_switch_reply(force_once_mode, force_once_effort))
+                            return
 
                 # 3. 零 Token 自动记忆自检 + 微信醒来前云端账本增量拉取（全屏游戏期间零文件扫描、零子进程）
                 game_active, game_reason = is_fullscreen_or_game_active()
@@ -2313,19 +2363,24 @@ class SessionOrchestrator:
                     if force_once_mode in (None, ch.sticky_mode)
                     else None
                 )
-                effective_effort = force_once_effort or sticky_eff_active
+                effective_effort = force_once_effort or sticky_eff_active or (intent.effort if intent else None)
                 force_deep = bool(
                     (ch.sticky_high_tier or effective_effort in ("high", "xhigh"))
                     and force_once_mode in (None, ch.sticky_mode)
                     and effective_effort not in ("low", "medium")
                 )
-                route = decide_route(
+                reuse_previous = (
+                    intent is not None and intent.action == "continue_prev"
+                    and ch.last_route is not None and not has_audio
+                )
+                route = ch.last_route if reuse_previous else decide_route(
                     text,
                     mode=effective_mode,
                     has_attachments=bool(attachments),
                     has_audio=has_audio,
                     force_deep=force_deep,
                     explicit_effort=effective_effort,
+                    preclassified_slot=intent.slot if intent and intent.action in ("switch_model", "route", "restore_auto", "reset_topic") else None,
                 )
                 vault_cards = match_vault_cards(user_utterance or text, max_cards=2)
                 drawer_prefetch_ctx = _prefetch_memory_drawer_context(
@@ -2500,6 +2555,12 @@ class SessionOrchestrator:
                     disclosure_line = f"（实况说明：您指定了 {requested_label}，因{fb_reason}，本条实际由 {actual_route.tag} 代答。）"
 
                 ch.turn_count += 1
+                if active_ctl is None:
+                    ch.last_route = actual_route
+                    if not reuse_previous:
+                        ch.last_slot = intent.slot if intent else "fast"
+                    ch.recent_dialogue.append((user_utterance, full_reply))
+                    del ch.recent_dialogue[:-3]
                 ch.last_active = time.monotonic()
                 if not game_active:
                     try:

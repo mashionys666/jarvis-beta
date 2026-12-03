@@ -296,7 +296,7 @@ def _normalize_effort_word(raw_eff: str) -> str | None:
 def extract_explicit_effort(prompt: str) -> str | None:
     """提取用户显式指定的思考档位（low / medium / high / xhigh），严防『中文/提高/低延迟』等正文词汇误判。"""
     clean = _strip_system_wrapper(prompt)
-    if not clean:
+    if not clean or is_routing_meta_question(clean):
         return None
     m_slash = _SLASH_EFFORT_SWITCH_RE.match(clean.strip())
     if m_slash:
@@ -354,7 +354,7 @@ def parse_standalone_switch(prompt: str) -> tuple[str | None, str | None]:
     若包含具体任务正文（如 `用 Claude 帮我润色这段话`），返回 `(None, None)`。
     """
     clean = _strip_system_wrapper(prompt)
-    if not clean or "\n" in clean:
+    if not clean or "\n" in clean or is_routing_meta_question(clean):
         return None, None
     low = clean.lower().rstrip("。！!~～ ")
     if low in _SLASH_SWITCH_MAP:
@@ -533,11 +533,71 @@ def is_model_status_query(prompt: str) -> bool:
     low = clean.lower().rstrip("。！!？?~～ ")
     if low in _MODEL_STATUS_SLASH:
         return True
+    if re.fullmatch(r"(?:你)?(?:现在|目前|当前)?(?:是)?满血(?:状态)?[吗么嘛]", low):
+        return True
     if _EN_MODEL_STATUS_RE.match(clean):
         return True
     if _STATUS_ACTION_EXCLUSION_RE.search(clean):
         return False
     return bool(_MODEL_STATUS_QUERY_RE.match(clean))
+
+
+_ROUTING_META_RE = re.compile(
+    r"(?:满血|高配|旗舰|高档|升档|强模型).{0,8}(?:吗|么|嘛|[?？])"
+    r"|(?:为什么|怎么|为何|为啥|咋).{0,22}(?:切|换|路由|后缀|模型|满血)"
+    r"|(?:为啥|为什么|怎么又).{0,36}(?:bug|故障|网关|超时)"
+    r"|(?:切到|换成|后缀|bug|模型|满血).{0,32}(?:是什么|什么意思|怎么变|算是?bug吗|需要我修吗)"
+    r"|(?:网关|时限|超时|后缀|档位|满血|gateway|timeout).{0,36}(?:什么意思|算.{0,3}bug|需要我修|是什么意思)"
+    r"|(?:why|how come)\s+(?:did|do|does|is|are|was|were|have|you|it)\b.{0,36}\b(?:switch\w*|chang\w*|rout\w*|model|suffix)\b"
+    r"|(?:what does|is).{0,20}(?:gateway timeout|gateway deadline).{0,24}(?:mean|bug)",
+    re.IGNORECASE,
+)
+
+
+def is_routing_meta_question(prompt: str) -> bool:
+    """A question about a displayed model or gateway message, without a new task."""
+    text = _strip_system_wrapper(prompt)
+    standalone = re.fullmatch(
+        r"(?:(?:这|那|这个|那个)?算(?:是|不算)?(?:个|一个)?\s*bug\s*(?:吗|么|嘛)?|"
+        r"(?:需要|要不要)我(?:来|去)?修(?:复|一下)?(?:吗|么|嘛)?|"
+        r"why (?:is|are) (?:it|you) using (?:gpt|gemini|claude|sonnet|deepseek))"
+        r"[\s。.!！?？]*", text, re.IGNORECASE,
+    )
+    if not standalone and not _ROUTING_META_RE.search(text):
+        return False
+    if re.search(
+        r"```|[\w./\\-]+\.(?:py|js|ts|java|kt|sql)\b|(?:请|帮我|给我)(?:排查|实现|修复|修改|重构|写)|"
+        r"(?:排查|检查|修复|修改)(?:一下|这段|这个|这份)?(?:代码|脚本|函数)|"
+        r"\b(?:fix|patch|debug|implement)\s+(?:this|the|my)\s+(?:code|script|function|bug)\b",
+        text, re.IGNORECASE,
+    ):
+        return False
+    return not re.search(
+        r"(?:[，,。；;！!？?]|然后|顺便)\s*(?:现在|再|顺便|然后)?\s*"
+        r"(?:请|帮我|给我|修复|实现|切到|切换到|改用|用\s*(?:gpt|gemini|claude)|please\b|implement\b|switch to\b)",
+        text, re.IGNORECASE,
+    )
+
+
+def has_attached_switch_task(prompt: str) -> bool:
+    """Distinguish a settings-only utterance from an accompanying task or question."""
+    text = _strip_system_wrapper(prompt)
+    if re.search(
+        r"(?:写(?:个|一|代码|稿|封|份)|(?:帮我|给我)(?:写|做|分析|查|看|改|解释|算|整理)|"
+        r"修复|重构|排查|实现|润色|总结|翻译|对比|做(?:个|一|份|ppt)|"
+        r"\b(?:write|draft|summarize|translate|implement|debug|explain|compare|review|generate)\b)",
+        text, re.IGNORECASE,
+    ):
+        return True
+    # Bare switches can include a vocative or politeness marker after a comma.
+    pieces = re.split(r"[,，:：;；。]|\b(?:and then|then)\b|然后|顺便", text, flags=re.IGNORECASE)
+    if len(pieces) == 1:
+        return False
+    tail = pieces[-1].strip(" .!?！？，")
+    return bool(tail and not re.fullmatch(
+        r"(?:谢谢|辛苦了|麻烦了|拜托了?|请|吧|好了|please|thanks|thank you|sir|boss)",
+        tail, re.IGNORECASE,
+    ) and not parse_standalone_mode_switch(tail))
 
 
 _CUSTOM_EXPLICIT_HEAD_RE = re.compile(
@@ -562,6 +622,8 @@ _INLINE_AUTO_RESTORE_RE = re.compile(
 
 def extract_explicit_mode(prompt: str) -> str | None:
     clean = _strip_system_wrapper(prompt)
+    if is_routing_meta_question(clean):
+        return None
     if _ORCHESTRATE_RE.search(clean):
         return "orchestra"
     if _INLINE_AUTO_RESTORE_RE.search(clean):
@@ -641,6 +703,8 @@ def _with_domestic(fallbacks: tuple[RouteDecision, ...]) -> tuple[RouteDecision,
 def _classify_intent(prompt: str, has_attachments: bool = False) -> tuple[str, bool]:
     """返回 (capability: fast | research | workload | apex | orchestra, is_deep)。"""
     text = prompt.strip()
+    if is_routing_meta_question(text):
+        return "fast", False
     has_upgrade = bool(_UPGRADE_HINT_RE.search(text))
     is_deep = bool(_DEEP_RE.search(text)) or has_upgrade or len(text) >= 260
 
@@ -840,6 +904,7 @@ def decide_route(
     has_audio: bool = False,
     force_deep: bool = False,
     explicit_effort: str | None = None,
+    preclassified_slot: str | None = None,
 ) -> RouteDecision:
     """五层规范路由：日常/语音 Hydrogen 秒回 -> 调研/写作 Carbon·M/H & Neon·H -> 编码/烧Token重活 GPT-6.2 -> 仅点名/极难上 Claude。"""
     clean_prompt = _strip_system_wrapper(prompt)
@@ -867,11 +932,20 @@ def decide_route(
             (fb_carbon_m, fb_neon_h),
         )
 
-    req_effort = (explicit_effort or "").strip().lower() or extract_explicit_effort(clean_prompt)
+    classified = preclassified_slot in ("fast", "research", "research_deep", "workload", "apex")
+    req_effort = (explicit_effort or "").strip().lower() or None
+    if req_effort is None and not classified:
+        req_effort = extract_explicit_effort(clean_prompt)
     if req_effort not in ("low", "medium", "high", "xhigh"):
         req_effort = None
 
-    cap, is_deep = _classify_intent(clean_prompt, has_attachments=has_attachments)
+    if classified:
+        cap = "research" if preclassified_slot == "research_deep" else preclassified_slot
+        is_deep = preclassified_slot in ("research_deep", "apex")
+        if cap == "workload":
+            is_deep = bool(_DEEP_RE.search(clean_prompt) or _UPGRADE_HINT_RE.search(clean_prompt)) or len(clean_prompt) >= 260
+    else:
+        cap, is_deep = _classify_intent(clean_prompt, has_attachments=has_attachments)
     if req_effort in ("high", "xhigh"):
         is_deep = True
     elif req_effort == "low":

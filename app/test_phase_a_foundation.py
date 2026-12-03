@@ -447,7 +447,7 @@ class AgentsAndColdStartTests(EnvIsolatedCase):
     def test_agents_md_has_no_private_paths_or_identifiers(self) -> None:
         text = (ROOT_DIR / "AGENTS.md").read_text(encoding="utf-8")
         for n, line in enumerate(text.splitlines(), 1):
-            self.assertEqual(privacy_scan._scan_line(line), [], f"AGENTS.md:{n}")
+            self.assertEqual(privacy_scan._scan_line(line, set(), []), [], f"AGENTS.md:{n}")
         low = text.lower()
         for tok in ("d:" + _BS + "c" + "gn", "users" + _BS + "c" + "gn", "d:/c" + "gn"):
             self.assertNotIn(tok, low)
@@ -688,11 +688,11 @@ class LaunchScriptTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class PrivacyAndExportTests(unittest.TestCase):
     def test_scan_rules_catch_constructed_tokens(self) -> None:
-        ip = ".".join(("47", "118", "18", "159"))
-        user = "c" + "gn"
+        ip = "192.0.2.41"
+        sample_path = "D:" + _BS + "sample-account" + _BS
         cases = {
             "author_ip": f"host = {ip}",
-            "personal_path": "D:" + _BS + user + _BS + "notes",
+            "personal_path": sample_path + "notes",
             "public_ip_url": "see http://" + ".".join(("8", "130", "5", "9")) + "/x",
             "email": "mail boss" + "@" + "gmail" + ".com",
             "phone": "call 138" + "00138000 now",
@@ -700,8 +700,11 @@ class PrivacyAndExportTests(unittest.TestCase):
         }
         for rule, line in cases.items():
             with self.subTest(rule=rule):
-                self.assertIn(rule, {r for r, _ in privacy_scan._scan_line(line)})
-        self.assertEqual(privacy_scan._scan_line("plain text, see http://127.0.0.1:8080 and a@example.com"), [])
+                hits = privacy_scan._scan_line(line, {ip}, [sample_path.lower()])
+                self.assertIn(rule, {r for r, _ in hits})
+        self.assertEqual(privacy_scan._scan_line(
+            "plain text, see http://127.0.0.1:8080 and a@example.com", {ip}, [sample_path.lower()]
+        ), [])
 
     def test_public_files_have_no_blocking_findings(self) -> None:
         report = privacy_scan.run_privacy_scan(ROOT_DIR)
