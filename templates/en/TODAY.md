@@ -5,5 +5,5 @@
 ## Pinned Hard Deadlines
 <!-- Format: - [ ] YYYY-MM-DD Task (hard deadline) -->
 
-## Upcoming Tasks
+## Active Todos
 1. [ ] Explore Jarvis OS HUD & Holographic Cockpit

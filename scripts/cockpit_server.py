@@ -46,6 +46,8 @@ from app.brain_config import (  # noqa: E402
     build_routing_preset,
     fetch_provider_models,
     get_brain_config,
+    get_connected_provider_ids,
+    resolve_brain_config_path,
     get_masked_cockpit_state,
     is_masked_or_keep,
     read_dotenv_map,
@@ -63,6 +65,9 @@ from core.arch_graph import (  # noqa: E402
     save_skill_config_safe,
 )
 from core.i18n import get_lang, normalize_lang, set_lang  # noqa: E402
+from core.bootstrap import _instance_flags, save_icebreaker_answers, skip_onboarding
+from core.release_integrity import verify_release_manifest
+from core.updater import apply_update, check_for_updates
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host, get_ssh_key_path  # noqa: E402
 from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resolve_working_proxy_env  # noqa: E402
@@ -155,14 +160,19 @@ def read_memory_tree_overview() -> dict[str, Any] | None:
 
 def build_public_overview_payload(
     *,
-    config_path: Path = BRAIN_CONFIG_FILE,
+    data_dir: Path | None = None,
+    config_path: Path | None = None,
     env_path: Path = ENV_FILE,
 ) -> dict[str, Any]:
     """构造免密只读概览快照（严禁包含任何 API Key、掩码密钥或 2FA 信息），供前端实时对齐六档模型。"""
     ov = resolve_effective_slots_summary(config_path=config_path, env_path=env_path)
     out: dict[str, Any] = {
+        "onboarding": dict(**_instance_flags(data_dir), brain_lit=bool(ov["any_provider_connected"])),
+        "release_integrity": verify_release_manifest(ROOT_DIR),
         "active_preset": ov["active_preset"],
         "has_custom_routing": ov["has_custom_routing"],
+        "any_provider_connected": ov["any_provider_connected"],
+        "connected_providers": ov["connected_providers"],
         "custom_provider_count": ov["custom_provider_count"],
         "custom_aliases": ov["custom_aliases"],
         "slots": ov["slots"],
@@ -174,10 +184,10 @@ def build_public_overview_payload(
     return out
 
 
-def _refresh_static_cockpit_html_safe(config_path: Path = BRAIN_CONFIG_FILE) -> None:
+def _refresh_static_cockpit_html_safe(config_path: Path | None = None) -> None:
     """当正式大脑配置更新时，同步重新烘焙 `dashboard/jarvis_cockpit.html`，杜绝静态快照陈旧虚标。"""
     try:
-        if config_path.resolve() != BRAIN_CONFIG_FILE.resolve():
+        if config_path is not None and config_path.resolve() != resolve_brain_config_path().resolve():
             return
         from scripts.build_cockpit import build_cockpit
 
@@ -797,7 +807,7 @@ class CockpitHttpServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         *,
         auth_manager: CockpitAuthManager | None = None,
-        config_path: Path = BRAIN_CONFIG_FILE,
+        config_path: Path | None = None,
         env_path: Path = ENV_FILE,
         enable_auto_shutdown: bool = True,
         data_dir: Path | None = None,
@@ -807,7 +817,6 @@ class CockpitHttpServer(ThreadingHTTPServer):
             raise ValueError(f"安全红线：总览服务严禁监听非本地回环地址 ({host!r})")
         super().__init__(server_address, _CockpitRequestHandler)
         self.auth = auth_manager or CockpitAuthManager()
-        self.config_path = config_path
         self.env_path = env_path
         if data_dir is not None:
             self.effective_data_dir = Path(data_dir)
@@ -815,9 +824,16 @@ class CockpitHttpServer(ThreadingHTTPServer):
             self.effective_data_dir = Path(env_path).resolve().parent
         else:
             self.effective_data_dir = get_data_dir(auto_bootstrap=False)
+        if config_path is not None:
+            self.config_path = Path(config_path)
+        elif self.effective_data_dir != ROOT_DIR:
+            self.config_path = self.effective_data_dir / "brain_config.json"
+        else:
+            self.config_path = resolve_brain_config_path()
         self.last_ping_mono: float = time.monotonic()
         self.window_closed_mono: float | None = None
         self._shutdown_triggered = False
+        self.onboarding_lock = threading.Lock()
         self._state_lock = threading.Lock()
         if enable_auto_shutdown:
             t = threading.Thread(target=self._auto_shutdown_loop, name="CockpitIdleWatchdog", daemon=True)
@@ -967,12 +983,13 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _skills_snapshot(self, eff_lang: str) -> list[dict[str, Any]]:
-        return list_skills_safe(
+        skills = list_skills_safe(
             eff_lang,
             data_dir=self.server.effective_data_dir,
             env_path=self.server.env_path,
             config_path=self.server.config_path,
         )
+        return skills
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -1050,11 +1067,17 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "app": "jarvis_cockpit"})
             return
 
+        if path == "/api/update/check":
+            if self._check_host_and_origin(require_csrf_header=True):
+                self._send_json(200, check_for_updates(ROOT_DIR))
+            return
+
         if path == "/api/overview":
             if not self._check_host_and_origin(require_csrf_header=True):
                 return
             self.server.touch_activity(clear_window_closed=True)
             overview = build_public_overview_payload(
+                data_dir=self.server.effective_data_dir,
                 config_path=self.server.config_path,
                 env_path=self.server.env_path,
             )
@@ -1067,6 +1090,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self.server.touch_activity(clear_window_closed=True)
             sid = self._get_session_token()
             overview = build_public_overview_payload(
+                data_dir=self.server.effective_data_dir,
                 config_path=self.server.config_path,
                 env_path=self.server.env_path,
             )
@@ -1177,6 +1201,43 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         body = self._read_json_body()
         if body is None:
+            return
+
+        if path in ("/api/onboarding/complete", "/api/onboarding/skip"):
+            data = self.server.effective_data_dir
+            with self.server.onboarding_lock:
+                if _instance_flags(data)["onboarded"] and not self._require_unlocked():
+                    return
+                try:
+                    if path.endswith("/skip"):
+                        result = skip_onboarding(data_dir=data)
+                    else:
+                        result = save_icebreaker_answers(body, data_dir=data)
+                        result["onboarding"] = dict(**_instance_flags(data), brain_lit=bool(
+                            get_connected_provider_ids(config_path=self.server.config_path, env_path=self.server.env_path)))
+                    _refresh_static_cockpit_html_safe(self.server.config_path)
+                except (OSError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+            self._send_json(200, result)
+            return
+
+        if path == "/api/update/apply":
+            if self.server.auth.is_initialized() and not self._require_unlocked():
+                return
+            result = apply_update(ROOT_DIR)
+            self._send_json(200 if result["ok"] else 409, result)
+            return
+
+        if path == "/api/hud/wake":
+            from jarvis_ctl import try_ipc_control_hud, spawn_detached_hud
+            try:
+                if not try_ipc_control_hud("WAKE")["ok"]:
+                    spawn_detached_hud()
+            except OSError as exc:
+                self._send_json(503, {"ok": False, "error": str(exc)})
+            else:
+                self._send_json(200, {"ok": True})
             return
 
         # --- i18n / capability matrix endpoints ---

@@ -13,7 +13,6 @@ import re
 import socket
 import sqlite3
 import sys
-import tomllib
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +31,7 @@ from core.arch_graph import (  # noqa: E402
     list_skills_safe,
 )
 from core.i18n import LOCALES_DIR, get_lang, normalize_lang  # noqa: E402
+from core.settings import tomllib  # noqa: E402
 from core.paths import get_blackbox_dir, get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_worker_root  # noqa: E402
 from core.watergate import (  # noqa: E402
@@ -629,9 +629,12 @@ async function hydrateLiveOverview() {
 }
 
 function applyOverviewSnapshot(ov) {
+  if (ov && isLive()) tourOverview(ov);
   if (!ov || typeof ov !== 'object') return;
   DATA.overview = {
     ...DATA.overview,
+    any_provider_connected: ov.any_provider_connected ?? DATA.overview.any_provider_connected,
+    connected_providers: ov.connected_providers ?? DATA.overview.connected_providers,
     active_preset: ov.active_preset || DATA.overview.active_preset,
     has_custom_routing: Boolean(ov.has_custom_routing),
     custom_provider_count: Number(ov.custom_provider_count ?? DATA.overview.custom_provider_count ?? 0),
@@ -659,6 +662,7 @@ function applyNewCfgState(newState) {
       ...newState.overview,
       memory_tree: newState.memory_tree || DATA.memoryTree
     });
+    if (newState.overview.any_provider_connected && isLive()) refreshSkills();
   }
 }
 
@@ -669,6 +673,13 @@ function showCfgToast(msg, ok = true) {
   cfgToast.style.display = 'flex';
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { cfgToast.style.display = 'none'; }, 6000);
+}
+
+async function wakeDesktopHud() {
+  try {
+    const { ok, data } = await apiCall('/api/hud/wake', 'POST', {});
+    if (!ok) throw new Error(data.error || 'HUD launch failed');
+  } catch (err) { showCfgToast(err.message, false); }
 }
 
 async function apiCall(path, method = 'GET', bodyObj = null) {
@@ -1092,30 +1103,32 @@ function renderProvidersTab() {
   const gem = bpMap.watergate_gemini || {};
   const customs = CFG_STATE.custom_providers || [];
   const flows = CFG_STATE.oauth_flows || {};
+  const apiReady = [dom, oai, gem, ...customs].some(p => p.connected);
 
-  const renderOauthCard = (p, targetKey, friendlyName, tipText) => {
+  const renderOauthCard = (p, targetKey, friendlyName, installUrl) => {
     const fl = flows[targetKey];
     const flowHtml = fl && fl.message
       ? `<div class="test-res ${fl.status === 'error' ? 'err' : (fl.status === 'done' ? 'ok' : 'info')}" style="display:block;">${esc(cleanUiTerm(fl.message))}</div>`
       : '';
     return `
-      <div class="cfg-card">
-        <div class="cfg-row">
+      <details class="cfg-card" ${p.healthy || fl?.message ? 'open' : ''}>
+        <summary style="cursor:pointer">
           <span class="d-name">${esc(friendlyName)}</span>
-          <span class="tag ${p.healthy ? 'ok' : 'warn'}">${esc(cleanUiTerm(p.badge || '待检查'))}</span>
-        </div>
-        <div class="d-desc" style="margin:0;">${esc(cleanUiTerm(p.detail || ''))}<br/><span style="color:var(--pri);font-size:11.5px;">${esc(tipText)}</span></div>
+          <span class="tag ${p.healthy ? 'ok' : ''}">${p.healthy ? '已就绪 · 已登录' : esc(p.badge || '待检查')}</span>
+        </summary>
+        <div class="d-desc">${esc(cleanUiTerm(p.detail || ''))}</div>
         <div class="mdl-pills">${(p.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
         <div class="cfg-row" style="margin-top:auto;padding-top:4px;">
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
-            <button class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})">连通测试</button>
-            <button class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)">切换账号 / 重登</button>
-            <button class="cbtn" onclick="triggerOauthAction('refresh_models', this)">刷新模型</button>
+            ${!p.installed ? `<a class="cbtn" href="${installUrl}" target="_blank" rel="noopener noreferrer">安装 CLI</a>` : ''}
+            <button class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)">${p.healthy ? '切换账号 / 重登' : '登录账号'}</button>
+            ${p.healthy ? `<button class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})">连通测试</button>` : ''}
+            ${targetKey === 'agy' && p.healthy ? '<button class="cbtn" onclick="triggerOauthAction(\'refresh_models\', this)">刷新模型</button>' : ''}
           </div>
         </div>
         ${flowHtml}
         <div class="test-res" id="tres_${targetKey}"></div>
-      </div>`;
+      </details>`;
   };
 
   let editorHtml = '';
@@ -1217,13 +1230,9 @@ function renderProvidersTab() {
     </div>`).join('') : `<div class="d-card"><div class="d-desc">尚未添加第三方 API 渠道。点击右上角「<b>+ 新增 API 渠道</b>」可接入硅基流动、OpenRouter、阿里云百炼、Kimi 或任意兼容接口。</div></div>`;
 
   cfgBody.innerHTML = `
-    <div class="sec-title" style="margin-top:0;">1. 订阅主力账号（优先使用订阅配额）</div>
-    <div class="cfg-grid-2">
-      ${renderOauthCard(agy, 'agy', 'Google Antigravity 订阅账号', '提供 Gemini 4 系列与 Claude Sonnet / Opus 5.5')}
-      ${renderOauthCard(codex, 'codex', 'OpenAI Codex 订阅账号', '提供 GPT-6.2 Sol / Astra 工程与编码主力')}
-    </div>
-
-    <div class="sec-title">2. 直连与官方按量备用接口（保存在本机 .env）</div>
+    <div class="sec-title" style="margin-top:0;">第一步：连接你的 AI 大脑（任选任意一种方式即可点亮）</div>
+    <details class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
+    <summary style="cursor:pointer"><b>API Key 快速接入</b>（推荐新手 · 支持 DeepSeek / OpenAI / Gemini / 硅基流动 / OpenRouter 等）${apiReady ? '<span class="tag ok">已就绪</span>' : ''}</summary>
     <div class="cfg-grid-3">
       <div class="cfg-card">
         <div class="cfg-row">
@@ -1306,11 +1315,14 @@ function renderProvidersTab() {
     </div>
 
     <div class="cfg-row" style="margin:14px 0 8px;">
-      <span class="sec-title" style="margin:0;">3. 自定义第三方 API 渠道</span>
+      <span class="sec-title" style="margin:0;">自定义第三方 API 渠道</span>
       <button class="cbtn pri" onclick="openNewCustom()">+ 新增 API 渠道</button>
     </div>
     ${editorHtml}
     <div class="cfg-grid-2">${customCardsHtml}</div>
+    </details>
+    ${renderOauthCard(codex, 'codex', 'OpenAI Codex (ChatGPT 订阅 CLI)', 'https://developers.openai.com/codex/cli/')}
+    ${renderOauthCard(agy, 'agy', 'Google Antigravity (Gemini / Claude 订阅 CLI)', 'https://antigravity.google/')}
   `;
 }
 
@@ -1514,10 +1526,10 @@ function extractAgyBakedEffort(modelName) {
 
 function getProviderCatalogForRouting() {
   const list = [];
-  (CFG_STATE.builtin_providers || []).forEach(p => {
+  (CFG_STATE.builtin_providers || []).filter(p => (p.connected ?? p.healthy) && p.models?.length).forEach(p => {
     list.push({ id: p.id, name: cleanUiTerm(p.name), models: p.models || [] });
   });
-  (CFG_STATE.custom_providers || []).filter(c => c.enabled).forEach(c => {
+  (CFG_STATE.custom_providers || []).filter(c => c.enabled && c.has_key && c.models?.length).forEach(c => {
     list.push({ id: `custom:${c.id}`, name: `${c.name}`, models: c.models || [] });
   });
   return list;
@@ -1526,6 +1538,10 @@ function getProviderCatalogForRouting() {
 function renderRoutingTab() {
   if (!CFG_STATE) return;
   const catalog = getProviderCatalogForRouting();
+  if (!catalog.length) {
+    cfgBody.innerHTML = '<div class="d-card">连接上方任一账号或 API Key 后，系统将自动为您分配六档模型（也可随时微调）。</div>';
+    return;
+  }
   const catMap = {};
   catalog.forEach(p => catMap[p.id] = p);
 
@@ -1540,17 +1556,17 @@ function renderRoutingTab() {
 
   const renderTierSelector = (slotKey, tierKey, labelTxt, allowNone) => {
     const slotObj = draftRoutingSlots[slotKey] || {};
-    const cur = slotObj[tierKey] || (allowNone ? { provider_id: 'none', model: '', effort: 'medium' } : { provider_id: 'agy', model: '', effort: 'medium' });
-    const curPid = cur.provider_id || (allowNone ? 'none' : 'agy');
+    const cur = slotObj[tierKey] || {};
+    const curPid = cur.provider_id || (allowNone ? 'none' : '');
     const provModels = (catMap[curPid]?.models || []).slice();
-    if (cur.model && !provModels.includes(cur.model)) provModels.unshift(cur.model);
 
     const provOpts = [
+      ...(!catMap[curPid] && curPid !== 'none' ? ['<option value="" selected disabled>未连接 · 请选择</option>'] : []),
       ...(allowNone ? [`<option value="none" ${curPid==='none'?'selected':''}>— 不设${labelTxt} —</option>`] : []),
       ...catalog.map(p => `<option value="${esc(p.id)}" ${p.id===curPid?'selected':''}>${esc(p.name)}</option>`)
     ].join('');
 
-    const disabledAttr = curPid === 'none' ? 'disabled' : '';
+    const disabledAttr = !catMap[curPid] ? 'disabled' : '';
     const mdlOpts = curPid === 'none'
       ? '<option value="">—</option>'
       : provModels.map(m => `<option value="${esc(m)}" ${m===cur.model?'selected':''}>${esc(m)}</option>`).join('');
@@ -2019,6 +2035,7 @@ function applyLang() {
   const en = CUR_LANG === 'en';
   const todos = ((DATA.today && DATA.today.todos) || []).filter(t => !t.done).length;
   const setT = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  setT('wakeHudBtn', en ? '🚀 Open HUD' : '🚀 唤起助手');
   setT('kpiTodosVal', en ? `${todos}` : `${todos} 项`);
   setT('kpiCatalogVal', en ? `${DATA.tools.length} tools · ${DATA.skills.length} skills` : `${DATA.tools.length} 工具 · ${DATA.skills.length} 技能`);
   setT('brandTimeVal', DATA.scannedAt);
@@ -2044,6 +2061,7 @@ function rerenderOpenPanels() {
 async function toggleCockpitLang() {
   CUR_LANG = CUR_LANG === 'en' ? 'zh-CN' : 'en';
   adoptLangBundle();
+  translateTour();
   applyLang();
   rerenderOpenPanels();
   if (isLive()) {
@@ -2627,9 +2645,13 @@ def build_cockpit_html(*, live_server: bool = False, lang: str | None = None) ->
 
     # 提取当前真实生效主力模型短标签供外层节点卡片直接展示
     slot_map = {s["slot"]: s for s in slots_overview["slots"]}
-    fast_short = (slot_map.get("fast", {}).get("primary") or {}).get("short_tag") or "Hydro·L"
-    work_short = (slot_map.get("workload", {}).get("primary") or {}).get("short_tag") or "Sol·H"
-    router_node_summary = f"{fast_short} · {work_short} · 6 档"
+    summary_targets = [slot_map.get(key, {}).get("primary") or {} for key in ("fast", "workload")]
+    router_node_summary = "Unbound · Click to connect" if is_en else "待点火 · 未绑定模型"
+    if slots_overview.get("any_provider_connected") and all(t.get("short_tag") for t in summary_targets):
+        router_node_summary = " · ".join(
+            ("Disconnected" if is_en else "未连接") if t.get("unconnected") else t["short_tag"]
+            for t in summary_targets
+        ) + (" · 6 slots" if is_en else " · 6 档")
 
     open_todos_count = sum(1 for td in today_highlights["todos"] if not td.get("done"))
     cold_ok = cold_total <= 245
@@ -2959,9 +2981,11 @@ def build_cockpit_html(*, live_server: bool = False, lang: str | None = None) ->
   .metric-lbl {{ font-size: 11px; color: var(--mut); margin-top: 2px; }}
 {_CFG_CENTER_CSS}
 {_ARCH_CSS}
+{(ROOT_DIR / 'scripts/cockpit_tour.css').read_text(encoding='utf-8')}
 </style>
 </head>
 <body>
+  <dialog id="releaseDialog"></dialog>
   <header class="topbar">
     <div class="brand">
       <span class="pulse-dot"></span>
@@ -2989,7 +3013,10 @@ def build_cockpit_html(*, live_server: bool = False, lang: str | None = None) ->
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="8.5" y="14" width="7" height="7" rx="1.5"/><path d="M6.5 10v2.5h11V10M12 12.5V14"/></svg>
         <span data-ui="topbar.arch_btn">{U('topbar.arch_btn')}</span>
       </button>
+      <button class="guide-pill" id="tour-guide" onclick="startTour()"></button>
+      <button class="guide-pill" id="tour-update" onclick="showUpdate()"></button>
       <button class="lang-toggle" id="langToggleBtn" onclick="toggleCockpitLang()" title="中文 / English"><span class="lt {'' if is_en else 'on'}" data-lang="zh-CN">中</span><span class="lt-sep">|</span><span class="lt {'on' if is_en else ''}" data-lang="en">EN</span></button>
+      <button class="arch-launch-btn" id="wakeHudBtn" onclick="wakeDesktopHud()" {'style="display:none"' if not live_server else ''}>{'🚀 Open HUD' if is_en else '🚀 唤起助手'}</button>
       <button class="cfg-launch-btn" id="cfgLaunchBtn" onclick="openConfigCenter()" title="切换订阅账号、管理第三方 API 与六档模型分配" data-ui="topbar.config_btn" data-pre="⚙ ">
         ⚙ {U('topbar.config_btn')}
       </button>
@@ -3415,16 +3442,23 @@ function getSlotMap() {{
   return map;
 }}
 
+function slotLabel(target, key = 'display_label') {{
+  if (DATA.overview?.any_provider_connected === false || !target) return CUR_LANG === 'en' ? 'Unbound · Click to connect' : '待点火 · 未绑定模型';
+  return (target[key] || '') + (target.unconnected ? (CUR_LANG === 'en' ? ' · Disconnected' : ' · 未连接') : '');
+}}
+
 function refreshStageRouterSummary() {{
   const el = document.getElementById('nodeRouterMetric');
   if (!el) return;
   const sm = getSlotMap();
-  const fTag = sm.fast?.primary?.short_tag || 'Hydro';
-  const wTag = sm.workload?.primary?.short_tag || 'Sol';
-  el.textContent = `${{fTag}} · ${{wTag}} · ${{CUR_LANG === 'en' ? '6 slots' : '6 档'}}`;
+  const targets = [sm.fast?.primary, sm.workload?.primary];
+  el.textContent = DATA.overview?.any_provider_connected === false || targets.some(t => !t)
+    ? slotLabel(null)
+    : targets.map(t => slotLabel(t, 'short_tag')).join(' · ') + (CUR_LANG === 'en' ? ' · 6 slots' : ' · 6 档');
 }}
 
 function formatFallbackLine(slotItem) {{
+  if (DATA.overview?.any_provider_connected === false) return '';
   const parts = [];
   if (slotItem.fallback_1?.display_label) parts.push(slotItem.fallback_1.display_label);
   if (slotItem.fallback_2?.display_label) parts.push(slotItem.fallback_2.display_label);
@@ -3467,23 +3501,25 @@ function evalRoute(txt) {{
   const note = document.getElementById('simTierNote');
   if (grid) {{
     grid.innerHTML = slots.map(sl => {{
-      const priLbl = sl.primary?.display_label || '未配置';
+      const priLbl = slotLabel(sl.primary);
       const fbLbl = formatFallbackLine(sl);
       return `<div class="tier-box ${{sl.slot === hit ? 'on' : ''}}">` +
-        `<div class="d-row"><span class="d-name">${{esc(sl.title)}}</span><span class="tag ${{sl.is_custom ? 'ok' : 'blue'}}">${{esc(sl.primary?.short_tag || sl.slot)}}</span></div>` +
+        `<div class="d-row"><span class="d-name">${{esc(sl.title)}}</span><span class="tag ${{sl.is_custom ? 'ok' : 'blue'}}">${{esc(DATA.overview?.any_provider_connected && sl.primary ? slotLabel(sl.primary, 'short_tag') : sl.slot)}}</span></div>` +
         `<div class="mono" style="font-size:11.5px;color:var(--pri);margin:5px 0 3px;">主力：${{esc(priLbl)}}</div>` +
         `<div class="d-desc" style="margin:0;font-size:11px;">${{esc(fbLbl)}}</div>` +
         `</div>`;
     }}).join('');
   }}
   if (note) {{
-    if (customHit) {{
+    if (DATA.overview?.any_provider_connected === false) {{
+      note.textContent = slotLabel(null);
+    }} else if (customHit) {{
       note.textContent = `命中自定义渠道「${{customHit.name}}」→ 直连调用 ${{customHit.model || '默认模型'}}`;
-    }} else if (hit === 'sonnet_direct') {{
+    }} else if (hit === 'sonnet_direct' && DATA.overview?.connected_providers?.includes('agy')) {{
       note.textContent = '命中显式指定 Claude Sonnet → 直连调用 Google 订阅 Claude Sonnet 5.5 对应档位';
     }} else {{
       const matched = sm[hit] || sm.fast || {{}};
-      note.textContent = `当前输入命中「${{matched.title || hit}}」→ 派发主力模型：${{matched.primary?.display_label || '默认模型'}}`;
+      note.textContent = `当前输入命中「${{matched.title || hit}}」→ 派发主力模型：${{slotLabel(matched.primary)}}`;
     }}
   }}
 }}
@@ -3551,7 +3587,7 @@ function renderRouterDrawerBody(simValue = '') {{
         <div class="d-name" style="color:var(--cyan);">切换账号 / 接入第三方 API / 调整六档模型</div>
         <div class="d-desc" style="margin-top:2px;">修改后实时写回 app/.brain_config.json，下一轮对话与当前总览同步生效</div>
       </div>
-      <button class="chip-btn" style="padding:6px 12px;font-weight:700;color:#fff;border-color:var(--acc);white-space:nowrap;" onclick="openConfigCenter('routing')">打开配置 →</button>
+      <button class="chip-btn" style="padding:6px 12px;font-weight:700;color:#fff;border-color:var(--acc);white-space:nowrap;" onclick="openConfigCenter('${{DATA.overview?.any_provider_connected ? 'routing' : 'providers'}}')">打开配置 →</button>
     </div>
     <div class="sec-title">当前真实生效六档模型与路由模拟</div>
     <input class="sim-input" id="simBox" value="${{esc(simValue)}}" placeholder="输入任意指令，查看在当前配置下命中的档位与主力模型…" oninput="evalRoute(this.value)"/>
@@ -3731,6 +3767,7 @@ document.addEventListener('keydown', e => {{
 }});
 {_CFG_CENTER_JS}
 {_ARCH_JS}
+{(ROOT_DIR / 'scripts/cockpit_tour.js').read_text(encoding='utf-8')}
 </script>
 </body>
 </html>

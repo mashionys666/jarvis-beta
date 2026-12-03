@@ -45,7 +45,7 @@ EXCLUDE_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist
                           "instance", "logs", "orders", ".tls", "memory"})
 EXCLUDE_REL_PREFIXES = ("app/.attachments/", "app/.outbox/")
 EXCLUDE_REL_FILES = frozenset({
-    "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html",
+    "RELEASE_MANIFEST.sig", "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html",
     "dashboard/jarvis_cockpit.html", "app/.brain_config.json", "app/.model_catalog.json",
     "app/.eq_state.json", "app/.cockpit_auth.json", "AGENTS.local.md", LOCAL_RULES_FILE,
 })

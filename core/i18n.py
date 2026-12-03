@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-import tomllib
 from pathlib import Path
 from typing import Any
 
 from core.paths import ROOT_DIR, get_data_dir
+from core.settings import tomllib
 
 SUPPORTED_LANGS = ("zh-CN", "en")
 LOCALES_DIR = ROOT_DIR / "locales"

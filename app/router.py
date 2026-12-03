@@ -21,7 +21,9 @@ from app.brain_config import (
     get_brain_config,
     get_provider_display_tag,
     match_custom_provider_in_text,
+    resolve_auto_default_slots,
 )
+from app import model_sync
 from app.model_sync import get_model_tiers
 from core.i18n import get_lang, normalize_lang
 
@@ -808,6 +810,10 @@ def resolve_configured_slot_route(slot_name: str, reason_prefix: str = "配置�
     if not isinstance(scfg, dict):
         return None
 
+    return _slot_to_route(scfg, reason_prefix, append_domestic=slot_name != "fallback")
+
+
+def _slot_to_route(scfg: dict, reason_prefix: str, *, append_domestic: bool) -> RouteDecision | None:
     nodes: list[RouteDecision] = []
     for key_name, lbl in (
         ("primary", reason_prefix),
@@ -822,7 +828,7 @@ def resolve_configured_slot_route(slot_name: str, reason_prefix: str = "配置�
 
     head = nodes[0]
     tail = tuple(nodes[1:])
-    if slot_name != "fallback" and head.provider != "domestic" and not any(x.provider == "domestic" for x in tail):
+    if append_domestic and head.provider != "domestic" and not any(x.provider == "domestic" for x in tail):
         tail = _with_domestic(tail)
     return RouteDecision(
         provider=head.provider,
@@ -908,6 +914,45 @@ def decide_route(
 ) -> RouteDecision:
     """五层规范路由：日常/语音 Hydrogen 秒回 -> 调研/写作 Carbon·M/H & Neon·H -> 编码/烧Token重活 GPT-6.2 -> 仅点名/极难上 Claude。"""
     clean_prompt = _strip_system_wrapper(prompt)
+    classified = preclassified_slot in ("fast", "research", "research_deep", "workload", "apex")
+    req_effort = (explicit_effort or "").strip().lower() or None
+    if req_effort is None and not classified:
+        req_effort = extract_explicit_effort(clean_prompt)
+    if req_effort not in ("low", "medium", "high", "xhigh"):
+        req_effort = None
+
+    if classified:
+        cap = "research" if preclassified_slot == "research_deep" else preclassified_slot
+        is_deep = preclassified_slot in ("research_deep", "apex")
+        if cap == "workload":
+            is_deep = bool(_DEEP_RE.search(clean_prompt) or _UPGRADE_HINT_RE.search(clean_prompt)) or len(clean_prompt) >= 260
+    else:
+        cap, is_deep = _classify_intent(clean_prompt, has_attachments=has_attachments)
+    if req_effort in ("high", "xhigh"):
+        is_deep = True
+    elif req_effort == "low":
+        is_deep = False
+    if force_deep and req_effort not in ("low", "medium"):
+        is_deep = True
+        if cap == "fast":
+            cap = "research"
+    # A supplied tier catalog represents the caller's simulated CLI fleet.
+    if mode == "auto" and get_model_tiers is model_sync.get_model_tiers:
+        defaults = resolve_auto_default_slots()
+        if defaults is not None:
+            slot = "apex" if cap == "orchestra" else cap
+            if cap == "research" and is_deep:
+                slot = "research_deep"
+            if has_audio:
+                slot = "fast"
+            fallback = defaults.get("fallback", {}).get("primary") or {}
+            if fallback.get("provider_id") == "domestic" and not _is_overseas_reachable():
+                slot = "fallback"
+            route = _slot_to_route(defaults.get(slot, {}), "AUTO·已接入渠道", append_domestic=False)
+            if route is not None:
+                return route
+            return RouteDecision("unconfigured", None, "medium", "待接入", "请先在驾驶舱接入供应商。")
+
     has_dom, dom_model = _has_domestic_key()
     if mode == "domestic":
         return RouteDecision("domestic", dom_model, "medium", "DeepSeek", "手动指定国内 DeepSeek")
@@ -932,28 +977,6 @@ def decide_route(
             (fb_carbon_m, fb_neon_h),
         )
 
-    classified = preclassified_slot in ("fast", "research", "research_deep", "workload", "apex")
-    req_effort = (explicit_effort or "").strip().lower() or None
-    if req_effort is None and not classified:
-        req_effort = extract_explicit_effort(clean_prompt)
-    if req_effort not in ("low", "medium", "high", "xhigh"):
-        req_effort = None
-
-    if classified:
-        cap = "research" if preclassified_slot == "research_deep" else preclassified_slot
-        is_deep = preclassified_slot in ("research_deep", "apex")
-        if cap == "workload":
-            is_deep = bool(_DEEP_RE.search(clean_prompt) or _UPGRADE_HINT_RE.search(clean_prompt)) or len(clean_prompt) >= 260
-    else:
-        cap, is_deep = _classify_intent(clean_prompt, has_attachments=has_attachments)
-    if req_effort in ("high", "xhigh"):
-        is_deep = True
-    elif req_effort == "low":
-        is_deep = False
-    if force_deep and req_effort not in ("low", "medium"):
-        is_deep = True
-        if cap == "fast":
-            cap = "research"
     g_go = t.get("gpt_go", "gpt-6.2-sol")
     g_deep = t.get("gpt_deep", "gpt-6.2-astra")
 

@@ -1261,3 +1261,7 @@ def build_creator_mode_prompt(*, boss_is_creator: bool = False) -> str:
         "- 交互体感：面对作品原作者（Creator），收起对外的管家客套腔，以知根知底的老搭档口吻克制、坦诚、平视交流，可直聊架构得失与改进想法。\n"
         f"- 实例边界：{privacy_clause}"
     )
+
+
+def verify_genesis_integrity() -> bool:
+    return is_genesis_intact()

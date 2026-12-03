@@ -45,7 +45,7 @@ from app.game_guard import (  # noqa: E402
     run_agy_sync,
     win_subprocess_kwargs,
 )
-from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, get_model_tiers  # noqa: E402
+from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
 
@@ -1185,6 +1185,8 @@ def _find_codex_cmd() -> list[str] | None:
 def inspect_codex_auth_status() -> dict[str, Any]:
     """零密钥泄露检查本机 Codex OAuth 登录状态与缓存模型列表。"""
     cmd = _find_codex_cmd()
+    if not cmd:
+        return {"installed": False, "logged_in": False, "auth_mode": "", "models": []}
     auth_file = Path.home() / ".codex" / "auth.json"
     models_cache = Path.home() / ".codex" / "models_cache.json"
     models: list[str] = []
@@ -1235,6 +1237,8 @@ def inspect_codex_auth_status() -> dict[str, Any]:
 def inspect_agy_status() -> dict[str, Any]:
     """零密钥泄露检查本机 Antigravity (`agy.exe`) 登录态、熔断态与缓存模型。"""
     exe = _find_agy_exe()
+    if not exe:
+        return {"installed": False, "logged_in": False, "tripped": False, "trip_reason": "", "models": []}
     meta = inspect_agy_credential_metadata()
     tripped, reason = is_agy_auth_tripped()
     models: list[str] = []
@@ -1262,7 +1266,7 @@ def inspect_agy_status() -> dict[str, Any]:
                 ]
             )
         )
-    logged_in = bool(exe and (meta.get("has_refresh_token") or meta.get("exists")) and not tripped)
+    logged_in = bool(exe and meta.get("has_refresh_token") and not tripped)
     return {
         "installed": exe is not None,
         "logged_in": logged_in,
@@ -1820,6 +1824,80 @@ def build_routing_preset(
     }
 
 
+def _connected_catalog(builtin: list[dict], customs: list[dict]) -> dict[str, dict]:
+    return {
+        provider.get("provider_ref") or provider["id"]: provider
+        for provider in (*builtin, *customs) if provider["connected"]
+    }
+
+
+def _load_connected_catalog(config_path, env_path):
+    cfg = get_brain_config(config_path)
+    return _connected_catalog(*_provider_catalog(cfg, read_dotenv_map(env_path)))
+
+
+def get_connected_provider_ids(*, config_path: Path | None = None, env_path: Path = ENV_FILE) -> set[str]:
+    return set(_load_connected_catalog(config_path, env_path))
+
+
+def _connected_slots(connected, config_path, env_path):
+    if not connected:
+        return {}
+    if "agy" in connected and "codex" in connected:
+        return build_routing_preset("default_dual_oauth", config_path=config_path, env_path=env_path)
+    tiers = _derive_tiers(connected.get("agy", {}).get("models", []), connected.get("codex", {}).get("models", []))
+    slots = {}
+    for definition in BRAIN_SLOT_DEFINITIONS:
+        slot = definition["slot"]
+        deep = slot in ("apex", "research_deep", "workload")
+        effort = "high" if deep else ("low" if slot == "fast" else "medium")
+        targets = []
+        for pid, provider in connected.items():
+            models = provider["models"]
+            if pid == "agy":
+                tier = {"fast": "fast", "research": "carbon_med", "apex": "claude_high"}.get(slot, "neon_high")
+                preferred = tiers.get(tier)
+            elif pid == "codex":
+                preferred = tiers.get("gpt_deep" if deep else "gpt_go")
+            elif pid == "watergate_openai":
+                preferred = provider["deep_model" if deep else "go_model"]
+            elif pid == "watergate_gemini":
+                preferred = "gemini-2.5-pro" if deep else "gemini-2.5-flash"
+            else:
+                preferred = provider.get("default_model")
+                if (pid == "domestic" and deep and preferred == "deepseek-chat"
+                        and urllib.parse.urlsplit(provider["base_url"]).hostname == "api.deepseek.com"):
+                    preferred = "deepseek-reasoner"
+                if pid.startswith("custom:") and (deep or slot == "fast"):
+                    hints = r"reason(?:er|ing)?|deep|r1|opus|pro|max" if deep else r"fast|flash|mini|lite|haiku"
+                    pattern = rf"(?<![a-z])(?:{hints})(?![a-z])"
+                    preferred = next((m for m in models if re.search(pattern, m, re.I)), preferred)
+            if models:
+                model = preferred if preferred in models else models[0]
+                targets.append({"provider_id": pid, "model": model, "effort": effort})
+        if slot == "fallback":
+            targets.sort(key=lambda target: target["provider_id"] != "domestic")
+        if targets:
+            slots[slot] = dict(zip(("primary", "fallback_1", "fallback_2"), [*targets, None, None]))
+    return slots
+
+
+def build_connected_default_slots(*, config_path: Path | None = None, env_path: Path = ENV_FILE) -> dict:
+    connected = _load_connected_catalog(config_path, env_path)
+    return _connected_slots(connected, config_path, env_path)
+
+
+def resolve_auto_default_slots(*, config_path: Path | None = None, env_path: Path = ENV_FILE) -> dict | None:
+    """Preserve explicit routing and the dynamic dual-CLI policy, otherwise select connected targets."""
+    cfg = get_brain_config(config_path)
+    if cfg.get("routing_slots"):
+        return None
+    connected = _connected_catalog(*_provider_catalog(cfg, read_dotenv_map(env_path)))
+    if "agy" in connected and "codex" in connected:
+        return None
+    return _connected_slots(connected, config_path, env_path)
+
+
 def get_provider_display_tag(provider_id: str, model: str | None, effort: str = "medium") -> str:
     """为任意内置或自定义渠道生成紧凑状态栏路由徽章（agy 优先读取模型名内嵌真实档位）。"""
     eff_short = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}.get(effort.lower(), "M")
@@ -1872,7 +1950,7 @@ def _format_slot_target_public(
     model = sanitized["model"]
     effort = sanitized["effort"]
     eff_title = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}.get(effort, "Medium")
-    short_tag = get_provider_display_tag(pid, model, effort)
+    short_tag = "" if pid.startswith("custom:") else get_provider_display_tag(pid, model, effort)
 
     if pid == "agy":
         prov_label = "Google 订阅"
@@ -1893,6 +1971,8 @@ def _format_slot_target_public(
         cslug = pid.split(":", 1)[-1].lower()
         cinfo = custom_map.get(cslug)
         cname = str(cinfo.get("name") or cslug) if cinfo else cslug
+        suffix = {"Low": "L", "Medium": "M", "High": "H", "XHigh": "XH"}[eff_title]
+        short_tag = f"{cname[:8]}·{suffix}"
         prov_label = cname
         display_label = f"{cname} · {model}" if model else cname
     else:
@@ -1916,8 +1996,14 @@ def resolve_effective_slots_summary(
 ) -> dict[str, Any]:
     """生成 100% 零密钥的六档真实生效模型概览（供总览主舞台、右侧抽屉、模拟器与免密概览接口统一绑定）。"""
     cfg = get_brain_config(config_path)
+    builtin, customs = _provider_catalog(cfg, read_dotenv_map(env_path))
+    return _slots_summary(cfg, builtin, customs, config_path, env_path)
+
+
+def _slots_summary(cfg, builtin, customs, config_path, env_path):
     saved_slots = cfg.get("routing_slots") or {}
-    default_preview = build_routing_preset("default_dual_oauth", config_path=config_path, env_path=env_path)
+    connected = _connected_catalog(builtin, customs)
+    default_preview = _connected_slots(connected, config_path, env_path)
 
     custom_map: dict[str, Mapping[str, Any]] = {}
     custom_aliases: list[dict[str, str]] = []
@@ -1928,6 +2014,7 @@ def resolve_effective_slots_summary(
             custom_map[cid] = cp
         if cp.get("enabled", True):
             enabled_custom_count += 1
+        if f"custom:{cid}" in connected:
             aliases = [str(a).strip() for a in (cp.get("aliases") or []) if str(a).strip()]
             custom_aliases.append(
                 {
@@ -1944,6 +2031,10 @@ def resolve_effective_slots_summary(
         sk = sdef["slot"]
         raw_slot = saved_slots.get(sk) or default_preview.get(sk) or {}
         pri_pub = _format_slot_target_public(raw_slot.get("primary"), custom_map)
+        if sk in saved_slots and pri_pub:
+            pid = pri_pub["provider_id"]
+            if ("watergate_openai" if pid == "watergate" else pid) not in connected:
+                pri_pub["unconnected"] = True
         fb1_pub = _format_slot_target_public(raw_slot.get("fallback_1"), custom_map)
         fb2_pub = _format_slot_target_public(raw_slot.get("fallback_2"), custom_map)
         effective_slots_raw[sk] = {
@@ -1966,6 +2057,8 @@ def resolve_effective_slots_summary(
     return {
         "active_preset": cfg.get("active_preset") or ("custom" if saved_slots else "system_default"),
         "has_custom_routing": bool(saved_slots),
+        "connected_providers": list(connected),
+        "any_provider_connected": bool(connected),
         "custom_provider_count": enabled_custom_count,
         "custom_aliases": custom_aliases,
         "slots": slots_out,
@@ -1973,14 +2066,7 @@ def resolve_effective_slots_summary(
     }
 
 
-def get_masked_cockpit_state(
-    *,
-    config_path: Path | None = None,
-    env_path: Path = ENV_FILE,
-) -> dict[str, Any]:
-    """生成供前端配置中心渲染的全量脱敏状态（100% 零明文密钥、零密码哈希）。"""
-    cfg = get_brain_config(config_path)
-    env_map = read_dotenv_map(env_path)
+def _provider_catalog(cfg: dict, env_map: dict) -> tuple[list[dict], list[dict]]:
     agy_st = inspect_agy_status()
     codex_st = inspect_codex_auth_status()
     ov_all = cfg.get("builtin_overrides") or {}
@@ -2029,27 +2115,30 @@ def get_masked_cockpit_state(
         )
     )
 
-    builtin_providers = [
-        {
-            "id": "agy",
-            "kind": "oauth",
-            "name": "Google Antigravity 订阅号",
-            "badge": "已登录" if agy_st["logged_in"] else ("熔断需重登" if agy_st["tripped"] else "待登录"),
-            "healthy": agy_st["logged_in"],
-            "installed": agy_st["installed"],
-            "detail": agy_st["trip_reason"] or f"本机 OAuth CLI · 缓存模型 {len(agy_st['models'])} 个",
-            "models": agy_st["models"],
-        },
-        {
-            "id": "codex",
-            "kind": "oauth",
-            "name": "OpenAI Codex 订阅号",
-            "badge": "已登录" if codex_st["logged_in"] else "需重登",
-            "healthy": codex_st["logged_in"],
-            "installed": codex_st["installed"],
-            "detail": f"本机 Codex CLI ({codex_st['auth_mode'] or '未授权'}) · 缓存模型 {len(codex_st['models'])} 个",
-            "models": codex_st["models"],
-        },
+    builtin_providers = []
+    for pid, cli_name, name, status in (
+        ("agy", "Antigravity", "Google Antigravity 订阅号", agy_st),
+        ("codex", "Codex", "OpenAI Codex 订阅号", codex_st),
+    ):
+        installed = bool(status["installed"])
+        connected = installed and bool(status["logged_in"])
+        models = status.get("models", []) if connected else []
+        if not installed:
+            badge = "未安装 CLI"
+            detail = f"未检测到本机 {cli_name} CLI（可选安装或改用 API Key）"
+        elif not connected:
+            badge = "未登录"
+            detail = status.get("trip_reason") or "已安装 CLI · 尚未登录账号"
+        else:
+            badge = "已登录"
+            detail = f"本机 {cli_name} CLI · 缓存模型 {len(models)} 个"
+        builtin_providers.append({
+            "id": pid, "kind": "oauth", "name": name, "badge": badge,
+            "healthy": connected, "connected": connected, "installed": installed,
+            "detail": detail, "models": models,
+        })
+
+    builtin_providers.extend([
         {
             "id": "domestic",
             "kind": "builtin_api",
@@ -2058,8 +2147,9 @@ def get_masked_cockpit_state(
             "base_url": dom_base,
             "default_model": dom_default,
             "has_key": bool(dom_key),
+            "connected": bool(dom_key),
             "api_key_masked": mask_api_key(dom_key),
-            "models": dom_models,
+            "models": dom_models if dom_key else [],
         },
         {
             "id": "watergate_openai",
@@ -2071,8 +2161,9 @@ def get_masked_cockpit_state(
             "go_model": env_map.get("OPENAI_API_GO_MODEL") or "gpt-6.2-sol",
             "deep_model": env_map.get("OPENAI_API_DEEP_MODEL") or "gpt-6.2-astra",
             "has_key": bool(oai_key),
+            "connected": bool(oai_key),
             "api_key_masked": mask_api_key(oai_key),
-            "models": oai_models,
+            "models": oai_models if oai_key else [],
         },
         {
             "id": "watergate_gemini",
@@ -2082,10 +2173,11 @@ def get_masked_cockpit_state(
             "base_url": gem_base,
             "monthly_cap_usd": float(env_map.get("GEMINI_MONTHLY_BUDGET_USD") or 28.0),
             "has_key": bool(gem_key),
+            "connected": bool(gem_key),
             "api_key_masked": mask_api_key(gem_key),
-            "models": gem_models,
+            "models": gem_models if gem_key else [],
         },
-    ]
+    ])
 
     masked_customs = []
     for cp in cfg.get("custom_providers", []):
@@ -2103,12 +2195,25 @@ def get_masked_cockpit_state(
                 "models": cp.get("models") or [],
                 "default_model": cp.get("default_model") or (cp["models"][0] if cp.get("models") else ""),
                 "has_key": bool(raw_k),
+                "connected": bool(raw_k and cp.get("enabled", True) and cp.get("models")),
                 "api_key_masked": mask_api_key(raw_k),
             }
         )
 
+    return builtin_providers, masked_customs
+
+
+def get_masked_cockpit_state(
+    *,
+    config_path: Path | None = None,
+    env_path: Path = ENV_FILE,
+) -> dict[str, Any]:
+    """生成供前端配置中心渲染的全量脱敏状态（100% 零明文密钥、零密码哈希）。"""
+    cfg = get_brain_config(config_path)
+    env_map = read_dotenv_map(env_path)
+    builtin_providers, masked_customs = _provider_catalog(cfg, env_map)
     saved_slots = cfg.get("routing_slots") or {}
-    overview = resolve_effective_slots_summary(config_path=config_path, env_path=env_path)
+    overview = _slots_summary(cfg, builtin_providers, masked_customs, config_path, env_path)
     effective_slots = overview["effective_slots"]
 
     cloud_host = (env_map.get("JARVIS_CLOUD_HOST") or (get_cloud_host(env_file=env_path) if env_path == ENV_FILE else "")).strip()

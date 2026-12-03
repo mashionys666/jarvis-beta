@@ -53,6 +53,7 @@ from core.daemons import (  # noqa: E402
 from core.i18n import get_lang, normalize_lang, set_lang, t as _i18n_t  # noqa: E402
 from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
 from core.paths import get_blackbox_dir  # noqa: E402
+from core.skill_registry import is_skill_lit  # noqa: E402
 
 ERROR_ALREADY_EXISTS = 183
 CHROMA_KEY = "#010203"
@@ -63,6 +64,8 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "send": "发送 ↵",
         "act_new": "新话题",
         "act_deck": "总览",
+        "welcome": "欢迎，Sir。我还没有连接 AI 服务。\n打开总览舱，接好大脑，我们就能开始对话了。",
+        "connect_brain": "⚡ 打开总览舱 · 1 分钟点亮大脑",
         "act_bb": "黑匣子",
         "act_hide": "后台挂起",
         "act_quit": "退出 ×",
@@ -93,6 +96,8 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "send": "Send ↵",
         "act_new": "New Topic",
         "act_deck": "Cockpit",
+        "welcome": "Welcome, Sir. I haven’t connected to an AI provider yet.\nOpen the Cockpit to connect one, and we can begin.",
+        "connect_brain": "⚡ Open Cockpit · Connect your AI in 1 minute",
         "act_bb": "Blackbox",
         "act_hide": "Hide",
         "act_quit": "Quit ×",
@@ -626,6 +631,7 @@ def _ensure_win32_sigs() -> None:
     _USER32.GetParent.restype = ctypes.c_void_p
     _USER32.GetAncestor.argtypes = [ctypes.c_void_p, wintypes.UINT]
     _USER32.GetAncestor.restype = ctypes.c_void_p
+    _USER32.GetForegroundWindow.restype = ctypes.c_void_p
     _USER32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
     _USER32.GetWindowLongW.restype = ctypes.c_long
     _USER32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
@@ -990,9 +996,9 @@ class _LayeredParticleOrb:
         on_drag_start,
         on_drag_move,
         on_drag_end,
-        on_double_click,
         on_right_click,
         on_escape,
+        on_double_click=None,  # Compatibility with older keyword callers.
     ) -> None:
         import numpy as np  # noqa: F401
         from PIL import Image, ImageDraw  # noqa: F401
@@ -1022,7 +1028,6 @@ class _LayeredParticleOrb:
         self._top.bind("<ButtonPress-1>", self._handle_press)
         self._top.bind("<B1-Motion>", self._handle_motion_drag)
         self._top.bind("<ButtonRelease-1>", self._handle_release)
-        self._top.bind("<Double-Button-1>", lambda _e: on_double_click())
         self._top.bind("<ButtonPress-3>", lambda _e: on_right_click())
         self._top.bind("<Motion>", self._handle_hover)
         self._top.bind("<Leave>", self._handle_leave)
@@ -1154,8 +1159,7 @@ class _LayeredParticleOrb:
         scale_r = s * 0.255
         self._base_glow = np.exp(-((dist / (scale_r * 1.15)) ** 2)).astype(np.float32)
         self._core_bloom = np.exp(-((dist / (scale_r * 0.42)) ** 2)).astype(np.float32)
-        # 仅在核心光球内部保留极微弱不可见 alpha (0.012) 以接管拖拽/悬停，外部全透穿透
-        self._hit_alpha = np.where(dist <= scale_r * 1.42, np.float32(0.012), np.float32(0.0))
+        self._hit_alpha = np.where(dist <= s * 0.44, np.float32(8 / 255), np.float32(0.0))
 
         self._kerns = (
             _make_gaussian_kernel(1, 0.80),  # 3x3 锐利细星尘
@@ -1409,7 +1413,10 @@ class _LayeredParticleOrb:
             bg[..., :3] += self._core_bloom[..., None] * (c_hot * (0.34 * glow_boost))
             np.multiply(self._base_glow, 0.34 * glow_boost, out=bg[..., 3])
             bg[..., 3] += self._core_bloom * 0.42
-            np.maximum(bg[..., 3], self._hit_alpha, out=bg[..., 3])
+            # Premultiplied BGRA backing for the continuous #060B14 hit disc.
+            extra_alpha = self._hit_alpha * (1.0 - np.clip(bg[..., 3], 0.0, 1.0))
+            bg[..., :3] += extra_alpha[..., None] * np.array([20, 11, 6], dtype=np.float32) / 255.0
+            bg[..., 3] += extra_alpha
             self._bg_cache_key = cache_key
         np.copyto(buf, self._bg_cached)
 
@@ -1646,6 +1653,8 @@ class JarvisHUD:
         self.settings = settings
         self._visible = not start_hidden
         self._drag_offset = (0, 0)
+        self._drag_origin = (0, 0)
+        self._drag_moved = False
         self._busy = False
         self._angle_y = 0.0
         self._angle_x = 0.35
@@ -1688,7 +1697,10 @@ class JarvisHUD:
         self._voice_blend = 0.0
         self._orb_glow_photos: dict[str, object] = {}
         self._orb_overlay: _LayeredParticleOrb | None = None
-        self._sphere = NeuralSphereModel(n_nodes=52)
+        # The Tk fallback creates a canvas item per particle on every frame.
+        self._sphere = NeuralSphereModel(n_nodes=32)
+        for particles in (self._sphere.stardust, self._sphere.core_particles, self._sphere.sparks):
+            particles[:] = [p for index, p in enumerate(particles) if index % 5 < 2]
 
         self.voice = VoiceController()
 
@@ -1719,8 +1731,7 @@ class JarvisHUD:
                 size=self._orb_size,
                 on_drag_start=self._on_drag_start,
                 on_drag_move=self._on_drag_move,
-                on_drag_end=lambda: self.input_text.focus_force(),
-                on_double_click=self.hide_window,
+                on_drag_end=self._on_drag_end,
                 on_right_click=self._toggle_ctrl_bar,
                 on_escape=self.hide_window,
             )
@@ -1741,8 +1752,15 @@ class JarvisHUD:
             on_busy_change=lambda busy: self._post_ui(self._set_busy, busy),
         )
 
-        greet_txt, greet_meta = build_eq_greeting()
-        self._add_bubble("jarvis", greet_txt, greet_meta)
+        self._startup_mode = None
+        if not self._bubbles and not _is_test_runtime():
+            self._startup_mode = "starters" if is_skill_lit("core.brain") else "welcome"
+            if self._startup_mode == "welcome":
+                self._add_bubble("jarvis", hud_text("welcome", self._ui_lang), self._now_hm())
+            self._render_startup_actions()
+        elif not self._bubbles:
+            greet_txt, greet_meta = build_eq_greeting()
+            self._add_bubble("jarvis", greet_txt, greet_meta)
 
         self.ipc_bus: IpcBusServer | None = None
         self._init_ipc_bus()
@@ -1909,6 +1927,11 @@ class JarvisHUD:
         eff = normalize_lang(lang) if lang else get_lang()
         old = getattr(self, "_ui_lang", eff)
         self._ui_lang = eff
+        if getattr(self, "_startup_mode", None):
+            if self._startup_mode == "welcome" and self._bubbles and self._bubbles[0].text == hud_text("welcome", old):
+                self._bubbles[0].text = hud_text("welcome", eff)
+                self._render_bubbles()
+            self._render_startup_actions()
         for attr, key in (
             ("btn_send", "send"),
             ("btn_new", "act_new"),
@@ -1979,6 +2002,7 @@ class JarvisHUD:
             tb_hwnd = _USER32.GetAncestor(tb.winfo_id(), 2) or _USER32.GetParent(tb.winfo_id()) or tb.winfo_id()
             _setup_taskbar_window(int(tb_hwnd))
             tb.bind("<Map>", self._on_taskbar_map)
+            tb.bind("<FocusIn>", self._on_taskbar_map)
             tb.bind("<Unmap>", self._on_taskbar_unmap)
             tb.deiconify()
             self._taskbar_win = tb
@@ -2003,16 +2027,25 @@ class JarvisHUD:
         self._last_interact_mono = time.monotonic()
 
     def _on_taskbar_map(self, _event: tk.Event) -> None:
-        if _event.widget is not self._taskbar_win or self._syncing_taskbar or self._visible or self._quitting:
+        if _event.widget is not self._taskbar_win or self._syncing_taskbar or self._quitting:
             return
-        self.root.after(20, self.show_window)
+        if self._taskbar_win.state() == "normal":
+            self.root.after_idle(self.activate_window)
 
     def _on_taskbar_unmap(self, _event: tk.Event) -> None:
         if _event.widget is not self._taskbar_win or self._syncing_taskbar or not self._visible or self._quitting:
             return
         try:
             if self._taskbar_win is not None and self._taskbar_win.state() == "iconic":
-                self.root.after(20, self.hide_window)
+                foreground = _USER32.GetForegroundWindow()
+                hud_windows = {self._get_hwnd()}
+                if self._orb_overlay is not None:
+                    hud_windows.add(self._orb_overlay._hwnd)
+                if foreground in hud_windows:
+                    self.root.after_idle(self.hide_window)
+                else:
+                    self._set_taskbar_minimized(False)
+                    self.root.after_idle(self.activate_window)
         except Exception:
             pass
 
@@ -2044,6 +2077,7 @@ class JarvisHUD:
 
         dock_holder = tk.Frame(bottom_area, bg=CHROMA_KEY, width=self._dock_width)
         dock_holder.pack(side="left", padx=(dock_left, 0))
+        self._startup_bar = tk.Frame(dock_holder, bg=CHROMA_KEY)
 
         # 附件胶囊条（有粘贴图片或选文件时动态显示在输入舱上方）
         self.attach_bar = tk.Frame(dock_holder, bg=CHROMA_KEY)
@@ -2271,7 +2305,7 @@ class JarvisHUD:
         self.orb_canvas.pack(pady=(0, 2))
         self.orb_canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.orb_canvas.bind("<B1-Motion>", self._on_drag_move)
-        self.orb_canvas.bind("<Double-Button-1>", lambda _e: self.hide_window())
+        self.orb_canvas.bind("<ButtonRelease-1>", lambda _e: self._on_drag_end())
         self.orb_canvas.bind("<ButtonPress-3>", lambda _e: self._toggle_ctrl_bar())
 
         # 3. 星核正下方：精简单行状态铭牌 + 折叠控制条开关胶囊「⋯」
@@ -2405,6 +2439,8 @@ class JarvisHUD:
         breath = 2.6 * math.sin(self._pulse_phase * 1.35)
         tight = self._orb_tightness
         base_r = (74.0 * s + (breath * s if self._busy else breath * 0.45 * s)) * (0.94 + 0.06 * tight)
+        hit_radius = base_r * 1.18
+        c.create_oval(cx - hit_radius, cy - hit_radius, cx + hit_radius, cy + hit_radius, fill="#060B14", outline="")
 
         # 1. 预计算远景/前景星尘粒子（3 倾角轨道环）
         dust_scale = 77.0 * s
@@ -2709,7 +2745,45 @@ class JarvisHUD:
         except tk.TclError:
             pass
 
+    def _render_startup_actions(self) -> None:
+        bar = self._startup_bar
+        for child in bar.winfo_children():
+            child.destroy()
+        if self._startup_mode is None:
+            bar.pack_forget()
+            return
+        bar.pack(fill="x", before=self.dock_canvas, pady=(0, 6))
+        english = self._ui_lang == "en"
+        if self._startup_mode == "welcome":
+            actions = [(hud_text("connect_brain", self._ui_lang), self.open_cockpit)]
+        else:
+            prompts = (
+                ("📋 Plan my priorities today", "💰 Log an expense or note", "👋 Learn my work habits")
+                if english else ("📋 帮我规划今天重点", "💰 记一笔开销或备忘", "👋 认识一下我的工作习惯")
+            )
+            actions = [(label, lambda text=label.split(" ", 1)[1]: self._submit_text(text, [])) for label in prompts]
+        for label, action in actions:
+            pill = tk.Canvas(bar, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="hand2")
+            pill.pack(side="left", padx=(0, 4))
+            button = tk.Button(
+                pill, text=label, command=action, bg=self.BTN_BG, fg=self.FG,
+                activebackground=self.INPUT_BG, activeforeground=self.FG,
+                bd=0, padx=0, pady=0, relief="flat", cursor="hand2", font=("Microsoft YaHei UI", 9),
+            )
+            w, h = button.winfo_reqwidth() + 20, button.winfo_reqheight() + 6
+            pill.configure(width=w, height=h)
+            _draw_rounded_rect(pill, 1, 1, w - 1, h - 1, r=h // 2, fill=self.BTN_BG, outline=self.THEME["dim"])
+            pill.create_window(w // 2, h // 2, window=button)
+            pill.bind("<ButtonRelease-1>", lambda _event, callback=action: callback())
+
+    def _dismiss_startup_actions(self) -> None:
+        if self._startup_mode:
+            self._startup_mode = None
+            self._render_startup_actions()
+
     def _add_bubble(self, role: str, text: str, meta: str) -> None:
+        if role == "user":
+            self._dismiss_startup_actions()
         self._bubbles = [b for b in self._bubbles if b.role != "thinking"]
         self._bubbles.append(ChatBubble(role=role, text=text, meta=meta))
         if len(self._bubbles) > 12:
@@ -3066,6 +3140,7 @@ class JarvisHUD:
                     tightness=self._orb_tightness,
                 )
             except Exception:
+                self._orb_overlay.destroy()
                 self._orb_overlay = None
         else:
             self._sphere.step_all(
@@ -3082,7 +3157,9 @@ class JarvisHUD:
             self._draw_status_badge()
 
         idle_sec = time.monotonic() - self._last_interact_mono
-        if active or hovering:
+        if self._orb_overlay is None:
+            target_ms = 60
+        elif active or hovering:
             target_ms = 34
         elif idle_sec < 25.0:
             target_ms = 42
@@ -3152,7 +3229,7 @@ class JarvisHUD:
 
     def _handle_ipc_command(self, cmd: str) -> None:
         if cmd == "WAKE":
-            self._post_ui(self.show_window)
+            self._post_ui(self.activate_window)
         elif cmd == "DECK":
             self._post_ui(self.open_cockpit)
         elif cmd == "RESET":
@@ -3165,13 +3242,22 @@ class JarvisHUD:
             self._post_ui(self.apply_language, arg or None)
 
     def _on_drag_start(self, event: tk.Event) -> None:
+        self._drag_origin = (event.x_root, event.y_root)
+        self._drag_moved = False
         self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _on_drag_move(self, event: tk.Event) -> None:
+        if not self._drag_moved and math.hypot(event.x_root - self._drag_origin[0], event.y_root - self._drag_origin[1]) < 5:
+            return
+        self._drag_moved = True
         x = event.x_root - self._drag_offset[0]
         y = event.y_root - self._drag_offset[1]
         self.root.geometry(f"+{x}+{y}")
         self._sync_orb_position()
+
+    def _on_drag_end(self) -> None:
+        if not self._drag_moved:
+            self.activate_window()
 
     def _set_status(self, text: str) -> None:
         clean = (text or "").strip()
@@ -3194,6 +3280,19 @@ class JarvisHUD:
             self._status_text = clean
         self._draw_status_badge()
 
+    def activate_window(self) -> None:
+        if not self._visible:
+            self.show_window()
+            return
+        self._mark_interact()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self._sync_orb_position()
+        if self._orb_overlay is not None:
+            self._orb_overlay.lift()
+        force_foreground(self._get_hwnd())
+        self.input_text.focus_force()
+
     def show_window(self) -> None:
         self._mark_interact()
         self._minimizing = False
@@ -3205,13 +3304,8 @@ class JarvisHUD:
             pass
         self._visible = True
         self._set_taskbar_minimized(False)
-        hwnd = self._get_hwnd()
         self.root.deiconify()
-        self.root.lift()
-        self.root.attributes("-topmost", True)
         self.root.update_idletasks()
-        force_foreground(hwnd)
-        self.input_text.focus_force()
         if self._ctrl_expanded:
             self._draw_ctrl_pill()
         self._draw_ctrl_toggle()
@@ -3221,7 +3315,7 @@ class JarvisHUD:
             ox = self.orb_canvas.winfo_rootx()
             oy = self.orb_canvas.winfo_rooty()
             self._orb_overlay.show(ox, oy)
-            self._orb_overlay.lift()
+        self.activate_window()
         self._start_anim()
 
     def hide_window(self) -> None:
@@ -3280,6 +3374,7 @@ class JarvisHUD:
 
     def _mirror_mobile_bubbles(self, q: str, a: str) -> None:
         """iPhone 快捷指令发来的对话自动同步到桌面气泡（仅在窗口可见时刷新渲染）。"""
+        self._dismiss_startup_actions()
         self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · iPhone"))
         self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self._last_route_tag}"))
         if len(self._bubbles) > 12:

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import socket
@@ -76,7 +77,7 @@ def try_ipc_control_hud(
 def spawn_detached_hud(*, hidden: bool = False, mode: str | None = None, hotkey: str | None = None) -> int:
     """在独立无黑框后台进程中拉起桌面悬浮窗。"""
     exe = resolve_gui_python()
-    cmd = [exe, str(ROOT_DIR / "jarvis_ctl.py"), "hud", "--foreground"]
+    cmd = [exe, str(ROOT_DIR / "jarvis_ctl.py"), "hud", "--force-hud", "--foreground"]
     if hidden:
         cmd.append("--hidden")
     if mode:
@@ -98,6 +99,16 @@ def spawn_detached_hud(*, hidden: bool = False, mode: str | None = None, hotkey:
 
 def _cmd_hud(args: argparse.Namespace) -> int:
     action = str(args.action or "wake").strip().upper()
+    if action == "WAKE" and not args.force_hud and not args.hidden:
+        from core.bootstrap import is_onboarding_needed
+
+        if is_onboarding_needed():
+            from app.cockpit_window import open_cockpit
+
+            info = open_cockpit()
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False))
+            return 0
 
     if args.foreground:
         from app import jarvis_hud
@@ -147,6 +158,70 @@ def _cmd_hud(args: argparse.Namespace) -> int:
     else:
         print(f"HUD 当前未运行（action={action}）：{ipc_res.get('error', '')}", file=sys.stderr)
     return 1
+
+
+def _install_shortcuts(desktop: Path | None, start_menu: Path | None) -> None:
+    """Create Unicode shell links using the user's actual Windows shell folders."""
+    script = """
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$desktop = $env:JARVIS_LINK_DESKTOP
+$menu = $env:JARVIS_LINK_MENU
+if (!$desktop) { $desktop = $shell.SpecialFolders.Item('Desktop') }
+if (!$menu) { $menu = $shell.SpecialFolders.Item('Programs') }
+foreach ($folder in @($desktop, $menu)) {
+    [void][IO.Directory]::CreateDirectory($folder)
+    foreach ($item in @(@('Jarvis 助手', '启动Jarvis助手.vbs'), @('Jarvis 总览舱', '打开全息总览.vbs'))) {
+        $link = $shell.CreateShortcut((Join-Path $folder ($item[0] + '.lnk')))
+        $link.TargetPath = Join-Path $env:SystemRoot 'System32/wscript.exe'
+        $link.Arguments = '//B "' + (Join-Path $env:JARVIS_LINK_ROOT $item[1]) + '"'
+        $link.WorkingDirectory = $env:JARVIS_LINK_ROOT
+        $link.IconLocation = (Join-Path $env:JARVIS_LINK_ROOT 'app/jarvis.ico') + ',0'
+        $link.Save()
+    }
+}
+"""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    env = dict(os.environ, JARVIS_LINK_ROOT=str(ROOT_DIR),
+               JARVIS_LINK_DESKTOP=str(desktop.resolve()) if desktop else "",
+               JARVIS_LINK_MENU=str(start_menu.resolve()) if start_menu else "")
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                   check=True, env=env, creationflags=CREATE_NO_WINDOW)
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
+    from core.bootstrap import ensure_instance_initialized
+    from core.paths import get_data_dir
+
+    test_mode = os.environ.get("JARVIS_TEST_MODE") == "1"
+    if test_mode and not (args.desktop_dir and args.start_menu_dir):
+        print("Test install requires isolated desktop and start menu directories.", file=sys.stderr)
+        return 2
+    if test_mode and not os.environ.get("JARVIS_DATA_DIR", "").strip():
+        data = args.desktop_dir.resolve().parent / "instance"
+    else:
+        data = get_data_dir(auto_bootstrap=False)
+    if test_mode and data == ROOT_DIR:
+        print("Test install requires a separate data directory.", file=sys.stderr)
+        return 2
+    if test_mode or not (ROOT_DIR / "memory" / "profile.md").is_file():
+        ensure_instance_initialized(data)
+    env_override = os.environ.get("JARVIS_ENV_FILE")
+    env_path = Path(env_override) if env_override else (data if test_mode else ROOT_DIR) / ".env"
+    if test_mode and env_path.resolve() == ROOT_DIR / ".env":
+        print("Test install requires an isolated environment file.", file=sys.stderr)
+        return 2
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    template = (ROOT_DIR / ".env.example").read_bytes()
+    try:
+        with env_path.open("xb") as stream:
+            stream.write(template)
+    except FileExistsError:
+        pass
+    _install_shortcuts(args.desktop_dir, args.start_menu_dir)
+    if args.no_launch or test_mode:
+        return 0
+    return main(["hud"])
 
 
 def _cmd_cockpit(args: argparse.Namespace) -> int:
@@ -387,12 +462,34 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return int(build_native_core.main(fwd))
 
 
+def _cmd_update(args):
+    from core.updater import apply_update, check_for_updates
+    result = apply_update() if args.apply else check_for_updates()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(result.get("error") or result.get("message") or result.get("remote_message")
+              or ("Update applied" if args.apply else "Up to date"))
+    return 0 if result["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jarvis_ctl",
         description="Jarvis OS 统一高内聚单入口总控器",
     )
     sub = parser.add_subparsers(dest="subcmd")
+
+    update = sub.add_parser("update", help="Check or apply a public update")
+    mode = update.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    update.add_argument("--json", action="store_true")
+
+    p_install = sub.add_parser("install", help="初始化本机实例并创建桌面与开始菜单快捷方式")
+    p_install.add_argument("--no-launch", action="store_true")
+    p_install.add_argument("--desktop-dir", type=Path)
+    p_install.add_argument("--start-menu-dir", type=Path)
 
     # 1. hud
     p_hud = sub.add_parser("hud", help="唤醒/控制或后台拉起桌面 3D 星核悬浮窗")
@@ -404,6 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="控制动作（默认 wake：优先走鉴权命名管道秒唤醒）",
     )
     p_hud.add_argument("--hidden", action="store_true", help="静默启动至后台托盘")
+    p_hud.add_argument("--force-hud", action="store_true", help="直接唤醒助手并跳过首次引导")
     p_hud.add_argument("--foreground", action="store_true", help="在当前进程直接承载 HUD 主循环")
     p_hud.add_argument("--mode", default="", help="可选初始路由模式")
     p_hud.add_argument("--hotkey", default="", help="可选全局唤醒快捷键")
@@ -500,6 +598,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(raw_args)
 
     dispatch = {
+        "update": _cmd_update,
+        "install": _cmd_install,
         "hud": _cmd_hud,
         "cockpit": _cmd_cockpit,
         "sentinel": _cmd_sentinel,

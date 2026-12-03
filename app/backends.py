@@ -1884,7 +1884,7 @@ class SessionOrchestrator:
         game_reason: str = "",
     ) -> tuple[str, RouteDecision]:
         ch.last_fallback_reason = ""
-        if not _is_test_runtime() and not is_skill_lit("core.brain"):
+        if primary.provider == "unconfigured" or (not _is_test_runtime() and not is_skill_lit("core.brain")):
             raise BrainNotReadyError(brain_not_ready_message())
         agy_pre_tripped = (not game_active) and (primary.provider == "agy") and is_agy_auth_tripped()[0]
         chain = self._build_execution_chain(primary, game_active=game_active, game_reason=game_reason)

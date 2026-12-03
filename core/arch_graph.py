@@ -337,11 +337,20 @@ def _brain_slot_children(lang: str, cfg: Path, env: Path) -> tuple[list[dict[str
         pri = s.get("primary") if isinstance(s.get("primary"), Mapping) else {}
         tag = str(pri.get("short_tag") or pri.get("display_label") or "-")
         label = str(pri.get("display_label") or tag)
+        bound = bool(summary.get("any_provider_connected") and pri)
+        if not bound:
+            tag = _L(lang, "待点火 · 未绑定模型", "Unbound · Click to connect")
+            if not pri:
+                label = tag
+        if pri.get("unconnected"):
+            if bound:
+                tag += _L(lang, " · 未连接", " · Disconnected")
+            label += _L(lang, " · 未连接", " · Disconnected")
         chain = [label]
         for fk in ("fallback_1", "fallback_2"):
             fb = s.get(fk) if isinstance(s.get(fk), Mapping) else {}
             fl = str(fb.get("display_label") or fb.get("short_tag") or "").strip()
-            if fl:
+            if bound and fl:
                 chain.append(fl)
         if sid == "fast":
             fast_tag = tag
@@ -351,12 +360,12 @@ def _brain_slot_children(lang: str, cfg: Path, env: Path) -> tuple[list[dict[str
                 f"slot:{sid}",
                 _L(lang, zh, en),
                 tag,
-                "ok",
+                "ok" if bound and not pri.get("unconnected") else "warn",
                 " → ".join(chain),
                 kind="slot",
             )
         )
-    return children, fast_tag, "ok" if children else "warn", custom
+    return children, fast_tag, "ok" if summary.get("any_provider_connected") else "warn", custom
 
 
 def _build_layers(
