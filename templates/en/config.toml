@@ -1,0 +1,23 @@
+# Jarvis OS instance config (empty = unconfigured; environment / .env take precedence)
+lang = "en"
+
+[paths]
+thesis_dir = ""   # JARVIS_THESIS_DIR
+
+[cloud]
+host = ""         # JARVIS_CLOUD_HOST
+port = ""         # JARVIS_CLOUD_PORT (default 18443)
+base_url = ""
+ssh_key_name = ""
+
+[worker]
+root_dir = ""
+sandbox_dir = ""
+public_base_url = ""
+
+[tools]
+vpn_exe = ""
+uu_exe = ""
+
+[network]
+proxy_url = ""

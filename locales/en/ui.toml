@@ -1,0 +1,124 @@
+# Jarvis OS UI strings (en)
+[cockpit.topbar]
+title = "J.A.R.V.I.S. Holographic Cockpit"
+subtitle = "Personal butler core"
+refresh = "Refresh"
+rebuild = "Rebuild"
+lang_toggle = "中文"
+status_online = "Online"
+status_standby = "Standby"
+auth_verified = "Verified"
+auth_locked = "Locked"
+arch_btn = "Architecture"
+config_btn = "Config Center"
+updated_at = "Updated"
+kpi_todos = "Tasks"
+kpi_catalog = "Catalog"
+kpi_channels = "Channels"
+kpi_spend = "API Spend"
+
+[topology.brain]
+title = "Brain Core"
+subtitle = "Multi-brain orchestra routing"
+online = "Online"
+offline = "Offline"
+unconfigured = "Not configured"
+
+[topology.memory]
+title = "Memory"
+subtitle = "Lazy-loaded tiers & drawers"
+online = "Online"
+offline = "Offline"
+unconfigured = "Not configured"
+
+[topology.channels]
+title = "Channels"
+subtitle = "WeChat / Feishu / Mail"
+online = "Online"
+offline = "Offline"
+unconfigured = "Not configured"
+
+[topology.sentinel]
+title = "Sentinel"
+subtitle = "Scheduled wake & patrol"
+online = "Online"
+offline = "Offline"
+unconfigured = "Not configured"
+
+[topology.cloud]
+title = "Cloud Node"
+subtitle = "Fixed-IP relay"
+online = "Online"
+offline = "Offline"
+unconfigured = "Not configured"
+
+[topology.worker]
+title = "Sandbox Worker"
+subtitle = "Isolated execution worker"
+online = "Online"
+offline = "Offline"
+unconfigured = "Not configured"
+
+[skills]
+title = "Skill Matrix"
+active = "Active"
+ready = "Ready"
+unconfigured = "Not configured"
+crystallized = "Crystallized"
+builtin = "Built-in"
+
+[hud]
+placeholder = "At your service, Sir..."
+thinking = "Thinking..."
+escalating = "Escalating..."
+send = "Send"
+new_topic = "New topic"
+open_cockpit = "Open cockpit"
+hide_window = "Hide window"
+mode_auto = "Auto"
+mode_gemini = "Gemini"
+mode_claude = "Claude"
+mode_gpt = "GPT"
+status_ready = "Ready"
+status_busy = "Working"
+
+[tray]
+wake_hud = "Wake HUD"
+open_cockpit = "Open cockpit"
+new_topic = "New topic"
+switch_lang = "Switch language"
+quit = "Quit"
+
+[ignition]
+probing_oauth = "Probing local subscription sign-in..."
+oauth_ready = "Subscription sign-in ready"
+api_standby = "Fallback API on standby"
+domestic_fallback = "Domestic fallback channel engaged"
+offline_notice = "Currently offline; some capabilities are unavailable"
+
+[cockpit.arch]
+title = "J.A.R.V.I.S. Live Architecture Blueprint"
+subtitle = "Read-only vector topology · Click +/- on cards to expand/collapse live modules · Auto-synced"
+expand_all = "Expand All"
+collapse_all = "Collapse All"
+fit_view = "Fit View"
+rescan = "Rescan"
+readonly_badge = "Read-Only Live SVG"
+inspector_hint = "Click any card or child item to inspect its real path, line count, and role"
+
+[cockpit.skills]
+node_title = "Capabilities"
+drawer_title = "Capability Matrix · Guided Skill Unlock"
+drawer_sub = "Unlock peripherals on demand · Dormant skills use zero background threads"
+state_lit = "Lit"
+state_configured = "Configured"
+state_dormant = "Dormant"
+state_blocked = "Prerequisite Required"
+state_degraded = "Degraded"
+verify_btn = "⚡ Verify & Unlock"
+save_btn = "Save"
+tier0 = "Tier 0 · Local Foundation"
+tier1 = "Tier 1 · Serverless Skills"
+tier2 = "Tier 2 · 24/7 Cloud-Edge Skills"
+ignition_banner = "Brain core not yet ignited · Sign in with a subscription CLI or add an API key to wake Jarvis"
+ignition_cta = "Ignite Brain →"

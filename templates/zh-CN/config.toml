@@ -1,0 +1,23 @@
+# Jarvis OS 实例配置（留空表示未配置；环境变量 / .env 优先级更高）
+lang = "zh-CN"
+
+[paths]
+thesis_dir = ""   # JARVIS_THESIS_DIR
+
+[cloud]
+host = ""         # JARVIS_CLOUD_HOST
+port = ""         # JARVIS_CLOUD_PORT (default 18443)
+base_url = ""
+ssh_key_name = ""
+
+[worker]
+root_dir = ""
+sandbox_dir = ""
+public_base_url = ""
+
+[tools]
+vpn_exe = ""
+uu_exe = ""
+
+[network]
+proxy_url = ""

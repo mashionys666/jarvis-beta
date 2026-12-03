@@ -1,0 +1,124 @@
+# Jarvis OS 界面文案（zh-CN）
+[cockpit.topbar]
+title = "J.A.R.V.I.S. 全息总览舱"
+subtitle = "个人管家中枢"
+refresh = "刷新"
+rebuild = "重建"
+lang_toggle = "EN"
+status_online = "在线"
+status_standby = "待机"
+auth_verified = "已验证"
+auth_locked = "已锁定"
+arch_btn = "架构蓝图"
+config_btn = "中枢配置舱"
+updated_at = "更新于"
+kpi_todos = "今日待办"
+kpi_catalog = "模块目录"
+kpi_channels = "在线通道"
+kpi_spend = "按量月度开销"
+
+[topology.brain]
+title = "多脑中枢"
+subtitle = "多脑 Orchestra 路由"
+online = "在线"
+offline = "离线"
+unconfigured = "未配置"
+
+[topology.memory]
+title = "四层记忆"
+subtitle = "懒加载记忆与抽屉"
+online = "在线"
+offline = "离线"
+unconfigured = "未配置"
+
+[topology.channels]
+title = "通讯通道"
+subtitle = "微信 / 飞书 / 邮件"
+online = "在线"
+offline = "离线"
+unconfigured = "未配置"
+
+[topology.sentinel]
+title = "哨兵"
+subtitle = "准点唤醒与巡检"
+online = "在线"
+offline = "离线"
+unconfigured = "未配置"
+
+[topology.cloud]
+title = "云端节点"
+subtitle = "固定 IP 中继"
+online = "在线"
+offline = "离线"
+unconfigured = "未配置"
+
+[topology.worker]
+title = "沙盒分身"
+subtitle = "隔离执行 Worker"
+online = "在线"
+offline = "离线"
+unconfigured = "未配置"
+
+[skills]
+title = "技能矩阵"
+active = "运行中"
+ready = "就绪"
+unconfigured = "未配置"
+crystallized = "已结晶"
+builtin = "内置"
+
+[hud]
+placeholder = "请吩咐，Sir…"
+thinking = "思考中…"
+escalating = "升档推演中…"
+send = "发送"
+new_topic = "新话题"
+open_cockpit = "打开全息总览"
+hide_window = "隐藏窗口"
+mode_auto = "自动"
+mode_gemini = "Gemini"
+mode_claude = "Claude"
+mode_gpt = "GPT"
+status_ready = "待命"
+status_busy = "处理中"
+
+[tray]
+wake_hud = "唤醒悬浮窗"
+open_cockpit = "打开全息总览"
+new_topic = "新话题"
+switch_lang = "切换语言"
+quit = "退出"
+
+[ignition]
+probing_oauth = "正在探测本机订阅登录态…"
+oauth_ready = "订阅登录态就绪"
+api_standby = "备用 API 已待命"
+domestic_fallback = "已切换国内兜底通道"
+offline_notice = "当前离线，部分能力暂不可用"
+
+[cockpit.arch]
+title = "J.A.R.V.I.S. 实时系统架构蓝图"
+subtitle = "纯矢量只读拓扑 · 点击卡片 +/- 展开或收起底层真实组件 · 架构变更自动同步"
+expand_all = "展开全部"
+collapse_all = "收起全部"
+fit_view = "适应窗口"
+rescan = "重新扫描"
+readonly_badge = "只读实时矢量图"
+inspector_hint = "点击任意卡片或子组件查看真实路径、行数与职责简述"
+
+[cockpit.skills]
+node_title = "能力矩阵"
+drawer_title = "能力矩阵 · 技能树分步点亮"
+drawer_sub = "按需点亮外设能力 · 未点亮能力零后台空转、零提示词干扰"
+state_lit = "已点亮"
+state_configured = "待自检"
+state_dormant = "待点亮"
+state_blocked = "需先点亮前置基座"
+state_degraded = "状态异常"
+verify_btn = "⚡ 自检并点亮"
+save_btn = "保存配置"
+tier0 = "Tier 0 · 本地基石（克隆即用）"
+tier1 = "Tier 1 · 免服务器轻量技能"
+tier2 = "Tier 2 · 云地 24h 高阶技能（需云服务器基座）"
+ignition_banner = "尚未点亮核心大脑 · 绑定本地订阅账号或填入任一 API Key 即可唤醒管家"
+ignition_cta = "立即点火 →"

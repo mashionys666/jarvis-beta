@@ -1,0 +1,118 @@
+name: Jarvis Cloud Watch (24h 微信长提醒与双向闭环)
+
+on:
+  # 定时巡检已迁至云端常驻节点（秒级准点 crontab），此处仅保留手动/应急反向控制入口防重复推送
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式：watch（查信）、brief（晨报）、urgent（加急）、control（云端反向改待办/停提醒）"
+        required: false
+        default: "watch"
+      action:
+        description: "control 模式指令：ack / mute / snooze / defer / add_todo"
+        required: false
+        default: ""
+      text:
+        description: "关键词或新增待办内容（如：周报 / 订票）"
+        required: false
+        default: ""
+      target_date:
+        description: "可选日期 YYYY-MM-DD（供 snooze / defer / add_todo 使用）"
+        required: false
+        default: ""
+      tier:
+        description: "可选级别 hard / soft（供 add_todo 使用）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  jarvis-watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Jarvis_OS
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Restore Mail Dedup State Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: scripts/.mail_state.json
+          key: jarvis-mail-state-${{ github.run_id }}
+          restore-keys: |
+            jarvis-mail-state-
+
+      - name: Run Jarvis Sentinel or Cloud Reverse-Control
+        env:
+          TZ: Asia/Shanghai
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_AUTH_CODE: ${{ secrets.MAIL_AUTH_CODE }}
+          WECOM_CORP_ID: ${{ secrets.WECOM_CORP_ID }}
+          WECOM_AGENT_ID: ${{ secrets.WECOM_AGENT_ID }}
+          WECOM_SECRET: ${{ secrets.WECOM_SECRET }}
+          WECOM_PROXY_URL: ${{ secrets.WECOM_PROXY_URL }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          CTRL_MODE: ${{ github.event.inputs.mode }}
+          CTRL_ACTION: ${{ github.event.inputs.action }}
+          CTRL_TEXT: ${{ github.event.inputs.text }}
+          CTRL_DATE: ${{ github.event.inputs.target_date }}
+          CTRL_TIER: ${{ github.event.inputs.tier }}
+        run: |
+          if [ "$CTRL_MODE" = "control" ]; then
+            case "$CTRL_ACTION" in
+              ack)
+                python3 scripts/heartbeat.py --ack "$CTRL_TEXT" --sync-change --skip-git
+                ;;
+              mute)
+                python3 scripts/heartbeat.py --mute "$CTRL_TEXT" --sync-change --skip-git
+                ;;
+              snooze)
+                python3 scripts/heartbeat.py --snooze "$CTRL_TEXT" "$CTRL_DATE" --sync-change --skip-git
+                ;;
+              defer)
+                python3 scripts/heartbeat.py --defer "$CTRL_TEXT" "$CTRL_DATE" --sync-change --skip-git
+                ;;
+              add_todo)
+                EXTRA_ARGS=""
+                [ -n "$CTRL_DATE" ] && EXTRA_ARGS="$EXTRA_ARGS --due $CTRL_DATE"
+                [ -n "$CTRL_TIER" ] && EXTRA_ARGS="$EXTRA_ARGS --tier $CTRL_TIER"
+                python3 scripts/heartbeat.py --add-todo "$CTRL_TEXT" $EXTRA_ARGS --sync-change --skip-git
+                ;;
+              *)
+                echo "Unknown control action: $CTRL_ACTION" && exit 1
+                ;;
+            esac
+          elif [ "${{ github.event.schedule }}" = "25 0 * * *" ] || [ "$CTRL_MODE" = "brief" ]; then
+            python3 scripts/heartbeat.py --brief --stateless --notify
+          elif [ "${{ github.event.schedule }}" = "12 6,12 * * *" ] || [ "$CTRL_MODE" = "urgent" ]; then
+            python3 scripts/heartbeat.py --urgent-only --stateless --notify
+          else
+            python3 scripts/mail_watch.py --since-hours 2 --notify
+          fi
+
+      - name: Commit Cloud Control Changes
+        if: ${{ github.event.inputs.mode == 'control' }}
+        env:
+          CTRL_ACTION: ${{ github.event.inputs.action }}
+        run: |
+          git config user.name "Jarvis Cloud Bot"
+          git config user.email "jarvis-bot@users.noreply.github.com"
+          git add dashboard/TODAY.md memory/vault/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cloud-control): $CTRL_ACTION"
+            git push origin HEAD:main
+          fi
+
+      - name: Save Mail Dedup State Cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: scripts/.mail_state.json
+          key: jarvis-mail-state-${{ github.run_id }}

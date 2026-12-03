@@ -1,0 +1,370 @@
+"""Jarvis OS 技能树注册表：状态机、安全配置落盘、8s 探针与动态工具暴露（纯标准库 + core.*）.
+
+状态：LIT（点亮）/ CONFIGURED（已配置待验证，保留）/ DORMANT（休眠）/ BLOCKED（依赖未点亮）/ DEGRADED（探针失败）。
+所有对外返回的字段值一律脱敏（``****``），绝不回显明文密钥、邮箱、IP 或本机路径。
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from core import skill_nodes as _nodes
+from core.i18n import get_lang, normalize_lang
+from core.paths import ROOT_DIR, get_data_dir
+from core.skill_nodes import SKILL_NODES, SkillField, SkillNode
+
+VALID_SKILL_STATES = ("LIT", "CONFIGURED", "DORMANT", "BLOCKED", "DEGRADED")
+BASE_LOCAL_TOOLS = frozenset(
+    {"todo_manage", "timer_remind", "memory_recall", "memory_drawer", "session_ctl", "pc_control", "skill_forge", "capability_scout"}
+)
+PROBE_TIMEOUT_SEC = 8.0
+_MASK = "****"
+_ENV_KEY_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=.*)$")
+_STATE_LOCK = threading.RLock()
+
+
+def _is_test_runtime() -> bool:
+    return (
+        "unittest" in sys.modules
+        or "pytest" in sys.modules
+        or os.environ.get("JARVIS_TEST_MODE", "").strip() == "1"
+    )
+
+
+def _test_tmp_dir() -> Path:
+    d = Path(tempfile.gettempdir()) / f"jarvis_skill_test_{os.getpid()}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _node_map() -> dict[str, SkillNode]:
+    return {n.id: n for n in SKILL_NODES}
+
+
+def _find(skill_id: str) -> SkillNode | None:
+    return _node_map().get(skill_id)
+
+
+def _env_target() -> Path:
+    raw = os.environ.get("JARVIS_ENV_FILE", "").strip()
+    if raw:
+        return Path(raw)
+    if _is_test_runtime() and not os.environ.get("JARVIS_DATA_DIR", "").strip():
+        return _test_tmp_dir() / ".env"
+    dd = get_data_dir(auto_bootstrap=False)
+    return ROOT_DIR / ".env" if dd == ROOT_DIR else dd / ".env"
+
+
+def _state_path() -> Path:
+    raw = os.environ.get("JARVIS_SKILLS_STATE_FILE", "").strip()
+    if raw:
+        return Path(raw)
+    if _is_test_runtime() and not os.environ.get("JARVIS_DATA_DIR", "").strip():
+        return _test_tmp_dir() / ".skills_state.json"
+    return get_data_dir(auto_bootstrap=False) / ".skills_state.json"
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    last: Exception | None = None
+    for _ in range(8):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as e:  # Windows 句柄瞬时竞争
+            last = e
+            time.sleep(0.05)
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    if last:
+        raise last
+
+
+def _load_state() -> dict[str, Any]:
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("nodes"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"nodes": {}}
+
+
+def _save_state(data: dict[str, Any]) -> None:
+    try:
+        _atomic_write(_state_path(), json.dumps(data, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+
+
+def _field_value(f: SkillField) -> str:
+    return _nodes.val(f.key, *f.aliases)
+
+
+def _fingerprint(node: SkillNode) -> str:
+    h = hashlib.sha256()
+    for f in node.fields:
+        h.update(f.key.encode("utf-8") + b"\0" + _field_value(f).encode("utf-8") + b"\n")
+    return h.hexdigest()
+
+
+def _secret_values(node: SkillNode) -> list[str]:
+    vals = {_field_value(f) for f in node.fields}
+    for f in node.fields:
+        vals.update(_nodes.get_setting(k) for k in (f.key, *f.aliases))
+    return sorted((v for v in vals if v and len(v) >= 4), key=len, reverse=True)
+
+
+def _scrub(text: str, secrets: list[str]) -> str:
+    out = str(text or "")
+    for s in secrets:
+        out = out.replace(s, _MASK)
+    return out
+
+
+def _record(node: SkillNode, state: dict[str, Any]) -> dict[str, Any] | None:
+    rec = state.get("nodes", {}).get(node.id)
+    if isinstance(rec, dict):
+        return rec
+    return None
+
+
+def _valid_probe(node: SkillNode, state: dict[str, Any]) -> dict[str, Any] | None:
+    rec = _record(node, state)
+    probe = rec.get("last_probe") if rec else None
+    if isinstance(probe, dict) and probe.get("config_fingerprint") == _fingerprint(node):
+        return probe
+    return None
+
+
+def _evaluate(node: SkillNode, state: dict[str, Any], cache: dict[str, tuple[str, list[str]]]) -> tuple[str, list[str]]:
+    """返回 (state, missing_deps)。"""
+    if node.id in cache:
+        return cache[node.id]
+    cache[node.id] = ("DORMANT", [])  # 防环
+    nm = _node_map()
+    missing: list[str] = []
+    for dep in node.depends_on:
+        dn = nm.get(dep)
+        if dn is None or _evaluate(dn, state, cache)[0] != "LIT":
+            missing.append(dep)
+    if missing:
+        res = ("BLOCKED", missing)
+    else:
+        configured = bool(node.configured())
+        probe = _valid_probe(node, state)
+        if probe is not None and probe.get("ok") is False and configured:
+            res = ("DEGRADED", [])
+        elif configured or (probe is not None and probe.get("ok") is True):
+            res = ("LIT", [])
+        else:
+            res = ("DORMANT", [])
+    cache[node.id] = res
+    return res
+
+
+def is_skill_lit(skill_id: str) -> bool:
+    node = _find(skill_id)
+    if node is None:
+        return False
+    with _STATE_LOCK:
+        return _evaluate(node, _load_state(), {})[0] == "LIT"
+
+
+def _view(node: SkillNode, lang: str, state: dict[str, Any], cache: dict[str, tuple[str, list[str]]]) -> dict[str, Any]:
+    idx = 1 if lang == "en" else 0
+    st, missing = _evaluate(node, state, cache)
+    fields: list[dict[str, Any]] = []
+    for f in node.fields:
+        configured = bool(_field_value(f))
+        fields.append(
+            {
+                "key": f.key,
+                "aliases": list(f.aliases),
+                "label": f.label[idx],
+                "placeholder": f.placeholder,
+                "secret": f.secret,
+                "required": f.required,
+                "configured": configured,
+                "value_masked": _MASK if configured else "",
+            }
+        )
+    return {
+        "id": node.id,
+        "tier": node.tier,
+        "title": node.title[idx],
+        "summary": node.summary[idx],
+        "state": st,
+        "lit": st == "LIT",
+        "depends_on": list(node.depends_on),
+        "missing_deps": list(missing),
+        "guide_steps": list(node.guide[idx]),
+        "fields": fields,
+        "exposed_tools": list(node.exposed_tools),
+        "last_probe": _valid_probe(node, state),
+    }
+
+
+def list_skills(lang: str | None = None) -> list[dict[str, Any]]:
+    eff = normalize_lang(lang) if lang else get_lang()
+    with _STATE_LOCK:
+        state = _load_state()
+        cache: dict[str, tuple[str, list[str]]] = {}
+        return [_view(n, eff, state, cache) for n in SKILL_NODES]
+
+
+def get_skill_detail(skill_id: str, lang: str | None = None) -> dict[str, Any] | None:
+    node = _find(skill_id)
+    if node is None:
+        return None
+    eff = normalize_lang(lang) if lang else get_lang()
+    with _STATE_LOCK:
+        return _view(node, eff, _load_state(), {})
+
+
+def _quote_env(v: str) -> str:
+    v = v.replace("\r", " ").replace("\n", " ").strip()
+    if any(c in v for c in (" ", "#", '"', "'")):
+        return '"' + v.replace('"', "'") + '"'
+    return v
+
+
+def _update_env_file(path: Path, updates: dict[str, str]) -> None:
+    lines: list[str] = []
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    pending = dict(updates)
+    for i, raw in enumerate(lines):
+        m = _ENV_KEY_RE.match(raw)
+        if m and m.group(2) in pending:
+            lines[i] = f"{m.group(1)}{m.group(2)}={_quote_env(pending.pop(m.group(2)))}"
+    for k, v in pending.items():
+        lines.append(f"{k}={_quote_env(v)}")
+    _atomic_write(path, "\n".join(lines) + "\n")
+
+
+def save_skill_config(skill_id: str, values: dict[str, str]) -> dict[str, Any]:
+    node = _find(skill_id)
+    if node is None:
+        return {"ok": False, "skill_id": skill_id, "error": "unknown_skill", "updated_keys": []}
+    allowed = {f.key for f in node.fields} | {a for f in node.fields for a in f.aliases}
+    updates: dict[str, str] = {}
+    for k, v in (values or {}).items():
+        if k not in allowed or v is None:
+            continue
+        sv = str(v)
+        if sv.strip() == "__KEEP__" or _MASK in sv:
+            continue
+        updates[k] = sv.replace("\r", " ").replace("\n", " ").strip()
+    with _STATE_LOCK:
+        before = _fingerprint(node)
+        if updates:
+            _update_env_file(_env_target(), updates)
+            for k, v in updates.items():
+                if k in os.environ:
+                    if v:
+                        os.environ[k] = v
+                    else:
+                        os.environ.pop(k, None)
+        after = _fingerprint(node)
+        state = _load_state()
+        rec = state["nodes"].setdefault(node.id, {})
+        if updates:
+            rec["fingerprint"] = after
+            rec["saved_at"] = int(time.time())
+            if before != after or rec.get("last_probe", {}).get("config_fingerprint") != after:
+                rec.pop("last_probe", None)
+            _save_state(state)
+        detail = _view(node, get_lang(), _load_state(), {})
+    return {
+        "ok": True,
+        "skill_id": skill_id,
+        "updated_keys": sorted(updates),
+        "state": detail["state"],
+        "lit": detail["lit"],
+        "skill": detail,
+    }
+
+
+def probe_skill(skill_id: str, lang: str | None = None) -> dict[str, Any]:
+    node = _find(skill_id)
+    eff = normalize_lang(lang) if lang else get_lang()
+    if node is None:
+        return {"ok": False, "state": "DORMANT", "latency_ms": 0, "steps": [], "message": "unknown skill", "skill": None}
+    secrets = _secret_values(node)
+    t0 = time.monotonic()
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="skill-probe")
+    steps: list[dict[str, Any]] = []
+    try:
+        fut = ex.submit(node.probe, eff)
+        try:
+            ok, steps, message = fut.result(timeout=min(PROBE_TIMEOUT_SEC, 8.0))
+            ok = bool(ok)
+        except concurrent.futures.TimeoutError:
+            ok, message = False, "探针超时（>8s）" if eff != "en" else "Probe timed out (>8s)"
+            steps = [{"name": "timeout", "ok": False, "ms": int((time.monotonic() - t0) * 1000), "detail": "wall-clock timeout"}]
+        except Exception as e:  # noqa: BLE001 - 探针异常绝不外泄
+            ok, message = False, ("探针异常：" if eff != "en" else "Probe error: ") + type(e).__name__
+    finally:
+        ex.shutdown(wait=False)
+    latency = int((time.monotonic() - t0) * 1000)
+    clean_steps = [
+        {
+            "name": str(s.get("name", "")),
+            "ok": bool(s.get("ok")),
+            "ms": int(s.get("ms", 0) or 0),
+            "detail": _scrub(str(s.get("detail", "")), secrets),
+        }
+        for s in steps
+        if isinstance(s, dict)
+    ]
+    message = _scrub(message, secrets)
+    with _STATE_LOCK:
+        state = _load_state()
+        rec = state["nodes"].setdefault(node.id, {})
+        fp = _fingerprint(node)
+        rec["fingerprint"] = fp
+        rec["last_probe"] = {
+            "ok": ok,
+            "state": "LIT" if ok else "DEGRADED",
+            "latency_ms": latency,
+            "steps": clean_steps,
+            "message": message,
+            "ts": int(time.time()),
+            "config_fingerprint": fp,
+        }
+        _save_state(state)
+        detail = _view(node, eff, state, {})
+    return {
+        "ok": ok,
+        "state": detail["state"],
+        "latency_ms": latency,
+        "steps": clean_steps,
+        "message": message,
+        "skill": detail,
+    }
+
+
+def get_exposed_tool_names() -> set[str]:
+    with _STATE_LOCK:
+        state = _load_state()
+        cache: dict[str, tuple[str, list[str]]] = {}
+        tools = set(BASE_LOCAL_TOOLS)
+        for node in SKILL_NODES:
+            if _evaluate(node, state, cache)[0] == "LIT":
+                tools.update(node.exposed_tools)
+    return tools

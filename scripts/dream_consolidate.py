@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+r"""
+Jarvis OS — Dream 夜间睡眠记忆提纯与跨夜关机漏扫回补引擎（v1.1 安全硬化版）
+
+硬化升级（吸收 Claude Opus 5.5 审计）：
+- 仅提取黑匣子中的「用户原话（**User**）」，彻底隔绝助手猜测反哺成“事实”的幻觉污染环。
+- 摒弃脆弱的字节偏移水位，改用「日期 + 段落时间戳 + 用户原话 SHA-256」哈希去重，
+  支持近 N 天滑窗跨夜关机漏扫自动回补（已扫段落本地哈希毫秒跳过，0 Token 开销）。
+- 事实候选原子写入 `memory/inbox.md` 待审（附推荐归属胶囊与 ttl），不再让低价模型盲覆盖 `vault/*.md`。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from app import game_guard  # noqa: E402
+from core.paths import get_blackbox_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
+from app.model_sync import get_model_tiers  # noqa: E402
+from scripts.blackbox_trim import append_blackbox  # noqa: E402
+from scripts.memory_guard import atomic_write_text, run_memory_guard  # noqa: E402
+from scripts.memory_index import redact_secrets, sync_index  # noqa: E402
+
+def _dd() -> Path:
+    return get_data_dir(auto_bootstrap=False)
+
+
+BLACKBOX_DIR = get_blackbox_dir(_dd())
+VAULT_DIR = get_vault_dir(_dd())
+INBOX_FILE = get_memory_dir(_dd()) / "inbox.md"
+PERSONA_FILE = get_memory_dir(_dd()) / "persona_model.md"
+DREAM_STATE_FILE = get_memory_dir(_dd()) / ".dream_state.json"
+
+_INIT_BLACKBOX_DIR = BLACKBOX_DIR
+_INIT_VAULT_DIR = VAULT_DIR
+_INIT_INBOX_FILE = INBOX_FILE
+_INIT_PERSONA_FILE = PERSONA_FILE
+_INIT_DREAM_STATE_FILE = DREAM_STATE_FILE
+
+
+def _eff(cur, init, fn):
+    """Patched module attr (cur != init) wins; otherwise resolve dynamically (JARVIS_DATA_DIR may change)."""
+    return cur if cur != init else fn()
+
+
+def _blackbox_dir() -> Path:
+    return _eff(BLACKBOX_DIR, _INIT_BLACKBOX_DIR, lambda: get_blackbox_dir(_dd()))
+
+
+def _vault_dir() -> Path:
+    return _eff(VAULT_DIR, _INIT_VAULT_DIR, lambda: get_vault_dir(_dd()))
+
+
+def _inbox_file() -> Path:
+    return _eff(INBOX_FILE, _INIT_INBOX_FILE, lambda: get_memory_dir(_dd()) / "inbox.md")
+
+
+def _persona_file() -> Path:
+    return _eff(PERSONA_FILE, _INIT_PERSONA_FILE, lambda: get_memory_dir(_dd()) / "persona_model.md")
+
+
+def _dream_state_file() -> Path:
+    return _eff(DREAM_STATE_FILE, _INIT_DREAM_STATE_FILE, lambda: get_memory_dir(_dd()) / ".dream_state.json")
+
+ALLOWED_VAULTS = ("thesis", "work", "finance", "people", "life")
+ENTRY_TAG_RE = re.compile(r"\[20\d{2}-\d{2}-\d{2}\s*\|\s*ttl:(?:perm|20\d{2}-\d{2}-\d{2})\]")
+FRICTION_USER_RE = re.compile(r"(?:不对|不是这个|搞错|弄错|又没|还是没|别抢跑|等会|停一下|重来|没生效|不好使)")
+ERROR_SIGNAL_RE = re.compile(r"(?:Traceback|RuntimeError|失败|报错|\[拦截回滚\]|status=ERROR)", re.IGNORECASE)
+CREATE_NO_WINDOW = 0x08000000
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def _find_agy_exe() -> str | None:
+    found = shutil.which("agy")
+    if found:
+        return found
+    candidate = Path(os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe"))
+    return str(candidate) if candidate.exists() else None
+
+
+def _load_dream_state() -> dict:
+    if not _dream_state_file().exists():
+        return {"seen_hashes": [], "seen_audit_hashes": []}
+    try:
+        data = json.loads(_dream_state_file().read_text(encoding="utf-8"))
+        if not isinstance(data.get("seen_hashes"), list):
+            data["seen_hashes"] = []
+        if not isinstance(data.get("seen_audit_hashes"), list):
+            data["seen_audit_hashes"] = []
+        return data
+    except Exception:
+        return {"seen_hashes": [], "seen_audit_hashes": []}
+
+
+def _save_dream_state(state: dict) -> None:
+    state["seen_hashes"] = list(dict.fromkeys(state.get("seen_hashes", [])))[-1000:]
+    state["seen_audit_hashes"] = list(dict.fromkeys(state.get("seen_audit_hashes", [])))[-1000:]
+    atomic_write_text(_dream_state_file(), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def extract_new_user_utterances(raw_text: str, day_str: str, seen_hashes: set[str]) -> tuple[list[str], list[str]]:
+    """仅抽取未处理过的「用户原话」，绝不混入助手回复；返回 (新原话列表, 新哈希列表)。"""
+    sections = re.split(r"(?=^## \[)", raw_text, flags=re.MULTILINE)
+    time_re = re.compile(r"^## \[(\d{2}:\d{2}:\d{2})\]")
+    user_re = re.compile(r"-\s*\*\*User\*\*:\s*(.+)")
+
+    utterances: list[str] = []
+    new_hashes: list[str] = []
+    local_seen = set(seen_hashes)
+    for sec in sections:
+        u_m = user_re.search(sec)
+        if not u_m:
+            continue
+        user_line = u_m.group(1).strip()
+        if not user_line:
+            continue
+        tm = time_re.match(sec.strip())
+        stamp = tm.group(1) if tm else "00:00:00"
+        sig = hashlib.sha256(f"{day_str}|{stamp}|{user_line}".encode("utf-8")).hexdigest()[:16]
+        if sig in local_seen:
+            continue
+        local_seen.add(sig)
+        utterances.append(f"[{stamp}] {user_line}")
+        new_hashes.append(sig)
+    return utterances, new_hashes
+
+
+def scan_friction_signals(
+    raw_text: str,
+    day_str: str,
+    seen_audit_hashes: set[str],
+) -> tuple[list[str], list[str]]:
+    """零 Token 扫描黑匣子三类摩擦信号（用户纠偏、执行异常、同题连问 >=3 次）。"""
+    sections = re.split(r"(?=^## \[)", raw_text, flags=re.MULTILINE)
+    time_re = re.compile(r"^## \[(\d{2}:\d{2}:\d{2})\]")
+    user_re = re.compile(r"-\s*\*\*User\*\*:\s*(.+)")
+
+    signals: list[str] = []
+    new_hashes: list[str] = []
+    local_seen = set(seen_audit_hashes)
+    repeat_buckets: dict[str, list[str]] = {}
+
+    for sec in sections:
+        stripped = sec.strip()
+        if not stripped.startswith("## ["):
+            continue
+        lines = stripped.splitlines()
+        header = lines[0]
+        tm = time_re.match(header)
+        stamp = tm.group(1) if tm else "00:00:00"
+        sig = hashlib.sha256(f"audit|{day_str}|{stripped[:240]}".encode("utf-8")).hexdigest()[:16]
+        if sig in local_seen:
+            continue
+        local_seen.add(sig)
+        new_hashes.append(sig)
+
+        u_m = user_re.search(sec)
+        if u_m:
+            user_line = redact_secrets(u_m.group(1).strip())
+            if FRICTION_USER_RE.search(user_line):
+                signals.append(f"[{day_str} {stamp}] 用户纠偏: {user_line[:120]}")
+            norm_key = re.sub(r"[\W_]+", "", user_line.lower())[:16]
+            if len(norm_key) >= 6:
+                repeat_buckets.setdefault(norm_key, []).append(user_line)
+
+        for ln in lines:
+            clean_ln = redact_secrets(ln.strip())
+            if not clean_ln or clean_ln.startswith("- **User**:") or clean_ln.startswith("- **Full Reply**:"):
+                continue
+            if ERROR_SIGNAL_RE.search(clean_ln):
+                signals.append(f"[{day_str} {stamp}] 执行异常: {clean_ln[:140]}")
+                break
+
+    for samples in repeat_buckets.values():
+        if len(samples) >= 3:
+            signals.append(f"[{day_str}] 重复追问({len(samples)}次): {samples[0][:100]}")
+
+    return signals[:25], new_hashes
+
+
+def _call_friction_auditor(signals: list[str]) -> list[dict]:
+    """仅在零成本信号扫描命中异常时触发轻量模型归纳改进提案。"""
+    exe = _find_agy_exe()
+    if not exe:
+        raise RuntimeError("未找到 agy.exe，无法运行黑匣子自省审计。")
+
+    fast_model = get_model_tiers(force_refresh=False).get("fast", "Gemini 4 Hydrogen (Low)")
+    joined = "\n".join(signals)[:4000]
+    prompt = (
+        "你是 Jarvis 的夜间日志自省审计员。下方是从运行黑匣子中按规则筛出的【用户纠偏 / 执行异常 / 重复追问】硬信号。\n"
+        "请只针对真实暴露的问题，提出最多 3 条克制、可落地的改进建议（kind 取值 fix=代码故障, habit=交互习惯, skill=可沉淀新技能）。\n"
+        "若信号属于误报或无需改动，返回：{\"proposals\": []}\n"
+        "仅输出合法 JSON（无代码块、无多余解释）：\n"
+        "{\"proposals\": [{\"kind\": \"fix|habit|skill\", \"summary\": \"具体问题与可落地改进建议（<=70字）\"}]}\n\n"
+        f"--- 异常信号清单 ---\n{joined}"
+    )
+
+    rc, out, err = game_guard.run_agy_sync(
+        [exe, "--model", fast_model, "--disable-slash-commands", "--output-format", "json"],
+        input_text=prompt,
+        cwd=ROOT_DIR,
+        timeout=90.0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"黑匣子自省调用失败: {(err or out)[:240]}")
+
+    outer = json.loads(out.strip())
+    resp_text = str(outer.get("response") or "").strip()
+    resp_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp_text, flags=re.IGNORECASE).strip()
+    parsed = json.loads(resp_text)
+    items = parsed.get("proposals", [])
+    return items if isinstance(items, list) else []
+
+
+def _stage_audit_proposals(proposals: list[dict], day_str: str, dry_run: bool = False) -> list[str]:
+    """将自省提案去重写入 memory/inbox.md 待老板审阅。"""
+    if not proposals:
+        return []
+    existing = _inbox_file().read_text(encoding="utf-8", errors="replace").splitlines() if _inbox_file().exists() else [
+        "# Inbox — 随手闪念与 Dream 待审池",
+        "",
+    ]
+    existing_text = "\n".join(existing)
+    staged: list[str] = []
+
+    for item in proposals:
+        kind = str(item.get("kind", "fix")).strip().lower()
+        if kind not in ("fix", "habit", "skill"):
+            kind = "fix"
+        summary = re.sub(r"\s+", " ", str(item.get("summary", "")).strip()).lstrip("-* ").strip()[:100]
+        if not summary:
+            continue
+        line = f"- [自省待审·{kind}] [{day_str}] {summary}"
+        if line in existing_text or summary in existing_text:
+            continue
+        existing.append(line)
+        staged.append(line)
+
+    if staged and not dry_run:
+        atomic_write_text(_inbox_file(), "\n".join(existing).rstrip() + "\n")
+    return staged
+
+
+def _snapshot_vaults() -> str:
+    parts: list[str] = []
+    for v in ALLOWED_VAULTS:
+        p = _vault_dir() / f"{v}.md"
+        if p.exists():
+            parts.append(f"=== vault/{v}.md ===\n{p.read_text(encoding='utf-8', errors='replace').strip()}")
+    return "\n\n".join(parts)
+
+
+def _call_flash_extractor(user_utterances: list[str], today_str: str) -> list[dict]:
+    exe = _find_agy_exe()
+    if not exe:
+        raise RuntimeError("未找到 agy.exe，无法运行 Dream 提纯。")
+
+    fast_model = get_model_tiers(force_refresh=False).get("fast", "Gemini 4 Hydrogen (Low)")
+    joined = "\n".join(user_utterances)[:5000]
+
+    prompt = (
+        "你是 Jarvis 的夜间记忆提纯器（Dream Consolidator）。请极其克制地审阅近期未归档的【用户原话】（含跨夜关机回补与今日新增，每条带归属日期），"
+        "对照现有 Vault 胶囊，**只提取**满足“跨会话长期/中期反复有用”的新事实、明确决策、个人偏好、账单信息、人脉或明确生活行程。\n"
+        "严格排除：临时技术排错、单次问答、闲聊、已经记录过的重复信息。\n"
+        "如果没有值得记住的新信息，必须返回：{\"candidates\": []}\n"
+        "仅输出合法 JSON（无代码块、无解释）：\n"
+        "{\"candidates\": [{\"vault\": \"thesis|work|finance|people|life\", "
+        f"\"entry\": \"[归属日期YYYY-MM-DD（默认{today_str}） | ttl:perm或YYYY-MM-DD] 精炼一句话事实\"}}]}}\n\n"
+        f"--- 当前现有 Vault ---\n{_snapshot_vaults()}\n\n"
+        f"--- 新增未归档用户原话 ---\n{joined}"
+    )
+
+    rc, out, err = game_guard.run_agy_sync(
+        [exe, "--model", fast_model, "--disable-slash-commands", "--output-format", "json"],
+        input_text=prompt,
+        cwd=ROOT_DIR,
+        timeout=90.0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"Dream 提纯调用失败: {(err or out)[:240]}")
+
+    outer = json.loads(out.strip())
+    resp_text = str(outer.get("response") or "").strip()
+    resp_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp_text, flags=re.IGNORECASE).strip()
+    parsed = json.loads(resp_text)
+    items = parsed.get("candidates", [])
+    return items if isinstance(items, list) else []
+
+
+def _stage_to_inbox(candidates: list[dict], today_str: str, dry_run: bool = False) -> list[str]:
+    """将提纯候选安全落入 memory/inbox.md 待审（原子写、去重），不盲覆盖 vault/。"""
+    if not candidates:
+        return []
+    existing = _inbox_file().read_text(encoding="utf-8", errors="replace").splitlines() if _inbox_file().exists() else [
+        "# Inbox — 随手闪念与 Dream 待审池",
+        "",
+    ]
+    existing_text = "\n".join(existing)
+    staged: list[str] = []
+
+    for item in candidates:
+        vault = str(item.get("vault", "")).strip().lower()
+        entry = str(item.get("entry", "")).strip().lstrip("-* ").strip()
+        if vault not in ALLOWED_VAULTS or not entry:
+            continue
+        if not ENTRY_TAG_RE.search(entry):
+            entry = f"[{today_str} | ttl:perm] {entry}"
+        line = f"- [Dream待审→{vault}.md] {entry}"
+        if line in existing_text or entry in existing_text:
+            continue
+        existing.append(line)
+        staged.append(line)
+
+    if staged and not dry_run:
+        atomic_write_text(_inbox_file(), "\n".join(existing).rstrip() + "\n")
+    return staged
+
+
+def run_dream(target_date: str | None = None, dry_run: bool = False, lookback_days: int = 3) -> dict:
+    game_on, game_reason = game_guard.is_fullscreen_or_game_active()
+    if game_on:
+        return {"status": f"DEFERRED_GAME_ACTIVE({game_reason})", "staged": []}
+    if game_guard.is_agy_auth_tripped()[0]:
+        return {"status": "SKIP_AGY_AUTH_EXPIRED", "staged": []}
+
+    today = date.today()
+    ref_day_str = target_date or today.isoformat()
+
+    if target_date is not None:
+        candidate_days = [target_date]
+    else:
+        span = max(1, int(lookback_days))
+        candidate_days = [(today - timedelta(days=offset)).isoformat() for offset in range(span - 1, -1, -1)]
+
+    existing_files = [(d, _blackbox_dir() / f"{d}.md") for d in candidate_days if (_blackbox_dir() / f"{d}.md").is_file()]
+    if not existing_files:
+        return {"status": "SKIP_NO_FILE", "staged": []}
+
+    state = _load_dream_state()
+    prev_hashes: list[str] = [str(h) for h in state.get("seen_hashes", []) if h]
+    prev_audit_hashes: list[str] = [str(h) for h in state.get("seen_audit_hashes", []) if h]
+    working_seen = set(prev_hashes)
+    working_audit_seen = set(prev_audit_hashes)
+
+    utterances: list[str] = []
+    all_new_hashes: list[str] = []
+    friction_signals: list[str] = []
+    all_new_audit_hashes: list[str] = []
+    scanned_days: list[str] = []
+    audit_days: list[str] = []
+
+    for d_str, bb_file in existing_files:
+        raw_text = bb_file.read_text(encoding="utf-8", errors="replace")
+        day_utts, day_hashes = extract_new_user_utterances(raw_text, d_str, working_seen)
+        if day_utts:
+            scanned_days.append(d_str)
+            for u in day_utts:
+                if u.startswith("["):
+                    utterances.append(f"[{d_str} {u[1:]}")
+                else:
+                    utterances.append(f"[{d_str}] {u}")
+            all_new_hashes.extend(day_hashes)
+            working_seen.update(day_hashes)
+
+        day_sigs, day_audit_hashes = scan_friction_signals(raw_text, d_str, working_audit_seen)
+        if day_audit_hashes:
+            all_new_audit_hashes.extend(day_audit_hashes)
+            working_audit_seen.update(day_audit_hashes)
+        if day_sigs:
+            audit_days.append(d_str)
+            friction_signals.extend(day_sigs)
+
+    if not utterances and not friction_signals:
+        if all_new_audit_hashes and not dry_run:
+            state["seen_audit_hashes"] = list(dict.fromkeys([*prev_audit_hashes, *all_new_audit_hashes]))
+            _save_dream_state(state)
+        return {"status": "SKIP_NO_NEW_USER_CHAT", "staged": []}
+
+    tag_day = (scanned_days or audit_days)[-1] if (scanned_days or audit_days) else ref_day_str
+    staged: list[str] = []
+    try:
+        if utterances:
+            candidates = _call_flash_extractor(utterances, tag_day)
+            staged.extend(_stage_to_inbox(candidates, tag_day, dry_run=dry_run))
+        if friction_signals:
+            proposals = _call_friction_auditor(friction_signals[:25])
+            staged.extend(_stage_audit_proposals(proposals, tag_day, dry_run=dry_run))
+    except game_guard.GameGuardActiveError as g_exc:
+        return {"status": f"DEFERRED_GAME_ACTIVE({g_exc})", "staged": []}
+    except game_guard.AgyOfflineError as off_exc:
+        return {"status": f"DEFERRED_OFFLINE({off_exc})", "staged": []}
+    except game_guard.AgyAuthCircuitOpenError:
+        return {"status": "SKIP_AGY_AUTH_EXPIRED", "staged": []}
+
+    if not dry_run:
+        state["seen_hashes"] = list(dict.fromkeys([*prev_hashes, *all_new_hashes]))
+        state["seen_audit_hashes"] = list(dict.fromkeys([*prev_audit_hashes, *all_new_audit_hashes]))
+        state["last_run"] = datetime.now().isoformat(timespec="seconds")
+        _save_dream_state(state)
+        run_memory_guard(sweep_done_today=False)
+        sync_index(force=False)
+        if staged:
+            days_note = ", ".join(dict.fromkeys([*scanned_days, *audit_days]))
+            append_blackbox(f"Dream 提纯与自省候选已暂存 inbox.md ({days_note})", "\n".join(staged))
+
+    return {"status": "OK", "staged": staged, "days": scanned_days or audit_days}
+
+
+def process_inbox(action: str) -> int:
+    """消费 memory/inbox.md 中的 Dream 待审候选：approve 自动归入对应 vault/*.md，clear 直接清空待审项。"""
+    if not _inbox_file().exists():
+        return 0
+    lines = _inbox_file().read_text(encoding="utf-8", errors="replace").splitlines()
+    kept_lines: list[str] = []
+    promoted: dict[str, list[str]] = {}
+    handled = 0
+    pat = re.compile(r"^-\s*\[Dream待审→([a-z]+)\.md\]\s*(.+)$", re.IGNORECASE)
+    audit_pat = re.compile(r"^-\s*\[自省待审·[a-z]+\]\s*(.+)$", re.IGNORECASE)
+
+    for ln in lines:
+        stripped = ln.strip()
+        if audit_pat.match(stripped):
+            if action == "clear":
+                handled += 1
+            else:
+                kept_lines.append(ln)
+            continue
+        m = pat.match(stripped)
+        if not m:
+            kept_lines.append(ln)
+            continue
+        handled += 1
+        if action == "approve":
+            vname, entry = m.group(1).lower(), m.group(2).strip()
+            if vname in ALLOWED_VAULTS:
+                promoted.setdefault(vname, []).append(f"- {entry}")
+
+    for vname, new_entries in promoted.items():
+        vp = _vault_dir() / f"{vname}.md"
+        cur = vp.read_text(encoding="utf-8", errors="replace").rstrip() if vp.exists() else f"# {vname.title()} Vault\n"
+        to_add = [e for e in new_entries if e not in cur]
+        if to_add:
+            atomic_write_text(vp, cur + "\n" + "\n".join(to_add) + "\n")
+
+    if handled:
+        atomic_write_text(_inbox_file(), "\n".join(kept_lines).rstrip() + "\n")
+        run_memory_guard(sweep_done_today=False)
+        sync_index(force=False)
+        append_blackbox(f"Dream 待审池处理 ({action})", f"- count: {handled}")
+    return handled
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Jarvis Dream 夜间记忆提纯与待审归档引擎")
+    parser.add_argument("--date", default=None, help="指定日期 YYYY-MM-DD（默认近 N 天滑窗回补）")
+    parser.add_argument("--lookback-days", type=int, default=3, help="自动巡检回溯天数（默认 3 天）")
+    parser.add_argument("--dry-run", action="store_true", help="仅预览提纯结果，不写盘")
+    parser.add_argument("--approve-inbox", action="store_true", help="一键采纳 inbox.md 中所有 Dream 待审记忆归入对应胶囊")
+    parser.add_argument("--clear-inbox", action="store_true", help="一键清空 inbox.md 中的 Dream 待审候选")
+    args = parser.parse_args()
+
+    if args.approve_inbox:
+        n = process_inbox("approve")
+        print(f"inbox_approved={n}")
+        return 0
+    if args.clear_inbox:
+        n = process_inbox("clear")
+        print(f"inbox_cleared={n}")
+        return 0
+
+    res = run_dream(target_date=args.date, dry_run=args.dry_run, lookback_days=args.lookback_days)
+    print(f"dream_consolidate: status={res['status']} count={len(res['staged'])}")
+    for line in res["staged"]:
+        print(f"  + {line}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

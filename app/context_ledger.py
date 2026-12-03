@@ -1,0 +1,628 @@
+"""Unified SQLite Context Ledger for Jarvis OS ("Ledger = Source of Truth, Provider Session = Cache").
+
+Stores verbatim user/assistant turns in SQLite WAL mode, persists provider
+`conversation_id` + watermark pointers across restarts, builds delta/seed
+contexts strictly on whole-turn token boundaries, and supports FTS5 lookup
+plus cloud-edge context snapshot sync.
+"""
+from __future__ import annotations
+
+import atexit
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from core.paths import get_data_dir, get_memory_dir  # noqa: E402
+
+DEFAULT_LEDGER_PATH = get_memory_dir(get_data_dir(auto_bootstrap=False)) / "context_ledger.db"
+
+
+def _is_test_runtime() -> bool:
+    return (
+        "unittest" in sys.modules
+        or "pytest" in sys.modules
+        or os.environ.get("JARVIS_TEST_MODE", "").strip() == "1"
+    )
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast heuristic token estimator (~1.5 tok/non-ASCII char, ~0.30 tok/ASCII char)."""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_cnt = len(text) - non_ascii
+    est = int(non_ascii * 1.5 + ascii_cnt * 0.30)
+    return max(1, est)
+
+
+def _format_turn_block(turn: dict) -> str:
+    ts_val = float(turn.get("ts") or 0.0)
+    tstr = datetime.fromtimestamp(ts_val).strftime("%H:%M") if ts_val > 0 else "--:--"
+    ch_label = "微信" if turn.get("channel") == "mobile" else ("桌面" if turn.get("channel") == "desktop" else str(turn.get("channel") or ""))
+    origin = turn.get("origin") or "local"
+    engine = str(turn.get("engine") or "")
+    model = str(turn.get("model") or engine)
+    src_note = "云端 DeepSeek" if origin == "ecs" else f"{engine} ({model})"
+    u_txt = str(turn.get("user_text") or "").strip()
+    a_txt = str(turn.get("assistant_text") or "").strip()
+    return f"[{tstr} | {ch_label} | 由 {src_note} 回复]\n老板：{u_txt}\n贾维斯：{a_txt}"
+
+
+class ContextLedger:
+    """Thread-safe SQLite WAL conversation ledger with persisted session slots and working memory."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._owned_tmp_dir: Path | None = None
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        elif os.environ.get("JARVIS_DATA_DIR", "").strip():
+            self.db_path = get_memory_dir(get_data_dir(auto_bootstrap=False)) / "context_ledger.db"
+        elif _is_test_runtime():
+            td = Path(tempfile.mkdtemp(prefix="jarvis_test_ledger_"))
+            self._owned_tmp_dir = td
+            self.db_path = td / "context_ledger.db"
+            atexit.register(shutil.rmtree, td, True)
+        else:
+            self.db_path = get_memory_dir(get_data_dir(auto_bootstrap=False)) / "context_ledger.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._fts_enabled = False
+        self._conn = self._connect()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS turns (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    uid TEXT UNIQUE NOT NULL,
+                    ts REAL NOT NULL,
+                    origin TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    user_text TEXT NOT NULL,
+                    assistant_text TEXT NOT NULL,
+                    est_tokens INTEGER NOT NULL,
+                    session_ref TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts);
+                CREATE INDEX IF NOT EXISTS idx_turns_channel_seq ON turns(channel, seq);
+
+                CREATE TABLE IF NOT EXISTS channel_sessions (
+                    slot_key TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    model_family TEXT NOT NULL DEFAULT '',
+                    last_seq_seen INTEGER NOT NULL DEFAULT 0,
+                    est_context_tokens INTEGER NOT NULL DEFAULT 0,
+                    reset_after_seq INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0.0,
+                    created_at REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE TABLE IF NOT EXISTS channel_resets (
+                    channel TEXT PRIMARY KEY,
+                    reset_after_seq INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE TABLE IF NOT EXISTS working_memory (
+                    scope TEXT PRIMARY KEY,
+                    summary_text TEXT NOT NULL DEFAULT '',
+                    covered_until_seq INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                """
+            )
+            try:
+                cur.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+                        user_text,
+                        assistant_text,
+                        content='turns',
+                        content_rowid='seq',
+                        tokenize='unicode61'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS turns_ai AFTER INSERT ON turns BEGIN
+                        INSERT INTO turns_fts(rowid, user_text, assistant_text)
+                        VALUES (new.seq, new.user_text, new.assistant_text);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS turns_ad AFTER DELETE ON turns BEGIN
+                        INSERT INTO turns_fts(turns_fts, rowid, user_text, assistant_text)
+                        VALUES ('delete', old.seq, old.user_text, old.assistant_text);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS turns_au AFTER UPDATE ON turns BEGIN
+                        INSERT INTO turns_fts(turns_fts, rowid, user_text, assistant_text)
+                        VALUES ('delete', old.seq, old.user_text, old.assistant_text);
+                        INSERT INTO turns_fts(rowid, user_text, assistant_text)
+                        VALUES (new.seq, new.user_text, new.assistant_text);
+                    END;
+                    """
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            if self._owned_tmp_dir is not None:
+                shutil.rmtree(self._owned_tmp_dir, ignore_errors=True)
+                self._owned_tmp_dir = None
+
+    def latest_seq(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM turns").fetchone()
+            return int(row["m"]) if row else 0
+
+    def append_turn(
+        self,
+        *,
+        origin: str,
+        channel: str,
+        engine: str,
+        model: str,
+        user_text: str,
+        assistant_text: str,
+        session_ref: str = "",
+        uid: str | None = None,
+        ts: float | None = None,
+    ) -> tuple[int, str]:
+        turn_uid = (uid or "").strip() or uuid.uuid4().hex
+        turn_ts = float(ts) if ts is not None else time.time()
+        u_clean = (user_text or "").strip()
+        a_clean = (assistant_text or "").strip()
+        est_tok = estimate_tokens(u_clean) + estimate_tokens(a_clean)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO turns
+                (uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    turn_uid,
+                    turn_ts,
+                    origin or "local",
+                    channel or "desktop",
+                    engine or "",
+                    model or "",
+                    u_clean,
+                    a_clean,
+                    est_tok,
+                    session_ref or "",
+                ),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                existing = self._conn.execute("SELECT seq FROM turns WHERE uid = ?", (turn_uid,)).fetchone()
+                return (int(existing["seq"]) if existing else 0), turn_uid
+            return int(cur.lastrowid), turn_uid
+
+    def get_channel_reset_seq(self, channel: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT reset_after_seq FROM channel_resets WHERE channel = ?",
+                (channel,),
+            ).fetchone()
+            return int(row["reset_after_seq"]) if row else 0
+
+    def mark_channel_reset(self, channel: str) -> int:
+        now = time.time()
+        with self._lock:
+            latest = self.latest_seq()
+            self._conn.execute(
+                """
+                INSERT INTO channel_resets (channel, reset_after_seq, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel) DO UPDATE SET
+                    reset_after_seq = excluded.reset_after_seq,
+                    updated_at = excluded.updated_at
+                """,
+                (channel, latest, now),
+            )
+            self._conn.execute(
+                """
+                UPDATE channel_sessions
+                SET conversation_id = '',
+                    est_context_tokens = 0,
+                    last_seq_seen = ?,
+                    reset_after_seq = ?,
+                    updated_at = ?
+                WHERE slot_key LIKE ?
+                """,
+                (latest, latest, now, f"{channel}:%"),
+            )
+            self._conn.commit()
+            return latest
+
+    def get_session(self, channel: str, family: str) -> dict:
+        slot_key = f"{channel}:{family}"
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT conversation_id, model_family, last_seq_seen, est_context_tokens, reset_after_seq, updated_at, created_at
+                FROM channel_sessions WHERE slot_key = ?
+                """,
+                (slot_key,),
+            ).fetchone()
+            if not row:
+                return {
+                    "conversation_id": "",
+                    "model_family": family,
+                    "last_seq_seen": 0,
+                    "est_context_tokens": 0,
+                    "reset_after_seq": 0,
+                    "updated_at": 0.0,
+                    "created_at": 0.0,
+                }
+            return {k: row[k] for k in row.keys()}
+
+    def save_session(
+        self,
+        channel: str,
+        family: str,
+        *,
+        conversation_id: str,
+        last_seq_seen: int,
+        est_context_tokens: int,
+    ) -> None:
+        slot_key = f"{channel}:{family}"
+        now = time.time()
+        with self._lock:
+            existing = self.get_session(channel, family)
+            created_at = float(existing["created_at"]) if existing.get("conversation_id") == conversation_id and existing.get("created_at") else now
+            reset_after_seq = max(int(existing.get("reset_after_seq") or 0), self.get_channel_reset_seq(channel))
+            self._conn.execute(
+                """
+                INSERT INTO channel_sessions
+                (slot_key, conversation_id, model_family, last_seq_seen, est_context_tokens, reset_after_seq, updated_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slot_key) DO UPDATE SET
+                    conversation_id = excluded.conversation_id,
+                    model_family = excluded.model_family,
+                    last_seq_seen = excluded.last_seq_seen,
+                    est_context_tokens = excluded.est_context_tokens,
+                    reset_after_seq = excluded.reset_after_seq,
+                    updated_at = excluded.updated_at,
+                    created_at = excluded.created_at
+                """,
+                (
+                    slot_key,
+                    conversation_id or "",
+                    family,
+                    int(last_seq_seen),
+                    max(0, int(est_context_tokens)),
+                    reset_after_seq,
+                    now,
+                    created_at,
+                ),
+            )
+            self._conn.commit()
+
+    def clear_session(self, channel: str, family: str) -> None:
+        slot_key = f"{channel}:{family}"
+        now = time.time()
+        with self._lock:
+            existing = self.get_session(channel, family)
+            last_seq = max(int(existing.get("last_seq_seen") or 0), self.get_channel_reset_seq(channel))
+            self._conn.execute(
+                """
+                INSERT INTO channel_sessions
+                (slot_key, conversation_id, model_family, last_seq_seen, est_context_tokens, reset_after_seq, updated_at, created_at)
+                VALUES (?, '', ?, ?, 0, ?, ?, 0.0)
+                ON CONFLICT(slot_key) DO UPDATE SET
+                    conversation_id = '',
+                    est_context_tokens = 0,
+                    updated_at = excluded.updated_at
+                """,
+                (slot_key, family, last_seq, self.get_channel_reset_seq(channel), now),
+            )
+            self._conn.commit()
+
+    def get_stale_slots(self, channel: str, *, min_tokens: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT slot_key, conversation_id, model_family, last_seq_seen, est_context_tokens
+                FROM channel_sessions
+                WHERE slot_key LIKE ? AND conversation_id != '' AND est_context_tokens >= ?
+                """,
+                (f"{channel}:%", int(min_tokens)),
+            ).fetchall()
+            return [{k: r[k] for k in r.keys()} for r in rows]
+
+    def get_working_memory(self, scope: str = "global") -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT summary_text, covered_until_seq, updated_at FROM working_memory WHERE scope = ?",
+                (scope,),
+            ).fetchone()
+            if not row:
+                return {"summary_text": "", "covered_until_seq": 0, "updated_at": 0.0}
+            return {k: row[k] for k in row.keys()}
+
+    def save_working_memory(self, summary_text: str, covered_until_seq: int, scope: str = "global") -> None:
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO working_memory (scope, summary_text, covered_until_seq, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET
+                    summary_text = excluded.summary_text,
+                    covered_until_seq = excluded.covered_until_seq,
+                    updated_at = excluded.updated_at
+                """,
+                (scope, (summary_text or "").strip(), int(covered_until_seq), now),
+            )
+            self._conn.commit()
+
+    def get_turns_since(self, since_seq: int, limit: int = 80) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
+                FROM turns
+                WHERE seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (int(since_seq), int(limit)),
+            ).fetchall()
+            return [{k: r[k] for k in r.keys()} for r in rows]
+
+    def _select_whole_turns_within_budget(self, turns: list[dict], max_tokens: int, *, min_turns: int = 1) -> list[dict]:
+        if not turns:
+            return []
+        selected: list[dict] = []
+        used = 0
+        for turn in reversed(turns):
+            t_tok = int(turn.get("est_tokens") or estimate_tokens(_format_turn_block(turn)))
+            if selected and len(selected) >= min_turns and (used + t_tok) > max_tokens:
+                break
+            selected.append(turn)
+            used += t_tok
+        selected.reverse()
+        return selected
+
+    def build_delta_context(
+        self,
+        channel: str,
+        family: str,
+        *,
+        current_session_ref: str = "",
+        max_tokens: int = 4000,
+    ) -> tuple[str, int]:
+        """Build verbatim delta of turns that occurred on other engines/channels after this session's watermark."""
+        with self._lock:
+            sess = self.get_session(channel, family)
+            reset_seq = self.get_channel_reset_seq(channel)
+            floor_seq = max(int(sess.get("last_seq_seen") or 0), int(sess.get("reset_after_seq") or 0), reset_seq)
+            rows = self._conn.execute(
+                """
+                SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
+                FROM turns
+                WHERE seq > ?
+                ORDER BY seq ASC
+                """,
+                (floor_seq,),
+            ).fetchall()
+            turns = [{k: r[k] for k in r.keys()} for r in rows]
+            if current_session_ref:
+                turns = [t for t in turns if t.get("session_ref") != current_session_ref]
+            if not turns:
+                return "", 0
+
+            total_tok = sum(int(t.get("est_tokens") or 0) for t in turns)
+            parts: list[str] = ["--- [期间其他通道/兜底引擎的对话增量（请自然衔接，勿当作新认识）] ---"]
+            if total_tok <= max_tokens:
+                chosen = turns
+            else:
+                wm = self.get_working_memory()
+                if wm.get("summary_text") and int(wm.get("covered_until_seq") or 0) > floor_seq:
+                    parts.append(f"[阶段工作记忆]\n{wm['summary_text']}")
+                chosen = self._select_whole_turns_within_budget(turns, max_tokens, min_turns=3)
+            for t in chosen:
+                parts.append(_format_turn_block(t))
+            text = "\n\n".join(parts).strip()
+            return text, estimate_tokens(text)
+
+    def build_seed_context(
+        self,
+        channel: str,
+        *,
+        max_recent_tokens: int = 4000,
+        max_age_hours: float = 24.0,
+        max_turns: int = 30,
+        min_fallback_turns: int = 5,
+    ) -> tuple[str, int]:
+        """Seed a fresh or ephemeral session with the working memory card plus recent turns (24h window + min-turn fallback)."""
+        with self._lock:
+            reset_seq = self.get_channel_reset_seq(channel)
+            wm = self.get_working_memory()
+            wm_text = str(wm.get("summary_text") or "").strip()
+            wm_cov = int(wm.get("covered_until_seq") or 0)
+
+            parts: list[str] = []
+            if wm_text and wm_cov > reset_seq:
+                parts.append(f"[近期滚动工作记忆卡]\n{wm_text}")
+                turn_floor = max(reset_seq, wm_cov)
+            else:
+                turn_floor = reset_seq
+
+            tail_rows = self._conn.execute(
+                """
+                SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
+                FROM turns
+                WHERE seq > ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (turn_floor, max(1, int(max_turns))),
+            ).fetchall()
+            turns = [{k: r[k] for k in r.keys()} for r in reversed(tail_rows)]
+
+            if not turns and reset_seq == 0 and wm_cov > 0:
+                # Include the most recent few turns even if covered_until_seq caught up to latest_seq
+                fallback_rows = self._conn.execute(
+                    """
+                    SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
+                    FROM turns
+                    WHERE seq > ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                    """,
+                    (reset_seq, max(4, int(min_fallback_turns))),
+                ).fetchall()
+                turns = [{k: r[k] for k in r.keys()} for r in reversed(fallback_rows)]
+
+            if turns and max_age_hours > 0:
+                cutoff_ts = time.time() - float(max_age_hours) * 3600.0
+                fresh_turns = [t for t in turns if float(t.get("ts") or 0.0) >= cutoff_ts]
+                if len(fresh_turns) >= 4:
+                    turns = fresh_turns
+                else:
+                    # 近 24h 内不足 4 轮真实对话时，兜底保留最近 min_fallback_turns (默认 5 轮) 兼顾跨日衔接
+                    turns = turns[-max(4, int(min_fallback_turns)) :]
+
+            if not parts and not turns:
+                return "", 0
+
+            parts_tok = estimate_tokens("\n\n".join(parts)) if parts else 0
+            budget = max(1, max_recent_tokens - parts_tok)
+            chosen = self._select_whole_turns_within_budget(turns, budget, min_turns=1)
+            if chosen:
+                parts.append("[近期完整对话记录]")
+                for t in chosen:
+                    parts.append(_format_turn_block(t))
+            text = "\n\n".join(parts).strip()
+            return text, estimate_tokens(text)
+
+    def export_cloud_snapshot(self, *, max_recent_tokens: int = 4000) -> dict:
+        with self._lock:
+            wm = self.get_working_memory()
+            rows = self._conn.execute(
+                """
+                SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens
+                FROM turns
+                ORDER BY seq DESC
+                LIMIT 30
+                """
+            ).fetchall()
+            turns = [{k: r[k] for k in r.keys()} for r in reversed(rows)]
+            chosen = self._select_whole_turns_within_budget(turns, max_recent_tokens, min_turns=1)
+            return {
+                "working_memory": str(wm.get("summary_text") or ""),
+                "covered_until_seq": int(wm.get("covered_until_seq") or 0),
+                "reset_after_seq_ts": self._latest_reset_ts_locked(),
+                "recent_turns": [
+                    {
+                        "uid": t["uid"],
+                        "ts": t["ts"],
+                        "origin": t["origin"],
+                        "channel": t["channel"],
+                        "engine": t["engine"],
+                        "model": t["model"],
+                        "user_text": t["user_text"],
+                        "assistant_text": t["assistant_text"],
+                    }
+                    for t in chosen
+                ],
+            }
+
+    def _latest_reset_ts_locked(self) -> float:
+        row = self._conn.execute("SELECT COALESCE(MAX(updated_at), 0.0) AS t FROM channel_resets").fetchone()
+        return float(row["t"]) if row else 0.0
+
+    def merge_cloud_turns(self, ecs_turns: list[dict]) -> int:
+        if not ecs_turns:
+            return 0
+        inserted = 0
+        with self._lock:
+            for item in ecs_turns:
+                if not isinstance(item, dict):
+                    continue
+                uid = str(item.get("uid") or "").strip()
+                u_txt = str(item.get("user_text") or "").strip()
+                a_txt = str(item.get("assistant_text") or "").strip()
+                if not u_txt and not a_txt:
+                    continue
+                cur_seq_before = self.latest_seq()
+                seq, _ = self.append_turn(
+                    origin=str(item.get("origin") or "ecs"),
+                    channel=str(item.get("channel") or "mobile"),
+                    engine=str(item.get("engine") or "ecs_deepseek"),
+                    model=str(item.get("model") or "deepseek-chat"),
+                    user_text=u_txt,
+                    assistant_text=a_txt,
+                    session_ref="",
+                    uid=uid or None,
+                    ts=float(item.get("ts") or time.time()),
+                )
+                if seq > cur_seq_before:
+                    inserted += 1
+        return inserted
+
+    def search_turns(self, query: str, limit: int = 10) -> list[dict]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        with self._lock:
+            if self._fts_enabled:
+                safe_q = '"' + q.replace('"', '""') + '"'
+                try:
+                    rows = self._conn.execute(
+                        """
+                        SELECT t.seq, t.ts, t.origin, t.channel, t.engine, t.model, t.user_text, t.assistant_text
+                        FROM turns_fts f
+                        JOIN turns t ON t.seq = f.rowid
+                        WHERE turns_fts MATCH ?
+                        ORDER BY t.seq DESC
+                        LIMIT ?
+                        """,
+                        (safe_q, int(limit)),
+                    ).fetchall()
+                    if rows:
+                        return [{k: r[k] for k in r.keys()} for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+            like_q = f"%{q}%"
+            rows = self._conn.execute(
+                """
+                SELECT seq, ts, origin, channel, engine, model, user_text, assistant_text
+                FROM turns
+                WHERE user_text LIKE ? OR assistant_text LIKE ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (like_q, like_q, int(limit)),
+            ).fetchall()
+            return [{k: r[k] for k in r.keys()} for r in rows]

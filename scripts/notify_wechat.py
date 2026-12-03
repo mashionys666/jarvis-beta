@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+r"""
+Jarvis OS — 个人微信推送器（纯标准库，双通道自适应 + 60020 动态 IP 自动降级）
+
+支持双通道（均推送到个人微信聊天列表，免装企业微信 App，零封号风险）：
+1. 企业微信自建应用 + 个人微信插件（WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET，支持可选 WECOM_PROXY_URL）
+   - 适合固定 IP 云服务器；若在 GitHub Actions 动态 IP 下触发 errcode 60020，自动无缝降级到 PushPlus。
+2. PushPlus 推送加（PUSHPLUS_TOKEN）
+   - 无 IP 白名单限制，专治 GitHub Actions 动态 IP，微信扫码关注公众号即拿 Token，30 秒上线。
+
+用法：
+  py -3 scripts/notify_wechat.py --title "测试标题" --body "测试内容"
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from app.config import load_dotenv  # noqa: E402
+
+
+def _strip_rich_tags(body: str) -> str:
+    """企业微信纯文本通道：剥离 ==/!!/** 轻量高亮标记，保持纯文本整洁。"""
+    txt = re.sub(r"==(.+?)==", r"\1", body)
+    txt = re.sub(r"!!(.+?)!!", r"\1", txt)
+    txt = re.sub(r"\*\*(.+?)\*\*", r"\1", txt)
+    return txt
+
+
+def _render_wechat_html(body: str, image_url: str = "", file_url: str = "", file_name: str = "") -> str:
+    """将轻量标记（**加粗** / ==琥珀金高亮== / !!紧急红高亮!!）及可选图片/文件链接渲染为微信易读卡片 HTML。"""
+    lines_html: list[str] = []
+    for raw_line in body.splitlines():
+        s = html.escape(raw_line)
+        s = re.sub(r"!!(.+?)!!", r'<span style="color:#dc2626;font-weight:700;">\1</span>', s)
+        s = re.sub(r"==(.+?)==", r'<span style="color:#b45309;background:#fef3c7;padding:1px 5px;border-radius:4px;font-weight:700;">\1</span>', s)
+        s = re.sub(r"\*\*(.+?)\*\*", r'<b style="color:#111827;">\1</b>', s)
+        stripped = raw_line.strip()
+        if not stripped:
+            lines_html.append('<div style="height:8px;"></div>')
+        elif stripped.startswith(("📝", "⏰", "📌", "🔔", "📧")):
+            lines_html.append(
+                f'<div style="margin:10px 0 4px 0;padding-left:8px;border-left:3px solid #0284c7;font-weight:700;color:#0f172a;font-size:15px;">{s}</div>'
+            )
+        elif stripped.startswith(("↳", "（")):
+            lines_html.append(f'<div style="color:#64748b;font-size:13px;margin:2px 0 4px 6px;">{s}</div>')
+        else:
+            lines_html.append(f'<div style="margin:3px 0;">{s}</div>')
+
+    if image_url:
+        esc_u = html.escape(image_url)
+        lines_html.append(
+            f'<div style="margin:12px 0;"><img src="{esc_u}" style="max-width:100%;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,0.12);" />'
+            f'<div style="margin-top:6px;font-size:13px;"><a href="{esc_u}" style="color:#0284c7;text-decoration:none;">🔍 点击查看 / 长按保存高清原图（24h 有效）</a></div></div>'
+        )
+    if file_url:
+        esc_f = html.escape(file_url)
+        esc_n = html.escape(file_name or "点击下载文件")
+        lines_html.append(
+            f'<div style="margin:14px 0;padding:10px 14px;background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;">'
+            f'📎 <b>附件就绪</b>：<a href="{esc_f}" style="color:#0369a1;font-weight:700;text-decoration:underline;">{esc_n}（点击下载，24h 加密有效）</a></div>'
+        )
+
+    inner = "\n".join(lines_html)
+    return (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;'
+        'font-size:15px;line-height:1.7;color:#1f2937;padding:4px 2px;">'
+        f"{inner}"
+        "</div>"
+    )
+
+
+def _http_json(url: str, payload: dict | None = None, timeout: int = 15, extra_headers: dict[str, str] | None = None) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers: dict[str, str] = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _wecom_proxy_headers(api_base: str) -> dict[str, str]:
+    """当通过自建云端固定 IP 网关转发企业微信请求时，自动附带鉴权头防公网盗刷。"""
+    if "qyapi.weixin.qq.com" in api_base:
+        return {}
+    tok = os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()
+    return {"X-Jarvis-Token": tok} if tok else {}
+
+
+def _wecom_upload_media(api_base: str, token: str, media_type: str, file_path: Path) -> str:
+    import uuid
+
+    boundary = f"----JarvisWeCom{uuid.uuid4().hex}"
+    data = bytearray()
+    data.extend(f"--{boundary}\r\n".encode("utf-8"))
+    data.extend(f'Content-Disposition: form-data; name="media"; filename="{file_path.name}"\r\n'.encode("utf-8"))
+    data.extend(b"Content-Type: application/octet-stream\r\n\r\n")
+    data.extend(file_path.read_bytes())
+    data.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    p_hdrs = _wecom_proxy_headers(api_base)
+    req = urllib.request.Request(
+        f"{api_base}/cgi-bin/media/upload?access_token={token}&type={media_type}",
+        data=bytes(data),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", **p_hdrs},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        res = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if res.get("errcode", 0) != 0:
+        raise RuntimeError(f"WECOM_UPLOAD_ERR({res.get('errcode')}): {res.get('errmsg', '')}")
+    return str(res["media_id"])
+
+
+def send_wecom_app(
+    title: str,
+    body: str,
+    image_path: Path | None = None,
+    file_path: Path | None = None,
+) -> tuple[bool, str]:
+    """企业微信自建应用消息推送（配合企业微信后台开启「微信插件」，直达个人微信独立栏，支持原生图片与文件）。"""
+    corp_id = os.environ.get("WECOM_CORP_ID", "").strip()
+    agent_id = os.environ.get("WECOM_AGENT_ID", "").strip()
+    secret = os.environ.get("WECOM_SECRET", "").strip()
+    to_user = os.environ.get("WECOM_TO_USER", "@all").strip() or "@all"
+    api_base = os.environ.get("WECOM_PROXY_URL", "https://qyapi.weixin.qq.com").strip().rstrip("/")
+
+    if not (corp_id and agent_id and secret):
+        return False, "SKIP_NO_WECOM_CONFIG"
+
+    try:
+        p_hdrs = _wecom_proxy_headers(api_base)
+        q = urllib.parse.urlencode({"corpid": corp_id, "corpsecret": secret})
+        tok_resp = _http_json(f"{api_base}/cgi-bin/gettoken?{q}", extra_headers=p_hdrs)
+        if tok_resp.get("errcode") != 0:
+            return False, f"WECOM_TOKEN_ERR({tok_resp.get('errcode')}): {tok_resp.get('errmsg', '')}"
+        token = tok_resp["access_token"]
+
+        clean_body = _strip_rich_tags(body).strip()
+        # 独立对话窗日常回复（title 为空或 Jarvis 本名）直接发纯净正文，绝不硬挂生硬的【J.A.R.V.I.S.】头标签
+        if not title or title.strip().upper() in ("J.A.R.V.I.S.", "JARVIS"):
+            content = clean_body
+        else:
+            content = f"【{title.strip()}】\n{clean_body}".strip()
+        msg_payload = {
+            "touser": to_user,
+            "msgtype": "text",
+            "agentid": int(agent_id),
+            "text": {"content": content[:2000]},
+            "safe": 0,
+        }
+        send_resp = _http_json(f"{api_base}/cgi-bin/message/send?access_token={token}", payload=msg_payload, extra_headers=p_hdrs)
+        if send_resp.get("errcode") != 0:
+            return False, f"WECOM_SEND_ERR({send_resp.get('errcode')}): {send_resp.get('errmsg', '')}"
+
+        if image_path and image_path.is_file():
+            mid = _wecom_upload_media(api_base, token, "image", image_path)
+            _http_json(
+                f"{api_base}/cgi-bin/message/send?access_token={token}",
+                payload={"touser": to_user, "msgtype": "image", "agentid": int(agent_id), "image": {"media_id": mid}},
+                extra_headers=p_hdrs,
+            )
+        if file_path and file_path.is_file():
+            mid = _wecom_upload_media(api_base, token, "file", file_path)
+            _http_json(
+                f"{api_base}/cgi-bin/message/send?access_token={token}",
+                payload={"touser": to_user, "msgtype": "file", "agentid": int(agent_id), "file": {"media_id": mid}},
+                extra_headers=p_hdrs,
+            )
+        return True, "WECOM_OK"
+    except Exception as exc:
+        return False, f"WECOM_EXC: {exc}"
+
+
+def send_pushplus(
+    title: str,
+    body: str,
+    image_path: Path | None = None,
+    file_path: Path | None = None,
+) -> tuple[bool, str]:
+    """PushPlus 个人微信推送（带可选 24h 加密本机直传原图/文件下载链）。"""
+    token = os.environ.get("PUSHPLUS_TOKEN", "").strip()
+    if not token:
+        return False, "SKIP_NO_PUSHPLUS_CONFIG"
+
+    img_url = ""
+    f_url = ""
+    f_name = ""
+    try:
+        if image_path or file_path:
+            from app.mobile_gateway import stage_outbox_file
+
+            if image_path and image_path.is_file():
+                img_url = stage_outbox_file(image_path)
+            if file_path and file_path.is_file():
+                f_url = stage_outbox_file(file_path)
+                f_name = file_path.name
+
+        resp = _http_json(
+            "https://www.pushplus.plus/send",
+            payload={
+                "token": token,
+                "title": title[:80],
+                "content": _render_wechat_html(body, image_url=img_url, file_url=f_url, file_name=f_name),
+                "template": "html",
+            },
+        )
+        if resp.get("code") == 200:
+            return True, "PUSHPLUS_OK"
+        return False, f"PUSHPLUS_ERR({resp.get('code')}): {resp.get('msg', '')}"
+    except Exception as exc:
+        return False, f"PUSHPLUS_EXC: {exc}"
+
+
+def send_wechat(
+    title: str,
+    body: str,
+    image_path: Path | None = None,
+    file_path: Path | None = None,
+) -> tuple[bool, str]:
+    """优先尝试企业微信自建应用（原生独立对话栏 + 原生收图收文件）；未配置或 60020 时降级 PushPlus 加密直链。"""
+    load_dotenv()
+    errors: list[str] = []
+
+    ok, msg = send_wecom_app(title, body, image_path=image_path, file_path=file_path)
+    if ok:
+        return True, msg
+    if msg != "SKIP_NO_WECOM_CONFIG":
+        errors.append(msg)
+
+    ok2, msg2 = send_pushplus(title, body, image_path=image_path, file_path=file_path)
+    if ok2:
+        suffix = f" (降级自: {errors[0]})" if errors else ""
+        return True, msg2 + suffix
+    if msg2 != "SKIP_NO_PUSHPLUS_CONFIG":
+        errors.append(msg2)
+
+    if not errors:
+        return False, "未配置微信推送凭据（请在 .env 或 GitHub Secrets 填写 WECOM_* 或 PUSHPLUS_TOKEN）"
+    return False, " | ".join(errors)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Jarvis 个人微信双通道推送器（支持文本/高清图/任意文件）")
+    parser.add_argument("--title", required=True, help="消息标题")
+    parser.add_argument("--body", required=True, help="消息正文")
+    parser.add_argument("--image", default="", help="可选本地图片路径（原图发送/内嵌）")
+    parser.add_argument("--file", default="", help="可选本地任意文件路径（附件发送/24h加密下载链）")
+    args = parser.parse_args()
+
+    img = Path(args.image) if args.image else None
+    fl = Path(args.file) if args.file else None
+    ok, detail = send_wechat(args.title, args.body, image_path=img, file_path=fl)
+    print(f"notify_wechat: ok={ok} detail={detail}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
