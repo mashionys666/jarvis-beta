@@ -7,10 +7,10 @@
 **Jarvis OS** 是运行在你自己电脑上的个人 AI 管家系统——克制、平视、具备持久分层记忆与桌面/多端协同能力。
 
 ### ⚠️ 部署前必读（前提说明）
-1. **运行环境**：Windows 10 / 11，本机已安装 `Python 3.11+` 与 `Git`。
-2. **自备 AI 模型（BYO-AI）**：Jarvis 本身是本地管家底座，**不捆绑算力、不提供内置免费密钥**。您只需自备以下任意一种即可点亮大脑：
-   - **本地订阅账号（零额外 API 费，推荐）**：已登录 `Antigravity (agy)` 或 `OpenAI Codex CLI`；
-   - **或任意 API Key**：DeepSeek、OpenAI、Gemini 或任意兼容 OpenAI/Anthropic 协议的接口密钥。
+1. **运行环境**。Windows 10 / 11，本机已安装 `Python 3.11+` 与 `Git`。
+2. **自备 AI 模型（BYO-AI）**。在总览窗的「账号与 API 渠道」使用自己的订阅或 API Key。连接 OpenAI / Google 官方订阅需本机具备可正常访问对应官方服务的网络环境（未安装对应官方 CLI 时可一键自动引导安装并登录）；国内直连网络环境可直接填入 DeepSeek 等合规 API Key。
+   - **订阅账号（推荐）**。选择 ChatGPT Plus/Pro 或 Google AI，Jarvis 会检测 Codex CLI 或 Antigravity，按需安装或引导下载，然后自动打开账号登录。
+   - **API Key**。支持 DeepSeek、OpenAI、Gemini 及兼容 OpenAI/Anthropic 协议的接口。
 
 ### 🚀 最简部署方式（二选一）
 
@@ -39,10 +39,10 @@
 **Jarvis OS** is a local-first personal AI butler operating system built for calm, high-signal daily collaboration.
 
 ### ⚠️ Prerequisites (Bring Your Own AI)
-1. **System**: Windows 10 / 11 with `Python 3.11+` and `Git` installed.
-2. **Bring Your Own AI Brain**: Jarvis OS is the local butler runtime and memory hub — **it does not bundle paid model credits or API keys**. Prepare **at least one** of the following:
-   - **Subscription CLI (Zero extra API cost, recommended)**: signed-in `Antigravity (agy)` or `OpenAI Codex CLI`;
-   - **Or any API Key**: OpenAI, Gemini, DeepSeek, or any OpenAI/Anthropic-compatible endpoint.
+1. **System requirements** are Windows 10 / 11 with `Python 3.11+` and `Git` installed.
+2. **Bring your own AI** and open **Accounts & API Channels** in the Overview window. OpenAI / Google subscriptions require network access to their official services (missing official CLIs can be installed with one click here); otherwise paste a direct API key such as DeepSeek.
+   - **Subscription account (recommended)**. Choose ChatGPT Plus/Pro or Google AI. Jarvis detects Codex CLI or Antigravity, installs it or opens the official download if needed, then starts sign-in automatically.
+   - **API key**. Use DeepSeek, OpenAI, Gemini, or an OpenAI/Anthropic-compatible endpoint.
 
 ### 🚀 Quickest Setup (Pick One)
 

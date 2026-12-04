@@ -16,7 +16,7 @@ sandbox_dir = ""
 public_base_url = ""
 
 [tools]
-vpn_exe = ""
+proxy_client_exe = ""
 uu_exe = ""
 
 [network]

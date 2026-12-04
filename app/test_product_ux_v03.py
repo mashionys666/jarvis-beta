@@ -802,6 +802,8 @@ class Win32HudTests(unittest.TestCase):
         self._pump_until(hud, lambda: not hud._visible)
         self.assertTrue(user32.IsIconic(hud._taskbar_hwnd))
 
+        # The next click happens after the window activation suppression interval.
+        hud._last_hidden_mono -= 0.41
         send(hud._taskbar_hwnd, hud_win32.WM_ACTIVATE, (1 << 16) | 2, 0)
         self._pump_until(hud, lambda: hud._visible)
         self.assertFalse(user32.IsIconic(hud._taskbar_hwnd))

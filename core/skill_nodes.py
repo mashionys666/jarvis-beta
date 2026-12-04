@@ -25,13 +25,15 @@ from urllib.parse import urlparse
 
 from core.paths import ROOT_DIR, get_data_dir
 from core.settings import (
+    PROXY_CLIENT_EXE_ALIASES,
+    PROXY_CLIENT_EXE_KEY,
     get_cloud_base_url,
     get_cloud_host,
     get_cloud_port,
+    get_proxy_client_exe,
     get_proxy_url,
     get_setting,
     get_ssh_key_path,
-    get_vpn_exe,
     get_worker_root,
 )
 
@@ -46,6 +48,7 @@ class SkillField:
     secret: bool = False
     required: bool = True
     aliases: tuple[str, ...] = ()
+    fingerprint_key: str = ""
 
 
 @dataclass
@@ -461,7 +464,7 @@ def _probe_feishu(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
 
 
 def _net_configured() -> bool:
-    return bool(get_proxy_url()) or bool(get_vpn_exe())
+    return bool(get_proxy_url()) or bool(get_proxy_client_exe())
 
 
 def _wininet_proxy() -> str:
@@ -495,9 +498,9 @@ def _probe_net(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
         steps.append(_step(f"tcp_{port}", up, t1, "listening" if up else "closed"))
         found = found or up
     t0 = time.monotonic()
-    exe = get_vpn_exe()
+    exe = get_proxy_client_exe()
     has = bool(exe and exe.is_file())
-    steps.append(_step("vpn_exe", has, t0, "found" if has else "none"))
+    steps.append(_step("proxy_client_exe", has, t0, "found" if has else "none"))
     found = found or has
     return found, steps, _pick(lang, "已发现可用代理/加速通道。" if found else "未发现代理通道。", "A proxy channel was found." if found else "No proxy channel found.")
 
@@ -705,8 +708,21 @@ def _probe_mobile(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
 # ---------------------------------------------------------------------------
 
 
-def _F(key: str, zh: str, en: str, *, ph: str = "", secret: bool = False, required: bool = True, aliases: tuple[str, ...] = ()) -> SkillField:
-    return SkillField(key=key, label=(zh, en), placeholder=ph, secret=secret, required=required, aliases=aliases)
+def _F(
+    key: str,
+    zh: str,
+    en: str,
+    *,
+    ph: str = "",
+    secret: bool = False,
+    required: bool = True,
+    aliases: tuple[str, ...] = (),
+    fingerprint_key: str = "",
+) -> SkillField:
+    return SkillField(
+        key=key, label=(zh, en), placeholder=ph, secret=secret, required=required,
+        aliases=aliases, fingerprint_key=fingerprint_key,
+    )
 
 
 SKILL_NODES: tuple[SkillNode, ...] = (
@@ -779,14 +795,18 @@ SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="net.proxy", tier=1,
         title=("网络通道", "Network Proxy"),
-        summary=("为境外服务配置代理或加速器。", "Proxy or accelerator for overseas services."),
+        summary=("配置并探测本机代理。", "Configure and detect a local proxy."),
         guide=(
-            ("如已运行 Clash/TAG 等代理，直接点击「探测」自动发现。", "否则填入代理地址（如 http://127.0.0.1:7890）。", "可选：填写加速器可执行文件路径。"),
-            ("If Clash/TAG is already running, press Probe to auto-detect it.", "Otherwise enter a proxy URL (e.g. http://127.0.0.1:7890).", "Optional: set the accelerator executable path."),
+            ("如果本机代理已运行，点击「探测」检查配置与监听端口。", "也可以填入代理地址（如 http://127.0.0.1:7890）。", "可以填写本机代理客户端的程序路径。"),
+            ("If your local proxy is running, press Probe to check its settings and listener.", "You can also enter a proxy URL (e.g. http://127.0.0.1:7890).", "You can provide the path to the local proxy client."),
         ),
         fields=(
             _F("JARVIS_PROXY_URL", "代理地址", "Proxy URL", ph="http://127.0.0.1:7890", required=False, aliases=("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")),
-            _F("JARVIS_VPN_EXE", "加速器程序路径", "Accelerator executable", required=False, aliases=("JARVIS_TAG_EXE",)),
+            _F(
+                PROXY_CLIENT_EXE_KEY, "本机代理客户端路径", "Local proxy client executable",
+                required=False, aliases=PROXY_CLIENT_EXE_ALIASES,
+                fingerprint_key=PROXY_CLIENT_EXE_ALIASES[0],
+            ),
         ),
         configured=_net_configured, probe=_probe_net,
     ),

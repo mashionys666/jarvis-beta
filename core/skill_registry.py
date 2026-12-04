@@ -118,7 +118,8 @@ def _field_value(f: SkillField) -> str:
 def _fingerprint(node: SkillNode) -> str:
     h = hashlib.sha256()
     for f in node.fields:
-        h.update(f.key.encode("utf-8") + b"\0" + _field_value(f).encode("utf-8") + b"\n")
+        key = f.fingerprint_key or f.key
+        h.update(key.encode("utf-8") + b"\0" + _field_value(f).encode("utf-8") + b"\n")
     return h.hexdigest()
 
 

@@ -117,8 +117,8 @@ class IsolatedCase(unittest.TestCase):
         (worker_dir / "daemon.py").write_text("# stub\n", encoding="utf-8")
         key_file = self.tmp / "relay_key"
         key_file.write_text("stub", encoding="utf-8")
-        vpn = self.tmp / "vpn.exe"
-        vpn.write_text("stub", encoding="utf-8")
+        proxy_client = self.tmp / "proxy-client.exe"
+        proxy_client.write_text("stub", encoding="utf-8")
         self.write_env(
             "# Boss env (test fixture)\n"
             f"DOMESTIC_API_KEY={_SECRET_A}\n"
@@ -137,7 +137,7 @@ class IsolatedCase(unittest.TestCase):
             f"JARVIS_MOBILE_TOKEN={_MOBILE_TOKEN}\n"
             f"WORKER_CONTROL_TOKEN={_WORKER_TOKEN}\n"
             f"JARVIS_WORKER_ROOT={worker_dir}\n"
-            f"JARVIS_VPN_EXE={vpn}\n"
+            f"JARVIS_PROXY_CLIENT_EXE={proxy_client}\n"
             "MEMORY_SYNC_ENABLED=1\n"
         )
 

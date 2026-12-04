@@ -76,8 +76,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="pc_control",
-        purpose="本机白名单电脑操控：常规项直接办（status/远程截屏回传微信/VPN 代理开关/UU远程开关/常用软件开合/音量媒体/锁屏/剪贴板/撤销关机）；高危项（shutdown/reboot/sleep/kill-proc）强制先 prepare 生成确认码请老板二次确认，获批后再 confirm 执行",
-        command='py -3 scripts/pc_ctl.py [status | screen --send-wechat | vpn status|on|off | uu status|on|off | app-open <别名> | app-close <别名> | media mute|vol-up|vol-down|play-pause | lock | cancel-shutdown | clipboard-get | clipboard-set "<文>" | top-procs | prepare shutdown|reboot|sleep|kill-proc [--delay 60] [--target <进程>] | confirm <确认码>]',
+        purpose="本机白名单电脑操控：常规项直接办（status/远程截屏回传微信/本机代理开关/UU远程开关/常用软件开合/音量媒体/锁屏/剪贴板/撤销关机）；高危项（shutdown/reboot/sleep/kill-proc）强制先 prepare 生成确认码请老板二次确认，获批后再 confirm 执行",
+        command='py -3 scripts/pc_ctl.py [status | screen --send-wechat | proxy status|on|off | uu status|on|off | app-open <别名> | app-close <别名> | media mute|vol-up|vol-down|play-pause | lock | cancel-shutdown | clipboard-get | clipboard-set "<文>" | top-procs | prepare shutdown|reboot|sleep|kill-proc [--delay 60] [--target <进程>] | confirm <确认码>]',
     ),
     AtomicTool(
         name="memory_drawer",

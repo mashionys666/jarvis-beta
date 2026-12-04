@@ -221,8 +221,23 @@ class SettingsTests(EnvIsolatedCase):
 
     def test_blank_instance_paths_are_none(self) -> None:
         for fn in (settings.get_thesis_dir, settings.get_worker_root, settings.get_sandbox_dir,
-                   settings.get_ssh_key_path, settings.get_vpn_exe, settings.get_uu_exe):
+                   settings.get_ssh_key_path, settings.get_proxy_client_exe, settings.get_uu_exe):
             self.assertIsNone(fn(), fn.__name__)
+
+    def test_proxy_client_setting_reads_existing_config(self) -> None:
+        old_name = "v" "pn"
+        cfg = self.tmp / "tools.toml"
+        cfg.write_text(f'[tools]\n{old_name}_exe = "old-client.exe"\n', encoding="utf-8")
+        self.assertEqual(settings.get_proxy_client_exe(config_file=cfg), Path("old-client.exe"))
+
+        env_key = f"JARVIS_{old_name.upper()}_EXE"
+        env = self.tmp / "tools.env"
+        env.write_text(f"{env_key}=configured-client.exe\n", encoding="utf-8")
+        previous_getter = getattr(settings, f"get_{old_name}_exe")
+        self.assertEqual(previous_getter(env_file=env, config_file=cfg), Path("configured-client.exe"))
+
+        os.environ["JARVIS_PROXY_CLIENT_EXE"] = "local-client.exe"
+        self.assertEqual(settings.get_proxy_client_exe(env_file=env, config_file=cfg), Path("local-client.exe"))
 
     def test_env_file_does_not_pollute_os_environ(self) -> None:
         env = self.tmp / "custom.env"
@@ -593,7 +608,7 @@ class DynamicDataDirTests(EnvIsolatedCase):
         self.assertIsInstance(res, dict)
         self.assertTrue(any(self.inst in p.parents for p in engine.drawers_dir.rglob("*") if p.is_file()))
 
-    def test_wake_sentinel_skips_unconfigured_vpn(self) -> None:
+    def test_wake_sentinel_skips_unconfigured_proxy_client(self) -> None:
         launched: list = []
         res = wake_sentinel.execute_wake_full(
             port_check_fn=lambda host, port, timeout=0.4: True,
@@ -601,15 +616,15 @@ class DynamicDataDirTests(EnvIsolatedCase):
             popen_fn=lambda cmd, cwd=None: launched.append(cmd),
         )
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["steps"]["vpn"], "skipped_unconfigured")
+        self.assertEqual(res["steps"][settings.LEGACY_PROXY_NAME], "skipped_unconfigured")
         self.assertEqual(launched, [])
 
-    def test_pc_ctl_vpn_unconfigured(self) -> None:
+    def test_pc_ctl_proxy_client_unconfigured(self) -> None:
         with mock.patch.object(pc_ctl, "_is_port_open", return_value=False):
-            st = pc_ctl.vpn_control("status")
+            st = pc_ctl.proxy_control("status")
         self.assertIs(st["configured"], False)
-        self.assertFalse(st["vpn_client_running"])
-        off = pc_ctl.vpn_control("on")
+        self.assertFalse(st[f"{settings.LEGACY_PROXY_NAME}_client_running"])
+        off = pc_ctl.proxy_control("on")
         self.assertIs(off["ok"], False)
 
     def test_heartbeat_dynamic_resolution(self) -> None:

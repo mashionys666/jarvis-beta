@@ -1106,7 +1106,7 @@ def self_test(require_public_https: bool = False) -> tuple[bool, list[str]]:
             if not oai_ok:
                 logs.append(
                     "[DIAG] AppContainer Loopback Isolation remains STRICT (never enable LoopbackExempt!). "
-                    "Enable Clash/Mihomo TUN virtual adapter so internetClient routes to OpenAI transparently; "
+                    "Check whether the OpenAI service is reachable from the sandbox with the configured network settings. "
                     "meanwhile Worker automatically degrades non-Codex tasks to DeepSeek direct HTTPS."
                 )
                 if require_public_https:

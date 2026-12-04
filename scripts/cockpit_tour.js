@@ -2,7 +2,7 @@ const TOUR_I18N = {
   'zh-CN': {
     guide:'引导', replay:'重新查看引导', update:'检查更新', close:'关闭',
     first:'第 1 步（共 3 步）· 先点亮你的 AI 大脑',
-    connect:'⚡ 立即连接模型', explain:'Jarvis 需要绑定一个你自己的订阅账号（Codex / Antigravity）或填入任意 API Key（如 DeepSeek、硅基流动、OpenAI）才能开始思考。',
+    connect:'⚡ 立即连接模型',
     explore:'先逛逛 / 跳过引导', second:'第 2 步 · 初次见面，认识一下',
     questions:['怎么称呼你？','你的日常主业？','眼下最想让我盯的一件事？','喜欢的沟通节奏？'],
     chips:[['Sir','Boss','直呼昵称'],['开发 / AI 工程','学术科研','产品 / 运营','自由职业'],[],['极简结论先行 (3~5行)','条理拆解适度展开','主动提醒漏洞与死线']],
@@ -18,7 +18,6 @@ const TOUR_I18N = {
   en: {
     guide:'Guide', replay:'Replay guide', update:'Check for updates', close:'Close',
     first:'Step 1 of 3 · Ignite Your AI Brain',connect:'⚡ Connect a model',
-    explain:'Connect your Codex or Antigravity subscription, or enter an API key from DeepSeek, SiliconFlow or OpenAI to start.',
     explore:'Explore / Skip guide', second:'Step 2 of 3 · Getting acquainted',
     questions:['Preferred Address','Your Role / Focus','Top Priority Todo','Reply Style'],
     chips:[['Sir','Boss','Nickname'],['Software / AI','Research','Product / Operations','Freelance'],[],['Conclusion first (3–5 lines)','Structured detail','Flag risks and deadlines']],
@@ -78,11 +77,12 @@ function positionTour(){
   pane.style.top=Math.max(8,rect.bottom+pane.offsetHeight+12<innerHeight?rect.bottom+12:rect.top-pane.offsetHeight-12)+'px';
 }
 window.addEventListener('resize',positionTour);
-function spotlight(target,title,body,actions){
+function spotlight(target,title,body,actions,notice=''){
   dismissTour();tourAnchor=document.querySelector(target);
   tourElement('div',document.body,'','tour-ring').id='tourRing';
   const pane=tourElement('aside',document.body,'','tour-pane');pane.id='tourPane';
   tourElement('h3',pane,title);tourElement('p',pane,body);
+  if(notice) tourElement('p',pane,notice,'cfg-account-guide');
   for(const [name,fn] of actions) tourButton(pane,name,fn);
   positionTour();
 }
@@ -96,9 +96,10 @@ async function tourPost(path,body,next){
 function startTour(){
   tourStarted=true;const t=tourCopy();
   if(tourStatus?.brain_lit ?? DATA.overview.any_provider_connected){tourIcebreaker();return;}
-  spotlight('#cfgLaunchBtn',t.first,t.explain,[
+  spotlight('#cfgLaunchBtn',t.first,uiT('accounts.subscription_hint'),[
     [t.connect,async()=>{dismissTour();tourWaiting=true;tourTimer=setInterval(hydrateLiveOverview,3000);await openConfigCenter('providers')}],
-    [t.explore,()=>isLive() && tourStatus?.needs_onboarding?tourPost('/api/onboarding/skip',{},dismissTour):dismissTour()]]);
+    [t.explore,()=>isLive() && tourStatus?.needs_onboarding?tourPost('/api/onboarding/skip',{},dismissTour):dismissTour()]],
+    uiT('accounts.network_prerequisite'));
 }
 function tourIcebreaker(saved={}){
   dismissTour();const t=tourCopy(), stage=document.getElementById('coreCanvas')?.parentElement;

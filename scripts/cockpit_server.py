@@ -72,6 +72,7 @@ from core.upstream_radar import maybe_trigger_background_radar_check
 from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resolve_working_proxy_env  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
+from scripts.cockpit_cli_bootstrap import CliBootstrapError, install_agy, install_codex  # noqa: E402
 from scripts.cockpit_inbox_api import (
     CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
 )
@@ -93,7 +94,7 @@ MAX_BODY_BYTES = 256 * 1024
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_CONSOLE = 0x00000010
 
-_OAUTH_LOCK = threading.Lock()
+_OAUTH_LOCK = threading.RLock()
 _OAUTH_FLOWS: dict[str, dict[str, Any]] = {}
 
 
@@ -270,13 +271,16 @@ class CockpitAuthManager:
 # ---------------------------------------------------------------------------
 # OAuth 无黑框静默登录管理 与 云端节点 同步器
 # ---------------------------------------------------------------------------
-def _set_oauth_flow(target: str, status: str, message: str, *, ok: bool = True) -> None:
+def _set_oauth_flow(
+    target: str, status: str, message: str, *, ok: bool = True, installing: bool = False,
+) -> None:
     with _OAUTH_LOCK:
         _OAUTH_FLOWS[target] = {
             "target": target,
             "status": status,
             "ok": ok,
             "message": message,
+            "installing": installing,
             "updated_at": round(time.time(), 2),
         }
 
@@ -284,6 +288,90 @@ def _set_oauth_flow(target: str, status: str, message: str, *, ok: bool = True) 
 def get_oauth_flows_snapshot() -> dict[str, dict[str, Any]]:
     with _OAUTH_LOCK:
         return {k: dict(v) for k, v in _OAUTH_FLOWS.items()}
+
+
+def _run_codex_login(cmd: list[str], child_env: dict[str, str]) -> None:
+    proc = subprocess.Popen(
+        [*cmd, "login"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=child_env,
+        creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
+    try:
+        out_bytes, _ = proc.communicate(timeout=300.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        _set_oauth_flow("codex", "error", "登录等待超时，如需继续请重新点击换号登录。", ok=False)
+        return
+    if proc.returncode == 0:
+        _set_oauth_flow("codex", "done", "OpenAI 订阅账号已完成授权登录，可点击「连通测试」确认。")
+    else:
+        snippet = out_bytes.decode("utf-8", errors="replace").strip()[-120:]
+        _set_oauth_flow("codex", "error", f"OpenAI 登录未完成（{snippet or '授权已取消'}）", ok=False)
+
+
+def _run_agy_login(cmd: list[str], child_env: dict[str, str], *, just_installed: bool = False) -> None:
+    clear_agy_auth_breaker()
+    popen_kwargs: dict[str, Any] = {"cwd": str(ROOT_DIR), "env": child_env}
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.lpTitle = "Google 账号登录 — 授权完成后关闭此窗口即可"
+        popen_kwargs["startupinfo"] = si
+        popen_kwargs["creationflags"] = CREATE_NEW_CONSOLE
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        proc.wait(timeout=600.0)
+    except subprocess.TimeoutExpired:
+        if just_installed:
+            _set_oauth_flow(
+                "agy", "error", "等待登录窗口关闭超时。请完成 Google 授权并关闭窗口，再重试登录或刷新模型。", ok=False,
+            )
+        else:
+            _set_oauth_flow("agy", "done", "登录窗口仍在运行，授权完成后点「刷新可用模型」即可同步。")
+        return
+    clear_agy_auth_breaker()
+    get_model_tiers(force_refresh=True)
+    _refresh_static_cockpit_html_safe()
+    _set_oauth_flow("agy", "done", "Google 账号状态与可用模型已自动同步。")
+
+
+def _run_oauth_worker(target: str, cmd: list[str] | None) -> None:
+    def install_progress(message: str) -> None:
+        _set_oauth_flow(target, "running", message, installing=True)
+
+    try:
+        child_env = dict(resolve_working_proxy_env(os.environ))
+        px = detect_local_proxy_url(child_env)
+        if px:
+            child_env["HTTP_PROXY"] = px
+            child_env["HTTPS_PROXY"] = px
+            child_env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+
+        if target == "codex":
+            if not cmd:
+                cmd = install_codex(child_env, _find_codex_cmd, install_progress)
+                _set_oauth_flow("codex", "running", "Codex CLI 安装完成，已在浏览器拉起 OpenAI 账号授权，请完成网页登录…")
+            _run_codex_login(cmd, child_env)
+        else:
+            just_installed = not cmd
+            if not cmd:
+                cmd = [install_agy(child_env, _find_agy_exe, install_progress)]
+                _set_oauth_flow(
+                    "agy", "running", "Antigravity CLI 安装完成，正在等待完成 Google 账号登录授权…"
+                    "授权完成后关闭登录窗口，Jarvis 将自动同步模型。",
+                )
+            _run_agy_login(cmd, child_env, just_installed=just_installed)
+    except CliBootstrapError as exc:
+        _set_oauth_flow(target, "error", str(exc), ok=False)
+    except Exception as exc:
+        label = "OpenAI" if target == "codex" else "Google"
+        _set_oauth_flow(target, "error", f"启动 {label} 登录失败：{exc}", ok=False)
 
 
 def launch_oauth_terminal(target: str) -> dict[str, Any]:
@@ -300,98 +388,40 @@ def launch_oauth_terminal(target: str) -> dict[str, Any]:
             "tiers": tiers,
         }
 
-    child_env = dict(resolve_working_proxy_env(os.environ))
-    px = detect_local_proxy_url(child_env) or ""
-    if px:
-        child_env["HTTP_PROXY"] = px
-        child_env["HTTPS_PROXY"] = px
-        child_env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    t = {"install_codex": "codex", "install_agy": "agy"}.get(t, t)
+    if t not in {"codex", "agy"}:
+        return {"ok": False, "error": f"暂不支持的账号类型: {target}"}
 
-    if t == "codex":
-        cmd = _find_codex_cmd()
-        if not cmd:
-            return {"ok": False, "error": "本机未检测到 OpenAI 登录组件，请先确认客户端已安装"}
+    with _OAUTH_LOCK:
+        active = _OAUTH_FLOWS.get(t)
+        if active and active["status"] == "running":
+            return dict(active)
+        if t == "codex":
+            cmd = _find_codex_cmd()
+            thread_name = "CockpitCodexOAuth" if cmd else "CockpitCodexBootstrap"
+            progress = "正在浏览器中等待完成 OpenAI 账号授权…"
+            message = "已在后台拉起浏览器登录页面，请在浏览器中选择 OpenAI 账号完成授权，页面会自动更新状态。"
+            install_message = "正在准备安装 OpenAI Codex CLI，请稍候…"
+        else:
+            exe = _find_agy_exe()
+            cmd = [exe] if exe else None
+            thread_name = "CockpitAgyOAuth" if cmd else "CockpitAgyBootstrap"
+            progress = "正在等待完成 Google 账号登录授权…"
+            message = "已打开干净的 Google 登录窗口，按提示完成网页授权后关闭该小窗，页面将自动同步最新模型。"
+            install_message = "正在尝试自动安装 Google Antigravity，请稍候…"
+        installing = not cmd
+        if installing:
+            message = progress = install_message
+        _set_oauth_flow(t, "running", progress, installing=installing)
 
-        _set_oauth_flow("codex", "running", "正在浏览器中等待完成 OpenAI 账号授权…")
-
-        def _bg_codex_login() -> None:
-            try:
-                proc = subprocess.Popen(
-                    [*cmd, "login"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=child_env,
-                    creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                )
-                out_bytes, _ = proc.communicate(timeout=300.0)
-                if proc.returncode == 0:
-                    _set_oauth_flow("codex", "done", "OpenAI 订阅账号已完成授权登录，可点击「连通测试」确认。")
-                else:
-                    snippet = out_bytes.decode("utf-8", errors="replace").strip()[-120:]
-                    _set_oauth_flow(
-                        "codex",
-                        "error",
-                        f"OpenAI 登录未完成（{snippet or '授权已取消'}）",
-                        ok=False,
-                    )
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                _set_oauth_flow("codex", "error", "登录等待超时，如需继续请重新点击换号登录。", ok=False)
-            except Exception as exc:
-                _set_oauth_flow("codex", "error", f"启动登录流程失败：{exc}", ok=False)
-
-        threading.Thread(target=_bg_codex_login, name="CockpitCodexOAuth", daemon=True).start()
-        return {
-            "ok": True,
-            "target": "codex",
-            "status": "running",
-            "message": "已在后台拉起浏览器登录页面，请在浏览器中选择 OpenAI 账号完成授权，页面会自动更新状态。",
-        }
-
-    if t == "agy":
-        exe = _find_agy_exe()
-        if not exe:
-            return {"ok": False, "error": "本机未检测到 Google 登录组件，请先确认客户端已安装"}
-
-        clear_agy_auth_breaker()
-        _set_oauth_flow("agy", "running", "正在等待完成 Google 账号登录授权…")
-
-        def _bg_agy_login() -> None:
-            try:
-                popen_kwargs: dict[str, Any] = {
-                    "cwd": str(ROOT_DIR),
-                    "env": child_env,
-                }
-                if sys.platform == "win32":
-                    si = subprocess.STARTUPINFO()
-                    si.lpTitle = "Google 账号登录 — 授权完成后关闭此窗口即可"
-                    popen_kwargs["startupinfo"] = si
-                    popen_kwargs["creationflags"] = CREATE_NEW_CONSOLE
-
-                proc = subprocess.Popen([exe], **popen_kwargs)
-                proc.wait(timeout=600.0)
-                clear_agy_auth_breaker()
-                get_model_tiers(force_refresh=True)
-                _refresh_static_cockpit_html_safe()
-                _set_oauth_flow("agy", "done", "Google 账号状态与可用模型已自动同步。")
-            except subprocess.TimeoutExpired:
-                _set_oauth_flow("agy", "done", "登录窗口仍在运行，授权完成后点「刷新可用模型」即可同步。")
-            except Exception as exc:
-                _set_oauth_flow("agy", "error", f"启动 Google 登录失败：{exc}", ok=False)
-
-        threading.Thread(target=_bg_agy_login, name="CockpitAgyOAuth", daemon=True).start()
-        return {
-            "ok": True,
-            "target": "agy",
-            "status": "running",
-            "message": "已打开干净的 Google 登录窗口，按提示完成网页授权后关闭该小窗，页面将自动同步最新模型。",
-        }
-
-    return {"ok": False, "error": f"暂不支持的账号类型: {target}"}
+    worker = threading.Thread(target=_run_oauth_worker, args=(t, cmd), name=thread_name, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        message = "无法启动账号设置，请重试。"
+        _set_oauth_flow(t, "error", message, ok=False)
+        return {"ok": False, "target": t, "status": "error", "message": message}
+    return {"ok": True, "target": t, "status": "running", "installing": installing, "message": message}
 
 
 def notify_hud_lang_changed(lang: str, *, timeout: float = 0.6) -> bool:
@@ -1319,6 +1349,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/config/oauth/launch":
             res = launch_oauth_terminal(str(body.get("target") or ""))
+            if res.get("installing"):
+                self._send_json(200, res)
+                return
             state = get_masked_cockpit_state(
                 config_path=self.server.config_path,
                 env_path=self.server.env_path,

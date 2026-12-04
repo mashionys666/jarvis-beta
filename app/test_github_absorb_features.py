@@ -55,7 +55,7 @@ class TestMemoryIndexRecall(unittest.TestCase):
             today_md.write_text("# TODAY\n", encoding="utf-8")
             (bb_dir / "2026-11-28.md").write_text(
                 "## [14:20:00] 排错记录\n"
-                "- **User**: 昨天排查 VPN 代理端口 7890 报错\n"
+                "- **User**: 昨天排查本机代理端口 7890 报错\n"
                 "- **Detail**: Bearer abcdef1234567890xyz token=secret_token_999999\n",
                 encoding="utf-8",
             )

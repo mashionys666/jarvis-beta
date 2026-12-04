@@ -536,7 +536,7 @@ class CodexRunner:
 
 
 class DomesticOpenAIRunner:
-    """国内免 VPN 兜底引擎（纯标准库 urllib，兼容 DeepSeek / 智谱 / 硅基流动 / 通义千问 / Ollama）。"""
+    """通过标准库 urllib 访问备用推理服务，兼容 DeepSeek / 智谱 / 硅基流动 / 通义千问 / Ollama。"""
 
     def __init__(self, *, seal_path: Path | None = None) -> None:
         self._lineage_seal_path = seal_path

@@ -1287,6 +1287,7 @@ def get_masked_cockpit_state(
         "routing_slots": saved_slots,
         "effective_slots": effective_slots,
         "overview": overview,
+        "cli_installed": {p["id"]: p["installed"] for p in builtin_providers if p["kind"] == "oauth"},
         "builtin_providers": builtin_providers,
         "custom_providers": masked_customs,
         "templates": list(PROVIDER_TEMPLATES),

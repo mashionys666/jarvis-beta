@@ -17,6 +17,20 @@ kpi_catalog = "Catalog"
 kpi_channels = "Channels"
 kpi_spend = "API Spend"
 
+[cockpit.accounts]
+tab = "Accounts & API Channels"
+subscription_hint = "Have ChatGPT Plus/Pro or Google AI? Choose your account below and Jarvis will open sign-in automatically."
+network_prerequisite = "OpenAI / Google subscriptions require network access to their official services (missing official CLIs can be installed with one click here); otherwise paste a direct API key such as DeepSeek."
+connect_title = "Connect an Account"
+codex_install = "Install Codex CLI and sign in to ChatGPT"
+codex_login = "Sign in to a ChatGPT subscription"
+agy_install = "Get Antigravity and sign in to Google"
+agy_login = "Sign in to a Google subscription"
+api_key_action = "Enter a DeepSeek / third-party API key"
+api_key_form = "Quick API key setup (supports OpenAI-compatible APIs)"
+wait = "Please wait…"
+submitted = "Request submitted"
+
 [cockpit.overview]
 brain = "Brain"
 agenda = "Agenda"

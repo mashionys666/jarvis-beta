@@ -267,10 +267,10 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
         return bool(predicate())
 
     def test_scenario_a_mid_game_expiry_defers_zero_io_survives_offline_and_resumes(self) -> None:
-        """Scenario A: Session expires mid-game -> 0 I/O & ledger persisted -> game exits while VPN OFF -> sweep runs & dream stays pending -> VPN ON -> dream finishes & ledger clears."""
+        """Defer maintenance during the game, then resume the network-dependent work when connectivity returns."""
         with tempfile.TemporaryDirectory() as td:
             maint_file = Path(td) / ".deferred_maint.json"
-            env_state = {"game_on": True, "vpn_on": False}
+            env_state = {"game_on": True, "network_ready": False}
             guard_calls: list[bool] = []
             dream_calls: list[int] = []
 
@@ -282,7 +282,7 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
                 dream_calls.append(1)
                 if env_state["game_on"]:
                     return {"status": "DEFERRED_GAME_ACTIVE(game_process:league of legends.exe)", "staged": []}
-                if not env_state["vpn_on"]:
+                if not env_state["network_ready"]:
                     return {"status": "DEFERRED_OFFLINE(TimeoutError:oauth2 unreachable)", "staged": []}
                 return {"status": "OK", "staged": ["- [Dream待审→life.md] [2026-11-29 | ttl:perm] 打完游戏自动恢复"]}
 
@@ -331,7 +331,7 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
                     self.assertTrue(persisted_mid_game["sweep_pending"])
                     self.assertTrue(persisted_mid_game["dream_pending"])
 
-                    # Game closes, but TAG VPN is still OFF -> sweep_done_today=True runs immediately, dream_pending MUST stay True!
+                    # Sweep on game exit while the network-dependent Dream stays pending.
                     env_state["game_on"] = False
                     self.assertTrue(
                         self._wait_until(lambda: len(guard_calls) >= 1 and len(dream_calls) >= 1),
@@ -347,11 +347,11 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
                     self.assertFalse(persisted_offline["sweep_pending"])
                     self.assertTrue(persisted_offline["dream_pending"])
 
-                    # User turns TAG VPN back ON -> Dream automatically resumes and clears .deferred_maint.json!
-                    env_state["vpn_on"] = True
+                    # Restored connectivity lets Dream resume and clear its pending ledger.
+                    env_state["network_ready"] = True
                     self.assertTrue(
                         self._wait_until(lambda: not orch._dream_pending and not maint_file.exists()),
-                        "Expected Dream to auto-resume once VPN returns and clear .deferred_maint.json",
+                        "Expected Dream to resume when connectivity returns and clear .deferred_maint.json",
                     )
                     self.assertEqual(guard_calls, [True], "sweep_done_today=True must not re-run unnecessarily")
                     self.assertGreaterEqual(len(dream_calls), 2)
@@ -533,16 +533,16 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
                 finally:
                     orch.shutdown()
 
-    def test_startup_dream_catchup_requeues_when_offline_and_resumes_on_vpn(self) -> None:
-        """Startup Dream catchup hitting DEFERRED_OFFLINE sets dream_pending=True + persists ledger, then auto-resumes when VPN comes online."""
+    def test_startup_dream_catchup_requeues_offline_and_resumes_online(self) -> None:
+        """Persist a pending startup Dream after DEFERRED_OFFLINE and resume it when connectivity returns."""
         with tempfile.TemporaryDirectory() as td:
             maint_file = Path(td) / ".deferred_maint.json"
-            vpn_state = {"on": False}
+            network_state = {"on": False}
             dream_calls: list[int] = []
 
             def _fake_dream(target_date=None, dry_run: bool = False, lookback_days: int = 3) -> dict:
                 dream_calls.append(1)
-                if not vpn_state["on"]:
+                if not network_state["on"]:
                     return {"status": "DEFERRED_OFFLINE(TimeoutError)", "staged": []}
                 return {"status": "SKIP_NO_NEW_USER_CHAT", "staged": []}
 
@@ -565,10 +565,10 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
                         self._wait_until(lambda: len(dream_calls) >= 1 and orch._dream_pending and maint_file.is_file()),
                         "Expected startup Dream catchup DEFERRED_OFFLINE to persist dream_pending=True",
                     )
-                    vpn_state["on"] = True
+                    network_state["on"] = True
                     self.assertTrue(
                         self._wait_until(lambda: not orch._dream_pending and not maint_file.exists()),
-                        "Expected watchdog to retry startup Dream once VPN comes online",
+                        "Expected watchdog to retry startup Dream when connectivity returns",
                     )
                     self.assertGreaterEqual(len(dream_calls), 2)
                 finally:

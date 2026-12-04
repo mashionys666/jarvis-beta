@@ -1,0 +1,203 @@
+"""Exercise account onboarding with fake installers and login processes."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+with mock.patch.dict(os.environ, {"JARVIS_TEST_MODE": "1", "JARVIS_ENV_FILE": ""}):
+    from app import brain_config as brain
+    from scripts import cockpit_cli_bootstrap as bootstrap, cockpit_server as cockpit
+    from scripts import export_public_repo as exporter, privacy_scan
+
+
+class CliBootstrapTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "JARVIS_TEST_MODE": "1", "JARVIS_DATA_DIR": str(self.root), "JARVIS_ENV_FILE": "",
+        }))
+        self.enterContext(mock.patch.object(cockpit, "_OAUTH_FLOWS", {}))
+        env = {"PATH": "base-path", "APPDATA": str(self.root / "appdata"),
+               "PROGRAMW6432": str(self.root / "programs")}
+        self.enterContext(mock.patch.object(cockpit, "resolve_working_proxy_env", return_value=env))
+        self.enterContext(mock.patch.object(cockpit, "detect_local_proxy_url", return_value="http://127.0.0.1:7890"))
+        self.thread = mock.Mock()
+        self.enterContext(mock.patch.object(cockpit, "threading", SimpleNamespace(Thread=self.thread)))
+        self.which = self.enterContext(mock.patch.object(bootstrap.shutil, "which", return_value=None))
+        self.install = self.enterContext(mock.patch.object(bootstrap.subprocess, "run", return_value=SimpleNamespace(returncode=0)))
+        self.process = mock.Mock(returncode=0)
+        self.process.communicate.return_value = (b"", None)
+        self.login = self.enterContext(mock.patch.object(cockpit.subprocess, "Popen", return_value=self.process))
+        self.browser = self.enterContext(mock.patch.object(bootstrap.webbrowser, "open", return_value=True))
+        self.clear_breaker = self.enterContext(mock.patch.object(cockpit, "clear_agy_auth_breaker"))
+        self.refresh = self.enterContext(mock.patch.object(cockpit, "get_model_tiers"))
+        self.enterContext(mock.patch.object(cockpit, "_refresh_static_cockpit_html_safe"))
+
+    def run_worker(self, name):
+        self.thread.assert_called_once()
+        kwargs = self.thread.call_args.kwargs
+        self.assertEqual(kwargs["name"], name)
+        self.assertIs(kwargs["daemon"], True)
+        self.thread.return_value.start.assert_called_once_with()
+        kwargs["target"](*kwargs["args"])
+
+    def test_codex_launch_returns_immediately_and_chains_login(self):
+        cmd = ["node.exe", "codex.js"]
+        self.which.side_effect = lambda name, **_: "npm.cmd" if name == "npm.cmd" else None
+        handler = SimpleNamespace(
+            path="/api/config/oauth/launch",
+            server=SimpleNamespace(inbox_api=mock.Mock(**{"handle.return_value": False}), touch_activity=mock.Mock()),
+            _read_json_body=mock.Mock(return_value={"target": "codex"}),
+            _check_host_and_origin=mock.Mock(return_value=True),
+            _require_unlocked=mock.Mock(return_value=True),
+            _send_json=mock.Mock(),
+        )
+        calls = mock.Mock()
+        calls.attach_mock(self.install, "install")
+        calls.attach_mock(self.login, "login")
+
+        with mock.patch.object(cockpit, "_find_codex_cmd", side_effect=[None, cmd]):
+            cockpit._CockpitRequestHandler.do_POST(handler)
+            code, response = handler._send_json.call_args.args
+            self.assertEqual(code, 200)
+            self.assertEqual((response["ok"], response["target"], response["status"], response["installing"]),
+                             (True, "codex", "running", True))
+            self.assertTrue(response["message"])
+            self.assertEqual(cockpit.launch_oauth_terminal("install_codex")["target"], "codex")
+            self.assertEqual(calls.mock_calls, [])
+            self.run_worker("CockpitCodexBootstrap")
+
+        self.assertEqual([call[0] for call in calls.mock_calls], ["install", "login"])
+        self.assertEqual(self.install.call_args.args[0], ["npm.cmd", "install", "-g", "@openai/codex"])
+        install_options = self.install.call_args.kwargs
+        self.assertEqual(install_options["timeout"], 240)
+        self.assertEqual(install_options["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(install_options["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        self.assertEqual(self.login.call_args.args[0], [*cmd, "login"])
+        self.assertEqual(cockpit.get_oauth_flows_snapshot()["codex"]["status"], "done")
+        self.browser.assert_not_called()
+
+    def test_codex_installs_node_and_rechecks_npm_path(self):
+        node_dir = str(self.root / "programs" / "nodejs")
+        npm_dir = str(self.root / "appdata" / "npm")
+
+        def which(name, *, path=""):
+            if name == "winget":
+                return "winget.exe"
+            if name == "npm.cmd" and {node_dir, npm_dir}.issubset(path.split(os.pathsep)):
+                return str(Path(node_dir) / "npm.cmd")
+            return None
+
+        self.which.side_effect = which
+        with mock.patch.object(cockpit, "_find_codex_cmd", side_effect=[None, ["codex.cmd"]]):
+            self.assertTrue(cockpit.launch_oauth_terminal("install_codex")["installing"])
+            self.run_worker("CockpitCodexBootstrap")
+
+        node_install, codex_install = self.install.call_args_list
+        self.assertEqual(node_install.args[0], [
+            "winget.exe", "install", "--id", "OpenJS.NodeJS.LTS", "-e",
+            "--accept-package-agreements", "--accept-source-agreements", "--silent",
+        ])
+        self.assertEqual(node_install.kwargs["timeout"], 300)
+        self.assertEqual(codex_install.args[0], [str(Path(node_dir) / "npm.cmd"), "install", "-g", "@openai/codex"])
+        self.assertEqual(self.login.call_args.args[0], ["codex.cmd", "login"])
+
+    def test_codex_opens_official_node_page_when_npm_is_unavailable(self):
+        with mock.patch.object(cockpit, "_find_codex_cmd", return_value=None):
+            self.assertTrue(cockpit.launch_oauth_terminal("codex")["installing"])
+            self.run_worker("CockpitCodexBootstrap")
+
+        self.browser.assert_called_once_with("https://nodejs.org/")
+        self.install.assert_not_called()
+        self.login.assert_not_called()
+        flow = cockpit.get_oauth_flows_snapshot()["codex"]
+        self.assertEqual(flow["status"], "error")
+        self.assertIn("Node.js LTS", flow["message"])
+
+    def test_agy_falls_back_to_official_download_then_chains_login(self):
+        self.which.return_value = "winget.exe"
+        self.install.return_value.returncode = 1
+        calls = mock.Mock()
+        for name, call in (("install", self.install), ("browse", self.browser), ("clear", self.clear_breaker),
+                           ("login", self.login), ("wait", self.process.wait), ("refresh", self.refresh)):
+            calls.attach_mock(call, name)
+
+        def poll_sleep(seconds):
+            self.assertEqual(seconds, 3.0)
+            self.assertIn("官方下载页", cockpit.get_oauth_flows_snapshot()["agy"]["message"])
+
+        fake_clock = SimpleNamespace(monotonic=mock.Mock(return_value=0.0), sleep=mock.Mock(side_effect=poll_sleep))
+        with (
+            mock.patch.object(cockpit, "_find_agy_exe", side_effect=[None, None, None, "agy.exe"]),
+            mock.patch.object(bootstrap, "time", fake_clock),
+        ):
+            reply = cockpit.launch_oauth_terminal("agy")
+            self.assertEqual((reply["target"], reply["status"], reply["installing"]), ("agy", "running", True))
+            self.run_worker("CockpitAgyBootstrap")
+
+        self.assertEqual(self.install.call_args.args[0], [
+            "winget.exe", "install", "--id", "Google.Antigravity", "-e",
+            "--accept-package-agreements", "--accept-source-agreements", "--silent",
+        ])
+        self.assertEqual(self.install.call_args.kwargs["timeout"], 180)
+        self.browser.assert_called_once_with("https://antigravity.google/download")
+        self.assertEqual(fake_clock.sleep.call_args_list, [mock.call(3.0), mock.call(3.0)])
+        self.assertEqual(self.login.call_args.args[0], ["agy.exe"])
+        self.refresh.assert_called_once_with(force_refresh=True)
+        self.assertEqual([call[0] for call in calls.mock_calls], [
+            "install", "browse", "clear", "login", "wait", "clear", "refresh",
+        ])
+        self.assertEqual(cockpit.get_oauth_flows_snapshot()["agy"]["status"], "done")
+
+    def test_agy_winget_install_chains_without_browser_download(self):
+        self.which.return_value = "winget.exe"
+        with mock.patch.object(cockpit, "_find_agy_exe", side_effect=[None, "agy.exe"]):
+            self.assertTrue(cockpit.launch_oauth_terminal("install_agy")["installing"])
+            self.run_worker("CockpitAgyBootstrap")
+
+        self.browser.assert_not_called()
+        self.assertEqual(self.login.call_args.args[0], ["agy.exe"])
+        self.assertEqual(cockpit.get_oauth_flows_snapshot()["agy"]["status"], "done")
+
+
+class CockpitOnboardingStateTests(unittest.TestCase):
+    def test_cli_presence_never_connects_logged_out_accounts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = {"config_path": root / "brain.json", "env_path": root / "settings.env"}
+        with (
+            mock.patch.dict(os.environ, {"JARVIS_TEST_MODE": "1"}),
+            mock.patch.object(Path, "home", return_value=root),
+            mock.patch.object(brain, "MODEL_CACHE_FILE", root / "models.json"),
+            mock.patch.object(brain, "inspect_agy_credential_metadata", return_value={}),
+            mock.patch.object(brain, "is_agy_auth_tripped", return_value=(False, "")),
+            mock.patch.object(brain, "_find_agy_exe") as find_agy,
+            mock.patch.object(brain, "_find_codex_cmd") as find_codex,
+        ):
+            for agy, codex in ((None, None), ("agy.exe", None), (None, ["codex.cmd"]), ("agy.exe", ["codex.cmd"])):
+                with self.subTest(agy=agy, codex=codex):
+                    find_agy.return_value = agy
+                    find_codex.return_value = codex
+                    state = brain.get_masked_cockpit_state(**paths)
+                    self.assertEqual(state["cli_installed"], {"agy": bool(agy), "codex": bool(codex)})
+                    self.assertEqual(brain.get_connected_provider_ids(**paths), set())
+                    self.assertEqual(state["overview"]["connected_providers"], [])
+                    self.assertEqual(state["routing_slots"], {})
+                    self.assertTrue(all(target is None for slot in state["effective_slots"].values() for target in slot.values()))
+
+
+class PublicOnboardingExportTests(unittest.TestCase):
+    def test_full_public_export_passes_strict_scan(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(privacy_scan, "load_local_rules", return_value={}):
+            report = exporter.export_public_repo(Path(tmp) / "public", strict_scan=True)
+
+        scan = report["privacy_scan"]
+        findings = [(f["file"], f["line"], f["rule"]) for f in scan["blocking_findings"]]
+        self.assertEqual(findings, [])
+        self.assertTrue(report["ok"])
+        self.assertGreater(scan["files_scanned"], 0)

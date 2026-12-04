@@ -42,6 +42,7 @@ from app.router import (  # noqa: E402
     parse_new_topic_intent,
     parse_standalone_mode_switch,
 )
+from core.settings import LEGACY_PROXY_NAME  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.cloud_runtime import (  # noqa: E402
@@ -223,13 +224,13 @@ _WAKE_FULL_RE = re.compile(
     r"^\s*(?:"
     r"/wake(?:\s+full)?"
     r"|(?:请|麻烦|帮我|先)*(?:拉起|唤醒|启动|打开|切(?:回|成|到)?)\s*(?:(?:电脑端?|本机|我家的?|家的?)\s*)?"
-    r"(?:(?:代理|vpn)\s*(?:和|与|及|并|跟|\+|&)\s*)?"
+    rf"(?:(?:代理|{LEGACY_PROXY_NAME})\s*(?:和|与|及|并|跟|\+|&)\s*)?"
     r"(?:满血版?\s*(?:jarvis|贾维斯|hud)?|(?:jarvis|贾维斯|hud)\s*满血版?|jarvis|贾维斯|hud|电脑端?)"
     r")\s*[吧呀呢啦哈。！!~～]*\s*$",
     re.IGNORECASE,
 )
 _AUTO_WAKE_HINT_RE = re.compile(
-    r"(?:(?:打开|启动|拉起|唤醒|挂上|连接|关闭|重启).*(?:vpn|代理|软件|电脑|桌面|hud|程序|应用|jarvis|贾维斯|满血))"
+    rf"(?:(?:打开|启动|拉起|唤醒|挂上|连接|关闭|重启).*(?:{LEGACY_PROXY_NAME}|代理|软件|电脑|桌面|hud|程序|应用|jarvis|贾维斯|满血))"
     r"|(?:关机|休眠|锁屏|截屏|截图|看下?电脑|查下?本机|查本地|看本地|长篇报告|研究论文|改论文|跑脚本|跑测试|写代码|查进程|pc_ctl)",
     re.IGNORECASE,
 )
@@ -339,7 +340,7 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
     model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
     if is_model_status_query(probe_text):
         sentinel_tag = (
-            "本机 Wake Sentinel 在线（可随时拉起 VPN 与 HUD）"
+            "本机 Wake Sentinel 在线（可启动本机代理客户端与 HUD）"
             if _SENTINEL.is_online()
             else "本机 Wake Sentinel 离线"
         )
@@ -362,8 +363,8 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
     sentinel_online = _SENTINEL.is_online()
     if sentinel_online:
         standby_rule = (
-            "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，仅 VPN 与本地 Jarvis HUD 尚未拉起，你暂时在云端节点用 DeepSeek 顶班："
-            "日常对话直接自然衔接，禁挂【J.A.R.V.I.S.】前缀；严禁谎称电脑关机！可提示老板直接发“启动满血jarvis”或“拉起满血”远程唤起 VPN 与满血主脑）"
+            "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，本机代理客户端与 Jarvis HUD 尚未启动，你暂时在云端用 DeepSeek 顶班。"
+            "自然衔接对话，省略【J.A.R.V.I.S.】前缀，按电脑已开机的状态回答。如需本机能力，可提示老板发送“启动满血jarvis”或“拉起满血”。）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
     else:
@@ -641,7 +642,7 @@ def _amr_to_wav_if_possible(amr_bytes: bytes) -> tuple[bytes, str]:
 
 
 def _wake_desktop_via_sentinel(timeout_sec: float = 35.0, tunnel_wait_sec: float = 10.0) -> dict:
-    """下发 wake_full 给本机 Sentinel 启动 VPN + HUD，并等待 SSH 反向隧道就绪。"""
+    """下发 wake_full 给本机 Sentinel 启动代理客户端与 HUD，并等待 SSH 反向隧道就绪。"""
     ack_res = _SENTINEL.enqueue_and_wait("wake_full", timeout=timeout_sec)
     if not ack_res.get("ok"):
         return ack_res
@@ -923,15 +924,15 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             if not _SENTINEL.is_online():
                 send_wechat(
                     "J.A.R.V.I.S.",
-                    "⚠ 本机 Wake Sentinel 离线，无法远程拉起 VPN 与 HUD（请先 UU 远程解锁进桌面并保持 Sentinel 运行）。",
+                    "⚠ 本机 Wake Sentinel 离线。请用 UU 远程解锁桌面并保持 Sentinel 运行。",
                 )
                 return
-            send_wechat("J.A.R.V.I.S.", "⚡ 收到，正在远程拉起 默认 VPN 客户端 与本机 Jarvis HUD，请稍候…")
+            send_wechat("J.A.R.V.I.S.", "⚡ 正在启动本机代理客户端与 Jarvis HUD。")
             res = _wake_desktop_via_sentinel(timeout_sec=35.0, tunnel_wait_sec=10.0)
             if res.get("ok") and res.get("tunnel_ready"):
-                send_wechat("J.A.R.V.I.S.", "✅ VPN 代理与本机 Jarvis 满血隧道已就绪，现在所有高阶模型与本地控制均可直接响应。")
+                send_wechat("J.A.R.V.I.S.", "✅ 本机 Jarvis 隧道已就绪，可以使用高阶模型与本机控制。")
             elif res.get("ok"):
-                send_wechat("J.A.R.V.I.S.", "✅ VPN 与本机 Jarvis HUD 已拉起，SSH 隧道建立中（约数秒后即可满血响应）。")
+                send_wechat("J.A.R.V.I.S.", "✅ 本机 Jarvis HUD 已启动，正在建立 SSH 隧道。")
             else:
                 send_wechat("J.A.R.V.I.S.", f"❌ 远程拉起失败：{res.get('error', 'unknown_error')}")
             return

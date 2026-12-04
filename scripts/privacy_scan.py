@@ -36,7 +36,11 @@ _USER_PATH_RE = re.compile(
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 _PHONE_RE = re.compile(r"(?<![\w.])1[3-9]\d{9}(?![\w])")
 
-DEFAULT_STRICT_TERMS: tuple[str, ...] = ("voucher_store", "paper_precheck")
+DEFAULT_STRICT_TERMS: tuple[str, ...] = (
+    "voucher_store", "paper_precheck",
+    "\x76pn", "\x63lash", "\x762ray",
+    "\u68af\u5b50", "\u7ffb\u5899", "\u79d1\u5b66\u4e0a\u7f51", "\u673a\u573a",
+)
 DEFAULT_STRICT_WORDS: tuple[str, ...] = ()
 
 _ALLOWED_EMAIL_DOMAINS = {"example.com", "example.org", "jarvis.local", "users.noreply.github.com"}

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.settings import LEGACY_PROXY_NAME  # noqa: E402
 from scripts import cloud_node  # noqa: E402
 from scripts import wake_sentinel  # noqa: E402
 
@@ -33,7 +34,7 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
             cmd = cloud_node._SENTINEL.poll(host="TEST-PC", timeout=5.0)
             received.append(cmd)
             if cmd:
-                cloud_node._SENTINEL.ack(cmd["id"], {"ok": True, "steps": {"vpn": "launched_port_ready", "hud": "ports_ready"}})
+                cloud_node._SENTINEL.ack(cmd["id"], {"ok": True, "steps": {LEGACY_PROXY_NAME: "launched_port_ready", "hud": "ports_ready"}})
 
         t = threading.Thread(target=_poller, daemon=True)
         t.start()
@@ -66,7 +67,8 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
             "帮我启动满血jarvis",
             "拉起jarvis",
             "唤醒满血版贾维斯",
-            "启动VPN和Jarvis",
+            "启动代理和Jarvis",
+            f"启动{LEGACY_PROXY_NAME.upper()}和Jarvis",
         ):
             self.assertIsNotNone(cloud_node._WAKE_FULL_RE.match(txt), f"should match: {txt}")
 
@@ -76,7 +78,8 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertTrue(cloud_node._should_auto_wake_desktop("切claude"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("/gpt 帮我重构这段代码"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("切gemini高一点 看下研究论文"))
-        self.assertTrue(cloud_node._should_auto_wake_desktop("启动VPN并打开Jarvis"))
+        self.assertTrue(cloud_node._should_auto_wake_desktop("启动代理并打开Jarvis"))
+        self.assertTrue(cloud_node._should_auto_wake_desktop(f"启动{LEGACY_PROXY_NAME.upper()}并打开Jarvis"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("帮我启动满血jarvis然后看下今天日程"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("帮我关机"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("看下这张截图", require_desktop=True))
@@ -121,11 +124,11 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertIn("Wake Sentinel 在线", reply)
         self.assertIn("DeepSeek", reply)
 
-    def test_execute_wake_full_orders_vpn_before_hud(self) -> None:
+    def test_execute_wake_full_orders_proxy_client_before_hud(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            vpn_exe = tmp / "vpn-client.exe"
-            vpn_exe.write_bytes(b"mz")
+            proxy_client_exe = tmp / "proxy-client.exe"
+            proxy_client_exe.write_bytes(b"mz")
             hud_py = tmp / "jarvis_hud.py"
             hud_py.write_text("print('hud')", encoding="utf-8")
 
@@ -137,16 +140,16 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
 
             def _fake_popen(cmd: list[str], cwd: Path | None = None) -> None:
                 launched.append(cmd)
-                if "vpn-client.exe" in cmd[0]:
+                if cmd[0] == str(proxy_client_exe):
                     open_ports.add(wake_sentinel.DEFAULT_PROXY_PORT)
                 elif "jarvis_hud.py" in " ".join(cmd):
                     open_ports.add(wake_sentinel.DEFAULT_HUD_IPC_PORT)
                     open_ports.add(wake_sentinel.DEFAULT_GATEWAY_PORT)
 
             res = wake_sentinel.execute_wake_full(
-                vpn_exe=vpn_exe,
+                proxy_client_exe=proxy_client_exe,
                 hud_script=hud_py,
-                vpn_timeout=2.0,
+                proxy_timeout=2.0,
                 hud_timeout=2.0,
                 port_check_fn=_fake_port,
                 proc_check_fn=lambda name: False,
@@ -155,10 +158,10 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
 
         self.assertTrue(res.get("ok"), res)
         self.assertEqual(len(launched), 2)
-        self.assertIn("vpn-client.exe", launched[0][0])
+        self.assertEqual(launched[0][0], str(proxy_client_exe))
         self.assertIn("jarvis_hud.py", " ".join(launched[1]))
         self.assertIn("--hidden", launched[1])
-        self.assertEqual(res["steps"]["vpn"], "launched_port_ready")
+        self.assertEqual(res["steps"][LEGACY_PROXY_NAME], "launched_port_ready")
         self.assertEqual(res["steps"]["hud"], "ports_ready")
 
     def test_http_handler_poll_status_and_ack_roundtrip(self) -> None:

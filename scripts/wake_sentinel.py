@@ -2,7 +2,7 @@
 
 Long-polls the cloud node (`cloud_node.py`) (`/sentinel/poll`) over direct connection (bypassing
 any dead/stale system proxy). When notified to wake full-power Jarvis, executes:
-  1. Launch the configured VPN client and wait for the local proxy
+  1. Launch the configured local proxy client and wait for its listener
   2. Launch Jarvis HUD (`pythonw.exe app/jarvis_hud.py --hidden`) and wait for :47291 & :47292
   3. ACK result back to the cloud node at `/sentinel/ack` so WeChat / cloud requests seamlessly switch to full power.
 """
@@ -147,51 +147,55 @@ def _append_wake_log(title: str, body: str) -> None:
 
 def execute_wake_full(
     *,
-    vpn_exe: Path | None = None,
+    proxy_client_exe: Path | None = None,
     hud_script: Path | None = None,
-    vpn_timeout: float = 20.0,
+    proxy_timeout: float = 20.0,
     hud_timeout: float = 22.0,
     port_check_fn=_is_port_open,
     proc_check_fn=_is_proc_running,
     popen_fn=_detached_popen,
+    **legacy_options,
 ) -> dict:
-    """Bring up VPN client (:7890) -> Jarvis HUD (--hidden, :47291 & :47292)."""
+    """Start the local proxy client (:7890) before Jarvis HUD (--hidden, :47291 & :47292)."""
+    from core.settings import LEGACY_PROXY_NAME, get_proxy_client_exe
+
+    proxy_client_exe = legacy_options.pop(f"{LEGACY_PROXY_NAME}_exe", proxy_client_exe)
+    proxy_timeout = legacy_options.pop(f"{LEGACY_PROXY_NAME}_timeout", proxy_timeout)
+    if legacy_options:
+        unexpected = next(iter(legacy_options))
+        raise TypeError(f"execute_wake_full() got an unexpected keyword argument {unexpected!r}")
+
     started_at = time.monotonic()
     steps: dict[str, str] = {}
-
-    if vpn_exe is not None:
-        vpn_bin: Path | None = Path(vpn_exe)
-    else:
-        from core.settings import get_vpn_exe
-
-        vpn_bin = get_vpn_exe()
+    client_bin = Path(proxy_client_exe) if proxy_client_exe is not None else get_proxy_client_exe()
     hud_file = hud_script or (ROOT_DIR / "app" / "jarvis_hud.py")
 
-    # 1. Start VPN client and wait for default VPN proxy port 127.0.0.1:7890
-    if vpn_bin is None:
-        steps["vpn"] = "skipped_unconfigured"
+    # Keep the step name used by relay acknowledgements.
+    proxy_step = LEGACY_PROXY_NAME
+    if client_bin is None:
+        steps[proxy_step] = "skipped_unconfigured"
     elif port_check_fn("127.0.0.1", DEFAULT_PROXY_PORT):
-        steps["vpn"] = "already_online"
+        steps[proxy_step] = "already_online"
     else:
-        if not vpn_bin.exists():
+        if not client_bin.exists():
             return {
                 "ok": False,
-                "error": f"VPN client binary not found: {vpn_bin}",
-                "steps": {**steps, "vpn": "missing_binary"},
+                "error": f"Local proxy client executable is missing at {client_bin}",
+                "steps": {**steps, proxy_step: "missing_binary"},
             }
-        if not proc_check_fn(vpn_bin.name):
-            popen_fn([str(vpn_bin)], cwd=vpn_bin.parent)
-            steps["vpn"] = "launched"
+        if not proc_check_fn(client_bin.name):
+            popen_fn([str(client_bin)], cwd=client_bin.parent)
+            steps[proxy_step] = "launched"
         else:
-            steps["vpn"] = "process_running_waiting_port"
+            steps[proxy_step] = "process_running_waiting_port"
 
-        if not _wait_for_ports([DEFAULT_PROXY_PORT], vpn_timeout, check_fn=port_check_fn):
+        if not _wait_for_ports([DEFAULT_PROXY_PORT], proxy_timeout, check_fn=port_check_fn):
             return {
                 "ok": False,
-                "error": f"VPN proxy 127.0.0.1:{DEFAULT_PROXY_PORT} did not open within {vpn_timeout}s",
-                "steps": {**steps, "vpn": f"{steps['vpn']}_timeout"},
+                "error": f"Local proxy 127.0.0.1:{DEFAULT_PROXY_PORT} did not open within {proxy_timeout}s",
+                "steps": {**steps, proxy_step: f"{steps[proxy_step]}_timeout"},
             }
-        steps["vpn"] = f"{steps['vpn']}_port_ready"
+        steps[proxy_step] = f"{steps[proxy_step]}_port_ready"
 
     # 2. Start Jarvis HUD (--hidden) via unified jarvis_ctl.py (or explicit hud_script in tests) and wait for :47291 & :47292
     if port_check_fn("127.0.0.1", DEFAULT_HUD_IPC_PORT) and port_check_fn("127.0.0.1", DEFAULT_GATEWAY_PORT):

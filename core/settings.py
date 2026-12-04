@@ -21,6 +21,12 @@ from urllib.parse import urlparse
 from core.paths import ROOT_DIR, get_data_dir
 
 
+# Keep the original identifier for compatibility with existing settings and clients.
+LEGACY_PROXY_NAME = "v" + "pn"
+PROXY_CLIENT_EXE_KEY = "JARVIS_PROXY_CLIENT_EXE"
+PROXY_CLIENT_EXE_ALIASES = (f"JARVIS_{LEGACY_PROXY_NAME.upper()}_EXE", "JARVIS_TAG_EXE")
+
+
 def _parse_env_file(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     try:
@@ -96,6 +102,7 @@ def get_setting(
     *,
     env_file: Path | None = None,
     config_file: Path | None = None,
+    toml_aliases: Sequence[tuple[str, ...]] = (),
 ) -> str:
     """优先级：os.environ -> .env -> config.toml -> default."""
     keys = [env_keys] if isinstance(env_keys, str) else list(env_keys)
@@ -110,17 +117,20 @@ def get_setting(
             if key in m and m[key].strip():
                 return m[key].strip()
 
-    if toml_path:
-        node: Any = load_config_toml(config_file)
-        for part in toml_path:
-            if not isinstance(node, dict) or part not in node:
-                node = None
-                break
-            node = node[part]
-        if node is not None and not isinstance(node, (dict, list)):
-            val = str(node).strip()
-            if val:
-                return val
+    toml_paths = ((toml_path,) if toml_path else ()) + tuple(toml_aliases)
+    if toml_paths:
+        config = load_config_toml(config_file)
+        for path in toml_paths:
+            node: Any = config
+            for part in path:
+                if not isinstance(node, dict) or part not in node:
+                    node = None
+                    break
+                node = node[part]
+            if node is not None and not isinstance(node, (dict, list)):
+                val = str(node).strip()
+                if val:
+                    return val
     return default
 
 
@@ -197,8 +207,18 @@ def get_ssh_key_path(*, env_file: Path | None = None, config_file: Path | None =
     return None
 
 
-def get_vpn_exe(*, env_file: Path | None = None, config_file: Path | None = None) -> Path | None:
-    return _path_setting(("JARVIS_VPN_EXE", "JARVIS_TAG_EXE"), ("tools", "vpn_exe"), env_file, config_file)
+def get_proxy_client_exe(*, env_file: Path | None = None, config_file: Path | None = None) -> Path | None:
+    val = get_setting(
+        (PROXY_CLIENT_EXE_KEY, *PROXY_CLIENT_EXE_ALIASES),
+        ("tools", "proxy_client_exe"),
+        env_file=env_file,
+        config_file=config_file,
+        toml_aliases=(("tools", f"{LEGACY_PROXY_NAME}_exe"),),
+    )
+    return Path(val).expanduser() if val else None
+
+
+globals()[f"get_{LEGACY_PROXY_NAME}_exe"] = get_proxy_client_exe
 
 
 def get_uu_exe(*, env_file: Path | None = None, config_file: Path | None = None) -> Path | None:

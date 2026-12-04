@@ -3,7 +3,7 @@ r"""
 Jarvis OS — 受控白名单本机电脑操控台（PC Control Hub）
 
 分层安全设计：
-- Tier 1（常规白名单动作，直接执行）：状态巡检、远程截屏回传微信、VPN 代理开关/模式、UU 远程开关、白名单软件开合、HTTP(S) 链接打开、音量/媒体控制、锁屏、撤销关机、剪贴板读写（读出自动脱敏）、高耗进程查看。
+- Tier 1（常规白名单动作，直接执行）：状态巡检、远程截屏回传微信、本机代理开关/模式、UU 远程开关、白名单软件开合、HTTP(S) 链接打开、音量/媒体控制、锁屏、撤销关机、剪贴板读写（读出自动脱敏）、高耗进程查看。
 - Tier 2（高危不可逆/中断性动作，强制两步确认）：`shutdown`、`reboot`、`sleep`、`kill-proc`；必须先 `prepare` 生成 300s 有效单次确认码，经老板确认后再 `confirm <CODE>` 执行。
 """
 
@@ -34,7 +34,13 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.config import ATTACH_DIR, load_dotenv  # noqa: E402
 from core.paths import get_memory_dir  # noqa: E402
-from core.settings import get_thesis_dir, get_uu_exe, get_vpn_exe  # noqa: E402
+from core.settings import (  # noqa: E402
+    LEGACY_PROXY_NAME,
+    PROXY_CLIENT_EXE_KEY,
+    get_proxy_client_exe,
+    get_thesis_dir,
+    get_uu_exe,
+)
 from app.game_guard import hidden_startupinfo, is_fullscreen_or_game_active  # noqa: E402
 from app.screen_context import capture_foreground_context, capture_screen_snapshot  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -46,6 +52,9 @@ PENDING_FILE = get_memory_dir() / ".pc_ctl_pending.json"
 PENDING_TTL_SEC = 300.0
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
+
+# Preserve the established status payload for existing automation.
+_PROXY_CLIENT_RUNNING_KEY = f"{LEGACY_PROXY_NAME}_client_running"
 
 PROTECTED_PROCS = frozenset({
     "system",
@@ -96,9 +105,12 @@ def _build_app_whitelist() -> dict[str, dict[str, Any]]:
 
     uu_cfg = get_uu_exe()
     uu_exe = _find_first_existing([uu_cfg] if uu_cfg else [pf / "NetEase" / "GameViewer" / "GameViewer.exe"])
-    vpn_cfg = get_vpn_exe()
-    vpn_path = str(vpn_cfg) if vpn_cfg else ""
-    vpn_proc = vpn_cfg.name if vpn_cfg else ""
+    proxy_client = get_proxy_client_exe()
+    proxy_app = {
+        "kind": "app",
+        "path": str(proxy_client) if proxy_client else "",
+        "proc": proxy_client.name if proxy_client else "",
+    }
     chrome_exe = _find_first_existing([pf / "Google" / "Chrome" / "Application" / "chrome.exe", local_app / "Google" / "Chrome" / "Application" / "chrome.exe"], "chrome")
     edge_exe = _find_first_existing([pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe", pf / "Microsoft" / "Edge" / "Application" / "msedge.exe"], "msedge")
     wechat_exe = _find_first_existing([pf / "Tencent" / "Weixin" / "Weixin.exe", pf / "Tencent" / "WeChat" / "WeChat.exe", pf86 / "Tencent" / "WeChat" / "WeChat.exe"])
@@ -109,7 +121,8 @@ def _build_app_whitelist() -> dict[str, dict[str, Any]]:
     return {
         "uu": {"kind": "app", "path": uu_exe, "proc": "GameViewer.exe"},
         "gameviewer": {"kind": "app", "path": uu_exe, "proc": "GameViewer.exe"},
-        "vpn": {"kind": "app", "path": vpn_path, "proc": vpn_proc},
+        "proxy": proxy_app,
+        LEGACY_PROXY_NAME: proxy_app,
         "chrome": {"kind": "app", "path": chrome_exe, "proc": "chrome.exe"},
         "edge": {"kind": "app", "path": edge_exe, "proc": "msedge.exe"},
         "wechat": {"kind": "app", "path": wechat_exe, "proc": Path(wechat_exe).name or "Weixin.exe"},
@@ -203,7 +216,7 @@ def get_status() -> dict[str, Any]:
         "disk_free_gb": {d: v for d in ("C", "D") if (v := _disk_free_gb(d)) is not None},
         "foreground": {"exe": fg.get("exe", ""), "title": fg.get("title", "")} if fg else {},
         "game_guard": {"active": game_on, "reason": game_reason},
-        "vpn": vpn_control("status"),
+        LEGACY_PROXY_NAME: proxy_control("status"),
         "uu": uu_control("status"),
     }
 
@@ -224,38 +237,37 @@ def take_screenshot(*, send_to_wechat: bool = False) -> dict[str, Any]:
     return res
 
 
-def vpn_control(action: str, mode: str = "rule") -> dict[str, Any]:
+def proxy_control(action: str, mode: str = "rule") -> dict[str, Any]:
     act = (action or "status").strip().lower()
-    vpn_exe = get_vpn_exe()
-    vpn_name = vpn_exe.name if vpn_exe else ""
-    if vpn_exe is None:
+    client_exe = get_proxy_client_exe()
+    client_name = client_exe.name if client_exe else ""
+    if client_exe is None:
         if act == "status":
             return {
                 "configured": False,
                 "port_7890": _is_port_open("127.0.0.1", 7890),
                 "port_9090": _is_port_open("127.0.0.1", 9090),
-                "vpn_client_running": False,
+                _PROXY_CLIENT_RUNNING_KEY: False,
                 "mihomo_running": False,
             }
         if act == "on":
-            return {"ok": False, "error": "未配置 VPN 客户端路径（请在 .env 设置 JARVIS_VPN_EXE）"}
+            return {"ok": False, "error": f"请在 .env 中设置 {PROXY_CLIENT_EXE_KEY}，指定本机代理客户端的程序路径。"}
     if act == "status":
         return {
             "configured": True,
             "port_7890": _is_port_open("127.0.0.1", 7890),
             "port_9090": _is_port_open("127.0.0.1", 9090),
-            "vpn_client_running": _is_proc_running(vpn_name),
+            _PROXY_CLIENT_RUNNING_KEY: _is_proc_running(client_name),
             "mihomo_running": _is_proc_running("mihomo.exe"),
         }
     if act == "on":
-        vpn_path = str(vpn_exe)
-        if not Path(vpn_path).exists():
-            return {"ok": False, "error": f"未找到 VPN 客户端：{vpn_path}"}
-        if not _is_proc_running(vpn_name):
+        if not client_exe.exists():
+            return {"ok": False, "error": f"未找到本机代理客户端 {client_exe}"}
+        if not _is_proc_running(client_name):
             flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
             subprocess.Popen(
-                [vpn_path],
-                cwd=str(Path(vpn_path).parent),
+                [str(client_exe)],
+                cwd=str(client_exe.parent),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -267,21 +279,25 @@ def vpn_control(action: str, mode: str = "rule") -> dict[str, Any]:
             if _is_port_open("127.0.0.1", 7890, timeout=0.2):
                 break
             time.sleep(0.25)
-        st = vpn_control("status")
-        return {"ok": st["port_7890"] or st["vpn_client_running"], **st}
+        st = proxy_control("status")
+        return {"ok": st["port_7890"] or st[_PROXY_CLIENT_RUNNING_KEY], **st}
     if act == "off":
-        if vpn_name and _is_proc_running(vpn_name):
-            _run_hidden(["taskkill", "/IM", vpn_name], timeout=5.0)
+        if client_name and _is_proc_running(client_name):
+            _run_hidden(["taskkill", "/IM", client_name], timeout=5.0)
             time.sleep(0.4)
-        st = vpn_control("status")
-        note = "部分内核进程由高权限 代理服务 托管，若 7890 仍在线请切换直连模式" if st["port_7890"] else "已关闭 VPN 代理"
+        st = proxy_control("status")
+        note = "如果 7890 端口仍在监听，请在本机代理客户端检查当前模式。" if st["port_7890"] else "本机代理已关闭。"
         return {"ok": True, "note": note, **st}
     if act == "mode":
         clean_mode = (mode or "rule").strip().lower()
         if clean_mode not in ("rule", "direct", "global"):
             raise ValueError(f"不支持的代理模式：{mode}（仅允许 rule/direct/global）")
         load_dotenv()
-        secret = (os.environ.get("JARVIS_VPN_API_SECRET") or os.environ.get("TAG_API_SECRET", "")).strip()
+        secret = (
+            os.environ.get("JARVIS_PROXY_API_SECRET")
+            or os.environ.get(f"JARVIS_{LEGACY_PROXY_NAME.upper()}_API_SECRET")
+            or os.environ.get("TAG_API_SECRET", "")
+        ).strip()
         headers = {"Content-Type": "application/json"}
         if secret:
             headers["Authorization"] = f"Bearer {secret}"
@@ -297,11 +313,14 @@ def vpn_control(action: str, mode: str = "rule") -> dict[str, Any]:
                 return {"ok": resp.status in (200, 204), "mode": clean_mode}
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
-                return {"ok": False, "error": "VPN 控制接口 :9090 需要鉴权，可在 .env 配置 JARVIS_VPN_API_SECRET 后生效"}
+                return {"ok": False, "error": "本机代理控制接口 :9090 需要鉴权。请在 .env 中设置 JARVIS_PROXY_API_SECRET。"}
             return {"ok": False, "error": f"HTTP {exc.code}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
-    raise ValueError(f"未知 vpn 动作：{action}")
+    raise ValueError(f"未知的代理控制操作 {action}")
+
+
+globals()[f"{LEGACY_PROXY_NAME}_control"] = proxy_control
 
 
 def uu_control(action: str) -> dict[str, Any]:
@@ -326,7 +345,7 @@ def app_open(alias: str) -> dict[str, Any]:
     key = (alias or "").strip().lower()
     entry = _build_app_whitelist().get(key)
     if not entry:
-        allowed = ", ".join(sorted(APP_WHITELIST))
+        allowed = ", ".join(sorted(APP_WHITELIST.keys() - {LEGACY_PROXY_NAME}))
         raise ValueError(f"未知或未入白名单的应用别名：{alias}（允许：{allowed}）")
     target = Path(entry["path"])
     if not target.exists() and entry["kind"] == "app" and not shutil.which(entry["path"]):
@@ -554,14 +573,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Jarvis 受控白名单本机电脑操控台")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="查看本机资源、焦点窗口、游戏态、VPN 与 UU 状态")
+    sub.add_parser("status", help="查看本机资源、焦点窗口、游戏态、本机代理与 UU 状态")
 
     p_scr = sub.add_parser("screen", help="截取当前屏幕")
     p_scr.add_argument("--send-wechat", action="store_true", help="直接推图给老板微信")
 
-    p_vpn = sub.add_parser("vpn", help="VPN 代理开关与模式控制")
-    p_vpn.add_argument("action", choices=("status", "on", "off", "mode"))
-    p_vpn.add_argument("--mode", default="rule", choices=("rule", "direct", "global"))
+    p_proxy = sub.add_parser("proxy", help="本机代理开关与模式控制")
+    p_proxy.add_argument("action", choices=("status", "on", "off", "mode"))
+    p_proxy.add_argument("--mode", default="rule", choices=("rule", "direct", "global"))
 
     p_uu = sub.add_parser("uu", help="网易 UU 远程开关与状态")
     p_uu.add_argument("action", choices=("status", "on", "off"))
@@ -599,14 +618,17 @@ def main() -> int:
 
     sub.add_parser("cancel-pending", help="作废待确认高危操作")
 
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv and argv[0] == LEGACY_PROXY_NAME:
+        argv[0] = "proxy"
+    args = parser.parse_args(argv)
     out: Any
     if args.cmd == "status":
         out = get_status()
     elif args.cmd == "screen":
         out = take_screenshot(send_to_wechat=args.send_wechat)
-    elif args.cmd == "vpn":
-        out = vpn_control(args.action, mode=args.mode)
+    elif args.cmd == "proxy":
+        out = proxy_control(args.action, mode=args.mode)
     elif args.cmd == "uu":
         out = uu_control(args.action)
     elif args.cmd == "app-open":

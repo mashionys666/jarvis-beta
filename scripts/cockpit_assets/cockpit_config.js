@@ -430,6 +430,7 @@ async function loadConfigStateAndOpen() {
   applyNewCfgState(data.state);
   cfgMask.classList.add('open');
   switchCfgTab(activeCfgTab);
+  if (hasRunningOauth(CFG_STATE.oauth_flows)) startOauthProgressPolling();
 }
 
 function syncDraftSlotsFromState() {
@@ -438,7 +439,7 @@ function syncDraftSlotsFromState() {
 
 function closeCfgModal() {
   cfgMask.classList.remove('open');
-  if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+  stopOauthProgressPolling();
 }
 
 async function lockAndCloseCfg() {
@@ -484,39 +485,59 @@ async function runQuickTest(btnEl, resultBoxId, payload) {
   }
 }
 
+function hasRunningOauth(flows = {}) {
+  return Object.values(flows).some(flow => flow?.status === 'running');
+}
+
+function stopOauthProgressPolling() {
+  clearInterval(oauthPollTimer);
+  oauthPollTimer = null;
+}
+
 function startOauthProgressPolling() {
-  if (oauthPollTimer) clearInterval(oauthPollTimer);
-  oauthPollTimer = setInterval(async () => {
-    if (!cfgMask.classList.contains('open')) {
-      clearInterval(oauthPollTimer); oauthPollTimer = null; return;
-    }
+  stopOauthProgressPolling();
+  let pending = false;
+  const timer = setInterval(async () => {
+    if (pending || oauthPollTimer !== timer) return;
+    pending = true;
     try {
       const { ok, data } = await apiCall('/api/config/oauth/status');
-      if (!ok) return;
+      if (!ok || oauthPollTimer !== timer) return;
+      const flows = data.flows || {};
       if (data.state) {
-        data.state.oauth_flows = data.flows || {};
+        data.state.oauth_flows = flows;
         applyNewCfgState(data.state);
       }
-      const flows = data.flows || {};
-      const anyRunning = Object.values(flows).some(f => f && f.status === 'running');
-      if (activeCfgTab === 'providers') renderProvidersTab();
-      if (!anyRunning) {
-        clearInterval(oauthPollTimer); oauthPollTimer = null;
-      }
-    } catch (_) {}
+      if (activeCfgTab === 'providers') renderAccountConnections();
+      if (!hasRunningOauth(flows)) stopOauthProgressPolling();
+    } catch (_) {
+      // The next tick retries a failed status request.
+    } finally {
+      pending = false;
+    }
   }, 2500);
+  oauthPollTimer = timer;
 }
 
 async function triggerOauthAction(target, btnEl) {
   const orig = btnEl.innerHTML;
   btnEl.disabled = true;
-  btnEl.innerHTML = '请稍候…';
+  btnEl.textContent = uiT('accounts.wait');
   try {
     const { ok, data } = await apiCall('/api/config/oauth/launch', 'POST', { target });
     if (data.state) applyNewCfgState(data.state);
-    showCfgToast(cleanUiTerm(data.message || data.error || '操作已提交'), ok);
-    if (activeCfgTab === 'providers') renderProvidersTab();
-    if (ok && data.status === 'running') startOauthProgressPolling();
+    if (ok && data.status === 'running') {
+      if (!data.state && CFG_STATE) {
+        CFG_STATE.oauth_flows = {
+          ...CFG_STATE.oauth_flows,
+          [data.target]: { status: data.status, message: data.message },
+        };
+      }
+      if (cfgMask.classList.contains('open')) startOauthProgressPolling();
+    } else {
+      showCfgToast(cleanUiTerm(data.message || data.error || uiT('accounts.submitted')), ok);
+    }
+    if (activeCfgTab === 'providers') renderAccountConnections();
   } catch (e) {
     showCfgToast(e.message, false);
   } finally {
@@ -526,26 +547,47 @@ async function triggerOauthAction(target, btnEl) {
 }
 
 /* ---------------- Tab 1: 账号与 API 渠道 ---------------- */
-function renderProvidersTab() {
-  if (!CFG_STATE) return;
-  const bpMap = {};
-  (CFG_STATE.builtin_providers || []).forEach(p => bpMap[p.id] = p);
-  const agy = bpMap.agy || {};
-  const codex = bpMap.codex || {};
-  const dom = bpMap.domestic || {};
-  const oai = bpMap.watergate_openai || {};
-  const gem = bpMap.watergate_gemini || {};
-  const customs = CFG_STATE.custom_providers || [];
-  const flows = CFG_STATE.oauth_flows || {};
-  const apiReady = [dom, oai, gem, ...customs].some(p => p.connected);
+function focusApiKeyForm() {
+  const form = document.getElementById('cfgApiKeys');
+  if (!form) return;
+  form.open = true;
+  form.scrollIntoView({ block: 'start' });
+  document.getElementById('bi_dom_key')?.focus({ preventScroll: true });
+}
 
-  const renderOauthCard = (p, targetKey, friendlyName, installUrl) => {
-    const fl = flows[targetKey];
-    const flowHtml = fl && fl.message
-      ? `<div class="test-res ${fl.status === 'error' ? 'err' : (fl.status === 'done' ? 'ok' : 'info')}" style="display:block;">${esc(cleanUiTerm(fl.message))}</div>`
-      : '';
+function renderAccountConnections() {
+  const section = document.getElementById('cfgAccountConnections');
+  if (!section || !CFG_STATE) return;
+  const providers = CFG_STATE.builtin_providers || [];
+  const accounts = [
+    ['codex', 'OpenAI Codex (ChatGPT)', providers.find(p => p.id === 'codex')],
+    ['agy', 'Google Antigravity', providers.find(p => p.id === 'agy')],
+  ];
+  const flows = CFG_STATE.oauth_flows || {};
+  const statusView = target => {
+    const flow = flows[target];
+    if (!flow?.message) return '';
+    const tone = { error: 'err', done: 'ok' }[flow.status] || 'info';
+    return `<div class="cfg-oauth-status test-res ${tone}" role="status">
+      ${flow.status === 'running' ? '<span class="cfg-oauth-spinner" aria-hidden="true"></span>' : ''}
+      <span>${esc(cleanUiTerm(flow.message))}</span>
+    </div>`;
+  };
+
+  const choices = accounts.filter(([, , provider]) => !provider?.connected).map(([target]) => {
+    const action = CFG_STATE.cli_installed?.[target] ? 'login' : 'install';
+    const label = `accounts.${target}_${action}`;
+    return `<div class="cfg-account-choice">
+      <button type="button" class="cbtn pri" data-ui="${label}" onclick="triggerOauthAction('${target}', this)"
+        ${flows[target]?.status === 'running' ? 'disabled' : ''}>${esc(uiT(label))}</button>
+      ${statusView(target)}
+    </div>`;
+  }).join('');
+
+  const connected = accounts.filter(([, , p]) => p?.connected).map(([targetKey, friendlyName, p]) => {
+    const flowHtml = statusView(targetKey);
     return `
-      <details class="cfg-card" ${p.healthy || fl?.message ? 'open' : ''}>
+      <details class="cfg-card" ${p.healthy || flowHtml ? 'open' : ''}>
         <summary style="cursor:pointer">
           <span class="d-name">${esc(friendlyName)}</span>
           <span class="tag ${p.healthy ? 'ok' : ''}">${p.healthy ? '已就绪 · 已登录' : esc(p.badge || '待检查')}</span>
@@ -554,8 +596,7 @@ function renderProvidersTab() {
         <div class="mdl-pills">${(p.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
         <div class="cfg-row" style="margin-top:auto;padding-top:4px;">
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
-            ${!p.installed ? `<a class="cbtn" href="${installUrl}" target="_blank" rel="noopener noreferrer">安装 CLI</a>` : ''}
-            <button class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)">${p.healthy ? '切换账号 / 重登' : '登录账号'}</button>
+            <button class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)" ${flows[targetKey]?.status === 'running' ? 'disabled' : ''}>切换账号 / 重登</button>
             ${p.healthy ? `<button class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})">连通测试</button>` : ''}
             ${targetKey === 'agy' && p.healthy ? '<button class="cbtn" onclick="triggerOauthAction(\'refresh_models\', this)">刷新模型</button>' : ''}
           </div>
@@ -563,7 +604,30 @@ function renderProvidersTab() {
         ${flowHtml}
         <div class="test-res" id="tres_${targetKey}"></div>
       </details>`;
-  };
+  }).join('');
+  const markup = `
+    <div class="cfg-account-actions">
+      ${choices}
+      <div class="cfg-account-choice">
+        <button type="button" class="cbtn" data-ui="accounts.api_key_action" onclick="focusApiKeyForm()">${esc(uiT('accounts.api_key_action'))}</button>
+      </div>
+    </div>
+    ${connected ? `<div class="cfg-connected-accounts">${connected}</div>` : ''}`;
+  if (section.accountMarkup !== markup) {
+    section.innerHTML = markup;
+    section.accountMarkup = markup;
+  }
+}
+
+function renderProvidersTab() {
+  if (!CFG_STATE) return;
+  const bpMap = {};
+  (CFG_STATE.builtin_providers || []).forEach(p => bpMap[p.id] = p);
+  const dom = bpMap.domestic || {};
+  const oai = bpMap.watergate_openai || {};
+  const gem = bpMap.watergate_gemini || {};
+  const customs = CFG_STATE.custom_providers || [];
+  const apiReady = [dom, oai, gem, ...customs].some(p => p.connected);
 
   let editorHtml = '';
   if (editingCustom !== null) {
@@ -664,9 +728,16 @@ function renderProvidersTab() {
     </div>`).join('') : `<div class="d-card"><div class="d-desc">尚未添加第三方 API 渠道。点击右上角「<b>+ 新增 API 渠道</b>」可接入硅基流动、OpenRouter、阿里云百炼、Kimi 或任意兼容接口。</div></div>`;
 
   cfgBody.innerHTML = `
-    <div class="sec-title" style="margin-top:0;">第一步：连接你的 AI 大脑（任选任意一种方式即可点亮）</div>
-    <details class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
-    <summary style="cursor:pointer"><b>API Key 快速接入</b>（推荐新手 · 支持 DeepSeek / OpenAI / Gemini / 硅基流动 / OpenRouter 等）${apiReady ? '<span class="tag ok">已就绪</span>' : ''}</summary>
+    <div class="cfg-account-guide">
+      <p data-ui="accounts.subscription_hint">${esc(uiT('accounts.subscription_hint'))}</p>
+      <p data-ui="accounts.network_prerequisite">${esc(uiT('accounts.network_prerequisite'))}</p>
+    </div>
+    <section aria-labelledby="cfgConnectAccountTitle">
+      <h3 class="sec-title" id="cfgConnectAccountTitle" data-ui="accounts.connect_title">${esc(uiT('accounts.connect_title'))}</h3>
+      <div id="cfgAccountConnections"></div>
+    </section>
+    <details id="cfgApiKeys" class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
+    <summary style="cursor:pointer"><b data-ui="accounts.api_key_form">${esc(uiT('accounts.api_key_form'))}</b>${apiReady ? '<span class="tag ok">已就绪</span>' : ''}</summary>
     <div class="cfg-grid-3">
       <div class="cfg-card">
         <div class="cfg-row">
@@ -678,7 +749,7 @@ function renderProvidersTab() {
           <input class="cfg-inp mono" id="bi_dom_url" value="${esc(dom.base_url || 'https://api.deepseek.com/v1')}"/>
         </div>
         <div>
-          <label class="cfg-lbl">API Key（留空保持不变）</label>
+          <label class="cfg-lbl" for="bi_dom_key">API Key（留空保持不变）</label>
           <input type="password" class="cfg-inp mono" id="bi_dom_key" placeholder="${dom.has_key ? '已存 ' + esc(dom.api_key_masked) : '输入 DOMESTIC_API_KEY'}"/>
         </div>
         <div>
@@ -755,9 +826,8 @@ function renderProvidersTab() {
     ${editorHtml}
     <div class="cfg-grid-2">${customCardsHtml}</div>
     </details>
-    ${renderOauthCard(codex, 'codex', 'OpenAI Codex (ChatGPT 订阅 CLI)', 'https://developers.openai.com/codex/cli/')}
-    ${renderOauthCard(agy, 'agy', 'Google Antigravity (Gemini / Claude 订阅 CLI)', 'https://antigravity.google/')}
   `;
+  renderAccountConnections();
 }
 
 function testBuiltinDom(btn) {

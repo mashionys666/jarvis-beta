@@ -17,6 +17,20 @@ kpi_catalog = "模块目录"
 kpi_channels = "在线通道"
 kpi_spend = "按量月度开销"
 
+[cockpit.accounts]
+tab = "账号与 API 渠道"
+subscription_hint = "有 ChatGPT Plus/Pro 或 Google AI 订阅？选择下方对应账号，Jarvis 会自动打开登录。"
+network_prerequisite = "连接 OpenAI / Google 官方订阅需本机具备可正常访问对应官方服务的网络环境（未安装对应官方 CLI 时可一键自动引导安装并登录）；国内直连网络环境可直接填入 DeepSeek 等合规 API Key。"
+connect_title = "添加 / 连接模型账号"
+codex_install = "一键安装 Codex CLI 并登录 ChatGPT"
+codex_login = "登录 ChatGPT 订阅账号"
+agy_install = "获取 Antigravity 组件并登录 Google"
+agy_login = "登录 Google 订阅账号"
+api_key_action = "填写 DeepSeek / 第三方 API Key"
+api_key_form = "API Key 快速接入（支持 OpenAI 兼容接口）"
+wait = "请稍候…"
+submitted = "操作已提交"
+
 [cockpit.overview]
 brain = "大脑"
 agenda = "待办"

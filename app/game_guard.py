@@ -94,7 +94,7 @@ class AgyAuthCircuitOpenError(RuntimeError):
 
 
 class AgyOfflineError(RuntimeError):
-    """本机代理/Google OAuth 端点当前不可达（如关梯子），跳过 agy.exe 以免 10s 超时触发假性掉登录。"""
+    """Google OAuth 端点暂不可达时跳过 agy.exe，避免将 10s 刷新超时误判为登录失效。"""
 
 
 def hidden_startupinfo() -> subprocess.STARTUPINFO | None:
@@ -427,7 +427,7 @@ def detect_local_proxy_url(
     *,
     candidate_ports: Sequence[int] = COMMON_LOCAL_PROXY_PORTS,
 ) -> str | None:
-    """智能探测当前存活的本机代理 URL：剔除死端口（如残留 :7897），自动发现 WinInet 或 Clash/TAG (:7890)。"""
+    """在环境变量、WinInet 和常用监听端口中探测当前可用的代理地址。"""
     env = base_env if base_env is not None else os.environ
     for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         raw = env.get(key)
@@ -789,7 +789,7 @@ def _should_treat_auth_fail_as_offline(
     enforce_network_guard: bool,
     cred_mtime_fn: Callable[[], float],
 ) -> tuple[bool, str]:
-    """当 agy 报认证失败时二次核验：若是断网/关梯子导致的 10s 刷新超时且 refresh_token 完好，绝不误锁熔断器。"""
+    """认证失败后复查官方 OAuth 端点连通性，区分刷新超时和凭据失效。"""
     if not enforce_network_guard and cred_mtime_fn is not get_agy_credential_mtime:
         return False, ""
     meta = inspect_agy_credential_metadata()
@@ -821,7 +821,7 @@ def check_agy_ready(
         ok, net_reason = is_google_oauth_reachable(env, timeout=2.8, cache_ttl_sec=30.0, retries=1)
         if not ok:
             raise AgyOfflineError(
-                f"OfflineGuard: Google OAuth 不可达 ({net_reason})，梯子未开启，跳过 agy.exe 避免假性掉登录并切换国内通道。"
+                f"OfflineGuard: Google OAuth 不可达 ({net_reason})，跳过 agy.exe 并切换备用通道。"
             )
 
 
