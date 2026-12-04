@@ -168,6 +168,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._pending_taskbar_restore = False
         self._syncing_taskbar = False
         self._last_shown_mono = self._theme_poll_mono if self._visible else float("-inf")
+        self._last_hidden_mono = float("-inf")
         self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._ui_pump_job: str | None = None
         self._taskbar_win: tk.Toplevel | None = None
@@ -176,7 +177,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._syscmd_hook: Win32SysCmdHook | None = None
         self._last_interact_mono = time.monotonic()
         self._ctrl_expanded = False
-        self._orb_size = 440
+        self._orb_size = 368
         self._dock_width = 680
         self._orb_tightness = 1.0
         self._voice_blend = 0.0
@@ -204,7 +205,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._width = 1160
         self._height = 660
         self._position_floating()
-        self._orb_size = min(440, max(340, self._height - 210))
+        self._orb_size = min(368, max(290, self._height - 290))
 
         try:
             self._orb_overlay = _LayeredParticleOrb(
@@ -255,8 +256,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self.wake_server = LocalWakeServer(on_command=self._handle_ipc_command)
         self.wake_server.start()
 
-        # 启动仅绑定 127.0.0.1 + Tailscale 私网 IP 的 iPhone 快捷指令直连网关（零公网暴露）；
-        # 手机网关技能未点亮（无令牌）时零空转，绝不拉起监听
         self.mobile_gateway: MobileGatewayServer | None = None
         try:
             if should_start_mobile_gateway():
@@ -267,8 +266,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
                 self.mobile_gateway.start()
         except Exception:
             self.mobile_gateway = None
-
-        # 开机静默异步拉取云端最新记忆/待办（承接电脑关机期间手机触发的云端变更，不阻塞启动、不闪黑框）；记忆同步未点亮则不空转
         try:
             if should_start_memory_sync():
                 threading.Thread(target=self._silent_cloud_pull, name="JarvisCloudPull", daemon=True).start()
@@ -514,9 +511,10 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self._syscmd_hook = Win32SysCmdHook(
                 lambda: self._post_ui(self.withdraw_hud),
                 self._queue_taskbar_restore,
-                lambda: self._syncing_taskbar,
+                lambda: self._syncing_taskbar or self._minimizing,
                 is_visible=lambda: self._visible,
                 last_shown_mono=lambda: self._last_shown_mono,
+                last_hidden_mono=lambda: self._last_hidden_mono,
             )
             if not self._syscmd_hook.attach(self._taskbar_hwnd, owner=True):
                 raise RuntimeError("Cannot attach taskbar window procedure")
@@ -794,19 +792,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
 
         self._action_bar = action_bar
 
-        tk.Frame(left_col, bg=CHROMA_KEY).pack(fill="both", expand=True)
-
-        # 2. 大尺寸 3D 粒子星核锚点（真透明分层窗精确贴合此区域；降级时在此直接绘制）
-        self.orb_canvas = tk.Canvas(
-            left_col, width=self._orb_size, height=self._orb_size, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="fleur"
-        )
-        self.orb_canvas.pack(pady=(0, 2))
-        self._bind_drag_surface(self.orb_canvas, double_click=True)
-        self.orb_canvas.bind("<ButtonPress-3>", lambda _e: self._toggle_ctrl_bar())
-
-        # 3. 星核正下方：精简单行状态铭牌 + 折叠控制条开关胶囊「⋯」
+        # 3. 星核正下方（优先锚定底部防提示栏挤压）：精简单行状态铭牌 + 折叠控制条开关胶囊「⋯」
         title_bar = tk.Frame(left_col, bg=CHROMA_KEY)
-        title_bar.pack(pady=(0, 4))
+        title_bar.pack(side="bottom", pady=(2, 6))
         self._bind_drag_surface(title_bar, double_click=True)
 
         self.status_canvas = tk.Canvas(
@@ -825,7 +813,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self.ctrl_toggle_canvas.bind("<Leave>", lambda _e: self._set_toggle_hover(False))
         self._tip_toggle = tooltip(self.ctrl_toggle_canvas, hud_text("tip_toggle"))
 
-        tk.Frame(left_col, bg=CHROMA_KEY).pack(fill="both", expand=True)
+        # 2. 大尺寸 3D 粒子星核锚点（真透明分层窗精确贴合此区域；降级时在此直接绘制）
+        self.orb_canvas = tk.Canvas(
+            left_col, width=self._orb_size, height=self._orb_size, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="fleur"
+        )
+        self.orb_canvas.pack(expand=True, pady=(0, 2))
+        self._bind_drag_surface(self.orb_canvas, double_click=True)
+        self.orb_canvas.bind("<ButtonPress-3>", lambda _e: self._toggle_ctrl_bar())
 
         # 右侧列：全高悬浮圆角聊天气泡流 + 极细冰蓝滚动指示轨
         right_col = tk.Frame(top_area, bg=CHROMA_KEY)
@@ -1411,15 +1405,20 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._start_anim()
 
     def hide_window(self) -> None:
+        self._last_hidden_mono = time.monotonic()
         self._visible = False
         self._drag_origin = None
         self._surface_click.reset()
         self._stop_anim()
         self._cancel_bubble_relayout()
         self._set_ctrl_expanded(False)
-        if self._orb_overlay is not None:
-            self._orb_overlay.hide_and_release()
-        self.root.withdraw()
+        self._syncing_taskbar = True
+        try:
+            if self._orb_overlay is not None:
+                self._orb_overlay.hide_and_release()
+            self.root.withdraw()
+        finally:
+            self._syncing_taskbar = False
         _trim_working_set()
 
     def withdraw_hud(self) -> None:
@@ -1453,9 +1452,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self.show_window()
             return
         try:
+            self._set_taskbar_minimized(True)
             self.hide_window()
             self.root.attributes("-alpha", 0.96)
-            self._set_taskbar_minimized(True)
         finally:
             self._minimizing = False
 

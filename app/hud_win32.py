@@ -270,6 +270,7 @@ class Win32SysCmdHook:
         *,
         is_visible=lambda: False,
         last_shown_mono=lambda: float("-inf"),
+        last_hidden_mono=lambda: float("-inf"),
         user32=None,
     ) -> None:
         if user32 is None:
@@ -282,6 +283,7 @@ class Win32SysCmdHook:
         self._is_syncing = is_syncing
         self._is_visible = is_visible
         self._last_shown_mono = last_shown_mono
+        self._last_hidden_mono = last_hidden_mono
         self._last_action = None
         self._last_action_at = 0.0
         self._windows: dict[int, tuple[Callable, int, bool]] = {}
@@ -332,12 +334,12 @@ class Win32SysCmdHook:
         if owner and (command == SC_RESTORE or activated):
             try:
                 if not self._is_syncing():
+                    now = time.monotonic()
                     if not self._is_visible():
-                        self._dispatch(SC_RESTORE)
-                    elif activated:
-                        now = time.monotonic()
-                        if now - self._last_shown_mono() > 0.30 and self._dispatch(SC_MINIMIZE, now):
-                            self._user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
+                        if command == SC_RESTORE or (activated and now - self._last_hidden_mono() > 0.40):
+                            self._dispatch(SC_RESTORE, now)
+                    elif activated and now - self._last_shown_mono() > 0.30 and self._dispatch(SC_MINIMIZE, now):
+                        self._user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
             except Exception:
                 pass
         if message == WM_NCDESTROY:

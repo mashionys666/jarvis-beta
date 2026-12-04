@@ -19,9 +19,9 @@
     "app/hud_orb.py": "1949db1063fab2f060f5abca6954b5ee4f71ee99530ca3df8443bb7758ac7afb",
     "app/hud_theme.py": "4799ef9780f8fcbe7901aea6097cecca790074be19af7c157c48e348d1182f76",
     "app/hud_widgets.py": "228d3c9b17ce1486708535c99f704bbef69014ab4fdb127de209448ad99118d9",
-    "app/hud_win32.py": "5746f3d2847e4658da72415c89cd2488a2b25f84a292248de43901a5c861c950",
+    "app/hud_win32.py": "a7b561e84c216d3ec3c8e54dd47a802134fafde859e90672b1232a7254923716",
     "app/jarvis.ico": "3120f81bb7092d5fb5b591834a4948f7c9a68d982a1238704793214cc6057b09",
-    "app/jarvis_hud.py": "f9367602c3f6032002ff91d68ae659e9f7f98e4f4849c56104b3a396a9812e39",
+    "app/jarvis_hud.py": "8ea10bc281c64e33ffb20428f5a59776ceaac4fc67fc70ba3955b1385bc458bf",
     "app/memory_tree.py": "20a04e303b0f584a015c265fe6e308d2052f742241cb166749f0693f5b5e0e5e",
     "app/memory_tree_parsing.py": "c284e66e5a031c3ade3779ad6c2cca5bfb6f9acd9af566e41f9e26103f57de1d",
     "app/mobile_gateway.py": "1cfe3f104b9933a22bc12cfc51f37b7f99729f54cb3a74b249d557f05abb634b",
@@ -166,6 +166,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-04T06:24:39.209854+00:00",
-  "version": "0.3.1-beta"
+  "signed_at": "2026-12-04T06:33:16.186338+00:00",
+  "version": "0.3.2-beta"
 }
