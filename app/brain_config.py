@@ -68,6 +68,7 @@ from app.http_providers import (  # noqa: E402
 from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
+from core.toolchain import find_managed_codex_cmd  # noqa: E402
 
 APP_DIR = Path(__file__).resolve().parent
 BRAIN_CONFIG_FILE = APP_DIR / ".brain_config.json"
@@ -648,20 +649,24 @@ def _find_agy_exe() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
-def _find_codex_cmd() -> list[str] | None:
-    npm_root = Path(os.path.expandvars(r"%APPDATA%\npm"))
-    codex_js = npm_root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-    node_exe = shutil.which("node") or (
-        r"C:\Program Files\nodejs\node.exe" if Path(r"C:\Program Files\nodejs\node.exe").exists() else None
-    )
-    if node_exe and codex_js.exists():
-        return [node_exe, str(codex_js)]
+def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
     for name in ("codex.cmd", "codex"):
         found = shutil.which(name)
         if found:
             return [found]
-    candidate = npm_root / "codex.cmd"
-    return [str(candidate)] if candidate.exists() else None
+    if appdata := os.environ.get("APPDATA"):
+        npm_root = Path(appdata) / "npm"
+        candidate = npm_root / "codex.cmd"
+        if candidate.is_file():
+            return [str(candidate)]
+        codex_js = npm_root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+        if codex_js.is_file():
+            program_files = os.environ.get("PROGRAMW6432") or os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+            default_node = Path(program_files) / "nodejs" / "node.exe"
+            node = shutil.which("node") or (str(default_node) if default_node.is_file() else None)
+            if node:
+                return [node, str(codex_js)]
+    return find_managed_codex_cmd(data_dir)
 
 
 def inspect_codex_auth_status() -> dict[str, Any]:

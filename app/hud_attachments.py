@@ -13,7 +13,7 @@ from itertools import islice
 from pathlib import Path
 
 from app.doc_extract import ARCHIVE_EXTS, IMAGE_EXTS, READABLE_TEXT_EXTS, decode_readable_preview
-from core.paths import ROOT_DIR, require_plain_path
+from core.paths import ROOT_DIR, require_plain_path, resolve_project_workspace
 
 
 VIDEO_EXTS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"})
@@ -268,3 +268,11 @@ def build_directory_attachment(directory: Path, output_dir: Path) -> Path:
             attempt += 1
             continue
         return path
+
+
+def stage_directory_drop(directory: Path, output_dir: Path) -> tuple[Path, Path]:
+    """Keep the live project path separate from its cached static manifest."""
+    original = resolve_project_workspace(directory)
+    if original is None:
+        raise ValueError("directory drop requires a safe local project workspace")
+    return build_directory_attachment(original, output_dir), original

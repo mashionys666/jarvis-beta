@@ -264,6 +264,16 @@ proposal_conflict = "The proposal changed. Review the full text again before dec
 proposal_exists = "A skill with this name is already mounted."
 empty_proposals = "No skill proposals are awaiting review."
 
+[cockpit.evolve]
+title = "Evolution rollback"
+action = "Roll back this version"
+loading = "Checking rollback status…"
+empty = "No evolution is available to roll back."
+unavailable = "Rollback is unavailable."
+target = "Undo evolution {id}."
+running = "Rolling back…"
+done = "Rolled back to {head}."
+
 [cockpit.quota]
 title = "Antigravity subscription quota remaining"
 five_hour = "5-hour quota"

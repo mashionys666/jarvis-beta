@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
@@ -18,7 +19,8 @@ from core import lineage
 from core.contracts import ContextFirewall
 from core.i18n import get_lang, normalize_lang
 from core.isolation_guard import Ring0IntegrityGuard
-from core.paths import ROOT_DIR
+from core.paths import ROOT_DIR, is_safe_project_workspace as is_safe_project_workspace, safe_project_workspace_dirs
+from core.triage_guard import extract_trusted_project_paths
 
 
 ESCALATE_RE = re.compile(
@@ -184,9 +186,16 @@ _ARCHIVE_PREVIEW_LABELS = {
 }
 
 
-def _format_attachment_prompt(attachments: list[Path]) -> str:
+def extract_project_dirs_from_prompt(trusted_text: str, dropped_dirs: Sequence[str | Path] = ()) -> list[str]:
+    return safe_project_workspace_dirs((*dropped_dirs, *extract_trusted_project_paths(trusted_text)))
+
+
+def _format_attachment_prompt(attachments: list[Path], project_dirs: Sequence[str] = ()) -> str:
+    workspaces = ""
+    if project_dirs:
+        workspaces = "\n[本地项目工作区]\n" + "\n".join(f"- {directory}" for directory in project_dirs) + "\n"
     if not attachments:
-        return ""
+        return workspaces
     lines = ["\n[老板附带的本地媒体/文件（请直接读取处理）]"]
     previews: list[str] = []
     for p in attachments:
@@ -199,7 +208,7 @@ def _format_attachment_prompt(attachments: list[Path]) -> str:
             if status == "ok" and txt:
                 preview = ContextFirewall.wrap_untrusted(f"attachment:{p.name}", txt, max_chars=8000)
                 previews.append(f"\n--- [{label}：{p.name}] ---\n{preview}")
-    return "\n".join(lines) + "\n" + "".join(previews)
+    return workspaces + "\n".join(lines) + "\n" + "".join(previews)
 
 
 PROTECTED_CORE_FILES = (
@@ -216,27 +225,6 @@ PROTECTED_CORE_FILES = (
     ROOT_DIR / "app" / "policy.py",
     ROOT_DIR / "app" / "mobile_gateway.py",
 )
-EXACT_CONFIRM_SET = {
-    "确认", "确认修改", "确认改", "同意", "同意修改", "准了",
-    "可以改", "改吧", "没问题改吧", "好的改吧", "ok", "yes", "confirm",
-}
-EXACT_CANCEL_SET = {"取消", "算了", "别改", "不要改", "不改", "cancel", "no"}
-PUNCT_STRIP_RE = re.compile(r"[\s，,。\.！!？?~～、；;：:\"'“”‘’]+")
-
-
-def _normalize_short_reply(text: str) -> str:
-    return PUNCT_STRIP_RE.sub("", text.strip().lower())
-
-
-def _is_exact_confirm(text: str) -> bool:
-    """整句精确匹配二次确认，杜绝 'token'/'book'/'执行脚本' 等子串误放行。"""
-    norm = _normalize_short_reply(text)
-    return bool(norm) and norm in EXACT_CONFIRM_SET
-
-
-def _is_exact_cancel(text: str) -> bool:
-    norm = _normalize_short_reply(text)
-    return bool(norm) and norm in EXACT_CANCEL_SET
 
 
 def _resolve_active_ring0_guard(
@@ -270,11 +258,10 @@ def _snapshot_core_files(
 
 def _detect_and_revert_core_changes(
     before: dict[str, object] | None,
-    allow_modify: bool,
     *,
     guard: Ring0IntegrityGuard | None = None,
 ) -> list[str]:
-    """向后兼容委托钩子：通过 `Ring0IntegrityGuard.verify_and_restore` 原子恢复未授权篡改，或刷新获批密封。"""
+    """Restore protected files after ordinary chat execution."""
     import app.backends as _b
 
     active = guard
@@ -284,13 +271,6 @@ def _detect_and_revert_core_changes(
             active = cand
     if active is None:
         return []
-
-    if allow_modify:
-        verdict = active.verify_and_restore(restore=False)
-        touched = list(verdict.get("tampered_files") or [])
-        if touched:
-            active.seal_golden_state(_internal_gate_bypass=True)
-        return touched
 
     verdict = active.verify_and_restore(restore=True)
     return list(verdict.get("tampered_files") or [])
@@ -319,7 +299,6 @@ class _ChannelState:
         self.lock: asyncio.Lock | None = None
         self.turn_count: int = 0
         self.last_active: float = time.monotonic()
-        self.awaiting_core_confirm: bool = False
         self.busy: bool = False
         self.pending_ledger_reset = False
         self.orchestra_handoff: list[tuple[str, str]] = []
@@ -334,6 +313,8 @@ class _ChannelState:
         self.last_route: RouteDecision | None = None
         self.last_slot = "fast"
         self.recent_dialogue: list[tuple[str, str]] = []
+        self.active_project_dirs: list[str] = []
+        self.pending_evolution: dict | None = None
 
     def clear_routing_context(self) -> None:
         self.last_route = None

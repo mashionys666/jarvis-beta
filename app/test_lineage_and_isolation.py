@@ -47,6 +47,7 @@ from core.self_evolve import (  # noqa: E402
     audit_evolution_diff,
     create_evolution_session,
     discard_evolution_session,
+    ensure_local_git_baseline,
     issue_cockpit_evolution_token,
     promote_evolution,
     rollback_last_evolution,
@@ -438,11 +439,6 @@ class TestSelfEvolveSandbox(unittest.TestCase):
         self.repo_dir.mkdir(parents=True, exist_ok=True)
         self.seal_path = Path(self._tmp.name) / "test_seal.bin"
 
-        # 初始化独立临时 Git 仓库
-        self._git("init")
-        self._git("config", "user.name", "Test Runner")
-        self._git("config", "user.email", "test@jarvis.local")
-
         (self.repo_dir / "core").mkdir()
         (self.repo_dir / "app").mkdir()
         (self.repo_dir / "tests").mkdir()
@@ -455,8 +451,7 @@ class TestSelfEvolveSandbox(unittest.TestCase):
             "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
             encoding="utf-8",
         )
-        self._git("add", "-A")
-        self._git("commit", "-m", "initial commit")
+        ensure_local_git_baseline(self.repo_dir)
 
         # 绑定测试态 2FA 密钥（使用测试态临时根密钥签发授权印章）
         evolve_root_priv = Ed25519PrivateKey.generate()
@@ -608,7 +603,10 @@ class TestSelfEvolveSandbox(unittest.TestCase):
         self.assertTrue(self.ring0.verify_and_restore()["intact"])
 
         # 测试一键原子回滚
-        rb = rollback_last_evolution(repo_root=self.repo_dir, ring0_guard=self.ring0)
+        rb = rollback_last_evolution(
+            repo_root=self.repo_dir, ring0_guard=self.ring0, local_owner_confirmed=True,
+            expected_diff_sha256=ok_prom.diff_sha256,
+        )
         self.assertTrue(rb["ok"], rb.get("error"))
         self.assertNotIn("def mul", (self.repo_dir / "app" / "calc.py").read_text(encoding="utf-8"))
         self.assertTrue(self.ring0.verify_and_restore()["intact"])

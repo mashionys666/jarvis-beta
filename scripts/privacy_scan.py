@@ -46,7 +46,7 @@ DEFAULT_STRICT_WORDS: tuple[str, ...] = ()
 _ALLOWED_EMAIL_DOMAINS = {"example.com", "example.org", "jarvis.local", "users.noreply.github.com"}
 
 EXCLUDE_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist", "workspace",
-                          "instance", "logs", "orders", ".tls", "memory"})
+                          "instance", "logs", "orders", ".tls", "memory", "toolchain"})
 EXCLUDE_REL_PREFIXES = ("app/.attachments/", "app/.outbox/")
 EXCLUDE_REL_FILES = frozenset({
     "RELEASE_MANIFEST.sig", "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html",
@@ -97,7 +97,7 @@ def _is_private_ip(ip: str) -> bool:
 
 def _excluded(rel: str) -> bool:
     parts = rel.split("/")
-    if any(p in EXCLUDE_DIRS for p in parts):
+    if any(p.casefold() in EXCLUDE_DIRS for p in parts):
         return True
     if rel.startswith(EXCLUDE_REL_PREFIXES) or rel in EXCLUDE_REL_FILES:
         return True
@@ -182,7 +182,7 @@ def _scan_line(line: str, author_ips: set[str], path_tokens: list[str]) -> list[
     for m in _EMAIL_RE.finditer(line):
         full, dom = m.group(0).lower(), m.group(1).lower()
         local = full.split("@", 1)[0]
-        if dom in _ALLOWED_EMAIL_DOMAINS or local.startswith("noreply"):
+        if dom in _ALLOWED_EMAIL_DOMAINS or local.startswith("noreply") or full == "local@jarvis.internal":
             continue
         if dom.endswith((".png", ".jpg", ".js", ".py", ".md")):
             continue

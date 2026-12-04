@@ -19,7 +19,7 @@ SIG_FILENAME = "RELEASE_MANIFEST.sig"
 ENGINE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates")
 ENGINE_FILES = ("jarvis_ctl.py", "requirements.txt", ".env.example", "AGENTS.md",
                 "一键安装启动_Setup.bat", "打开全息总览.vbs", "启动Jarvis助手.vbs")
-EXCLUDED = set("""instance memory logs dashboard orders workspace build dist .git .venv venv
+EXCLUDED = set("""instance memory logs dashboard orders workspace build dist toolchain .git .venv venv
 __pycache__ .tls .attachments .outbox .brain_config.json .cockpit_auth.json .model_catalog.json
 .eq_state.json agents.local.md .privacy_rules.local.json .env .jarvis_lang .skills_state.json
 .mail_state.json .feishu_token_cache.json""".split())

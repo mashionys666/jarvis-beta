@@ -6,7 +6,7 @@
 - `cockpit`  ：拉起原生感无地址栏全息总览桌面窗口（或管理本机守护服务）；
 - `sentinel` ：启动/单次触发超轻量远程唤醒哨兵；
 - `worker`   ：统一管控独立副业工坊守护进程；
-- `janitor`  ：查看或执行本机附件、对话账本与 Jarvis 自有 Antigravity 会话清理；
+- `janitor`  ：查看或执行本机附件、对话账本、Jarvis 自有 Antigravity 会话或工具链清理；
 - `evolve`   ：受控自迭代演进区创建、静态门禁审计、2FA 授权合入与一键原子回滚；
 - `lineage`  ：命令行查看开发者签名状态、签发挑战或校验 2FA 动态码；
 - `harden`   ：预览或提权部署 `jarvis-agent` 低权标准账户与 Ring-0 黄金密封核验；
@@ -546,6 +546,7 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
         audit_evolution_diff,
         create_evolution_session,
         discard_evolution_session,
+        evolution_status,
         promote_evolution,
         rollback_last_evolution,
     )
@@ -587,7 +588,15 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if sub_act == "rollback":
-        res = rollback_last_evolution(ring0_guard=Ring0IntegrityGuard())
+        status = evolution_status()
+        if not status.can_rollback:
+            print(json.dumps({"ok": False, "error": "当前没有可直接回滚的自迭代。"}, ensure_ascii=False))
+            return 1
+        res = rollback_last_evolution(
+            local_owner_confirmed=True, expected_diff_sha256=status.diff_sha256,
+            expected_head=status.current_head, expected_session_id=status.session_id,
+            ring0_guard=Ring0IntegrityGuard(),
+        )
         print(json.dumps(dict(res), ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
@@ -736,6 +745,13 @@ def _cmd_update(args):
 
 
 def _cmd_janitor(args: argparse.Namespace) -> int:
+    if args.purge_toolchain:
+        from core.toolchain import purge_managed_toolchain
+
+        result = purge_managed_toolchain(dry_run=args.dry_run)
+        print(json.dumps({"toolchain": result}, ensure_ascii=False))
+        return int(not result["ok"])
+
     from scripts.memory_guard import run_storage_janitor
 
     result = run_storage_janitor(dry_run=args.dry_run)
@@ -756,8 +772,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--apply", action="store_true")
     update.add_argument("--json", action="store_true")
 
-    janitor = sub.add_parser("janitor", help="清理附件、对话账本与 Jarvis 自有 Antigravity 会话")
+    janitor = sub.add_parser("janitor", help="清理附件、对话账本、Jarvis 自有 Antigravity 会话或工具链")
     janitor.add_argument("--dry-run", action="store_true", help="预览清理数量和可释放空间")
+    janitor.add_argument("--purge-toolchain", action="store_true", help="仅清理 Jarvis 自管工具链")
 
     p_install = sub.add_parser("install", help="初始化本机实例并创建桌面与开始菜单快捷方式")
     p_install.add_argument("--no-launch", action="store_true")

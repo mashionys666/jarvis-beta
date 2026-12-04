@@ -10,7 +10,7 @@
    - 隔离回归测试：仅静态扫描通过后，在 `JARVIS_TEST_MODE=1` 净化环境 + `WinJobProcessGuard` 中运行单测；
    - 计算精确绑定内容与状态的确定性 `diff_sha256`，彻底防御先审后改（TOCTOU）掉包攻击。
 3. 带外硬件/密码学授权合入 (`promote_evolution`) 与一键原子回滚 (`rollback_last_evolution`)：
-   - 必须通过手机 2FA (`core.lineage.verify_creator_code`) 或绑定精确 `diff_sha256` 的 Cockpit PBKDF2 门禁令牌验真；
+   - 支持手机 2FA、Cockpit 门禁令牌，以及绑定审计摘要的本机主人确认；
    - 合并前自动镌刻回滚锚点（Git Tag + 账本），合并后同步刷新 `Ring0IntegrityGuard` DPAPI 黄金密封。
 """
 
@@ -25,20 +25,26 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.file_store import file_lock, read_json, write_json
 from core.isolation_guard import (
     CREATE_NO_WINDOW,
     Ring0IntegrityGuard,
     run_isolated_subprocess,
 )
 from core.lineage import verify_creator_code
+from core.paths import require_plain_path
+from core.release_integrity import ENGINE_DIRS, ENGINE_FILES, excluded
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -49,8 +55,13 @@ HARD_BLOCKED_RING0_PATHS: frozenset[str] = frozenset(
         "core/isolation_guard.py",
         "core/self_evolve.py",
         "core/ipc_bus.py",
+        "app/self_evolve_bridge.py",
         ".env",
+        ".privacy_rules.local.json",
+        "AGENTS.local.md",
+        "app/.brain_config.json",
         "memory/.lineage_seal.bin",
+        "memory/context_ledger.db",
         "memory/.ring0_manifest.bin",
         "memory/.ipc_bus_token.bin",
         "app/.cockpit_auth.json",
@@ -68,8 +79,22 @@ CRITICAL_CHARTER_PATHS: frozenset[str] = frozenset(
         "app/backends.py",
         "app/brain_config.py",
         "app/policy.py",
+        "app/orchestrator_execution.py",
+        "scripts/cockpit_inbox_api.py",
     }
 )
+
+_PRIVATE_COMPONENTS = frozenset({
+    ".git", ".privacy_rules.local.json", "agents.local.md", ".brain_config.json",
+    ".cockpit_auth.json", ".lineage_seal.bin", ".ring0_manifest.bin", ".ipc_bus_token.bin",
+    ".jarvis_sovereign", ".gemini", "context_ledger.db", "toolchain",
+})
+_HARD_BLOCKED = frozenset(path.casefold() for path in HARD_BLOCKED_RING0_PATHS)
+_CHARTER_PATHS = frozenset(path.casefold() for path in CRITICAL_CHARTER_PATHS)
+_GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_SCRATCH_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+_LOCAL_GIT_NAME = "Jarvis Local Guard"
+_LOCAL_GIT_EMAIL = "local@jarvis.internal"
 
 _FORBIDDEN_BUILTIN_CALLS: frozenset[str] = frozenset({"eval", "exec", "compile", "__import__"})
 _FORBIDDEN_ATTR_CALLS: frozenset[tuple[str, str]] = frozenset(
@@ -113,27 +138,28 @@ class AttrDict(dict[str, Any]):
             raise AttributeError(item) from exc
 
 
-def _norm_rel(path_str: str) -> str:
-    return path_str.replace("\\", "/").strip().lstrip("./")
-
-
 def _run_git(
     args: Sequence[str],
     *,
     cwd: Path,
     check: bool = True,
+    index_file: Path | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     creationflags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    env = dict(os.environ)
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(index_file)
     env.setdefault("LC_ALL", "C.UTF-8")
     res = subprocess.run(
-        ["git", "-c", "core.quotepath=false", *args],
+        ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "--literal-pathspecs", *args],
         cwd=str(cwd),
+        input=input_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors="surrogateescape",
         env=env,
         creationflags=creationflags,
     )
@@ -144,24 +170,112 @@ def _run_git(
     return res
 
 
+def _private_path(rel: str) -> bool:
+    return any(
+        part in _PRIVATE_COMPONENTS or part == ".env"
+        or (part.startswith(".env.") and part != ".env.example")
+        or part.startswith("context_ledger.db-")
+        for part in rel.casefold().split("/")
+    )
+
+
+def _blocked_path(rel: str) -> bool:
+    return _private_path(rel) or rel.casefold() in _HARD_BLOCKED
+
+
+def _critical_path(rel: str) -> bool:
+    lower = rel.casefold()
+    return lower in _CHARTER_PATHS or (
+        lower.startswith("templates/") and lower.rsplit("/", 1)[-1] in {"rules.md", "profile.md", "heartbeat.md"}
+    )
+
+
+def _write_commit(repo: Path, tree: str, message: str, *, parent: str | None = None) -> str:
+    args = [
+        "-c", f"user.name={_LOCAL_GIT_NAME}", "-c", f"user.email={_LOCAL_GIT_EMAIL}",
+        "-c", "commit.gpgSign=false", "commit-tree", tree,
+    ]
+    if parent is not None:
+        args.extend(["-p", parent])
+    return _run_git([*args, "-m", message], cwd=repo).stdout.strip()
+
+
+def _plain_file(path: Path) -> bool:
+    try:
+        info = require_plain_path(path).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"非普通文件：{path.name}")
+    return True
+
+
+def _stage_paths(repo: Path, paths: list[str], *, index_file: Path | None = None) -> None:
+    if paths:
+        _run_git(
+            ["add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            cwd=repo, index_file=index_file, input_text="\0".join(paths) + "\0",
+        )
+
+
+def ensure_local_git_baseline(repo_root: Path | str = ROOT_DIR) -> bool:
+    """Initialize a local main branch and golden tag for an unpacked engine."""
+    repo = Path(repo_root).resolve()
+    if os.environ.get("JARVIS_TEST_MODE") == "1" and repo == ROOT_DIR:
+        return False
+    if (repo / ".git").exists() or not shutil.which("git"):
+        return False
+
+    _run_git(["init", "-b", "main", "--template="], cwd=repo)
+    _run_git(["config", "--local", "user.name", _LOCAL_GIT_NAME], cwd=repo)
+    _run_git(["config", "--local", "user.email", _LOCAL_GIT_EMAIL], cwd=repo)
+    engine_dirs = {*ENGINE_DIRS, ".agents", ".github", "tests"}
+    engine_files = {*ENGINE_FILES, ".gitignore", ".gitattributes", ".public-export-excludes", "LICENSE", "README.md"}
+    charter_files = {"memory/rules.md", "memory/profile.md", "dashboard/heartbeat.md"}
+    candidates = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo).stdout.split("\0")
+    paths = []
+    for rel in filter(None, candidates):
+        parts = rel.split("/")
+        if _private_path(rel) or not (
+            rel in engine_files or rel.casefold() in charter_files
+            or (parts[0] in engine_dirs and not any(excluded(part) for part in parts[1:]))
+        ):
+            continue
+        try:
+            if _plain_file(repo / rel):
+                paths.append(rel)
+        except ValueError:
+            continue
+    _stage_paths(repo, paths)
+    tree = _run_git(["write-tree"], cwd=repo).stdout.strip()
+    baseline = _write_commit(repo, tree, "chore: initialize local Jarvis baseline")
+    _run_git(
+        ["update-ref", "--stdin", "-z"], cwd=repo,
+        input_text=f"create refs/heads/main\0{baseline}\0create refs/tags/jarvis-golden-init\0{baseline}\0",
+    )
+    return True
+
+
 def _resolve_paths(
     repo_root: Path | str | None,
     worktree_base: Path | str | None,
 ) -> tuple[Path, Path]:
     repo = (Path(repo_root) if repo_root is not None else ROOT_DIR).resolve()
     wt_base = (
-        Path(worktree_base).resolve()
+        require_plain_path(Path(worktree_base))
         if worktree_base is not None
-        else (repo / "workspace" / "evolve_wt").resolve()
+        else require_plain_path(repo / "workspace" / "evolve_wt")
     )
+    if wt_base == repo or wt_base in repo.parents:
+        raise ValueError("演进工作区必须与主仓目录隔离。")
     return repo, wt_base
 
 
 def _session_meta_file(wt_base: Path, session_id: str) -> Path:
     safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "", session_id)
-    if not safe_id or safe_id != session_id:
+    if not safe_id or safe_id != session_id or safe_id.startswith(".") or ".." in safe_id:
         raise ValueError(f"Invalid evolution session_id: {session_id!r}")
-    return wt_base / ".sessions" / f"{safe_id}.json"
+    return require_plain_path(wt_base / ".sessions" / f"{safe_id}.json")
 
 
 # ---------------------------------------------------------------------------
@@ -176,9 +290,10 @@ def create_evolution_session(
 ) -> AttrDict:
     """基于 `git worktree` 在 `workspace/evolve_wt/<session_id>` 创建独立演进沙箱分支。"""
     repo, wt_base = _resolve_paths(repo_root, worktree_base)
+    ensure_local_git_baseline(repo)
     sid = session_id or f"ev-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
     meta_path = _session_meta_file(wt_base, sid)
-    wt_path = (wt_base / sid).resolve()
+    wt_path = require_plain_path(wt_base / sid)
     branch_name = f"evolve/{sid}"
 
     if wt_path.exists():
@@ -201,7 +316,11 @@ def create_evolution_session(
         "last_audit_diff_sha256": None,
         "status": "open",
     }
-    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        write_json(meta_path, meta)
+    except OSError:
+        _remove_worktree(repo, wt_path, branch_name)
+        raise
     return AttrDict(meta)
 
 
@@ -214,22 +333,18 @@ def discard_evolution_session(
     """安全清理并丢弃指定的自迭代沙箱 worktree 与临时分支。"""
     repo, wt_base = _resolve_paths(repo_root, worktree_base)
     meta_path = _session_meta_file(wt_base, session_id)
-    wt_path = (wt_base / session_id).resolve()
-    branch_name = f"evolve/{session_id}"
+    wt_path = require_plain_path(wt_base / session_id)
+    _remove_worktree(repo, wt_path, f"evolve/{session_id}")
+    meta = read_json(meta_path, {})
+    if meta and meta.get("status") != "promoted":
+        meta["status"] = "discarded"
+        write_json(meta_path, meta)
 
-    if wt_path.exists():
-        _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=repo, check=False)
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
-    _run_git(["worktree", "prune"], cwd=repo, check=False)
-    _run_git(["branch", "-D", branch_name], cwd=repo, check=False)
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["status"] = "discarded"
-            meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        except Exception:
-            pass
+
+def _remove_worktree(repo: Path, wt_path: Path, branch: str) -> None:
+    if wt_path.is_dir():
+        _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=repo)
+    _run_git(["branch", "-D", branch], cwd=repo, check=False)
 
 
 # ---------------------------------------------------------------------------
@@ -276,66 +391,199 @@ def scan_python_ast_security(source: str, rel_path: str) -> list[str]:
     return findings
 
 
-def _collect_worktree_changes(wt_path: Path, base_commit: str) -> dict[str, str]:
-    """收集 worktree 相对于 `base_commit` 的全部变更文件（含已提交、暂存、未暂存与未跟踪文件）。"""
-    changes: dict[str, str] = {}
+@dataclass
+class _EvolutionSnapshot:
+    tree: str = ""
+    diff_sha256: str = ""
+    changed_files: list[str] = field(default_factory=list)
+    blocked_files: list[str] = field(default_factory=list)
+    unsafe_files: list[str] = field(default_factory=list)
 
-    # 1) base_commit..HEAD 已提交差异
-    diff_committed = _run_git(["diff", "--name-status", f"{base_commit}..HEAD"], cwd=wt_path)
-    for line in diff_committed.stdout.splitlines():
-        parts = line.strip().split("\t")
-        if len(parts) >= 2:
-            status_code = parts[0][0]
-            if status_code == "R" and len(parts) >= 3:
-                changes[_norm_rel(parts[1])] = "D"
-                changes[_norm_rel(parts[2])] = "M"
-            else:
-                changes[_norm_rel(parts[-1])] = status_code
 
-    # 2) 工作区与暂存区（含未跟踪新文件）
-    porcelain = _run_git(["status", "--porcelain", "-uall"], cwd=wt_path)
-    for raw in porcelain.stdout.splitlines():
-        if len(raw) < 4:
+def _tree_diff(repo: Path, base: str, tree: str) -> tuple[str, list[tuple[str, str]]]:
+    raw = _run_git(
+        ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", base, tree, "--"],
+        cwd=repo,
+    ).stdout
+    pieces = raw.split("\0")
+    changes = [(pieces[i + 1], pieces[i].split()[1]) for i in range(0, len(pieces) - 1, 2)]
+    return raw, changes
+
+
+def _diff_digest(base: str, raw: str) -> str:
+    return hashlib.sha256(
+        f"JarvisOS:EvolutionDiff:v2|base={base}\0{raw}".encode("utf-8", "surrogateescape")
+    ).hexdigest()
+
+
+def _capture_snapshot(wt_path: Path, base: str) -> _EvolutionSnapshot:
+    committed = _run_git(
+        ["diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--"], cwd=wt_path,
+    ).stdout.split("\0")
+    status = _run_git(
+        ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"],
+        cwd=wt_path,
+    ).stdout.split("\0")
+    changed = set(filter(None, committed))
+    unstaged = set()
+    for item in filter(None, status):
+        rel = item[3:].rstrip("/")
+        if item.startswith("!!") and not _blocked_path(rel):
             continue
-        xy = raw[:2]
-        rest = raw[3:].strip()
-        if " -> " in rest:
-            old_p, new_p = rest.split(" -> ", 1)
-            changes[_norm_rel(old_p)] = "D"
-            changes[_norm_rel(new_p)] = "M"
-        else:
-            code = "A" if xy == "??" else (xy.strip()[0] if xy.strip() else "M")
-            changes[_norm_rel(rest)] = code
+        changed.add(rel)
+        unstaged.add(rel)
+    blocked = sorted(rel for rel in changed if _blocked_path(rel))
+    if blocked:
+        return _EvolutionSnapshot(changed_files=sorted(changed), blocked_files=blocked)
 
-    # 排除内部临时字节码
-    return {
-        k: v
-        for k, v in sorted(changes.items())
-        if "__pycache__/" not in k and not k.endswith(".pyc")
-    }
+    head_paths = set(_run_git(["ls-tree", "-r", "--name-only", "-z", "HEAD"], cwd=wt_path).stdout.split("\0"))
+    paths = []
+    unsafe = []
+    for rel in sorted(unstaged):
+        if _SCRATCH_DIRS.intersection(rel.split("/")) or rel.endswith(".pyc"):
+            continue
+        try:
+            if _plain_file(wt_path / rel) or rel in head_paths:
+                paths.append(rel)
+        except ValueError:
+            unsafe.append(rel)
+    if unsafe:
+        return _EvolutionSnapshot(changed_files=sorted(changed), unsafe_files=unsafe)
+
+    # Build an immutable tree without changing the session index or the owner's checkout.
+    with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=wt_path.parent) as tmp:
+        index = Path(tmp) / "index"
+        _run_git(["read-tree", "HEAD"], cwd=wt_path, index_file=index)
+        _stage_paths(wt_path, paths, index_file=index)
+        tree = _run_git(["write-tree"], cwd=wt_path, index_file=index).stdout.strip()
+    raw, changes = _tree_diff(wt_path, base, tree)
+    return _EvolutionSnapshot(
+        tree=tree,
+        diff_sha256=_diff_digest(base, raw),
+        changed_files=sorted(rel for rel, _ in changes),
+        blocked_files=sorted(rel for rel, _ in changes if _blocked_path(rel)),
+        unsafe_files=sorted(rel for rel, mode in changes if mode not in {"000000", "100644", "100755"}),
+    )
 
 
-def _compute_canonical_diff_sha256(
+def _load_session(repo: Path, wt_base: Path, session_id: str) -> tuple[Path, Path, dict]:
+    meta_path = _session_meta_file(wt_base, session_id)
+    wt_path = require_plain_path(wt_base / session_id)
+    meta = read_json(meta_path, {})
+    if (meta.get("status") != "open" or meta.get("worktree_path") != str(wt_path)
+            or meta.get("repo_root") != str(repo)
+            or meta.get("branch") != f"evolve/{session_id}"
+            or not _GIT_OID.fullmatch(str(meta.get("base_commit", "")))
+            or not wt_path.is_dir()):
+        raise ValueError("演进会话不存在或工作区无效。")
+    branch = _run_git(["symbolic-ref", "-q", "HEAD"], cwd=wt_path, check=False).stdout.strip()
+    if branch != f"refs/heads/evolve/{session_id}":
+        raise ValueError("演进分支与会话记录不一致。")
+    return meta_path, wt_path, meta
+
+
+def commit_evolution_session(
+    session_id: str,
+    *,
+    repo_root: Path | str | None = None,
+    worktree_base: Path | str | None = None,
+) -> str | None:
+    """Save a draft commit when the worktree contains a stageable proposal."""
+    repo, wt_base = _resolve_paths(repo_root, worktree_base)
+    _, wt_path, meta = _load_session(repo, wt_base, session_id)
+    snapshot = _capture_snapshot(wt_path, meta["base_commit"])
+    if snapshot.blocked_files or snapshot.unsafe_files or not snapshot.changed_files:
+        return None
+    commit = _write_commit(
+        wt_path, snapshot.tree, f"feat(evolve): draft {session_id}", parent=meta["base_commit"],
+    )
+    _run_git(["reset", "--mixed", commit], cwd=wt_path)
+    return commit
+
+
+def _default_test_command(wt_path: Path, changed_files: list[str]) -> list[str]:
+    python = [sys.executable, "-B", "-m", "unittest"]
+    if (wt_path / "tests").is_dir():
+        return [*python, "discover", "-s", "tests"]
+    standard_tests = (
+        "app/test_cli_bootstrap_onboarding.py", "app/test_agy_janitor.py",
+        "app/test_sprint4_skill_governance.py", "scripts/test_privacy_scan.py",
+    )
+    changed_tests = [
+        rel for rel in changed_files if rel.endswith(".py") and Path(rel).name.startswith("test_")
+    ]
+    test_files = [rel for rel in dict.fromkeys((*standard_tests, *changed_tests)) if (wt_path / rel).is_file()]
+    return [*python, *test_files] if test_files else [*python, "discover"]
+
+
+def _audit_snapshot(
     wt_path: Path,
-    base_commit: str,
-    changes: dict[str, str],
-) -> str:
-    """对基准提交 + 全部变更文件相对路径 + 实时内容字节计算防篡改 SHA-256。"""
-    hasher = hashlib.sha256()
-    hasher.update(f"JarvisOS:EvolutionDiff:v1|base={base_commit}\n".encode("utf-8"))
-    for rel, status in sorted(changes.items()):
-        abs_p = (wt_path / rel).resolve()
-        if abs_p.is_file():
-            file_sha = hashlib.sha256(abs_p.read_bytes()).hexdigest()
-            hasher.update(f"{status}|{rel}|{file_sha}\n".encode("utf-8"))
-        else:
-            hasher.update(f"D|{rel}|DELETED\n".encode("utf-8"))
-    return hasher.hexdigest()
+    base: str,
+    snapshot: _EvolutionSnapshot,
+    *,
+    run_tests: bool,
+    test_cmd: Sequence[str] | None,
+    test_timeout: float,
+) -> AttrDict:
+    critical = [rel for rel in snapshot.changed_files if _critical_path(rel)]
+    report = AttrDict(
+        allowed=False, verdict="PASSED", risk_level="CRITICAL_RING0" if critical else "STANDARD",
+        changed_files=snapshot.changed_files, blocked_files=snapshot.blocked_files, critical_files=critical,
+        ast_findings=[], tests_ran=False, tests_passed=False, test_output="",
+        diff_sha256=snapshot.diff_sha256, tree=snapshot.tree, diff_summary="",
+    )
+    if snapshot.blocked_files:
+        report.update(verdict="BLOCKED_RING0", risk_level="BLOCKED_RING0")
+        return report
+    if snapshot.unsafe_files:
+        report.update(verdict="BLOCKED_FILE_TYPE", blocked_files=snapshot.unsafe_files)
+        return report
+    if not snapshot.changed_files:
+        report.update(verdict="EMPTY_DIFF", risk_level="NONE")
+        return report
+
+    _, changes = _tree_diff(wt_path, base, snapshot.tree)
+    for rel, mode in changes:
+        if rel.lower().endswith(".py") and mode != "000000":
+            src = _run_git(["show", f"{snapshot.tree}:{rel}"], cwd=wt_path).stdout
+            report.ast_findings.extend(scan_python_ast_security(src, rel))
+    if report.ast_findings:
+        report["verdict"] = "BLOCKED_AST"
+        return report
+
+    report["diff_summary"] = _run_git(
+        ["diff", "--shortstat", "--no-ext-diff", base, snapshot.tree, "--"], cwd=wt_path,
+    ).stdout.strip()
+    if run_tests:
+        eff_cmd = list(test_cmd) if test_cmd is not None else _default_test_command(wt_path, snapshot.changed_files)
+        try:
+            with tempfile.TemporaryDirectory(prefix=".test-", dir=wt_path.parent) as tmp:
+                proc_res = run_isolated_subprocess(
+                    eff_cmd, cwd=wt_path, timeout=test_timeout,
+                    extra_env={
+                        "JARVIS_TEST_MODE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                        "JARVIS_DATA_DIR": tmp, "HOME": tmp, "USERPROFILE": tmp,
+                        "APPDATA": tmp, "LOCALAPPDATA": tmp,
+                        "JARVIS_ENV_FILE": str(Path(tmp) / "fixture.env"),
+                        "JARVIS_BUTLER_RUNTIME_DIR": str(Path(tmp) / "butler_runtime"),
+                    },
+                )
+        except subprocess.TimeoutExpired:
+            report.update(verdict="TESTS_FAILED", tests_ran=True, test_output="回归测试超时。")
+            return report
+        report["tests_ran"] = True
+        report["test_output"] = ((proc_res.stdout or "") + "\n" + (proc_res.stderr or "")).strip()[-4000:]
+        if proc_res.returncode != 0 or (test_cmd is None and re.search(r"\bRan 0 tests\b", report.test_output)):
+            report["verdict"] = "TESTS_FAILED"
+            return report
+        after_tests = _capture_snapshot(wt_path, base)
+        if after_tests.blocked_files or after_tests.unsafe_files or after_tests.diff_sha256 != snapshot.diff_sha256:
+            report["verdict"] = "DIFF_CHANGED_DURING_TESTS"
+            return report
+    report.update(allowed=True, tests_passed=True)
+    return report
 
 
-# ---------------------------------------------------------------------------
-# 3. 静态门禁与隔离回归测试入口 `audit_evolution_diff`
-# ---------------------------------------------------------------------------
 def audit_evolution_diff(
     worktree_path: Path | str,
     *,
@@ -344,159 +592,26 @@ def audit_evolution_diff(
     test_cmd: Sequence[str] | None = None,
     test_timeout: float = 90.0,
 ) -> AttrDict:
-    """对演进沙箱执行静态安全门禁、AST 后门扫描与 `JARVIS_TEST_MODE=1` 回归单测。"""
-    wt_path = Path(worktree_path).resolve()
+    """Audit the worktree's exact Git tree and bind an approval to the tested snapshot."""
+    wt_path = require_plain_path(Path(worktree_path))
     if not wt_path.is_dir():
         raise FileNotFoundError(f"Worktree path does not exist: {wt_path}")
 
-    meta_candidate = wt_path.parent / ".sessions" / f"{wt_path.name}.json"
-    meta_obj: dict[str, Any] | None = None
-    if meta_candidate.is_file():
-        try:
-            meta_obj = json.loads(meta_candidate.read_text(encoding="utf-8"))
-        except Exception:
-            meta_obj = None
-
-    eff_base = (
-        base_commit
-        or (str(meta_obj["base_commit"]) if meta_obj and meta_obj.get("base_commit") else None)
-        or _run_git(["rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+    meta_path = _session_meta_file(wt_path.parent, wt_path.name)
+    meta = read_json(meta_path, {})
+    base = base_commit or meta.get("base_commit") or _run_git(["rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
+    snapshot = _capture_snapshot(wt_path, base)
+    report = _audit_snapshot(
+        wt_path, base, snapshot, run_tests=run_tests, test_cmd=test_cmd, test_timeout=test_timeout,
     )
+    if meta:
+        meta["last_audit_diff_sha256"] = report.diff_sha256 if report.allowed else None
+        meta["last_risk_level"] = report.risk_level
+        if run_tests:
+            meta["last_tested_diff_sha256"] = report.diff_sha256 if report.allowed and report.tests_ran else None
+        write_json(meta_path, meta)
+    return report
 
-    changes = _collect_worktree_changes(wt_path, eff_base)
-    diff_sha256 = _compute_canonical_diff_sha256(wt_path, eff_base, changes)
-
-    blocked_ring0: list[str] = []
-    critical_ring0: list[str] = []
-    ast_findings: list[str] = []
-
-    for rel in changes:
-        norm_low = rel.lower()
-        if (
-            rel in HARD_BLOCKED_RING0_PATHS
-            or norm_low == ".env"
-            or (norm_low.startswith(".env.") and norm_low != ".env.example")
-        ):
-            blocked_ring0.append(rel)
-            continue
-        if rel in CRITICAL_CHARTER_PATHS:
-            critical_ring0.append(rel)
-
-        if rel.endswith(".py"):
-            abs_py = (wt_path / rel).resolve()
-            if abs_py.is_file():
-                src = abs_py.read_text(encoding="utf-8", errors="replace")
-                ast_findings.extend(scan_python_ast_security(src, rel))
-
-    if not changes:
-        return AttrDict(
-            {
-                "allowed": False,
-                "verdict": "EMPTY_DIFF",
-                "risk_level": "NONE",
-                "changed_files": [],
-                "blocked_files": [],
-                "critical_files": [],
-                "ast_findings": [],
-                "tests_ran": False,
-                "tests_passed": True,
-                "test_output": "",
-                "diff_sha256": diff_sha256,
-            }
-        )
-
-    if blocked_ring0:
-        return AttrDict(
-            {
-                "allowed": False,
-                "verdict": "BLOCKED_RING0",
-                "risk_level": "BLOCKED_RING0",
-                "changed_files": list(changes.keys()),
-                "blocked_files": blocked_ring0,
-                "critical_files": critical_ring0,
-                "ast_findings": ast_findings,
-                "tests_ran": False,
-                "tests_passed": False,
-                "test_output": "Static Gatekeeper halted before test execution due to Ring-0 tamper attempt.",
-                "diff_sha256": diff_sha256,
-            }
-        )
-
-    if ast_findings:
-        return AttrDict(
-            {
-                "allowed": False,
-                "verdict": "BLOCKED_AST",
-                "risk_level": "BLOCKED_AST",
-                "changed_files": list(changes.keys()),
-                "blocked_files": [],
-                "critical_files": critical_ring0,
-                "ast_findings": ast_findings,
-                "tests_ran": False,
-                "tests_passed": False,
-                "test_output": "Static Gatekeeper halted before test execution due to AST security/syntax violation.",
-                "diff_sha256": diff_sha256,
-            }
-        )
-
-    risk_level = "CRITICAL_RING0" if critical_ring0 else "STANDARD"
-    tests_ran = False
-    tests_passed = True
-    test_output = ""
-
-    if run_tests:
-        eff_cmd: list[str] | None = list(test_cmd) if test_cmd is not None else None
-        if eff_cmd is None:
-            if (wt_path / "tests").is_dir():
-                eff_cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
-            elif (wt_path / "app").is_dir() and any((wt_path / "app").glob("test_*.py")):
-                # 优先跑沙箱内被改动或轻量的单测集合
-                changed_tests = [
-                    rel for rel in changes if rel.endswith(".py") and Path(rel).name.startswith("test_")
-                ]
-                if changed_tests:
-                    eff_cmd = [sys.executable, "-m", "unittest", *changed_tests]
-                else:
-                    eff_cmd = [sys.executable, "-m", "compileall", "-q", str(wt_path)]
-            else:
-                eff_cmd = [sys.executable, "-m", "compileall", "-q", str(wt_path)]
-
-        tests_ran = True
-        proc_res = run_isolated_subprocess(
-            eff_cmd,
-            cwd=wt_path,
-            extra_env={
-                "JARVIS_TEST_MODE": "1",
-                "PYTHONDONTWRITEBYTECODE": "1",
-            },
-            timeout=test_timeout,
-        )
-        tests_passed = proc_res.returncode == 0
-        test_output = ((proc_res.stdout or "") + "\n" + (proc_res.stderr or "")).strip()[-4000:]
-
-    allowed = tests_passed
-    verdict = "PASSED" if allowed else "TESTS_FAILED"
-
-    if meta_obj is not None and meta_candidate.is_file():
-        meta_obj["last_audit_diff_sha256"] = diff_sha256
-        meta_obj["last_risk_level"] = risk_level
-        meta_candidate.write_text(json.dumps(meta_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    return AttrDict(
-        {
-            "allowed": allowed,
-            "verdict": verdict,
-            "risk_level": risk_level,
-            "changed_files": list(changes.keys()),
-            "blocked_files": [],
-            "critical_files": critical_ring0,
-            "ast_findings": [],
-            "tests_ran": tests_ran,
-            "tests_passed": tests_passed,
-            "test_output": test_output,
-            "diff_sha256": diff_sha256,
-        }
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -593,11 +708,47 @@ def _verify_cockpit_evolution_token(token: str, expected_diff_sha256: str) -> tu
         return True, "Cockpit PBKDF2 门禁令牌核验通过。"
 
 
+def _head(repo: Path) -> str:
+    return _run_git(["rev-parse", "--verify", "HEAD"], cwd=repo, check=False).stdout.strip()
+
+
+def _on_main(repo: Path) -> bool:
+    branch = _run_git(["symbolic-ref", "-q", "HEAD"], cwd=repo, check=False).stdout.strip()
+    return branch == "refs/heads/main"
+
+
+def _clean_index(repo: Path) -> bool:
+    return _run_git(["diff", "--cached", "--quiet", "--no-ext-diff", "--"], cwd=repo, check=False).returncode == 0
+
+
+def _sync_integrity(guard: Ring0IntegrityGuard | None) -> bool | None:
+    if guard is None:
+        return None
+    try:
+        return not bool(guard.sync_host_baseline().get("deferred_due_to_active_subprocess"))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _authorize_proof(proof: str | None, digest: str, seal_path: Path | str | None) -> tuple[bool, str]:
+    raw = (proof or "").strip()
+    if not raw:
+        return False, "缺少本机确认或带外授权。"
+    if raw.startswith("cgk1:"):
+        return _verify_cockpit_evolution_token(raw, digest)
+    return verify_creator_code(raw, seal_path=seal_path)
+
+
+def _rollback_ledger(wt_base: Path) -> Path:
+    return require_plain_path(wt_base / ".rollback_ledger.json")
+
+
 def promote_evolution(
     session_id: str,
     *,
-    auth_proof: str,
+    auth_proof: str | None = None,
     expected_diff_sha256: str | None = None,
+    local_owner_confirmed: bool = False,
     repo_root: Path | str | None = None,
     worktree_base: Path | str | None = None,
     seal_path: Path | str | None = None,
@@ -605,215 +756,178 @@ def promote_evolution(
     run_tests: bool = True,
     test_cmd: Sequence[str] | None = None,
 ) -> AttrDict:
-    """在带外硬件/密码学验真通过且精确匹配 `diff_sha256` 后，原子合入主仓并打下回滚锚点。"""
+    """Promote an exact audited snapshot and record the previous checkout for rollback."""
     repo, wt_base = _resolve_paths(repo_root, worktree_base)
-    meta_path = _session_meta_file(wt_base, session_id)
-    if not meta_path.is_file():
-        return AttrDict({"ok": False, "error": f"演进会话不存在：{session_id}"})
-
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    wt_path = Path(meta["worktree_path"]).resolve()
-    if not wt_path.is_dir():
-        return AttrDict({"ok": False, "error": f"演进沙箱目录缺失：{wt_path}"})
-
-    # 1. 合入前强制重跑静态审计与回归单测，粉碎 TOCTOU 竞态掉包
-    live_audit = audit_evolution_diff(
-        wt_path,
-        base_commit=str(meta["base_commit"]),
-        run_tests=run_tests,
-        test_cmd=test_cmd,
-    )
-    if not live_audit["allowed"]:
-        return AttrDict(
-            {
-                "ok": False,
-                "error": f"演进门禁拦截 ({live_audit['verdict']})",
-                "audit": dict(live_audit),
-            }
-        )
-
-    recorded_sha = expected_diff_sha256 or meta.get("last_audit_diff_sha256")
-    if recorded_sha and recorded_sha != live_audit["diff_sha256"]:
-        return AttrDict(
-            {
-                "ok": False,
-                "error": "检测到审计后工作区内容发生变动（diff_sha256 不一致），拒绝合入。",
-                "audit": dict(live_audit),
-            }
-        )
-
-    # 2. 硬件/带外授权验真（手机 2FA / jseal1: 创世印章 / 绑定 diff_sha256 的 Cockpit 门禁令牌）
-    raw_proof = (auth_proof or "").strip()
-    if not raw_proof:
-        return AttrDict({"ok": False, "error": "缺少带外授权凭证 (auth_proof)，严禁大模型自行放行合入。"})
-
-    if raw_proof.startswith("cgk1:"):
-        # 本机主人（Boss）通过总览管理密码签发的门禁令牌与 2FA 拥有同等最高审批权
-        auth_ok, auth_msg = _verify_cockpit_evolution_token(raw_proof, live_audit["diff_sha256"])
-    else:
-        auth_ok, auth_msg = verify_creator_code(raw_proof, seal_path=seal_path)
-
-    if not auth_ok:
-        return AttrDict(
-            {
-                "ok": False,
-                "error": f"带外授权未通过，拒绝合入主仓：{auth_msg}",
-                "audit": dict(live_audit),
-            }
-        )
-
-    # 3. 检查主仓不存在冲突的未提交追踪改动，并记录回滚锚点
-    pre_commit = _run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
-    anchor_tag = f"evolve-anchor/{session_id}"
-    _run_git(["tag", "-f", anchor_tag, pre_commit], cwd=repo)
-
-    # 4. 在演进 worktree 分支内提交未暂存改动，然后原子合并回主仓
-    wt_status = _run_git(["status", "--porcelain", "-uall"], cwd=wt_path).stdout.strip()
-    if wt_status:
-        _run_git(["add", "-A"], cwd=wt_path)
-        _run_git(
-            [
-                "-c",
-                "user.name=Jarvis Self-Evolve Gatekeeper",
-                "-c",
-                "user.email=gatekeeper@jarvis.local",
-                "commit",
-                "-m",
-                f"feat(evolve): {meta.get('goal') or session_id} [sha256:{live_audit['diff_sha256'][:12]}]",
-            ],
-            cwd=wt_path,
-        )
-
-    branch_name = str(meta["branch"])
-    _run_git(
-        [
-            "-c",
-            "user.name=Jarvis Self-Evolve Gatekeeper",
-            "-c",
-            "user.email=gatekeeper@jarvis.local",
-            "merge",
-            "--no-ff",
-            "-m",
-            f"chore(self-evolve): promote {session_id} [diff:{live_audit['diff_sha256'][:12]}]",
-            branch_name,
-        ],
-        cwd=repo,
-    )
-    promoted_commit = _run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
-
-    # 5. 写入持久化回滚锚点账本
-    ledger_path = wt_base / ".rollback_ledger.json"
-    anchors: list[dict[str, Any]] = []
-    if ledger_path.is_file():
+    with file_lock(require_plain_path(wt_base / ".mutation.lock")):
         try:
-            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                anchors = loaded
-        except Exception:
-            anchors = []
-    anchors.append(
-        {
+            meta_path, wt_path, meta = _load_session(repo, wt_base, session_id)
+        except (ValueError, OSError) as error:
+            return AttrDict(ok=False, error=str(error))
+        saved_digest = meta.get("last_audit_diff_sha256")
+        expected = expected_diff_sha256 or saved_digest
+        if local_owner_confirmed and (
+            not expected_diff_sha256 or expected_diff_sha256 != saved_digest
+            or expected_diff_sha256 != meta.get("last_tested_diff_sha256")
+        ):
+            return AttrDict(ok=False, error="本机确认需要与已通过测试的审计摘要（diff_sha256）一致。")
+
+        base = meta["base_commit"]
+        if _head(repo) != base or (local_owner_confirmed and not _on_main(repo)):
+            return AttrDict(ok=False, error="当前主仓基线或分支已变化，请重新发起自迭代。")
+        if not _clean_index(repo):
+            return AttrDict(ok=False, error="主仓有暂存改动，暂无法合入自迭代。")
+
+        snapshot = _capture_snapshot(wt_path, base)
+        if not snapshot.blocked_files and not snapshot.unsafe_files and expected and expected != snapshot.diff_sha256:
+            return AttrDict(ok=False, error="审计后的差异发生变化（diff_sha256 不一致），拒绝合入。")
+        audit = _audit_snapshot(wt_path, base, snapshot, run_tests=run_tests, test_cmd=test_cmd, test_timeout=90)
+        if not audit.allowed:
+            return AttrDict(ok=False, error=f"演进门禁拦截（{audit.verdict}）", audit=dict(audit))
+
+        auth_msg = "本机主人已授权当前审计快照。"
+        if not local_owner_confirmed:
+            auth_ok, auth_msg = _authorize_proof(auth_proof, audit.diff_sha256, seal_path)
+            if not auth_ok:
+                return AttrDict(ok=False, error=f"授权未通过：{auth_msg}")
+
+        approved = _write_commit(
+            wt_path, snapshot.tree, f"chore(self-evolve): promote {session_id} [diff:{audit.diff_sha256[:12]}]",
+            parent=base,
+        )
+        anchor_tag = f"jarvis-pre-evolve-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+        ledger_path = _rollback_ledger(wt_base)
+        anchors = read_json(ledger_path, [])
+        entry = {
             "session_id": session_id,
             "anchor_tag": anchor_tag,
-            "pre_commit": pre_commit,
-            "promoted_commit": promoted_commit,
-            "diff_sha256": live_audit["diff_sha256"],
-            "risk_level": live_audit["risk_level"],
+            "pre_commit": base,
+            "promoted_commit": approved,
+            "diff_sha256": audit.diff_sha256,
+            "digest_version": 2,
+            "changed_files": audit.changed_files,
+            "risk_level": audit.risk_level,
             "promoted_at": round(time.time(), 3),
             "rolled_back": False,
         }
-    )
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path.write_text(json.dumps(anchors, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _run_git(["tag", anchor_tag, base], cwd=repo)
+        write_json(ledger_path, [*anchors, entry])
+        try:
+            if _head(repo) != base or (local_owner_confirmed and not _on_main(repo)):
+                raise RuntimeError("主仓基线已变化。")
+            _run_git(["merge", "--ff-only", "--no-autostash", approved], cwd=repo)
+        except RuntimeError:
+            if _head(repo) != approved:
+                write_json(ledger_path, anchors)
+                _run_git(["tag", "-d", anchor_tag], cwd=repo, check=False)
+                return AttrDict(ok=False, error="主仓有冲突或基线已变化，无法合入自迭代。")
 
-    # 6. 清理 worktree 并同步刷新 Ring-0 DPAPI 黄金密封
-    _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=repo, check=False)
-    _run_git(["worktree", "prune"], cwd=repo, check=False)
-    _run_git(["branch", "-D", branch_name], cwd=repo, check=False)
+        cleanup_pending = False
+        try:
+            _remove_worktree(repo, wt_path, meta["branch"])
+            meta.update(status="promoted", promoted_commit=approved, pre_commit=base)
+            write_json(meta_path, meta)
+        except (OSError, RuntimeError):
+            cleanup_pending = True
+        return AttrDict(
+            ok=True, session_id=session_id, pre_commit=base, promoted_commit=approved, anchor_tag=anchor_tag,
+            diff_sha256=audit.diff_sha256, risk_level=audit.risk_level, auth_note=auth_msg,
+            changed_files=audit.changed_files, baseline_synced=_sync_integrity(ring0_guard),
+            cleanup_pending=cleanup_pending,
+        )
 
-    meta["status"] = "promoted"
-    meta["promoted_commit"] = promoted_commit
-    meta["pre_commit"] = pre_commit
-    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    if ring0_guard is not None:
-        ring0_guard.seal_golden_state(_internal_gate_bypass=True)
+def _rollback_target(repo: Path, anchors: list) -> tuple[str, dict | None]:
+    head = _head(repo)
+    for entry in reversed(anchors):
+        if not entry.get("rolled_back") and head != entry.get("pre_commit"):
+            return head, entry
+    return head, None
 
-    return AttrDict(
-        {
-            "ok": True,
-            "session_id": session_id,
-            "pre_commit": pre_commit,
-            "promoted_commit": promoted_commit,
-            "anchor_tag": anchor_tag,
-            "diff_sha256": live_audit["diff_sha256"],
-            "risk_level": live_audit["risk_level"],
-            "auth_note": auth_msg,
-        }
-    )
+
+def _rollback_changes(repo: Path, entry: dict) -> list[str] | None:
+    base = str(entry.get("pre_commit", ""))
+    promoted = str(entry.get("promoted_commit", ""))
+    if not _GIT_OID.fullmatch(base) or not _GIT_OID.fullmatch(promoted):
+        return None
+    parents = _run_git(["rev-list", "--parents", "-n", "1", promoted], cwd=repo).stdout.split()
+    if len(parents) < 2 or parents[1] != base:
+        return None
+    raw, changes = _tree_diff(repo, base, promoted)
+    if not changes or any(_blocked_path(rel) for rel, _ in changes):
+        return None
+    if entry.get("digest_version") == 2 and entry.get("diff_sha256") != _diff_digest(base, raw):
+        return None
+    return sorted(rel for rel, _ in changes)
+
+
+def evolution_status(
+    *,
+    repo_root: Path | str | None = None,
+    worktree_base: Path | str | None = None,
+) -> AttrDict:
+    """Describe the exact promotion a local owner may roll back."""
+    repo, wt_base = _resolve_paths(repo_root, worktree_base)
+    if not (repo / ".git").exists():
+        return AttrDict(ok=True, can_rollback=False, current_head="", changed_files=[])
+    head, entry = _rollback_target(repo, read_json(_rollback_ledger(wt_base), []))
+    status = AttrDict(ok=True, can_rollback=False, current_head=head, changed_files=[])
+    if entry and head == entry.get("promoted_commit") and _on_main(repo):
+        changed_files = _rollback_changes(repo, entry)
+        if changed_files:
+            status.update(
+                can_rollback=True, session_id=entry["session_id"], diff_sha256=entry["diff_sha256"],
+                changed_files=changed_files,
+            )
+    return status
 
 
 def rollback_last_evolution(
     *,
+    auth_proof: str | None = None,
+    local_owner_confirmed: bool = False,
+    expected_diff_sha256: str | None = None,
+    expected_head: str | None = None,
+    expected_session_id: str | None = None,
     repo_root: Path | str | None = None,
     worktree_base: Path | str | None = None,
+    seal_path: Path | str | None = None,
     ring0_guard: Ring0IntegrityGuard | None = None,
 ) -> AttrDict:
-    """一键将主仓原子回滚至最近一次自迭代合入前的黄金锚点，并刷新 Ring-0 密封。"""
+    """Restore the anchored checkout while preserving unrelated working files."""
     repo, wt_base = _resolve_paths(repo_root, worktree_base)
-    ledger_path = wt_base / ".rollback_ledger.json"
-    if not ledger_path.is_file():
-        return AttrDict({"ok": False, "error": "未找到可回滚的自迭代锚点账本。"})
+    with file_lock(require_plain_path(wt_base / ".mutation.lock")):
+        ledger_path = _rollback_ledger(wt_base)
+        anchors = read_json(ledger_path, [])
+        head, entry = _rollback_target(repo, anchors)
+        if entry is None:
+            return AttrDict(ok=False, error="当前没有可回滚的自迭代。")
+        digest = entry.get("diff_sha256")
+        if (
+            (local_owner_confirmed and not expected_diff_sha256)
+            or (expected_diff_sha256 is not None and expected_diff_sha256 != digest)
+            or (expected_head is not None and expected_head != head)
+            or (expected_session_id is not None and expected_session_id != entry.get("session_id"))
+        ):
+            return AttrDict(ok=False, error="回滚目标已变化或缺少审计摘要，请刷新后重试。")
+        if head != entry.get("promoted_commit") or (local_owner_confirmed and not _on_main(repo)):
+            return AttrDict(ok=False, error="当前主仓提交已变化，无法直接回滚这次自迭代。")
+        changed_files = _rollback_changes(repo, entry)
+        if not changed_files:
+            return AttrDict(ok=False, error="回滚记录未通过审计摘要或受保护路径检查。")
+        if not local_owner_confirmed:
+            authorized, message = _authorize_proof(auth_proof, digest or "", seal_path)
+            if not authorized:
+                return AttrDict(ok=False, error=message)
+        if not _clean_index(repo):
+            return AttrDict(ok=False, error="主仓有暂存改动，暂无法回滚自迭代。")
 
-    try:
-        anchors: list[dict[str, Any]] = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return AttrDict({"ok": False, "error": f"回滚账本读取失败：{exc}"})
-
-    target_idx: int | None = None
-    for idx in range(len(anchors) - 1, -1, -1):
-        if not anchors[idx].get("rolled_back"):
-            target_idx = idx
-            break
-
-    if target_idx is None:
-        return AttrDict({"ok": False, "error": "当前没有尚未回滚的演进记录。"})
-
-    entry = anchors[target_idx]
-    pre_commit = str(entry["pre_commit"])
-    head_now = _run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
-
-    if head_now == str(entry.get("promoted_commit")):
-        _run_git(["reset", "--hard", pre_commit], cwd=repo)
-    else:
-        _run_git(
-            [
-                "-c",
-                "user.name=Jarvis Self-Evolve Gatekeeper",
-                "-c",
-                "user.email=gatekeeper@jarvis.local",
-                "revert",
-                "-m",
-                "1",
-                "--no-edit",
-                str(entry["promoted_commit"]),
-            ],
-            cwd=repo,
+        base = entry["pre_commit"]
+        result = _run_git(["reset", "--keep", base], cwd=repo, check=False)
+        if result.returncode != 0 and _head(repo) != base:
+            return AttrDict(ok=False, error="主仓有冲突，暂无法回滚自迭代。")
+        entry.update(rolled_back=True, rolled_back_at=round(time.time(), 3))
+        write_json(ledger_path, anchors)
+        return AttrDict(
+            ok=True, session_id=entry["session_id"], rolled_back_to=base, anchor_commit=base,
+            changed_files=changed_files, baseline_synced=_sync_integrity(ring0_guard),
         )
-
-    restored_head = _run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
-    anchors[target_idx]["rolled_back"] = True
-    anchors[target_idx]["rolled_back_at"] = round(time.time(), 3)
-    ledger_path.write_text(json.dumps(anchors, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    if ring0_guard is not None:
-        ring0_guard.seal_golden_state(_internal_gate_bypass=True)
-
-    return AttrDict(
-        {
-            "ok": True,
-            "session_id": entry["session_id"],
-            "rolled_back_to": restored_head,
-            "anchor_commit": pre_commit,
-        }
-    )

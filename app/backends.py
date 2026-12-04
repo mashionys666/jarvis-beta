@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
 
@@ -71,7 +72,7 @@ from app.policy import (  # noqa: E402
     format_orchestra_blackbox_detail,
 )
 from app import memory_tree, session_ctl  # noqa: E402
-from app.brain_config import CustomApiRunner, get_brain_config  # noqa: E402
+from app.brain_config import CustomApiRunner, _find_codex_cmd, get_brain_config  # noqa: E402,F401
 from app.router import (  # noqa: E402
     MODE_LABELS,
     OrchestraBranch,
@@ -112,11 +113,8 @@ from app.orchestrator_helpers import (  # noqa: E402
     AUDIO_EXTS,
     ESCALATE_INLINE_RE,
     ESCALATE_RE,
-    EXACT_CANCEL_SET,
-    EXACT_CONFIRM_SET,
     IMAGE_EXTS,
     PROTECTED_CORE_FILES,
-    PUNCT_STRIP_RE,
     TEXT_EXTS,
     BrainNotReadyError,
     _ChannelState,
@@ -128,17 +126,15 @@ from app.orchestrator_helpers import (  # noqa: E402
     _detect_and_revert_core_changes,
     _format_attachment_prompt,
     _is_boss_creator,
-    _is_exact_cancel,
-    _is_exact_confirm,
     _l,
     _localize_status,
-    _normalize_short_reply,
     _prefetch_memory_drawer_context,
     _resolve_active_ring0_guard,
     _runtime_identity_note,
     _snapshot_core_files,
     _strip_escalate_tags,
     brain_not_ready_message,
+    extract_project_dirs_from_prompt,
 )
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner  # noqa: E402
 
@@ -157,24 +153,6 @@ def _find_agy_exe() -> str | None:
         return str(Path(found).resolve())
     candidate = Path(os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe"))
     return str(candidate.resolve()) if candidate.exists() else None
-
-
-def _find_codex_cmd() -> list[str] | None:
-    """优先直调 node.exe + codex.js，彻底绕过 codex.cmd 防止 Windows 闪黑框。"""
-    npm_root = Path(os.path.expandvars(r"%APPDATA%\npm"))
-    codex_js = npm_root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-    node_exe = shutil.which("node") or (
-        r"C:\Program Files\nodejs\node.exe" if Path(r"C:\Program Files\nodejs\node.exe").exists() else None
-    )
-    if node_exe and codex_js.exists():
-        return [node_exe, str(codex_js)]
-
-    for name in ("codex.cmd", "codex"):
-        found = shutil.which(name)
-        if found:
-            return [found]
-    candidate = npm_root / "codex.cmd"
-    return [str(candidate)] if candidate.exists() else None
 
 
 class SessionOrchestrator(_OrchestratorExecution):
@@ -228,8 +206,6 @@ class SessionOrchestrator(_OrchestratorExecution):
         }
         # 向后兼容属性引用（指向桌面主通道）
         self._runners = self._channels["desktop"].runners
-        self._confirmed_core_ops = 0
-        self._core_confirm_epoch = 0
         self._last_auth_warn_ts = 0.0
         self._deferred_maint_file = deferred_maint_file if deferred_maint_file is not None else DEFERRED_MAINT_FILE
         self._maint_lock = threading.Lock()
@@ -552,7 +528,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                 r.park()
             else:
                 await r.destroy(f"[{ch.name}] {reason}")
-        ch.awaiting_core_confirm = False
         ch.orchestra_handoff.clear()
         game_on, _ = is_fullscreen_or_game_active()
         if game_on:
@@ -594,11 +569,13 @@ class SessionOrchestrator(_OrchestratorExecution):
 
     async def _destroy_channel(self, ch: _ChannelState, reason: str, sweep_done: bool = True) -> None:
         ch.clear_routing_context()
+        ch.active_project_dirs.clear()
         ch.pending_ledger_reset = True
         for r in ch.runners.values():
             await r.destroy(f"[{ch.name}] {reason}")
         ch.turn_count = 0
-        ch.awaiting_core_confirm = False
+        if ch.pending_evolution is not None:
+            await self._discard_pending_evolution(ch)
         ch.orchestra_handoff.clear()
         game_on, _ = is_fullscreen_or_game_active()
         if game_on:
@@ -627,10 +604,12 @@ class SessionOrchestrator(_OrchestratorExecution):
     async def _destroy_all(self, reason: str, sweep_done: bool = True) -> None:
         for ch in list(self._channels.values()):
             ch.clear_routing_context()
+            ch.active_project_dirs.clear()
             for r in ch.runners.values():
                 await r.destroy(f"[{ch.name}] {reason}")
             ch.turn_count = 0
-            ch.awaiting_core_confirm = False
+            if ch.pending_evolution is not None:
+                await self._discard_pending_evolution(ch)
             ch.orchestra_handoff.clear()
         game_on, _ = is_fullscreen_or_game_active()
         if game_on:
@@ -858,11 +837,13 @@ class SessionOrchestrator(_OrchestratorExecution):
         *,
         voice_without_transcript: bool = False,
         scope_prompt: str | None = None,
+        project_dirs: Sequence[str | Path] = (),
     ) -> None:
         asyncio.run_coroutine_threadsafe(
             self._handle_submit(
                 user_text, on_done, on_error, attachments or [], channel=channel,
                 voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
+                project_dirs=tuple(project_dirs),
             ),
             self._loop,
         )
@@ -923,6 +904,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         *,
         voice_without_transcript: bool = False,
         scope_prompt: str | None = None,
+        project_dirs: Sequence[str | Path] = (),
     ) -> None:
         text = raw_text.strip()
         attachments = attachments or []
@@ -986,6 +968,13 @@ class SessionOrchestrator(_OrchestratorExecution):
                         return
 
                 # 1. 口语化「新话题 / 重开窗口 / 翻篇」识别（仅重置当前通道对话视野，长期记忆档案与 FTS 历史仍完整保留）
+                lexical_reset, reset_remainder = parse_new_topic_intent(control_text)
+                if not lexical_reset:
+                    evolution_reply = await self._maybe_handle_evolution(ch, scope_prompt)
+                    if evolution_reply is not None:
+                        ch.last_active = time.monotonic()
+                        on_done(evolution_reply)
+                        return
                 standalone_target, standalone_eff = (
                     parse_standalone_switch(control_text) if not attachments else (None, None)
                 )
@@ -1026,7 +1015,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                         has_attachments=bool(attachments),
                         attachments=attachments,
                     )
-                lexical_reset, reset_remainder = parse_new_topic_intent(control_text)
                 is_reset_cmd = intent.action == "reset_topic" if intent else lexical_reset
                 if is_reset_cmd:
                     control_text = reset_remainder
@@ -1042,6 +1030,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                         return
                     user_utterance = reset_remainder or "请帮我看看附带的图片/文件。"
                     text = f"{wrapper_prefix}{user_utterance}" if wrapper_prefix else user_utterance
+                    scope_prompt = user_utterance
+                    evolution_reply = await self._maybe_handle_evolution(ch, scope_prompt)
+                    if evolution_reply is not None:
+                        on_done(evolution_reply)
+                        return
+                    scope_reset, scope_remainder = parse_new_topic_intent(scope_prompt)
+                    if scope_reset:
+                        scope_prompt = scope_remainder
 
                 # 2A. 纯切换模型短指令（0 Token 即刻持久锁定当前通道 sticky_mode / sticky_effort，杜绝下一条掉回 Hydrogen）
                 if standalone_target is not None:
@@ -1215,6 +1211,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                             on_done(format_switch_reply(force_once_mode, force_once_effort))
                             return
 
+                if ch.name == "desktop":
+                    requested_dirs = extract_project_dirs_from_prompt(scope_prompt, project_dirs)
+                    if requested_dirs:
+                        ch.active_project_dirs = requested_dirs
+
                 # 3. 零 Token 自动记忆自检 + 微信醒来前云端账本增量拉取（全屏游戏期间零文件扫描、零子进程）
                 game_active, game_reason = is_fullscreen_or_game_active()
                 if not game_active:
@@ -1292,15 +1293,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if unlit_hint:
                     drawer_prefetch_ctx = f"{drawer_prefetch_ctx}\n{unlit_hint}".strip()
 
-                # 远程手机通道永不放行核心准则写权限，仅桌面主通道支持二次确认放行
-                is_confirm_turn = (ch.name == "desktop") and ch.awaiting_core_confirm and _is_exact_confirm(user_utterance)
-                if ch.awaiting_core_confirm and _is_exact_cancel(user_utterance):
-                    ch.awaiting_core_confirm = False
-
-                snap_epoch = self._core_confirm_epoch
                 core_snap = {} if game_active else _snapshot_core_files(self._ring0_guard)
-                if is_confirm_turn:
-                    self._confirmed_core_ops += 1
 
                 t0 = time.monotonic()
                 initial_tag = ""
@@ -1377,16 +1370,12 @@ class SessionOrchestrator(_OrchestratorExecution):
                             if not full_reply:
                                 full_reply = "收到，Sir，请发具体文件或补充要求，我直接为您处理。"
                 except Exception:
-                    if not is_confirm_turn and self._ring0_guard is not None:
+                    if self._ring0_guard is not None:
                         try:
                             self._ring0_guard.verify_and_restore(restore=True)
                         except Exception:
                             pass
                     raise
-                finally:
-                    if is_confirm_turn:
-                        self._confirmed_core_ops = max(0, self._confirmed_core_ops - 1)
-                        self._core_confirm_epoch += 1
                 elapsed = time.monotonic() - t0
 
                 # 消费内层大脑通过 [SESSION_CTL:...] 或 `py -3 -m app.session_ctl` 发起的合规状态切换
@@ -1400,47 +1389,23 @@ class SessionOrchestrator(_OrchestratorExecution):
                 elif not full_reply and (cli_ctl or inline_ctl):
                     full_reply = "请说明您希望我处理的事项。"
 
-                # 校验 Ring-0 核心禁区文件是否被越界改动：通过 DPAPI 黄金密封原子还原或刷新获批密封
+                # Chat runners restore protected changes. Only an audited evolution can apply them.
                 if actual_route.provider in ("agy", "codex", "orchestra"):
-                    can_revert = (
-                        not is_confirm_turn
-                        and self._confirmed_core_ops == 0
-                        and self._core_confirm_epoch == snap_epoch
+                    touched_core = _detect_and_revert_core_changes(
+                        core_snap, guard=self._ring0_guard,
                     )
-                    if is_confirm_turn or can_revert:
-                        touched_core = _detect_and_revert_core_changes(
-                            core_snap,
-                            allow_modify=is_confirm_turn,
-                            guard=self._ring0_guard,
-                        )
-                    else:
-                        touched_core = []
                 else:
                     touched_core = []
 
-                if touched_core and not is_confirm_turn:
-                    if ch.name == "desktop":
-                        ch.awaiting_core_confirm = True
+                if touched_core:
                     append_blackbox(
                         f"核心准则修改已拦截 [{ch.name}]",
-                        f"- 触发文件: `{', '.join(touched_core)}`\n- 已自动回滚，等待本机桌面明确确认后放行。",
-                    )
-                    tip = (
-                        "如确认需要变更，回复「确认」我再正式落盘。"
-                        if ch.name == "desktop"
-                        else "远程手机通道禁止改写核心文件，请在电脑端确认操作。"
+                        f"- 已恢复 `{', '.join(touched_core)}`",
                     )
                     full_reply = (
-                        f"抱歉，Sir，刚才这一步触及核心准则（{', '.join(touched_core)}），我已先行拦截并还原。\n"
-                        f"{full_reply}\n{tip}"
+                        f"已恢复刚才触及的核心文件（{', '.join(touched_core)}）。"
+                        "请在本机桌面用 /evolve 描述修改，审计通过后即可确认合入。"
                     )
-                elif touched_core and is_confirm_turn:
-                    ch.awaiting_core_confirm = False
-                    append_blackbox("核心准则修改已获二次确认放行", f"- 已放行文件: `{', '.join(touched_core)}`")
-                elif ch.name == "desktop" and any(k in full_reply for k in ("二次确认", "确认要改", "确认吗", "确认修改")):
-                    ch.awaiting_core_confirm = True
-                elif is_confirm_turn:
-                    ch.awaiting_core_confirm = False
 
                 # 6. 诚实降级披露：用户显式指定高阶模型但实际落到异构家族兜底时，绝不静默伪装
                 disclosure_line = ""

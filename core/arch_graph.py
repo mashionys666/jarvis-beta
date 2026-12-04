@@ -242,7 +242,7 @@ _SHELL_DESKTOP = [
     "jarvis_ctl.py", "app/jarvis_hud.py", "app/hud_orb.py", "app/hud_widgets.py", "app/hud_win32.py",
     "app/hud_theme.py", "app/hud_attachments.py", "app/cockpit_window.py", "app/wake_jarvis.py", "app/hotkey.py",
     "app/voice.py", "app/screen_context.py", "scripts/build_cockpit.py", "scripts/cockpit_server.py",
-    "scripts/cockpit_cli_bootstrap.py",
+    "scripts/cockpit_cli_bootstrap.py", "core/toolchain.py",
 ]
 _SHELL_BUS = ["core/ipc_bus.py", "app/mobile_gateway.py", "core/i18n.py", "app/eq.py", "app/config.py", "app/doc_extract.py"]
 _BRAIN_RUNNERS = [
@@ -261,7 +261,7 @@ _RING0_SEAL = [
 ]
 _RING0_EVOLVE = [
     "core/self_evolve.py", "core/upstream_radar.py", "core/skill_governance.py", "worker/win_sandbox.py", "app/policy.py", "scripts/privacy_scan.py",
-    "scripts/build_native_core.py", "scripts/export_public_repo.py",
+    "scripts/build_native_core.py", "scripts/export_public_repo.py", "app/self_evolve_bridge.py",
 ]
 _CLOUD_RELAY = [
     "scripts/cloud_node.py", "scripts/wake_sentinel.py", "scripts/heartbeat.py",

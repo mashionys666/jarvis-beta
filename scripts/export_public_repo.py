@@ -29,7 +29,7 @@ BUSINESS_EXCLUSIONS = frozenset(
 )
 
 EXCLUDE_DIR_NAMES = frozenset({".git", ".tls", "instance", "memory", "logs", "workspace", "build",
-                               "dist", ".venv", "venv", "__pycache__", ".attachments", ".outbox", "orders"})
+                               "dist", ".venv", "venv", "__pycache__", ".attachments", ".outbox", "orders", "toolchain"})
 EXCLUDE_REL_FILES = frozenset({
     "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html",
     "dashboard/jarvis_cockpit.html", "app/.brain_config.json", "app/.model_catalog.json",
@@ -40,7 +40,7 @@ EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".pyd", ".db", ".sqlite3", ".bin", ".tmp", "
 
 def _skip(rel: str) -> bool:
     parts = rel.split("/")
-    if any(p in EXCLUDE_DIR_NAMES for p in parts):
+    if any(p.casefold() in EXCLUDE_DIR_NAMES for p in parts):
         return True
     if rel in BUSINESS_EXCLUSIONS:
         return True

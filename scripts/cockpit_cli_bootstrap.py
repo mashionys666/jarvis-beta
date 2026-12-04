@@ -10,6 +10,8 @@ import webbrowser
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from core.toolchain import find_managed_codex_cmd, managed_npm_install_dirs
+
 
 class CliBootstrapError(RuntimeError):
     """Installation failure with a message suitable for the Cockpit."""
@@ -78,11 +80,12 @@ def install_codex(
     env: dict[str, str],
     find_codex_cmd: Callable[[], list[str] | None],
     progress: Callable[[str], None],
+    *,
+    data_dir: Path | str | None = None,
 ) -> list[str]:
+    if cmd := find_codex_cmd() or find_managed_codex_cmd(data_dir):
+        return cmd
     npm_cmd = _find_npm_cmd(env)
-    if not npm_cmd:
-        progress("正在准备安装 Node.js LTS，请稍候…")
-        _try_winget("OpenJS.NodeJS.LTS", env, timeout=300)
     _extend_npm_path(env)
     npm_cmd = npm_cmd or _find_npm_cmd(env)
     if not npm_cmd:
@@ -91,18 +94,33 @@ def install_codex(
         raise CliBootstrapError("@openai/codex 需要 Node.js LTS，请从 nodejs.org 安装后重试。")
 
     progress("正在自动下载安装官方 OpenAI Codex CLI 组件，请稍候…")
+    npm_env = {key: value for key, value in env.items()
+               if key.upper() not in {"NPM_CONFIG_GLOBAL", "NPM_CONFIG_BIN_LINKS", "NPM_CONFIG_CACHE"}}
+    npm_env.update(NPM_CONFIG_GLOBAL="false", NPM_CONFIG_BIN_LINKS="true")
     try:
-        returncode = _run_installer([npm_cmd, "install", "-g", "@openai/codex"], env, timeout=240)
+        with managed_npm_install_dirs(data_dir) as (prefix, cache):
+            install_data_dir = prefix.parent.parent
+            if cmd := find_managed_codex_cmd(install_data_dir):
+                return cmd
+            npm_env["NPM_CONFIG_CACHE"] = str(cache)
+            returncode = _run_installer(
+                [npm_cmd, "install", "--prefix", str(prefix), "--cache", str(cache),
+                 "--no-audit", "--no-fund", "@openai/codex"],
+                npm_env,
+                timeout=240,
+            )
+            if returncode:
+                raise CliBootstrapError("OpenAI Codex CLI 安装失败，请重试。")
+            cmd = find_managed_codex_cmd(install_data_dir)
+            if not cmd:
+                raise CliBootstrapError("安装已结束，但尚未检测到 OpenAI Codex CLI，请重试。")
+            return cmd
+    except CliBootstrapError:
+        raise
     except subprocess.TimeoutExpired:
         raise CliBootstrapError("OpenAI Codex CLI 安装超时，请重试。") from None
-    except (OSError, subprocess.SubprocessError):
-        raise CliBootstrapError("无法启动 OpenAI Codex CLI 安装，请重试。") from None
-    if returncode:
-        raise CliBootstrapError("OpenAI Codex CLI 安装失败，请重试。")
-    cmd = find_codex_cmd()
-    if not cmd:
-        raise CliBootstrapError("安装已结束，但尚未检测到 OpenAI Codex CLI，请重试。")
-    return cmd
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        raise CliBootstrapError("无法完成本地 Codex CLI 安装，请重试。") from None
 
 
 def install_agy(

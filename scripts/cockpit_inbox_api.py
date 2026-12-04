@@ -12,10 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from app.brain_config import resolve_brain_config_path, resolve_effective_slots_summary
 from app.config import ENV_FILE
-from core import upstream_radar
+from core import self_evolve, upstream_radar
 from core.agy_quota import build_agy_quota_overview, get_cached_agy_quota
 from core.bootstrap import _instance_flags
 from core.cockpit_overview import public_slots_overview
+from core.isolation_guard import Ring0IntegrityGuard
 from core.paths import get_memory_dir
 from core.release_integrity import verify_release_manifest
 from core.skill_governance import SkillProposalConflictError, decide_skill_proposal, list_skill_proposals
@@ -176,12 +177,16 @@ class CockpitInboxApi:
             ("GET", "/api/radar/inbox"), ("POST", "/api/radar/scan"), ("POST", "/api/radar/decide"),
             ("GET", "/api/skills/proposals"), ("POST", "/api/skills/proposals"),
             ("POST", "/api/skills/proposals/decide"),
+            ("GET", "/api/evolve/status"), ("POST", "/api/evolve/rollback"),
         ):
             return False
         if not request._check_host_and_origin(require_csrf_header=True):
             return True
         if method == "POST":
             initialized = request.server.auth.is_initialized()
+            if path == "/api/evolve/rollback" and not initialized:
+                request._send_json(403, {"ok": False, "error": "请先设置本机管理密码再回滚演进"})
+                return True
             if path == "/api/skills/proposals/decide" and not initialized:
                 request._send_json(403, {
                     "ok": False,
@@ -194,6 +199,17 @@ class CockpitInboxApi:
             body = request._read_json_body()
             if body is None:
                 return True
+
+        if path.startswith("/api/evolve/"):
+            try:
+                if method == "GET":
+                    status = self_evolve.evolution_status(repo_root=ROOT_DIR)
+                    request._send_json(200 if status["ok"] else 503, status)
+                else:
+                    self._rollback_evolution(request, body)
+            except (OSError, RuntimeError, ValueError):
+                request._send_json(503, {"ok": False, "error": "演进记录暂不可用，请稍后再试"})
+            return True
 
         try:
             if path == "/api/radar/inbox":
@@ -228,6 +244,30 @@ class CockpitInboxApi:
         except (OSError, RuntimeError, ValueError):
             request._send_json(503, {"ok": False, "error": "收件箱暂不可用，请稍后再试"})
         return True
+
+    def _rollback_evolution(self, request: _CockpitRequestHandler, body: dict[str, Any]) -> None:
+        digest = body.get("expected_diff_sha256")
+        head = body.get("expected_head")
+        session_id = body.get("expected_session_id")
+        if body.get("confirmed") is not True:
+            request._send_json(400, {"ok": False, "error": "请明确确认回滚"})
+            return
+        if (
+            not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head)
+            or not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", session_id)
+        ):
+            request._send_json(400, {"ok": False, "error": "请提供待回滚演进的摘要、仓库版本与会话 ID"})
+            return
+        result = self_evolve.rollback_last_evolution(
+            repo_root=ROOT_DIR,
+            local_owner_confirmed=True,
+            expected_diff_sha256=digest,
+            expected_head=head,
+            expected_session_id=session_id,
+            ring0_guard=Ring0IntegrityGuard(ROOT_DIR),
+        )
+        request._send_json(200 if result["ok"] else 409, result)
 
     def _decide(self, request: _CockpitRequestHandler, body: dict[str, Any]) -> None:
         item_id = body.get("id")

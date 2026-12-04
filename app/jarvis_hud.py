@@ -30,7 +30,7 @@ from app.config import (  # noqa: E402
 )
 from app.context_ledger import _is_test_runtime  # noqa: E402
 from app.eq import build_eq_greeting  # noqa: E402
-from app.hud_attachments import DROP_FILE_EXTS, VIDEO_EXTS, build_directory_attachment, prune_attachment_cache  # noqa: E402
+from app.hud_attachments import DROP_FILE_EXTS, VIDEO_EXTS, prune_attachment_cache, stage_directory_drop  # noqa: E402
 from app.hud_orb import (  # noqa: E402
     ORB_PAL as ORB_PAL,
     NeuralSphereModel,
@@ -148,7 +148,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._thinking_widget: tk.Text | None = None
         self._thinking_base_text = ""
         self._chat_overflow = False
-        self._attachments: list[Path] = []
+        self._attachments: dict[Path, Path | None] = {}
         self._prior_window_ctx: dict = {}
         self._snap_ctx_map: dict[Path, str] = {}
         self._last_route_tag = "AUTO"
@@ -982,20 +982,19 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         if not self._visible:
             self.show_window()
         self._mark_interact()
-
-        attached = False
-        video_rejected = False
+        attached = video_rejected = False
         for path in paths:
             try:
                 suffix = path.suffix.lower()
                 if path.is_dir():
-                    path = build_directory_attachment(path, ATTACH_DIR)
+                    self._add_attachment(*stage_directory_drop(path, ATTACH_DIR))
                 elif suffix in VIDEO_EXTS:
                     video_rejected = True
                     continue
-                elif suffix not in DROP_FILE_EXTS or not path.is_file():
+                elif suffix in DROP_FILE_EXTS and path.is_file():
+                    self._add_attachment(path)
+                else:
                     continue
-                self._add_attachment(path)
                 attached = True
             except (OSError, ValueError):
                 continue
@@ -1005,14 +1004,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         if video_rejected:
             self._add_bubble("jarvis", hud_text("drop_video_unavailable", self._ui_lang), self._now_hm())
 
-    def _add_attachment(self, path: Path) -> None:
+    def _add_attachment(self, path: Path, project_dir: Path | None = None) -> None:
         if path.exists() and path not in self._attachments:
-            self._attachments.append(path)
+            self._attachments[path] = project_dir
             self._render_attachments()
 
     def _remove_attachment(self, path: Path) -> None:
         if path in self._attachments:
-            self._attachments.remove(path)
+            del self._attachments[path]
             self._render_attachments()
 
     def _render_attachments(self) -> None:
@@ -1476,12 +1475,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             return
         if not self._placeholder_active:
             self.input_text.delete("1.0", "end")
+        project_dirs = tuple(path for path in self._attachments.values() if path is not None)
         self._attachments.clear()
         self._render_attachments()
         self._sync_input_height()
-        self._submit_text(prompt, attachments)
+        self._submit_text(prompt, attachments, project_dirs=project_dirs)
 
-    def _submit_text(self, prompt: str, attachments: list[Path]) -> None:
+    def _submit_text(self, prompt: str, attachments: list[Path], *, project_dirs: tuple[Path, ...] = ()) -> None:
         att_tags = " ".join(f"[{'🖼' if p.suffix.lower() in IMAGE_EXTS else '📄'}{p.name}]" for p in attachments)
         bubble_show = f"{prompt}\n{att_tags}".strip() if att_tags else prompt
         self._add_bubble("user", bubble_show, f"{self._now_hm()} · Sir")
@@ -1494,6 +1494,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             on_done=lambda txt: self._post_ui(self._on_reply_done, txt),
             on_error=lambda err: self._post_ui(self._on_reply_error, err),
             attachments=attachments,
+            project_dirs=project_dirs,
             scope_prompt=prompt,
         )
 

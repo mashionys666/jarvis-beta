@@ -264,6 +264,16 @@ proposal_conflict = "提案状态有变化，请重新查看全文后再审批�
 proposal_exists = "同名技能已挂载。"
 empty_proposals = "没有待审批的技能提案。"
 
+[cockpit.evolve]
+title = "自迭代回滚"
+action = "回滚此版本"
+loading = "正在检查回滚记录…"
+empty = "当前没有可回滚的演进。"
+unavailable = "回滚暂不可用。"
+target = "将撤销演进 {id}。"
+running = "正在回滚…"
+done = "已回滚至 {head}。"
+
 [cockpit.quota]
 title = "Antigravity 订阅剩余额度"
 five_hour = "5 小时额度"

@@ -22,7 +22,7 @@ from app.router import RouteDecision
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import Ring0IntegrityGuard
-from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir
+from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir, safe_project_workspace_dirs
 from core.skill_governance import compute_scope_skill_index_hash, ensure_butler_runtime_isolated
 from core.triage_guard import extract_unpasted_text
 
@@ -78,8 +78,11 @@ def _is_repo_path(candidate: Path, root: Path, *, excluded: Sequence[Path] = ())
 
 def resolve_agy_execution_cwd(
     prompt: str, extra_dirs: Sequence[Path] = (), attachments: Sequence[Path] = (),
+    *, project_dirs: Sequence[str | Path] = (),
 ) -> Path:
     """Select the engine tree only for a repository reference in the current turn."""
+    if project_dirs:
+        return ensure_butler_runtime_isolated()
     root = ROOT_DIR.resolve()
     for token in _AGY_REPO_REFERENCE_RE.finditer(extract_unpasted_text(prompt)):
         if token.group("repo"):
@@ -145,28 +148,40 @@ class AgyRunner:
         ) and (self._enable_warm_pool_in_test or not _b._is_test_runtime())
 
     @staticmethod
-    def _extra_dirs(attachments: Sequence[Path], cwd: Path) -> tuple[str, ...]:
+    def _extra_dirs(attachments: Sequence[Path], cwd: Path, project_dirs: Sequence[str] | None = None) -> tuple[str, ...]:
         import app.backends as _b
 
-        data_dir = get_data_dir(auto_bootstrap=False)
-        configured = (get_memory_dir(data_dir), get_dashboard_dir(data_dir), _b.THESIS_DIR)
-        directories = {path.resolve() for path in configured if path.is_dir()}
-        directories.update(path.expanduser().resolve().parent for path in attachments)
+        root = ROOT_DIR.resolve()
+        attachment_dirs = {path.expanduser().resolve().parent for path in attachments}
+        if project_dirs is None:
+            data_dir = get_data_dir(auto_bootstrap=False)
+            configured = (get_memory_dir(data_dir), get_dashboard_dir(data_dir), _b.THESIS_DIR)
+            directories = {path.resolve() for path in configured if path.is_dir()}
+        else:
+            directories = {Path(directory) for directory in project_dirs}
+            stage = config.ATTACH_DIR.resolve()
+            attachment_dirs = {path for path in attachment_dirs if path == stage or not path.is_relative_to(root)}
+        directories.update(attachment_dirs)
         directories.discard(cwd)
-        directories.discard(ROOT_DIR.resolve())
+        directories.discard(root)
         return tuple(sorted(str(path) for path in directories))
 
-    def _execution_key(self, route: RouteDecision, cwd: Path, attachments: Sequence[Path]) -> AgySessionKey:
-        return route.model or "", self._extra_dirs(attachments, cwd), str(cwd), compute_scope_skill_index_hash(cwd)
+    def _execution_key(
+        self, route: RouteDecision, cwd: Path, attachments: Sequence[Path], project_dirs: Sequence[str] | None = None,
+    ) -> AgySessionKey:
+        return route.model or "", self._extra_dirs(attachments, cwd, project_dirs), str(cwd), compute_scope_skill_index_hash(cwd)
 
     def warm_conversation_id(
         self, route: RouteDecision, attachments: list[Path] | None = None, *, prompt: str = "",
+        project_dirs: Sequence[str | Path] = (),
     ) -> str | None:
         if not self.uses_warm_pool(route):
             return None
         paths = attachments or []
-        cwd = resolve_agy_execution_cwd(prompt, attachments=paths)
-        return self._warm_pool.conversation_id(self._execution_key(route, cwd, paths))
+        cwd = resolve_agy_execution_cwd(prompt, attachments=paths, project_dirs=project_dirs)
+        allowed_dirs = safe_project_workspace_dirs(project_dirs) if project_dirs else None
+        key = self._execution_key(route, cwd, paths, allowed_dirs)
+        return self._warm_pool.conversation_id(key)
 
     async def ask(
         self,
@@ -179,6 +194,7 @@ class AgyRunner:
         *,
         warm_handoff: Callable[[str | None], str] | None = None,
         scope_prompt: str | None = None,
+        project_dirs: Sequence[str | Path] = (),
     ) -> str:
         import app.backends as _b
 
@@ -186,11 +202,14 @@ class AgyRunner:
         if not exe:
             raise RuntimeError("未找到本机 agy.exe。")
 
-        cwd = resolve_agy_execution_cwd(prompt if scope_prompt is None else scope_prompt, attachments=attachments or [])
+        cwd = resolve_agy_execution_cwd(
+            prompt if scope_prompt is None else scope_prompt, attachments=attachments or [], project_dirs=project_dirs,
+        )
         attachments = [path.expanduser().resolve() for path in attachments or []]
-        att_block = _b._format_attachment_prompt(attachments)
+        allowed_dirs = safe_project_workspace_dirs(project_dirs) if project_dirs else None
+        att_block = _b._format_attachment_prompt(attachments, allowed_dirs or ())
         tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
-        key = self._execution_key(route, cwd, attachments)
+        key = self._execution_key(route, cwd, attachments, allowed_dirs)
         epoch = self._reset_epoch
 
         def build_payload(conv_id: str | None, loaded_cards: set[str]) -> tuple[str, list[str]]:
@@ -397,6 +416,8 @@ class CodexRunner:
         guard_alerts: list[str],
         attachments: list[Path] | None = None,
         recent_handoff: str = "",
+        *,
+        project_dirs: Sequence[str | Path] = (),
     ) -> str:
         import app.backends as _b
 
@@ -409,7 +430,9 @@ class CodexRunner:
             raise RuntimeError("未找到本机 codex CLI。")
 
         attachments = attachments or []
-        att_block = _b._format_attachment_prompt(attachments)
+        allowed_dirs = safe_project_workspace_dirs(project_dirs)
+        cwd = ensure_butler_runtime_isolated() if project_dirs else _b.ROOT_DIR
+        att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         effort_cfg = f'model_reasoning_effort="{route.effort}"'
         recent_block = ""
         if not recent_handoff and self._recent_turns:
@@ -420,7 +443,7 @@ class CodexRunner:
             f"{recent_block}{prompt}{att_block}{_b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))}",
             vault_cards=vault_cards,
             guard_alerts=guard_alerts,
-            include_agents=True,
+            include_agents=not project_dirs,
             recent_handoff=recent_handoff,
         )
         cmd = [
@@ -434,19 +457,25 @@ class CodexRunner:
             "-c",
             effort_cfg,
             "-C",
-            str(_b.ROOT_DIR),
+            str(cwd),
         ]
         if route.model:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
-        if _b.THESIS_DIR.exists():
+        if not project_dirs and _b.THESIS_DIR.exists():
             extra_dirs.append(str(_b.THESIS_DIR))
         for p in attachments:
             if p.suffix.lower() in _b.IMAGE_EXTS and p.exists():
                 cmd.extend(["-i", str(p)])
             parent = str(p.parent)
-            if parent not in extra_dirs and parent.lower() != str(_b.ROOT_DIR).lower():
+            if (
+                parent not in extra_dirs and Path(parent) != _b.ROOT_DIR
+                and (not project_dirs or not Path(parent).is_relative_to(_b.ROOT_DIR)
+                     or Path(parent).is_relative_to(config.ATTACH_DIR))
+            ):
                 extra_dirs.append(parent)
+        existing_dirs = {os.path.normcase(os.path.normpath(directory)) for directory in extra_dirs}
+        extra_dirs.extend(directory for directory in allowed_dirs if os.path.normcase(directory) not in existing_dirs)
         for d in extra_dirs:
             cmd.extend(["--add-dir", d])
 
@@ -466,11 +495,54 @@ class CodexRunner:
             active_guard.enter_subprocess_guard()
 
         try:
+            out = await self._run_exec(cmd, payload, cwd, child_env, route)
+        finally:
+            if active_guard is not None:
+                active_guard.exit_subprocess_guard()
+                if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                    try:
+                        v_res = active_guard.verify_and_restore(restore=True)
+                        self.last_ring0_restored = list(v_res.get("tampered_files") or [])
+                    except Exception:
+                        pass
+
+        self._active = True
+        self._recent_turns.append((prompt, out))
+        if len(self._recent_turns) > 3:
+            self._recent_turns = self._recent_turns[-3:]
+        for f, _ in vault_cards:
+            self._loaded_cards.add(f)
+
+        return out or "已完成，无额外输出。"
+
+    async def ask_in_evolution_worktree(self, prompt: str, route: RouteDecision, worktree: Path) -> str:
+        """Run a fresh workspace-write turn with the evolution worktree as its sole workspace."""
+        import app.backends as _b
+
+        base_cmd = _b._find_codex_cmd()
+        if not base_cmd:
+            raise RuntimeError("未找到本机 Codex CLI。")
+        cmd = [
+            *base_cmd, "exec", "--json", "--ephemeral", "-s", "workspace-write", "-C", str(worktree),
+            "-c", f'model_reasoning_effort="{route.effort}"', "-c", 'approval_policy="never"',
+            "-c", "sandbox_workspace_write.writable_roots=[]",
+            "-c", "sandbox_workspace_write.network_access=false",
+        ]
+        if route.model:
+            cmd.extend(["-m", route.model])
+        child_env = _b.build_sanitized_agent_env(base_env=_b.resolve_working_proxy_env(os.environ))
+        return await self._run_exec(cmd, prompt, worktree, child_env, route)
+
+    async def _run_exec(
+        self, cmd: list[str], payload: str, cwd: Path, env: dict[str, str], route: RouteDecision,
+    ) -> str:
+        import app.backends as _b
+
+        try:
             with tempfile.TemporaryDirectory(prefix="jarvis-codex-") as tmp, _b.WinJobProcessGuard() as job_guard:
                 final_file = Path(tmp) / "last-message.txt"
-                cmd.extend(["-o", str(final_file), "-"])
                 proc = await asyncio.create_subprocess_exec(
-                    *cmd, cwd=str(_b.ROOT_DIR), env=child_env,
+                    *cmd, "-o", str(final_file), "-", cwd=str(cwd), env=env,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -497,26 +569,10 @@ class CodexRunner:
                 if proc.returncode != 0 or result.failed:
                     raise RuntimeError(f"GPT ({route.tag}) 失败（exit={proc.returncode}）。")
                 if not result.answer.strip() and final_file.is_file():
-                    out = final_file.read_text(encoding="utf-8").strip() or out
+                    return final_file.read_text(encoding="utf-8").strip() or out
+                return out
         finally:
             self._active_proc = None
-            if active_guard is not None:
-                active_guard.exit_subprocess_guard()
-                if not getattr(self, "_defer_ring0_to_orchestrator", False):
-                    try:
-                        v_res = active_guard.verify_and_restore(restore=True)
-                        self.last_ring0_restored = list(v_res.get("tampered_files") or [])
-                    except Exception:
-                        pass
-
-        self._active = True
-        self._recent_turns.append((prompt, out))
-        if len(self._recent_turns) > 3:
-            self._recent_turns = self._recent_turns[-3:]
-        for f, _ in vault_cards:
-            self._loaded_cards.add(f)
-
-        return out or "已完成，无额外输出。"
 
     async def destroy(self, reason: str) -> None:
         import app.backends as _b

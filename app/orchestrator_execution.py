@@ -7,11 +7,37 @@ from pathlib import Path
 
 from app.orchestrator_helpers import _ChannelState
 from app.router import OrchestraBranch, RouteDecision
+from app.self_evolve_bridge import EvolutionBridge
 from core.agy_quota import mark_agy_bucket_exhausted_429
 from core.orchestra import AgentTask
 
 
 class _OrchestratorExecution:
+    def _evolution_bridge(self) -> EvolutionBridge:
+        return EvolutionBridge(self._edit_evolution_worktree, ring0_guard=self._ring0_guard)
+
+    async def _maybe_handle_evolution(self, ch: _ChannelState, prompt: str) -> str | None:
+        return await self._evolution_bridge().handle(ch, prompt)
+
+    async def _discard_pending_evolution(self, ch: _ChannelState) -> None:
+        await self._evolution_bridge().discard_pending(ch)
+
+    async def _edit_evolution_worktree(self, goal: str, worktree: Path) -> None:
+        import app.backends as _b
+
+        workload = _b.decide_route(goal, preclassified_slot="workload", allow_quota_shift=False)
+        route = next((node for node in (workload, *workload.fallbacks) if node.provider == "codex"), None)
+        if route is None:
+            route = RouteDecision("codex", None, "high", "Codex · 工程档", "自迭代沙箱")
+        self._emit_status("自迭代 · 隔离草稿", channel="desktop")
+        prompt = (
+            "Implement the owner's wish only in the current Jarvis Git worktree. "
+            "Leave Git history operations and deployment to the host. "
+            "Make the edits and finish with a short summary.\n\n"
+            f"Owner's wish\n{goal}"
+        )
+        await _b.CodexRunner().ask_in_evolution_worktree(prompt, route, worktree)
+
     async def _run_orchestra_turn(
         self,
         ch: _ChannelState,
@@ -323,6 +349,8 @@ class _OrchestratorExecution:
                     runner = ch.get_runner(route.provider)
                     route_handoff = handoff_ctx
                     runner_kwargs = {}
+                    if getattr(ch, "active_project_dirs", None) and isinstance(runner, (_b.AgyRunner, _b.CodexRunner)):
+                        runner_kwargs["project_dirs"] = ch.active_project_dirs
                     if isinstance(runner, _b.AgyRunner):
                         runner_kwargs["scope_prompt"] = scope_prompt
                         family = self._route_family(route)

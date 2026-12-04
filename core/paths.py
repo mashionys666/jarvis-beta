@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT_DIR: Path = Path(__file__).resolve().parent.parent
@@ -34,6 +35,63 @@ def require_plain_path(path: Path) -> Path:
         ):
             raise ValueError(f"Symlink or reparse point in path: {component}")
     return absolute.resolve()
+
+
+_PROJECT_CREDENTIAL_DIRS = {".ssh", ".gnupg", ".jarvis_sovereign", ".aws", ".gemini"}
+_WINDOWS_SYSTEM_DIRS = ("Windows", "ProgramData")
+_WINDOWS_SYSTEM_ENV_VARS = (
+    "SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
+    "APPDATA", "LOCALAPPDATA",
+)
+
+
+def resolve_project_workspace(path: str | Path) -> Path | None:
+    """Return an existing local project directory eligible for an explicit CLI grant."""
+    try:
+        candidate = Path(path)
+        if (
+            not candidate.is_absolute() or candidate == Path(candidate.anchor) or candidate.as_posix().startswith("//")
+            or ".." in candidate.parts or not str(candidate).isprintable()
+            or (os.name == "nt" and any(":" in part for part in candidate.parts[1:]))
+        ):
+            return None
+
+        home = Path.home()
+        protected = [ROOT_DIR, home / "AppData", *(home / name for name in _PROJECT_CREDENTIAL_DIRS)]
+        if os.name == "nt":
+            protected.extend(Path(candidate.anchor) / name for name in _WINDOWS_SYSTEM_DIRS)
+            for name in _WINDOWS_SYSTEM_ENV_VARS:
+                if (value := os.environ.get(name)) and (directory := Path(value)).is_absolute():
+                    protected.append(directory)
+
+        def is_blocked(directory: Path) -> bool:
+            if os.name == "nt" and len(directory.parts) > 1 and directory.parts[1].casefold().startswith("program files"):
+                return True
+            return (
+                any(part.casefold() in _PROJECT_CREDENTIAL_DIRS or part.casefold() == "appdata" for part in directory.parts)
+                or any(directory.is_relative_to(base) or base.is_relative_to(directory) for base in protected)
+            )
+
+        if is_blocked(candidate):
+            return None
+        resolved = require_plain_path(candidate)
+        if not resolved.as_posix().startswith("//") and not is_blocked(resolved) and resolved.is_dir():
+            return resolved
+    except (OSError, TypeError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def is_safe_project_workspace(path: str | Path) -> bool:
+    return resolve_project_workspace(path) is not None
+
+
+def safe_project_workspace_dirs(paths: Iterable[str | Path]) -> list[str]:
+    directories: dict[Path, None] = {}
+    for path in paths:
+        if (resolved := resolve_project_workspace(path)) is not None:
+            directories[resolved] = None
+    return [str(path) for path in directories]
 
 
 def get_butler_runtime_dir(data_dir: Path | None = None) -> Path:

@@ -1217,6 +1217,12 @@ async function saveCustomRoutingSlots(btn) {
 
 /* ---------------- Tab 3: 管理密码 ---------------- */
 function renderSecurityTab() {
+  const rollbackCard = isLive() ? `
+    <div class="cfg-card" id="evolveRollbackCard">
+      <div class="d-name" data-ui="evolve.title">${esc(uiT('evolve.title'))}</div>
+      <p class="d-desc" role="status">${esc(uiT('evolve.loading'))}</p>
+      <div><button class="cbtn danger" type="button" data-ui="evolve.action" disabled>${esc(uiT('evolve.action'))}</button></div>
+    </div>` : '';
   cfgBody.innerHTML = `
     <div class="cfg-grid-2">
       <div class="cfg-card">
@@ -1250,7 +1256,45 @@ function renderSecurityTab() {
           <button class="cbtn danger" onclick="lockAndCloseCfg()">立即锁定并退出</button>
         </div>
       </div>
-    </div>`;
+    </div>${rollbackCard}`;
+  if (rollbackCard) void loadEvolutionRollback(document.getElementById('evolveRollbackCard'));
+}
+
+async function loadEvolutionRollback(card) {
+  const status = card.querySelector('[role="status"]');
+  const button = card.querySelector('button');
+  try {
+    const { ok, data } = await apiCall('/api/evolve/status');
+    if (!ok || !data.can_rollback) {
+      status.textContent = data.error || uiT(ok ? 'evolve.empty' : 'evolve.unavailable');
+      return;
+    }
+    status.textContent = fmtX(uiT('evolve.target'), { id: data.session_id });
+    button.onclick = async () => {
+      button.disabled = true;
+      status.textContent = uiT('evolve.running');
+      try {
+        const result = await apiCall('/api/evolve/rollback', 'POST', {
+          confirmed: true,
+          expected_diff_sha256: data.diff_sha256,
+          expected_head: data.current_head,
+          expected_session_id: data.session_id,
+        });
+        status.textContent = result.ok
+          ? fmtX(uiT('evolve.done'), { head: result.data.rolled_back_to.slice(0, 12) })
+          : result.data.error || uiT('evolve.unavailable');
+        if (result.status === 401) {
+          closeCfgModal();
+          await ensureUnlockedThen(loadConfigStateAndOpen);
+        }
+      } catch (_) {
+        status.textContent = uiT('evolve.unavailable');
+      }
+    };
+    button.disabled = false;
+  } catch (_) {
+    status.textContent = uiT('evolve.unavailable');
+  }
 }
 
 async function submitChangePw(btn) {

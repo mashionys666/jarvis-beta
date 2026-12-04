@@ -42,6 +42,13 @@ _QUOTE = re.compile(
     r"“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|«[^»]*(?:»|$)",
     re.MULTILINE,
 )
+_QUOTE_CLOSE = dict(zip('"\'`“‘「『«', '"\'`”’」』»', strict=True))
+_LOCAL_PATH_ROOT = r"(?:[A-Za-z]:[\\/]|/(?!/))"
+_QUOTED_LOCAL_PATH = re.compile(rf"{_LOCAL_PATH_ROOT}[^\x00-\x1f<>|:\"?*]+")
+_BARE_LOCAL_PATH = re.compile(
+    rf'''(?<![A-Za-z0-9_./\\:~%-]){_LOCAL_PATH_ROOT}[^\s`'"<>|,;!?，；。！？、()（）\[\]【】]+'''
+)
+_TRUSTED_HEADER_LIMIT = 140
 _SECRET = re.compile(
     r"-----BEGIN (?P<pem>[A-Z0-9][A-Z0-9 -]*)-----[\s\S]*?(?:-----END (?P=pem)-----|\Z)|"
     r"(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|"
@@ -70,15 +77,61 @@ def _normalize(text: str) -> str:
     return "\n".join(visible.splitlines())
 
 
-def _trusted_header(text: str) -> str:
-    end = min((match.start() for pattern in (_FENCE, _PASTE, _QUOTE)
-               if (match := pattern.search(text))), default=len(text))
-    return text[:end].strip()[:140]
+def _quoted_local_path(quote: str) -> str | None:
+    candidate = quote[1:-1]
+    if quote[-1] == _QUOTE_CLOSE[quote[0]] and _QUOTED_LOCAL_PATH.fullmatch(candidate):
+        return candidate
+    return None
 
 
-def extract_trusted_header(text: str) -> str:
+def _trusted_header(
+    text: str, *, allow_path_quotes: bool = False, allowed_quoted_literals: frozenset[str] = frozenset(),
+) -> str:
+    quote = next(
+        (match for match in _QUOTE.finditer(text)
+         if not (allow_path_quotes and _quoted_local_path(match[0]))
+         and not (match[0][-1] == _QUOTE_CLOSE[match[0][0]]
+                  and match[0][1:-1].replace("\\", "/").casefold() in allowed_quoted_literals)),
+        None,
+    )
+    end = min((match.start() for match in (_FENCE.search(text), _PASTE.search(text), quote) if match), default=len(text))
+    header = text[:end].strip()
+    return header if allow_path_quotes else header[:_TRUSTED_HEADER_LIMIT]
+
+
+def extract_trusted_header(text: str, *, allowed_quoted_literals: frozenset[str] = frozenset()) -> str:
     """Return the leading user prose eligible for session controls."""
-    return _trusted_header(_normalize(text))
+    return _trusted_header(_normalize(text), allowed_quoted_literals=allowed_quoted_literals)
+
+
+def extract_trusted_project_paths(text: str) -> list[str]:
+    """Find absolute path tokens starting in the trusted user header."""
+    literal = "\n".join((text or "").splitlines())
+    header = _trusted_header(literal, allow_path_quotes=True)
+    normalized_header = _trusted_header(_normalize(literal), allow_path_quotes=True)
+    paths: list[str] = []
+
+    def add_path(end: int, candidate: str) -> None:
+        # Apply the normalized trust boundary without changing the actual filename.
+        if normalized_header.startswith(_normalize(header[:end])):
+            paths.append(candidate)
+
+    def add_bare(start: int, end: int) -> None:
+        for match in _BARE_LOCAL_PATH.finditer(header, start, end):
+            if match.start() >= _TRUSTED_HEADER_LIMIT:
+                break
+            add_path(match.end(), match[0])
+
+    cursor = 0
+    for match in _QUOTE.finditer(header):
+        add_bare(cursor, match.start())
+        if match.start() >= _TRUSTED_HEADER_LIMIT:
+            return paths
+        if path := _quoted_local_path(match[0]):
+            add_path(match.end(), path)
+        cursor = match.end()
+    add_bare(cursor, len(header))
+    return paths
 
 
 def _non_fenced_ranges(text: str) -> Iterator[tuple[int, int]]:

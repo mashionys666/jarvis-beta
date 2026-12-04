@@ -68,3 +68,4 @@ AGENTS.local.md
 .jarvis_lang
 .skills_state.json
 instance/
+toolchain/

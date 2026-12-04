@@ -31,6 +31,7 @@ class CliBootstrapTests(unittest.TestCase):
         self.enterContext(mock.patch.object(cockpit, "threading", SimpleNamespace(Thread=self.thread)))
         self.which = self.enterContext(mock.patch.object(bootstrap.shutil, "which", return_value=None))
         self.install = self.enterContext(mock.patch.object(bootstrap.subprocess, "run", return_value=SimpleNamespace(returncode=0)))
+        self.install.side_effect = self.fake_install
         self.process = mock.Mock(returncode=0)
         self.process.communicate.return_value = (b"", None)
         self.login = self.enterContext(mock.patch.object(cockpit.subprocess, "Popen", return_value=self.process))
@@ -38,6 +39,22 @@ class CliBootstrapTests(unittest.TestCase):
         self.clear_breaker = self.enterContext(mock.patch.object(cockpit, "clear_agy_auth_breaker"))
         self.refresh = self.enterContext(mock.patch.object(cockpit, "get_model_tiers"))
         self.enterContext(mock.patch.object(cockpit, "_refresh_static_cockpit_html_safe"))
+
+    def fake_install(self, args, **kwargs):
+        if args[-1] == "@openai/codex":
+            self.codex_shim.parent.mkdir(parents=True)
+            self.codex_shim.write_text("", encoding="utf-8")
+        return self.install.return_value
+
+    @property
+    def codex_shim(self):
+        name = "codex.cmd" if os.name == "nt" else "codex"
+        return self.root / "toolchain" / "npm" / "node_modules" / ".bin" / name
+
+    def codex_install_args(self, npm):
+        return [npm, "install", "--prefix", str(self.root / "toolchain" / "npm"),
+                "--cache", str(self.root / "toolchain" / "npm-cache"),
+                "--no-audit", "--no-fund", "@openai/codex"]
 
     def run_worker(self, name):
         self.thread.assert_called_once()
@@ -48,7 +65,6 @@ class CliBootstrapTests(unittest.TestCase):
         kwargs["target"](*kwargs["args"])
 
     def test_codex_launch_returns_immediately_and_chains_login(self):
-        cmd = ["node.exe", "codex.js"]
         self.which.side_effect = lambda name, **_: "npm.cmd" if name == "npm.cmd" else None
         handler = SimpleNamespace(
             path="/api/config/oauth/launch",
@@ -62,7 +78,7 @@ class CliBootstrapTests(unittest.TestCase):
         calls.attach_mock(self.install, "install")
         calls.attach_mock(self.login, "login")
 
-        with mock.patch.object(cockpit, "_find_codex_cmd", side_effect=[None, cmd]):
+        with mock.patch.object(cockpit, "_find_codex_cmd", return_value=None):
             cockpit._CockpitRequestHandler.do_POST(handler)
             code, response = handler._send_json.call_args.args
             self.assertEqual(code, 200)
@@ -74,16 +90,16 @@ class CliBootstrapTests(unittest.TestCase):
             self.run_worker("CockpitCodexBootstrap")
 
         self.assertEqual([call[0] for call in calls.mock_calls], ["install", "login"])
-        self.assertEqual(self.install.call_args.args[0], ["npm.cmd", "install", "-g", "@openai/codex"])
+        self.assertEqual(self.install.call_args.args[0], self.codex_install_args("npm.cmd"))
         install_options = self.install.call_args.kwargs
         self.assertEqual(install_options["timeout"], 240)
         self.assertEqual(install_options["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(install_options["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
-        self.assertEqual(self.login.call_args.args[0], [*cmd, "login"])
+        self.assertEqual(self.login.call_args.args[0], [str(self.codex_shim), "login"])
         self.assertEqual(cockpit.get_oauth_flows_snapshot()["codex"]["status"], "done")
         self.browser.assert_not_called()
 
-    def test_codex_installs_node_and_rechecks_npm_path(self):
+    def test_codex_reuses_node_from_the_extended_path(self):
         node_dir = str(self.root / "programs" / "nodejs")
         npm_dir = str(self.root / "appdata" / "npm")
 
@@ -95,20 +111,16 @@ class CliBootstrapTests(unittest.TestCase):
             return None
 
         self.which.side_effect = which
-        with mock.patch.object(cockpit, "_find_codex_cmd", side_effect=[None, ["codex.cmd"]]):
+        with mock.patch.object(cockpit, "_find_codex_cmd", return_value=None):
             self.assertTrue(cockpit.launch_oauth_terminal("install_codex")["installing"])
             self.run_worker("CockpitCodexBootstrap")
 
-        node_install, codex_install = self.install.call_args_list
-        self.assertEqual(node_install.args[0], [
-            "winget.exe", "install", "--id", "OpenJS.NodeJS.LTS", "-e",
-            "--accept-package-agreements", "--accept-source-agreements", "--silent",
-        ])
-        self.assertEqual(node_install.kwargs["timeout"], 300)
-        self.assertEqual(codex_install.args[0], [str(Path(node_dir) / "npm.cmd"), "install", "-g", "@openai/codex"])
-        self.assertEqual(self.login.call_args.args[0], ["codex.cmd", "login"])
+        self.install.assert_called_once()
+        self.assertEqual(self.install.call_args.args[0], self.codex_install_args(str(Path(node_dir) / "npm.cmd")))
+        self.assertEqual(self.login.call_args.args[0], [str(self.codex_shim), "login"])
 
     def test_codex_opens_official_node_page_when_npm_is_unavailable(self):
+        self.which.side_effect = lambda name, **_: "winget.exe" if name == "winget" else None
         with mock.patch.object(cockpit, "_find_codex_cmd", return_value=None):
             self.assertTrue(cockpit.launch_oauth_terminal("codex")["installing"])
             self.run_worker("CockpitCodexBootstrap")
