@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 from pathlib import Path
 
+from core.identity import update_agent_profile
 from core.paths import ROOT_DIR, get_data_dir
 
 _TEMPLATE_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -148,6 +149,13 @@ def save_icebreaker_answers(answers: Mapping[str, Any], *, data_dir: Path | None
             else:
                 lines.append((f"- {en}: " if lang == "en" else f"- {zh}：") + value)
     todo = answer("priority_todo", 120)
+    name = answers.get("agent_name", "")
+    if not isinstance(name, str):
+        raise ValueError("Expected text for agent_name")
+    name = name.strip()
+    address = answer("address", 16)
+    if name or address:
+        identity = update_agent_profile(agent_name=name or None, owner_title=address or None, data_dir=target)
     _write_text(profile, "\n".join(lines) + "\n")
     if todo:
         today = target / "dashboard/TODAY.md"
@@ -160,4 +168,7 @@ def save_icebreaker_answers(answers: Mapping[str, Any], *, data_dir: Path | None
                 index = len(lines) - 1
             lines.insert(index + 1, "- [ ] " + todo)
             _write_text(today, "\n".join(lines) + "\n")
-    return skip_onboarding(data_dir=target)
+    result = skip_onboarding(data_dir=target)
+    if name or address:
+        result["agent_name"] = identity["agent_name"]
+    return result

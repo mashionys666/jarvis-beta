@@ -240,16 +240,17 @@ _CARDS: dict[str, tuple[str, str, str, str]] = {
 
 _SHELL_DESKTOP = [
     "jarvis_ctl.py", "app/jarvis_hud.py", "app/hud_orb.py", "app/hud_widgets.py", "app/hud_win32.py",
-    "app/hud_theme.py", "app/hud_attachments.py", "app/cockpit_window.py", "app/wake_jarvis.py", "app/hotkey.py",
+    "app/hud_theme.py", "app/hud_attachments.py", "app/peer_hud.py", "app/cockpit_window.py", "app/wake_jarvis.py", "app/hotkey.py",
     "app/voice.py", "app/screen_context.py", "scripts/build_cockpit.py", "scripts/cockpit_server.py",
-    "scripts/cockpit_cli_bootstrap.py", "core/toolchain.py",
+    "scripts/cockpit_cli_bootstrap.py", "scripts/cockpit_identity_api.py", "core/toolchain.py",
 ]
-_SHELL_BUS = ["core/ipc_bus.py", "app/mobile_gateway.py", "core/i18n.py", "app/eq.py", "app/config.py", "app/doc_extract.py"]
+_SHELL_BUS = ["core/ipc_bus.py", "app/mobile_gateway.py", "app/peer_bridge.py", "app/peer_inbox.py", "app/peer_owner_tasks.py",
+              "core/peer_settings.py", "core/i18n.py", "app/eq.py", "app/config.py", "app/doc_extract.py"]
 _BRAIN_RUNNERS = [
     "app/router.py", "app/brain_config.py", "app/http_providers.py", "app/backends.py", "app/runners.py",
     "app/semantic_router.py", "app/agy_warm_pool.py",
     "app/orchestrator_execution.py", "app/orchestrator_helpers.py", "app/session_ctl.py", "app/model_sync.py",
-    "app/game_guard.py", "core/orchestra.py", "core/watergate.py", "core/agy_quota.py",
+    "app/game_guard.py", "app/diplomat_orchestrator.py", "core/orchestra.py", "core/watergate.py", "core/agy_quota.py",
 ]
 _MEM_FILES = [
     "app/memory_tree.py", "app/context_ledger.py", "scripts/memory_guard.py", "scripts/memory_index.py",
@@ -257,14 +258,14 @@ _MEM_FILES = [
 ]
 _RING0_SEAL = [
     "core/isolation_guard.py", "core/lineage.py", "core/paths.py", "core/settings.py", "core/bootstrap.py", "core/contracts.py",
-    "core/triage_guard.py", "core/theme.py", "core/cockpit_overview.py",
+    "core/triage_guard.py", "core/theme.py", "core/cockpit_overview.py", "core/identity.py", "core/peer_protocol.py",
 ]
 _RING0_EVOLVE = [
     "core/self_evolve.py", "core/upstream_radar.py", "core/skill_governance.py", "worker/win_sandbox.py", "app/policy.py", "scripts/privacy_scan.py",
     "scripts/build_native_core.py", "scripts/export_public_repo.py", "app/self_evolve_bridge.py",
 ]
 _CLOUD_RELAY = [
-    "scripts/cloud_node.py", "scripts/wake_sentinel.py", "scripts/heartbeat.py",
+    "scripts/cloud_node.py", "scripts/cloud_peer_hub.py", "scripts/cloud_peer_wecom.py", "scripts/wake_sentinel.py", "scripts/heartbeat.py",
     "scripts/mail_watch.py", "scripts/feishu_hub.py", "scripts/notify_wechat.py", "scripts/wecom_crypto.py",
     "scripts/pc_ctl.py", "scripts/remind_ctl.py", "scripts/desk_audit.py", "scripts/capability_scout.py",
     "scripts/skill_forge.py", "scripts/worker_ctl.py",

@@ -110,6 +110,8 @@
   }
   .cfg-sel option { background: var(--bg-deep); color: var(--fg); }
   .cfg-inp:focus, .cfg-sel:focus { border-color: var(--acc); }
+  .peer-list { display: grid; gap: 8px; }
+  .peer-code { color: var(--pri); font-size: 16px; font-weight: 700; letter-spacing: .08em; }
 
   .cbtn {
     padding: 6px 12px; border-radius: 9px; font-size: 12px; font-weight: 600;

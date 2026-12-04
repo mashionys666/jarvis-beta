@@ -31,7 +31,7 @@ from core.arch_graph import (  # noqa: E402
     build_architecture_graph,
     list_skills_safe,
 )
-from core.cockpit_overview import public_slots_overview  # noqa: E402
+from core.cockpit_overview import cockpit_brand_name, public_slots_overview  # noqa: E402
 from core.i18n import LOCALES_DIR, get_lang, normalize_lang  # noqa: E402
 from core.settings import tomllib  # noqa: E402
 from core.paths import get_blackbox_dir, get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
@@ -509,6 +509,7 @@ def build_cockpit_html(
 ) -> str:
     """扫描当前仓库真实生效配置、通道状态、记忆文件与工坊数值统计，生成 3D 星核架构总览 HTML。"""
     eff_lang = normalize_lang(lang) if lang else get_lang(data_dir)
+    brand_name = html.escape(cockpit_brand_name(live_server=live_server, data_dir=data_dir))
     theme = resolve_theme() if live_server else "standard"
     ui_strings = _load_ui_strings()
     ui_cur = ui_strings.get(eff_lang, {})
@@ -707,7 +708,7 @@ def build_cockpit_html(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>J.A.R.V.I.S.</title>
+<title>{brand_name}</title>
 <style>
 {_read_asset('cockpit_base.css')}{_read_asset('cockpit_config.css')}
 {_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_radar.css')}
@@ -719,7 +720,7 @@ def build_cockpit_html(
   <header class="topbar">
     <div class="brand">
       <span class="pulse-dot"></span>
-      <span class="brand-title" id="brandTitle">J.A.R.V.I.S.</span>
+      <span class="brand-title" id="brandTitle">{brand_name}</span>
     </div>
     <div class="kpi-strip">
       <button type="button" class="kpi-pill" id="brainPill" onclick="openDrawer('brain')">
@@ -815,7 +816,7 @@ def build_cockpit_html(
   </dialog>
 
 <script>
-{stage_js}{_read_asset('cockpit_config.js')}
+{stage_js}{_read_asset('cockpit_config.js')}{_read_asset('cockpit_identity.js')}
 {_read_asset('cockpit_architecture.js')}
 {(ROOT_DIR / 'scripts/cockpit_tour.js').read_text(encoding='utf-8')}
 {_read_asset('cockpit_radar.js')}

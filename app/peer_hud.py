@@ -1,0 +1,57 @@
+"""Refresh the desktop persona and present diplomatic cards outside chat execution."""
+
+from __future__ import annotations
+
+from app.hud_widgets import hud_text
+from app.peer_bridge import PeerBridge
+from core.identity import DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE, get_agent_profile
+
+
+class PeerHud:
+    @property
+    def agent_name(self) -> str:
+        return getattr(self, "_agent_profile", {}).get("agent_name", DEFAULT_AGENT_NAME)
+
+    @property
+    def owner_title(self) -> str:
+        return getattr(self, "_agent_profile", {}).get("owner_title", DEFAULT_OWNER_TITLE)
+
+    def _load_peer_profile(self) -> None:
+        self._agent_profile = get_agent_profile()
+        self.root.title(self.agent_name)
+
+    def _peer_tooltip(self) -> str:
+        return hud_text("tray_tooltip", self._ui_lang).replace("Jarvis OS", self.agent_name)
+
+    def _refresh_peer_profile(self) -> None:
+        profile = get_agent_profile()
+        if profile == getattr(self, "_agent_profile", None):
+            return
+        self._agent_profile = profile
+        self.root.title(self.agent_name)
+        if getattr(self, "_taskbar_win", None) is not None:
+            self._taskbar_win.title(self.agent_name)
+        if getattr(self, "_tray", None) is not None:
+            self._tray.set_tooltip(self._peer_tooltip())
+        if self._placeholder_active:
+            self._set_placeholder()
+        self._draw_status_badge()
+
+    def _badge_agent_name(self, canvas, font) -> str:
+        name = self.agent_name
+        if canvas.tk.call("font", "measure", font, name) <= 112:
+            return name
+        while name and canvas.tk.call("font", "measure", font, name + "…") > 112:
+            name = name[:-1]
+        return name + "…"
+
+    def _start_peer_bridge(self) -> None:
+        self._peer_bridge = PeerBridge(
+            self.orchestrator, on_card=lambda text: self._post_ui(self._add_bubble, "peer", text, self._now_hm()),
+            on_exchange=lambda question, answer: self._post_ui(self._mirror_mobile_bubbles, question, answer),
+        )
+        self._peer_bridge.start()
+
+    def _stop_peer_bridge(self) -> None:
+        if getattr(self, "_peer_bridge", None) is not None:
+            self._peer_bridge.stop()

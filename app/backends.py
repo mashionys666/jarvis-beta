@@ -100,6 +100,7 @@ from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
+from app.diplomat_orchestrator import GenerationPlan, finish_generation, handle_diplomatic_turn  # noqa: E402
 from core.isolation_guard import (  # noqa: E402
     DEFAULT_RING0_MANIFEST_PATH,
     Ring0IntegrityGuard,
@@ -569,6 +570,7 @@ class SessionOrchestrator(_OrchestratorExecution):
 
     async def _destroy_channel(self, ch: _ChannelState, reason: str, sweep_done: bool = True) -> None:
         ch.clear_routing_context()
+        ch.pending_diplomat = None
         ch.active_project_dirs.clear()
         ch.pending_ledger_reset = True
         for r in ch.runners.values():
@@ -604,6 +606,7 @@ class SessionOrchestrator(_OrchestratorExecution):
     async def _destroy_all(self, reason: str, sweep_done: bool = True) -> None:
         for ch in list(self._channels.values()):
             ch.clear_routing_context()
+            ch.pending_diplomat = None
             ch.active_project_dirs.clear()
             for r in ch.runners.values():
                 await r.destroy(f"[{ch.name}] {reason}")
@@ -924,6 +927,15 @@ class SessionOrchestrator(_OrchestratorExecution):
                 control_text = extract_trusted_header(user_utterance)
                 wrapper_prefix = text[: len(text) - len(user_utterance)] if (user_utterance and text.endswith(user_utterance)) else ""
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
+                diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments)
+                if isinstance(diplomatic, str):
+                    ch.last_active = time.monotonic()
+                    on_done(diplomatic)
+                    return
+                if isinstance(diplomatic, GenerationPlan):
+                    scope_prompt = control_text = diplomatic.request
+                    user_utterance = diplomatic.prompt
+                    text = wrapper_prefix + user_utterance
 
                 # 0. 开发者身份校验双因素门禁（0 Token 拦截纯口头声明，绝不放行给大模型）
                 if not attachments:
@@ -1512,7 +1524,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 )
                 mode_tag = f"AUTO→{route_badge}" if effective_mode == "auto" else route_badge
                 self._emit_status(f"{ch_prefix}在线 · {mode_tag} ({elapsed:.1f}s)", channel=ch.name)
-                if disclosure_line:
+                if isinstance(diplomatic, GenerationPlan):
+                    on_done(finish_generation(ch, diplomatic, full_reply))
+                elif disclosure_line:
                     body = format_wechat_body(full_reply, max_lines=4) if ch.name == "mobile" else clamp_boss_view(full_reply, 4)
                     on_done(f"{body}\n{disclosure_line}")
                 elif ch.name == "mobile":

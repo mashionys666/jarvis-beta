@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from scripts.privacy_scan import is_link, public_files, run_privacy_scan  # noqa: E402
 
-INCLUDE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", ".agents", ".github")
+INCLUDE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", "docs", ".agents", ".github")
 INCLUDE_FILES = (".env.example", ".gitignore", ".gitattributes", "AGENTS.md", "requirements.txt",
                  "jarvis_ctl.py", "打开全息总览.vbs", "启动Jarvis助手.vbs", "一键安装启动_Setup.bat")
 EXCLUSION_MANIFEST = ".public-export-excludes"
@@ -29,13 +29,16 @@ BUSINESS_EXCLUSIONS = frozenset(
 )
 
 EXCLUDE_DIR_NAMES = frozenset({".git", ".tls", "instance", "memory", "logs", "workspace", "build",
-                               "dist", ".venv", "venv", "__pycache__", ".attachments", ".outbox", "orders", "toolchain"})
+                               "dist", ".venv", "venv", "__pycache__", ".attachments", ".outbox", "orders", "toolchain",
+                               "cloud_peer", "peer_relay", "tenants", "inbox"})
 EXCLUDE_REL_FILES = frozenset({
     "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html",
     "dashboard/jarvis_cockpit.html", "app/.brain_config.json", "app/.model_catalog.json",
     "app/.eq_state.json", "app/.cockpit_auth.json", "AGENTS.local.md",
 })
-EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".pyd", ".db", ".sqlite3", ".bin", ".tmp", ".log")
+EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".pyd", ".db", ".sqlite3", ".bin", ".tmp", ".log", ".lock")
+PRIVATE_PEER_FILES = frozenset({".agent_identity.json", ".peer_settings.json", ".peer_relay_keys.json", ".peer_owner_tasks.json", "peers.json",
+                                "cloud_tenants.json", "diplomat_inbox.json", "offline_turns.json"})
 
 
 def _skip(rel: str) -> bool:
@@ -47,7 +50,8 @@ def _skip(rel: str) -> bool:
     if rel in EXCLUDE_REL_FILES:
         return True
     name = parts[-1]
-    if name in {"AGENTS.local.md", ".privacy_rules.local.json", ".jarvis_lang", ".skills_state.json", ".mail_state.json", ".feishu_token_cache.json"}:
+    if (name.casefold() in PRIVATE_PEER_FILES or name.casefold().startswith("cloud_peer.sqlite3")
+            or name in {"AGENTS.local.md", ".privacy_rules.local.json", ".jarvis_lang", ".skills_state.json", ".mail_state.json", ".feishu_token_cache.json"}):
         return True
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
         return True
@@ -103,6 +107,8 @@ def render_readme() -> str:
 2. 窗口打开后，跟着 Jarvis 自带的聚光灯指引连接你的 AI 账号、点选星核周围的破冰气泡即可开始使用。
 
 ### 核心能力与日常维护
+
+- **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)。
 - **轻量化分层记忆**：冷启动仅按需挂载核心摘要，历史细节归入本地检索库。
 - **多模型自动路由**：按任务难度自动调度快答与深度推理模型，支持额度预警与失败自动切换。
 - **桌面 3D 悬浮窗与极简总览**：原生文件拖放、剪贴板粘图、双击收起与任务栏一键切换；微信、邮箱盯盘、飞书与独立工作分身 [Jarvis-Worker](worker/) 默认关闭，可按需在能力面板启用（复制 [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) 可扩展自定义自动化流水线）。
@@ -135,6 +141,8 @@ Clone https://github.com/mashionys666/jarvis-beta.git to a local folder and run 
 2. Follow Jarvis's built-in spotlight guide and orbiting icebreaker bubbles to connect your AI account and start chatting.
 
 ### Key Capabilities & Updates
+
+- **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md).
 - **Four-tier lazy memory**: minimal cold-start context with local on-demand recall.
 - **Multi-brain routing**: dispatches chat vs. deep tasks across your connected models with quota-aware fallback.
 - **Desktop 3D HUD & Minimalist Overview**: native file drag-and-drop, clipboard paste, double-click/taskbar collapse, and optional [Jarvis-Worker](worker/) pipelines (copy [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) to add custom workflows).

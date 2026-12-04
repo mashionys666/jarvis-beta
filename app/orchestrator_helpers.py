@@ -315,6 +315,7 @@ class _ChannelState:
         self.recent_dialogue: list[tuple[str, str]] = []
         self.active_project_dirs: list[str] = []
         self.pending_evolution: dict | None = None
+        self.pending_diplomat: dict | None = None
 
     def clear_routing_context(self) -> None:
         self.last_route = None

@@ -88,6 +88,7 @@ from app.hud_win32 import (  # noqa: E402
 from app.game_guard import is_fullscreen_or_game_active  # noqa: E402
 from app.hotkey import GlobalHotkeyListener, force_foreground  # noqa: E402
 from app.mobile_gateway import MobileGatewayServer  # noqa: E402
+from app.peer_hud import PeerHud  # noqa: E402
 from app.screen_context import capture_foreground_context, capture_screen_snapshot  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
@@ -122,7 +123,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
+class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def __init__(self, settings: HudSettings, start_hidden: bool = False) -> None:
         self.settings = settings
         self._select_theme(resolve_theme())
@@ -182,7 +183,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._voice_blend = 0.0
         self._orb_glow_photos: dict[str, object] = {}
         self._orb_overlay: _LayeredParticleOrb | None = None
-        # The Tk fallback creates a canvas item per particle on every frame.
         self._sphere = NeuralSphereModel(n_nodes=32)
         for particles in (self._sphere.stardust, self._sphere.core_particles, self._sphere.sparks):
             particles[:] = [p for index, p in enumerate(particles) if index % 5 < 2]
@@ -190,7 +190,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self.voice = VoiceController()
 
         self.root = tk.Tk()
-        self.root.title("Jarvis")
+        self._load_peer_profile()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-transparentcolor", CHROMA_KEY)
@@ -283,7 +283,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._tray = _Win32TrayIcon(
             ico_path=ico_path,
             image=icon_image,
-            tooltip=hud_text("tray_tooltip", self._ui_lang),
+            tooltip=self._peer_tooltip(),
             on_toggle=self._on_tray_toggle,
             on_cockpit=lambda: self._post_ui(self.open_cockpit),
             on_blackbox=lambda: self._post_ui(self.open_blackbox),
@@ -292,6 +292,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             on_switch_lang=lambda: self._post_ui(self._toggle_language),
         )
         self._tray.start()
+        self._start_peer_bridge()
         self._ui_pump_job = self.root.after(80, self._drain_ui_queue)
         maybe_trigger_background_radar_check()
 
@@ -301,7 +302,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self.root.after(220, _trim_working_set)
         else:
             self.root.after(60, self.show_window)
-
     @staticmethod
     def _silent_cloud_pull() -> None:
         """后台静默同步 GitHub 云端待办变更（防云地漂移，全屏游戏期间不拉起 git 子进程）。"""
@@ -392,6 +392,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._lang_poll_mono = now
         try:
             cur = get_lang()
+            self._refresh_peer_profile()
             if cur != self._ui_lang:
                 self.apply_language(cur)
         except Exception:
@@ -445,7 +446,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             tip = getattr(self, attr, None)
             if tip is not None:
                 tip._text = hud_text(key, eff)
-        # 状态徽标：仅替换内置默认/慢响应文案，保留实时路由状态
         known_status = {hud_text(k, lg) for lg in HUD_TEXTS for k in ("status_default", "busy_hint")}
         if self._status_text in known_status:
             self._status_text = hud_text("busy_hint", eff) if self._slow_hint_shown and self._busy else hud_text("status_default", eff)
@@ -457,7 +457,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         tray = getattr(self, "_tray", None)
         if tray is not None:
             try:
-                tray.set_tooltip(hud_text("tray_tooltip", eff))
+                tray.set_tooltip(self._peer_tooltip())
             except Exception:
                 pass
         try:
@@ -507,6 +507,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._syncing_taskbar = True
         try:
             self._taskbar_win, self._taskbar_hwnd = create_taskbar_proxy(self.root, ico_path, self.quit_app)
+            self._taskbar_win.title(self.agent_name)
             self._syscmd_hook = Win32SysCmdHook(
                 lambda: self._post_ui(self.withdraw_hud),
                 self._queue_taskbar_restore,
@@ -518,7 +519,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             if not self._syscmd_hook.attach(self._taskbar_hwnd, owner=True):
                 raise RuntimeError("Cannot attach taskbar window procedure")
             self._attach_hud_syscmd(self._get_hwnd())
-            # Re-register the proxy with the shell after applying its native styles.
             _USER32.ShowWindow(self._taskbar_hwnd, 0)
             _USER32.ShowWindow(self._taskbar_hwnd, SW_SHOWNOACTIVATE)
         except Exception:
@@ -913,9 +913,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         if self._busy and not self.voice.listening:
             dot_col = _lerp_hex(t["accent"], t["primary"], (1 + math.sin(self._pulse_phase * 2.5)) * 0.5)
         c.create_oval(14, 14, 20, 20, fill=dot_col, outline="")
-        title = c.create_text(27, 17, text="J.A.R.V.I.S.", fill=t["primary"], font=("Segoe UI Semibold", 8), anchor="w")
-        separator = c.bbox(title)[2] + 8
-        c.create_line(separator, 11, separator, 23, fill=t["mid"])
+        name_font = ("Segoe UI Semibold", 8)
+        title = c.create_text(27, 17, text=self._badge_agent_name(c, name_font), fill=t["primary"], font=name_font, anchor="w")
+        separator = c.bbox(title)[2] + 4
         font = ("Microsoft YaHei UI", 7)
         status = self._status_text
         available = 207 - separator
@@ -923,9 +923,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             while status and c.tk.call("font", "measure", font, status + "…") > available:
                 status = status[:-1]
             status = status + "…" if status else ""
-        c.create_text(separator + 8, 17, text=status, fill=self.MUTED, font=font, anchor="w")
-
-    # === 多行输入舱自适应高度（按真实像素包裹，杜绝高 DPI 下半截被裁切）===
+        c.create_text(separator, 17, text=f"· {status}", fill=self.MUTED, font=font, anchor="w")
 
     def _on_input_modified(self, _event: tk.Event) -> None:
         if self.input_text.edit_modified():
@@ -1233,7 +1231,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self._placeholder_active = True
             self.input_text.delete("1.0", "end")
             self.input_text.configure(fg=self.MUTED, wrap="none", height=1)
-            self.input_text.insert("1.0", hud_text("placeholder", self._ui_lang))
+            self.input_text.insert("1.0", hud_text("placeholder", self._ui_lang).replace("Sir", self.owner_title))
             self._sync_input_height()
 
     def _clear_placeholder(self) -> None:
@@ -1272,6 +1270,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self._post_ui(self.trigger_reset)
         elif cmd == "QUIT":
             self._post_ui(self.quit_app)
+        elif cmd == "RELOAD_IDENTITY":
+            self._post_ui(self._refresh_peer_profile)
         elif cmd == "LANG" or cmd.startswith("LANG:"):
             # LANG（重读 .jarvis_lang）/ LANG:EN / LANG:ZH-CN（唤醒套接字已大写化）
             arg = cmd.split(":", 1)[1].strip() if ":" in cmd else ""
@@ -1484,7 +1484,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
     def _submit_text(self, prompt: str, attachments: list[Path], *, project_dirs: tuple[Path, ...] = ()) -> None:
         att_tags = " ".join(f"[{'🖼' if p.suffix.lower() in IMAGE_EXTS else '📄'}{p.name}]" for p in attachments)
         bubble_show = f"{prompt}\n{att_tags}".strip() if att_tags else prompt
-        self._add_bubble("user", bubble_show, f"{self._now_hm()} · Sir")
+        self._add_bubble("user", bubble_show, f"{self._now_hm()} · {self.owner_title}")
         self._busy_since_mono = time.monotonic()
         self._slow_hint_shown = False
         ctx_hints = [self._snap_ctx_map.pop(p) for p in attachments if p in self._snap_ctx_map]
@@ -1501,7 +1501,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
     def _on_reply_done(self, text: str) -> None:
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
-        self._add_bubble("jarvis", text, f"{self._now_hm()} · {self._last_route_tag}")
+        self._add_bubble("jarvis", text, f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}")
         self.voice.speak_if_enabled(text)
 
     def _on_reply_error(self, err: str) -> None:
@@ -1512,8 +1512,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
     def _mirror_mobile_bubbles(self, q: str, a: str) -> None:
         """iPhone 快捷指令发来的对话自动同步到桌面气泡（仅在窗口可见时刷新渲染）。"""
         self._dismiss_startup_actions()
-        self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · iPhone"))
-        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self._last_route_tag}"))
+        self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · {self.owner_title}"))
+        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}"))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]
         if self._visible:
@@ -1578,7 +1578,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self._taskbar_win = None
         if self._orb_overlay is not None:
             self._orb_overlay.destroy()
-        # 优先同步强杀 SSH 反向隧道 (ssh.exe -R :47292)，让云端节点 0ms 感知本机下线并切回 DeepSeek 顶班
+        self._stop_peer_bridge()
         if getattr(self, "mobile_gateway", None) is not None:
             self.mobile_gateway.stop()
         if getattr(self, "ipc_bus", None) is not None:

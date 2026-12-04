@@ -37,6 +37,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.i18n import get_lang  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_ssh_key_path  # noqa: E402
+from core.peer_settings import get_relay_settings  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -615,8 +616,7 @@ class MobileGatewayServer:
             except OSError:
                 continue
 
-        # 优先启动云端节点 SSH 反向加密隧道（彻底告别 Ngrok 绕外网延迟；Ngrok 退居冷备）
-        if not self._start_ecs_tunnel_if_configured():
+        if not get_relay_settings()[1] and not self._start_ecs_tunnel_if_configured():
             self._start_ngrok_if_configured()
         return list(self.bound_hosts)
 

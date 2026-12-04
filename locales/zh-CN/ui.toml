@@ -153,6 +153,9 @@ unconfigured = "未配置"
 crystallized = "已结晶"
 builtin = "内置"
 
+[identity]
+tab = "身份与互联"
+
 [hud]
 placeholder = "请讲，Sir…（支持粘贴或拖入文件）"
 starter_priorities = "帮我规划今天重点"

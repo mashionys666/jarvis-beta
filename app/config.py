@@ -19,6 +19,7 @@ from app.hud_attachments import get_attachment_cache_dir  # noqa: E402
 from app.tools import render_tool_schema  # noqa: E402
 from core.contracts import PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
+from core.identity import get_persona_override  # noqa: E402
 from core.paths import (  # noqa: E402
     get_blackbox_dir,
     get_dashboard_dir,
@@ -123,7 +124,7 @@ CONTINUATION_SYSTEM_REMINDER = (
 def _continuation_reminder() -> str:
     """续轮准则：zh-CN 保持原文（Prompt Cache 兼容），en 使用原生英文提示词."""
     if get_lang() == "en":
-        return get_persona_prompt("continuation_reminder", "en") or CONTINUATION_SYSTEM_REMINDER
+        return get_persona_prompt("continuation_reminder", "en", include_identity=False) or CONTINUATION_SYSTEM_REMINDER
     return CONTINUATION_SYSTEM_REMINDER
 
 
@@ -166,7 +167,7 @@ def build_cold_start_sections(
 
     if get_lang() == "en":
         persona_blocks = [
-            get_persona_prompt(k, "en")
+            get_persona_prompt(k, "en", include_identity=False)
             for k in (
                 "cold_start_header",
                 "cold_start_style",
@@ -203,6 +204,8 @@ def _assemble_cold_start(
     guard_alerts: list[str] | None,
     recent_handoff: str,
 ) -> tuple[str, str]:
+    if override := get_persona_override(data_dir):
+        static_blocks.insert(0, override)
     static_blocks.append(_instance_path_note(data_dir))
     memory_dir = get_memory_dir(data_dir).resolve()
     dash_dir = get_dashboard_dir(data_dir).resolve()
@@ -280,6 +283,8 @@ def build_continuation_prompt(
     """多轮续聊前缀稳定组装：静态续轮准则与增量胶囊在左，动态用户指令与时间戳严格置底。"""
     data_dir = get_data_dir(auto_bootstrap=False).resolve()
     static_system = f"{_continuation_reminder()}\n{_instance_path_note(data_dir)}"
+    if override := get_persona_override(data_dir):
+        static_system = f"{override}\n{static_system}"
     semi_parts: list[str] = []
     if new_cards:
         vault_dir = get_vault_dir(data_dir).resolve()

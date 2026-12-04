@@ -24,6 +24,8 @@
 2. 窗口打开后，跟着 Jarvis 自带的聚光灯指引连接你的 AI 账号、点选星核周围的破冰气泡即可开始使用。
 
 ### 核心能力与日常维护
+
+- **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)。
 - **轻量化分层记忆**：冷启动仅按需挂载核心摘要，历史细节归入本地检索库。
 - **多模型自动路由**：按任务难度自动调度快答与深度推理模型，支持额度预警与失败自动切换。
 - **桌面 3D 悬浮窗与极简总览**：原生文件拖放、剪贴板粘图、双击收起与任务栏一键切换；微信、邮箱盯盘、飞书与独立工作分身 [Jarvis-Worker](worker/) 默认关闭，可按需在能力面板启用（复制 [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) 可扩展自定义自动化流水线）。
@@ -56,6 +58,8 @@ Clone https://github.com/mashionys666/jarvis-beta.git to a local folder and run 
 2. Follow Jarvis's built-in spotlight guide and orbiting icebreaker bubbles to connect your AI account and start chatting.
 
 ### Key Capabilities & Updates
+
+- **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md).
 - **Four-tier lazy memory**: minimal cold-start context with local on-demand recall.
 - **Multi-brain routing**: dispatches chat vs. deep tasks across your connected models with quota-aware fallback.
 - **Desktop 3D HUD & Minimalist Overview**: native file drag-and-drop, clipboard paste, double-click/taskbar collapse, and optional [Jarvis-Worker](worker/) pipelines (copy [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) to add custom workflows).

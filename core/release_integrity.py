@@ -16,19 +16,20 @@ from core.paths import ROOT_DIR
 
 MANIFEST_FILENAME = "RELEASE_MANIFEST.json"
 SIG_FILENAME = "RELEASE_MANIFEST.sig"
-ENGINE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates")
+ENGINE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", "docs")
 ENGINE_FILES = ("jarvis_ctl.py", "requirements.txt", ".env.example", "AGENTS.md",
                 "一键安装启动_Setup.bat", "打开全息总览.vbs", "启动Jarvis助手.vbs")
 EXCLUDED = set("""instance memory logs dashboard orders workspace build dist toolchain .git .venv venv
 __pycache__ .tls .attachments .outbox .brain_config.json .cockpit_auth.json .model_catalog.json
 .eq_state.json agents.local.md .privacy_rules.local.json .env .jarvis_lang .skills_state.json
-.mail_state.json .feishu_token_cache.json""".split())
+.mail_state.json .feishu_token_cache.json .agent_identity.json .peer_settings.json .peer_relay_keys.json .peer_owner_tasks.json
+peers.json cloud_tenants.json diplomat_inbox.json offline_turns.json cloud_peer peer_relay tenants inbox""".split())
 
 
 def excluded(name: str) -> bool:
     name = name.casefold()
-    return (name in EXCLUDED or name.startswith(".env.") and name != ".env.example"
-            or name.endswith((".pyc", ".pyo", ".pyd", ".db", ".log", ".tmp", ".sqlite3")))
+    return (name in EXCLUDED or name.startswith("cloud_peer.sqlite3") or name.startswith(".env.") and name != ".env.example"
+            or name.endswith((".pyc", ".pyo", ".pyd", ".db", ".log", ".tmp", ".lock", ".sqlite3")))
 
 
 def linked(path: Path) -> bool:

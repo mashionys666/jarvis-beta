@@ -765,6 +765,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Jarvis OS 统一高内聚单入口总控器",
     )
     sub = parser.add_subparsers(dest="subcmd")
+    from scripts.peer_cli import register_peer_commands
+
+    register_peer_commands(sub)
 
     update = sub.add_parser("update", help="Check or apply a public update")
     mode = update.add_mutually_exclusive_group()
@@ -898,6 +901,12 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(raw_args)
+    if hasattr(args, "peer_handler"):
+        try:
+            return args.peer_handler(args)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.subcmd == "radar" and args.decide and args.decide[1] not in ("accept", "snooze", "ignore"):
         parser.error("radar --decide 的操作必须是 accept、snooze 或 ignore")
 

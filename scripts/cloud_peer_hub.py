@@ -1,0 +1,595 @@
+"""Signed ECS peer relay, WeCom tenancy and durable one-hop correspondence."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import tempfile
+import threading
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from pathlib import Path
+
+from core.identity import (
+    canonical_json, ensure_agent_identity, get_identity_data_dir, identity_matches_key, private_json_lock,
+    read_private_json, sign_identity_payload, validate_display_text, validate_instance_id,
+    verify_peer_http_request, write_private_json,
+)
+from core.paths import require_plain_path
+from core.peer_protocol import (
+    ATTACHMENT_LIMIT, ENVELOPE_TTL, TEXT_LIMIT, diplomatic_badge, matches_diplomatic_target, parse_diplomatic_reply,
+    valid_message_id, validate_envelope, verify_envelope_signature, verify_peer_card,
+)
+from core.triage_guard import extract_trusted_header
+from scripts.cloud_peer_wecom import (
+    OWNER_TYPES, OwnerQueue, TenantWeCom, decode_callback, isolated_offline, owner_binding, push_owner,
+)
+
+_SLOT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
+_OWNER = re.compile(r"[^\s|,;\x00-\x1f\x7f]{1,128}")
+_AGENT = re.compile(r"[1-9][0-9]{0,10}")
+_PAIR_TTL = 300
+_PAIR_ATTEMPTS = 5
+_CALLBACK_LIMIT = 2 * 1024 * 1024
+_SEND_LIMIT = 4 * ((ATTACHMENT_LIMIT + 2) // 3) + 128 * 1024
+_DIPLOMAT = "/api/diplomat/"
+_TENANT = "/api/tenant/"
+_WECOM = "/wecom/tenant/"
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, card TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS primary_binding (singleton INTEGER PRIMARY KEY CHECK (singleton=1), id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS invites (issuer TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, expires REAL NOT NULL, card TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pair_failures (actor TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS pairs (
+    owner TEXT NOT NULL, peer TEXT NOT NULL, seen INTEGER NOT NULL, card TEXT NOT NULL, PRIMARY KEY (owner, peer)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    msg_id TEXT PRIMARY KEY, sender TEXT NOT NULL, sender_name TEXT NOT NULL, receiver TEXT NOT NULL,
+    kind TEXT NOT NULL, expires REAL NOT NULL, digest TEXT NOT NULL, envelope TEXT, settled_by TEXT,
+    wecom_binding TEXT, wecom_delivered INTEGER
+);
+CREATE INDEX IF NOT EXISTS message_receiver_idx ON messages(receiver, expires);
+"""
+
+
+def _storage(data_dir=None, env=None) -> Path:
+    env = os.environ if env is None else env
+    explicit = data_dir if data_dir is not None else env.get("JARVIS_CLOUD_DATA_DIR", "").strip()
+    return get_identity_data_dir(explicit) if explicit else require_plain_path(get_identity_data_dir() / "cloud_peer")
+
+
+def _single_owner(value: str) -> bool:
+    return bool(_OWNER.fullmatch(value) and value.casefold() != "@all" and value.isprintable())
+
+
+def _normalize_tenant(tenant: dict, *, default_corp: str = "") -> dict:
+    fields = ("slot", "instance_id", "pubkey_hex", "agent_name", "owner_userid", "wecom_corp_id", "wecom_agent_id",
+              "wecom_secret", "wecom_token", "wecom_aes_key", "created_at")
+    if not isinstance(tenant, dict):
+        raise ValueError("Invalid tenant record")
+    record = {field: tenant.get(field) for field in fields}
+    record["wecom_corp_id"] = record["wecom_corp_id"] or default_corp
+    if type(record["wecom_agent_id"]) is int:
+        record["wecom_agent_id"] = str(record["wecom_agent_id"])
+    if record["created_at"] is None:
+        record["created_at"] = int(time.time())
+    text_fields = fields[:-1]
+    if any(not isinstance(record[key], str) or not record[key] or record[key] != record[key].strip()
+           or len(record[key]) > 512 or not record[key].isprintable() for key in text_fields):
+        raise ValueError("Incomplete or invalid tenant credentials")
+    if (not _SLOT.fullmatch(record["slot"]) or not _single_owner(record["owner_userid"])
+            or not _AGENT.fullmatch(record["wecom_agent_id"])
+            or not identity_matches_key(record["instance_id"], record["pubkey_hex"]) or not re.fullmatch(
+                r"[a-zA-Z0-9+/]{43}", record["wecom_aes_key"]
+            ) or len(base64.b64decode(record["wecom_aes_key"] + "=", validate=True)) != 32):
+        raise ValueError("Invalid tenant binding, agent ID or AES key")
+    record["pubkey_hex"] = bytes.fromhex(record["pubkey_hex"]).hex()
+    record["agent_name"] = validate_display_text(record["agent_name"], 24)
+    if not isinstance(record["created_at"], (str, int, float)):
+        raise ValueError("Invalid tenant timestamp")
+    return record
+
+
+def list_tenants(data_dir=None) -> list[dict]:
+    records = read_private_json(_storage(data_dir) / "memory" / "cloud_tenants.json", [])
+    if not isinstance(records, list):
+        raise ValueError("Invalid tenant registry")
+    tenants = [_normalize_tenant(record) for record in records]
+    if len({tenant["slot"].casefold() for tenant in tenants}) != len(tenants):
+        raise ValueError("Duplicate tenant slot")
+    for fields in (("instance_id",), ("wecom_corp_id", "wecom_agent_id")):
+        if len({tuple(tenant[field] for field in fields) for tenant in tenants}) != len(tenants):
+            raise ValueError("Duplicate tenant binding")
+    return tenants
+
+
+def upsert_tenant(tenant, *, data_dir=None) -> dict:
+    root = _storage(data_dir)
+    path = root / "memory" / "cloud_tenants.json"
+    record = _normalize_tenant(tenant, default_corp=os.environ.get("WECOM_CORP_ID", "").strip())
+    with private_json_lock(path):
+        existing = list_tenants(root)
+        previous = next((item for item in existing if item["slot"].casefold() == record["slot"].casefold()), None)
+        if previous and previous["slot"] != record["slot"]:
+            raise ValueError("Slot already registered with another spelling")
+        if previous and tenant.get("created_at") is None:
+            record["created_at"] = previous["created_at"]
+        remaining = [item for item in existing if item["slot"] != record["slot"]]
+        app_fields = ("wecom_corp_id", "wecom_agent_id")
+        if any(item["instance_id"] == record["instance_id"] or all(item[key] == record[key] for key in app_fields)
+               for item in remaining):
+            raise ValueError("Instance or WeCom app belongs to another tenant")
+        write_private_json(path, sorted([*remaining, record], key=lambda item: item["slot"]))
+    return record
+
+
+def remove_tenant(slot, *, data_dir=None) -> bool:
+    if not isinstance(slot, str) or not _SLOT.fullmatch(slot):
+        raise ValueError("Invalid tenant slot")
+    root = _storage(data_dir)
+    path = root / "memory" / "cloud_tenants.json"
+    with private_json_lock(path):
+        existing = list_tenants(root)
+        remaining = [item for item in existing if item["slot"] != slot]
+        if len(remaining) == len(existing):
+            return False
+        write_private_json(path, remaining)
+    return True
+
+
+class _Rejected(Exception):
+    def __init__(self, status: int, error: str):
+        self.status = status
+        self.error = error
+
+
+def _object(pairs: list) -> dict:
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise ValueError("Repeated JSON field")
+    return obj
+
+
+def _body(handler, limit: int) -> bytes:
+    if handler.headers.get("Transfer-Encoding") or sum(key.lower() == "content-length" for key in handler.headers) > 1:
+        raise _Rejected(400, "invalid_content_length")
+    try:
+        size = int(handler.headers.get("Content-Length") or "0")
+    except (TypeError, ValueError) as exc:
+        raise _Rejected(400, "invalid_content_length") from exc
+    if not 0 <= size <= limit:
+        raise _Rejected(413, "body_too_large")
+    raw = handler.rfile.read(size)
+    if len(raw) != size:
+        raise _Rejected(400, "incomplete_body")
+    return raw
+
+
+class PeerHub:
+    def __init__(self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=22, task_timeout=120):
+        self.env = os.environ if env is None else env
+        self.data_dir = _storage(data_dir, self.env)
+        self.wecom = TenantWeCom() if wecom is None else wecom
+        self.offline = offline or (lambda tenant, text, turns: isolated_offline(self.env, tenant, text, turns))
+        self.poll_timeout = max(0, min(poll_timeout, 22))
+        self._changed = threading.Condition()
+        self._init_lock = threading.RLock()
+        self._closed = False
+        self._thread = None
+        self._ledger = self.data_dir / "memory" / "cloud_peer.sqlite3"
+        self._relay_dir = self.data_dir / "memory" / "peer_relay"
+        self._nonces = {}
+        self._owners = OwnerQueue(self.data_dir, self._changed, self.wecom, self.offline, self._binding,
+                                  max(0, min(task_timeout, 120)), ENVELOPE_TTL)
+
+    @contextmanager
+    def _db(self, *, write=False):
+        conn = sqlite3.connect(self._ledger, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            if write:
+                conn.execute("PRAGMA secure_delete = ON")
+                conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _ensure(self) -> None:
+        with self._init_lock:
+            if self._thread is not None:
+                return
+            path = require_plain_path(self._ledger)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+            if os.name != "nt":
+                path.chmod(0o600)
+            with self._db() as conn:
+                conn.executescript(_SCHEMA)
+            with self._changed:
+                self._owners.restore()
+            self._thread = threading.Thread(target=self._maintain, name="JarvisPeerRelay", daemon=True)
+            self._thread.start()
+
+    def close(self) -> None:
+        with self._changed:
+            self._closed = True
+            self._changed.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _maintain(self) -> None:
+        next_purge = 0
+        while not self._closed:
+            now = time.time()
+            try:
+                if now >= next_purge:
+                    with self._db(write=True) as conn:
+                        for table in ("invites", "pair_failures", "messages"):
+                            conn.execute(f"DELETE FROM {table} WHERE expires <= ?", (now,))
+                        conn.execute("""DELETE FROM cards WHERE id NOT IN (SELECT id FROM primary_binding)
+                                        AND id NOT IN (SELECT issuer FROM invites) AND id NOT IN (SELECT owner FROM pairs)""")
+                    next_purge = now + 60
+                with self._changed:
+                    wake = min(self._owners.sweep(), next_purge)
+                    if not self._closed:
+                        self._changed.wait(max(0.01, wake - time.time()))
+            except (OSError, sqlite3.Error, ValueError):
+                with self._changed:
+                    self._changed.wait(1)
+
+    def _tenant(self, instance_id: str) -> dict | None:
+        return next((record for record in self._secondaries() if record["instance_id"] == instance_id), None)
+
+    def _secondaries(self) -> list[dict]:
+        primary = self._configured_primary() or (self._primary() if self._thread is not None else None)
+        app = (self.env.get("WECOM_CORP_ID", "").strip(), self.env.get("WECOM_AGENT_ID", "").strip())
+        return [record for record in list_tenants(self.data_dir) if record["instance_id"] != primary
+                and (record["wecom_corp_id"], record["wecom_agent_id"]) != app]
+
+    def _configured_primary(self) -> str:
+        return self.env.get("JARVIS_PRIMARY_INSTANCE_ID", "").strip()
+
+    def _primary(self) -> str | None:
+        with self._db() as conn:
+            row = conn.execute("SELECT id FROM primary_binding").fetchone()
+        configured = self._configured_primary()
+        return row["id"] if row and (not configured or row["id"] == configured) else None
+
+    def _binding(self, instance_id: str) -> dict | None:
+        if self._primary() != instance_id:
+            return self._tenant(instance_id)
+        owner = (self.env.get("WECOM_ALLOW_USER") or self.env.get("WECOM_TO_USER") or "").strip()
+        agent = self.env.get("WECOM_AGENT_ID", "").strip()
+        corp = self.env.get("WECOM_CORP_ID", "").strip()
+        if not (_single_owner(owner) and _AGENT.fullmatch(agent) and corp):
+            return None
+        return {"slot": "primary", "primary": True, "instance_id": instance_id, "owner_userid": owner, "wecom_agent_id": agent,
+                "wecom_corp_id": corp, "wecom_secret": self.env.get("WECOM_SECRET", "").strip()}
+
+    def _card(self, instance_id: str) -> dict | None:
+        with self._db() as conn:
+            row = conn.execute("SELECT card FROM cards WHERE id=?", (instance_id,)).fetchone()
+        return json.loads(row["card"]) if row else None
+
+    @staticmethod
+    def _save_card(conn, card: dict) -> None:
+        conn.execute("INSERT OR REPLACE INTO cards(id, card) VALUES (?, ?)",
+                     (card["instance_id"], canonical_json(card).decode("utf-8")))
+
+    def _authenticate(self, handler, method, route, data, raw) -> tuple[str, str, dict | None]:
+        instance_id = handler.headers.get("X-Jarvis-Id", "")
+        if not validate_instance_id(instance_id) or data.get("instance_id", instance_id) != instance_id:
+            raise _Rejected(403, "forbidden")
+        card = data.get("card") if route in {"register-self", "pair/create", "pair/claim", "pair/status"} else None
+        if card is not None and (not verify_peer_card(card) or card["instance_id"] != instance_id):
+            raise _Rejected(403, "invalid_card")
+        if route in {"register-self", "pair/create", "pair/claim"} and card is None:
+            raise _Rejected(403, "invalid_card")
+        registered = self._tenant(instance_id) or self._card(instance_id)
+        identity = registered or card
+        if not identity or not verify_peer_http_request(
+            handler.headers, method, handler.path, raw, identity["pubkey_hex"], self._nonces
+        ):
+            raise _Rejected(403, "forbidden")
+        return instance_id, identity["pubkey_hex"], card
+
+    def _register(self, handler, instance_id: str, card: dict) -> dict:
+        configured = self._configured_primary()
+        tenant = self._tenant(instance_id)
+        with self._db(write=True) as conn:
+            row = conn.execute("SELECT id FROM primary_binding").fetchone()
+            current = row["id"] if row else None
+            paired = conn.execute("SELECT 1 FROM pairs WHERE owner=? LIMIT 1", (instance_id,)).fetchone()
+            bind = configured == instance_id or (not configured and current in (None, instance_id) and (
+                current == instance_id or (not tenant and handler._verify_token())
+            ))
+            if bind:
+                if tenant:
+                    raise _Rejected(403, "tenant_cannot_bind_primary")
+                conn.execute("INSERT OR REPLACE INTO primary_binding(singleton, id) VALUES (1, ?)", (instance_id,))
+            elif not tenant and not paired:
+                raise _Rejected(403, "primary_registration_denied")
+            self._save_card(conn, card)
+        return {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
+
+    def _pair(self, handler, route: str, instance_id: str, card: dict | None, data: dict) -> dict:
+        now = time.time()
+        if route == "pair/status":
+            received = data.get("received", [])
+            if not isinstance(received, list) or len(received) > 256 or not all(map(validate_instance_id, received)):
+                raise _Rejected(400, "invalid_received_cards")
+            with self._db(write=True) as conn:
+                conn.executemany("UPDATE pairs SET seen=1 WHERE owner=? AND peer=?", [(instance_id, peer) for peer in received])
+                rows = conn.execute("SELECT card FROM pairs WHERE owner=? AND seen=0", (instance_id,))
+                return {"cards": [json.loads(row["card"]) for row in rows]}
+        if route == "pair/create":
+            with self._db(write=True) as conn:
+                self._save_card(conn, card)
+                conn.execute("DELETE FROM invites WHERE expires <= ? OR issuer=?", (now, instance_id))
+                for _ in range(32):
+                    code = f"{secrets.randbelow(1000000):06}"
+                    if not conn.execute("SELECT 1 FROM invites WHERE code=?", (code,)).fetchone():
+                        break
+                else:
+                    raise _Rejected(503, "pair_code_unavailable")
+                expires = int(now + _PAIR_TTL)
+                conn.execute("INSERT INTO invites VALUES (?, ?, ?, ?)", (instance_id, code, expires, canonical_json(card).decode("utf-8")))
+            return {"code": code, "expires_at": expires}
+        code = data.get("code")
+        address = getattr(handler, "client_address", ("",))[0]
+        actors = (instance_id, hashlib.sha256(str(address).encode("utf-8")).hexdigest())
+        with self._db(write=True) as conn:
+            if conn.execute("SELECT 1 FROM pair_failures WHERE actor IN (?, ?) AND expires>? AND attempts>=?",
+                            (*actors, now, _PAIR_ATTEMPTS)).fetchone():
+                raise _Rejected(429, "pair_attempt_limit")
+            invite = conn.execute(
+                "SELECT issuer, card FROM invites WHERE code=? AND issuer!=? AND expires>?",
+                (code if isinstance(code, str) and re.fullmatch(r"[0-9]{6}", code) else "", instance_id, now),
+            ).fetchone()
+            if invite:
+                issuer = invite["issuer"]
+                self._save_card(conn, card)
+                conn.executemany("INSERT OR REPLACE INTO pairs VALUES (?, ?, 0, ?)", [
+                    (issuer, instance_id, canonical_json(card).decode("utf-8")), (instance_id, issuer, invite["card"]),
+                ])
+                conn.execute("DELETE FROM invites WHERE issuer=?", (issuer,))
+                return {"card": json.loads(invite["card"])}
+            conn.executemany("""INSERT INTO pair_failures VALUES (?, 1, ?) ON CONFLICT(actor) DO UPDATE SET
+                                attempts=CASE WHEN expires>? THEN attempts+1 ELSE 1 END,
+                                expires=CASE WHEN expires>? THEN expires ELSE excluded.expires END""",
+                             [(actor, now + _PAIR_TTL, now, now) for actor in actors])
+        raise _Rejected(403, "invalid_pair_code")
+
+    def _poll(self, instance_id: str, data: dict) -> dict:
+        if set(data) - {"instance_id"}:
+            raise _Rejected(400, "invalid_poll")
+        deadline = time.monotonic() + self.poll_timeout
+        with self._changed:
+            while True:
+                tenant = self._binding(instance_id)
+                task = self._owners.lease(tenant, diplomatic_only=self._primary() == instance_id) if tenant else None
+                with self._db() as conn:
+                    now = time.time()
+                    if task and task.get("reply_to") and not conn.execute(
+                        "SELECT 1 FROM messages WHERE msg_id=? AND receiver=? AND settled_by IS NULL AND expires>?",
+                        (task["reply_to"], instance_id, now),
+                    ).fetchone():
+                        self._owners.settled(instance_id, task["reply_to"])
+                        continue
+                    row = conn.execute("SELECT envelope FROM messages WHERE receiver=? AND expires>? AND envelope IS NOT NULL LIMIT 1",
+                                       (instance_id, now)).fetchone()
+                remaining = deadline - time.monotonic()
+                if task or row or remaining <= 0 or self._closed:
+                    result = {"tasks": [], "envelopes": [json.loads(row["envelope"])] if row else []}
+                    if task:
+                        relay = ensure_agent_identity(self._relay_dir)
+                        result.update(relay_id=relay["instance_id"], relay_pubkey_hex=relay["pubkey_hex"])
+                        result["tasks"] = [{**task, "sig": sign_identity_payload(task, data_dir=self._relay_dir)}]
+                    return result
+                self._changed.wait(remaining)
+
+    def _reply(self, instance_id: str, data: dict) -> dict:
+        task_id, text = data.get("task_id"), data.get("text")
+        if (set(data) - {"task_id", "text", "instance_id"} or not valid_message_id(task_id)
+                or not isinstance(text, str) or not text.strip() or len(text) > TEXT_LIMIT):
+            raise _Rejected(400, "invalid_reply")
+        tenant = self._tenant(instance_id)
+        if not tenant or not self._owners.take_reply(tenant, task_id):
+            raise _Rejected(404, "task_unavailable")
+        return {"wecom_delivered": push_owner(self.wecom, tenant, text)}
+
+    def _ack(self, instance_id: str, data: dict) -> dict:
+        msg_id = data.get("msg_id")
+        if set(data) - {"msg_id", "instance_id"} or not valid_message_id(msg_id):
+            raise _Rejected(400, "invalid_ack")
+        with self._db(write=True) as conn:
+            updated = conn.execute("UPDATE messages SET envelope=NULL WHERE msg_id=? AND receiver=? AND expires>?",
+                                   (msg_id, instance_id, time.time())).rowcount
+            if not updated:
+                raise _Rejected(404, "message_unavailable")
+        return {}
+
+    def _send(self, instance_id: str, pubkey: str, envelope: dict) -> dict:
+        attachment = validate_envelope(envelope)
+        if envelope["from_id"] != instance_id or not verify_envelope_signature(envelope, pubkey):
+            raise _Rejected(403, "invalid_envelope_signature")
+        msg_id, recipient, kind, reply_to = (envelope[key] for key in ("msg_id", "to_id", "kind", "reply_to"))
+        wire = canonical_json(envelope)
+        digest = hashlib.sha256(wire).hexdigest()
+        tenant = self._binding(recipient)
+        registered = {record["instance_id"] for record in self._secondaries()} | {self._primary()}
+        with self._db(write=True) as conn:
+            existing = conn.execute("SELECT digest, wecom_delivered FROM messages WHERE msg_id=?", (msg_id,)).fetchone()
+            if existing and existing["digest"] != digest:
+                raise _Rejected(409, "message_id_conflict")
+            if not existing:
+                if not ({instance_id, recipient} <= registered or conn.execute(
+                    "SELECT 1 FROM pairs WHERE owner=? AND peer=?", (instance_id, recipient),
+                ).fetchone()):
+                    raise _Rejected(403, "recipient_not_paired")
+                now = time.time()
+                if reply_to and not conn.execute(
+                    """UPDATE messages SET settled_by=? WHERE msg_id=? AND sender=? AND receiver=?
+                       AND kind='CONSULT' AND settled_by IS NULL AND expires>?""",
+                    (msg_id, reply_to, recipient, instance_id, now),
+                ).rowcount:
+                    raise _Rejected(409, "consult_unavailable")
+                conn.execute("""INSERT INTO messages(msg_id,sender,sender_name,receiver,kind,expires,digest,envelope,wecom_binding)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                             (msg_id, instance_id, envelope["from_name"], recipient, kind,
+                              min(now, envelope["ts"]) + ENVELOPE_TTL, digest, wire.decode("utf-8"),
+                              owner_binding(tenant) if tenant else None))
+        if reply_to:
+            try:
+                self._owners.settled(instance_id, reply_to)
+            except OSError:
+                pass  # Poll checks the committed CONSULT settlement before leasing an owner task.
+        if existing:
+            delivered = existing["wecom_delivered"]
+        else:
+            with self._changed:
+                self._changed.notify_all()
+            try:
+                delivered = self._push_envelope(tenant, envelope, attachment) if tenant else None
+            except (OSError, ValueError):
+                delivered = False
+            if delivered is not None:
+                with self._db(write=True) as conn:
+                    conn.execute("UPDATE messages SET wecom_delivered=? WHERE msg_id=?", (delivered, msg_id))
+        return {"msg_id": msg_id, "wecom_delivered": bool(delivered) if delivered is not None else None}
+
+    def _push_envelope(self, tenant: dict, envelope: dict, attachment: bytes | None) -> bool:
+        current = self._binding(tenant["instance_id"])
+        if not current or owner_binding(current) != owner_binding(tenant):
+            return False
+        text = diplomatic_badge(envelope)
+        if envelope["kind"] == "CONSULT":
+            text += "\n直接回复『回他：…』即可转达"
+        text += f"\n{envelope['text']}"
+        if attachment is None:
+            return push_owner(self.wecom, current, text)
+        outbox = self._owners.directory(current)
+        outbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=outbox) as directory:
+            path = require_plain_path(Path(directory) / envelope["attachment"]["filename"])
+            path.write_bytes(attachment)
+            return push_owner(self.wecom, current, text, path)
+
+    def _owner_intent(self, tenant: dict, info: dict) -> str:
+        content = info.get("Content", "") if info.get("MsgType", "").lower() == "text" else ""
+        intent = parse_diplomatic_reply(extract_trusted_header(content))
+        if not intent:
+            return ""
+        target, text = intent
+        with self._db() as conn:
+            candidates = conn.execute("""SELECT m.msg_id, m.sender, m.sender_name, m.expires, p.card
+                FROM messages m LEFT JOIN pairs p ON p.owner=m.receiver AND p.peer=m.sender
+                WHERE receiver=? AND kind='CONSULT' AND settled_by IS NULL AND expires>? AND wecom_binding=?
+                ORDER BY m.rowid DESC""", (tenant["instance_id"], time.time(), owner_binding(tenant))).fetchall()
+        if target:
+            candidates = [row for row in candidates if matches_diplomatic_target(
+                target, row["sender"], row["sender"][-7:], row["sender_name"], json.loads(row["card"] or "{}").get("owner_alias", "")
+            )]
+            if len({row["sender"] for row in candidates}) > 1:
+                candidates = []
+        if candidates and len(text) <= TEXT_LIMIT:
+            self._owners.enqueue(tenant, info, {**dict(candidates[0]), "owner_text": text})
+            return "queued"
+        return "unavailable"
+
+    def intercept_primary(self, info: dict) -> bool:
+        if info.get("MsgType", "").lower() != "text" or not parse_diplomatic_reply(extract_trusted_header(info.get("Content", ""))):
+            return False
+        try:
+            self._ensure()
+            instance_id = self._primary()
+            tenant = self._binding(instance_id) if instance_id else None
+            return bool(tenant and info.get("FromUserName") == tenant["owner_userid"]
+                        and info.get("AgentID") == tenant["wecom_agent_id"]
+                        and info.get("ToUserName", tenant["wecom_corp_id"]) == tenant["wecom_corp_id"]
+                        and self._owner_intent(tenant, info) == "queued")
+        except (OSError, sqlite3.Error, ValueError):
+            return False
+
+    def _callback(self, handler, method: str, path: str) -> None:
+        slot = path.removeprefix(_WECOM)
+        try:
+            tenant = next((record for record in self._secondaries() if _SLOT.fullmatch(slot)
+                           and record["slot"] == slot), None)
+            if not tenant or method not in {"GET", "POST"}:
+                raise ValueError("Unknown tenant slot")
+            query = urllib.parse.urlsplit(handler.path).query
+            info = decode_callback(tenant, method, query, _body(handler, _CALLBACK_LIMIT) if method == "POST" else b"")
+        except (_Rejected, ET.ParseError, TypeError, ValueError):
+            handler._send_text(403, "forbidden")
+            return
+        if method == "GET":
+            handler._send_text(200, info)
+            return
+        task_id = None
+        intent = ""
+        if info.get("MsgType", "").lower() in OWNER_TYPES:
+            self._ensure()
+            intent = self._owner_intent(tenant, info)
+            if not intent:
+                task_id = self._owners.enqueue(tenant, info)
+        try:
+            handler._send_text(200, "success")
+        finally:
+            self._owners.start_media(task_id)
+        if intent == "unavailable":
+            threading.Thread(target=push_owner, args=(self.wecom, tenant, "没有唯一可回复的协商，请核对对方名称。"),
+                             daemon=True).start()
+
+    def dispatch(self, handler, method: str, path: str) -> bool:
+        route = path.split("?", 1)[0].rstrip("/")
+        if route.startswith(_WECOM):
+            try:
+                self._callback(handler, method, route)
+            except (OSError, sqlite3.Error):
+                handler._send_text(503, "temporarily_unavailable")
+            return True
+        routes = {_TENANT + "poll", _TENANT + "reply", _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
+                  _DIPLOMAT + "register-self", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
+        if route not in routes:
+            return False
+        operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
+        try:
+            if method != "POST" and not (method == "GET" and operation == "pair/status"):
+                raise _Rejected(405, "method_not_allowed")
+            raw = _body(handler, _SEND_LIMIT if operation == "send" else 64 * 1024)
+            data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
+            if not isinstance(data, dict):
+                raise _Rejected(400, "invalid_json_body")
+            self._ensure()
+            instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
+            if route.startswith(_TENANT) and self._tenant(instance_id) is None:
+                raise _Rejected(403, "tenant_required")
+            if operation in {"poll", "inbox"}:
+                result = self._poll(instance_id, data)
+            elif operation == "reply":
+                result = self._reply(instance_id, data)
+            elif operation == "ack":
+                result = self._ack(instance_id, data)
+            elif operation == "send":
+                result = self._send(instance_id, key, data)
+            elif operation == "register-self":
+                result = self._register(handler, instance_id, card)
+            else:
+                result = self._pair(handler, operation, instance_id, card, data)
+            handler._send_json(200, {"ok": True, **result})
+        except _Rejected as exc:
+            handler._send_json(exc.status, {"ok": False, "error": exc.error})
+        except (ValueError, TypeError, RecursionError):
+            handler._send_json(400, {"ok": False, "error": "invalid_request"})
+        except (OSError, sqlite3.Error):
+            handler._send_json(503, {"ok": False, "error": "temporarily_unavailable"})
+        return True

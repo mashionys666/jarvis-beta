@@ -73,6 +73,7 @@ from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resol
 from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.cockpit_cli_bootstrap import CliBootstrapError, install_agy, install_codex  # noqa: E402
+from scripts.cockpit_identity_api import handle_identity_api, notify_hud_identity_changed
 from scripts.cockpit_inbox_api import (
     CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
 )
@@ -82,12 +83,10 @@ COCKPIT_PORT = 47295
 AUTH_FILE = ROOT_DIR / "app" / ".cockpit_auth.json"
 ICON_FILE = ROOT_DIR / "app" / "jarvis.ico"
 COOKIE_NAME = "jarvis_cockpit_sid"
-
 PBKDF2_ITERATIONS = 260_000
 SESSION_TTL_SEC = 1800.0  # 30 分钟无操作自动重锁
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_DURATION_SEC = 300.0  # 连续 5 次输错锁 5 分钟
-
 WINDOW_CLOSE_GRACE_SEC = 12.0  # 页面关闭后等待 12s（兼容 F5 刷新重连）后退出
 IDLE_SHUTDOWN_SEC = 180.0  # 3 分钟完全无心跳自动退出
 MAX_BODY_BYTES = 256 * 1024
@@ -944,7 +943,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if self.server.inbox_api.handle(self, path):
+        if handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
             return
 
         if path in ("/", "/index.html"):
@@ -1124,7 +1123,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if self.server.inbox_api.handle(self, path):
+        if handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
             return
 
         if path == "/api/window-closed":
@@ -1173,6 +1172,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                         result = save_icebreaker_answers(body, data_dir=data)
                         result["onboarding"] = dict(**_instance_flags(data), brain_lit=bool(
                             get_connected_provider_ids(config_path=self.server.config_path, env_path=self.server.env_path)))
+                        if result.get("agent_name"):
+                            notify_hud_identity_changed(data)
                     _refresh_static_cockpit_html_safe(self.server.config_path)
                 except (OSError, ValueError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1305,7 +1306,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "未知校验接口"})
             return
 
-        # --- All /api/config/* endpoints strictly require unlocked session ---
         if not path.startswith("/api/config/"):
             self._send_json(404, {"ok": False, "error": "未知接口路径"})
             return

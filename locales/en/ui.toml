@@ -153,6 +153,9 @@ unconfigured = "Not configured"
 crystallized = "Crystallized"
 builtin = "Built-in"
 
+[identity]
+tab = "Identity & Peers"
+
 [hud]
 placeholder = "How may I help, Sir… (paste or drop files)"
 starter_priorities = "Plan my priorities today"

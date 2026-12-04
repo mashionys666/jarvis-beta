@@ -6,9 +6,15 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from core.identity import DEFAULT_AGENT_NAME, get_agent_display_name
+
 _PROVIDERS = {"agy", "codex", "domestic", "watergate", "watergate_openai", "watergate_gemini"}
 _MODEL_LABEL = re.compile(r"[\w .()+-]{1,100}")
 _SENSITIVE_LABEL = re.compile(r"\b(?:sk|pk)-[\w-]{6,}|\b\d{1,3}(?:\.\d{1,3}){3}\b", re.IGNORECASE)
+
+
+def cockpit_brand_name(*, live_server: bool, data_dir=None) -> str:
+    return get_agent_display_name(data_dir) if live_server else DEFAULT_AGENT_NAME
 
 
 def _provider_id(value: str) -> str:

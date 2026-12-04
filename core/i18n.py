@@ -105,9 +105,10 @@ def t(key: str, lang: str | None = None, **kwargs: Any) -> str:
     return val
 
 
-def get_persona_prompt(kind: str, lang: str | None = None, **kwargs: Any) -> str:
+def get_persona_prompt(kind: str, lang: str | None = None, *, data_dir: Path | None = None,
+                       include_identity: bool = True, **kwargs: Any) -> str:
     """加载人格提示词；缺失时回退 zh-CN，仍缺失返回空串."""
-    eff = normalize_lang(lang) if lang else get_lang()
+    eff = normalize_lang(lang) if lang else get_lang(data_dir)
 
     def _lookup(l: str) -> str | None:
         data = _load(l, "prompts.toml")
@@ -129,7 +130,12 @@ def get_persona_prompt(kind: str, lang: str | None = None, **kwargs: Any) -> str
         return ""
     if kwargs:
         try:
-            return val.format(**kwargs)
+            val = val.format(**kwargs)
         except (KeyError, IndexError, ValueError):
-            return val
+            pass
+    if include_identity:
+        from core.identity import get_persona_override
+
+        if override := get_persona_override(data_dir):
+            return f"{override}\n{val}"
     return val

@@ -45,15 +45,15 @@ from app.router import (  # noqa: E402
 from core.settings import LEGACY_PROXY_NAME  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
+from scripts.cloud_peer_hub import PeerHub  # noqa: E402
 from scripts.cloud_runtime import (  # noqa: E402
     _ConnectionGuard, _HardenedHTTPServer, _RateGuard, _SentinelHub, _start_port,
     spool_worker_callback, write_waf_event,
 )
 from scripts.mail_watch import get_active_pending_followups, resolve_pending_followups  # noqa: E402
-from scripts.notify_wechat import send_wechat  # noqa: E402
+from scripts.notify_wechat import WECOM_ORIGIN, send_wechat  # noqa: E402
 from scripts.wecom_crypto import parse_encrypted_post, verify_echostr  # noqa: E402
 
-WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
 DESKTOP_TUNNEL_BASE = "http://127.0.0.1:47292"
 MAX_ASK_BODY_BYTES = 36 * 1024 * 1024  # 兼容 28MB+ JSON 及 25MB 原始多附件 Base64 透传
 STAGE_TTL_SEC = 600.0  # 10 分钟暂存有效期
@@ -76,7 +76,6 @@ WAF_LOG_MAX_BYTES = 5 * 1024 * 1024
 WAF_LOG_KEEP_BYTES = 2_500_000
 _WORKER_SEM = threading.BoundedSemaphore(12)
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
 
 def _record_waf_event(ip: str, status_code: int, method: str = "-", raw_path: str = "-") -> None:
     write_waf_event(ip, status_code, method, raw_path, WAF_LOG_PATH, WAF_LOG_MAX_BYTES, WAF_LOG_KEEP_BYTES)
@@ -675,7 +674,6 @@ def _answer_payload_unified(payload: dict, fallback_text: str, secret_token: str
     if desk is None and _SENTINEL.is_online() and _should_auto_wake_desktop(fallback_text, require_desktop=require_desktop):
         desk = _try_wake_desktop_and_retry(raw, secret_token, is_wechat=True)
     if desk is not None:
-        # 若本机触发了超长任务异步转微信交付或隧道中途闪断直推兜底（async_handoff），此处返回空串避免重复推送
         if desk.get("async_handoff"):
             return str(desk.get("reply") or "")
         if desk.get("reply"):
@@ -1049,9 +1047,9 @@ def _attach_pending_mail_hint(user_text: str) -> dict:
     return payload
 
 
-def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _ConnectionGuard | None = None):
+def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _ConnectionGuard | None = None, *, peer_hub=None):
     active_conn_guard = conn_guard or _ConnectionGuard()
-
+    relay = PeerHub() if peer_hub is None else peer_hub
     class CloudHandler(BaseHTTPRequestHandler):
         timeout = 20
 
@@ -1150,7 +1148,6 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             length = int(self.headers.get("Content-Length") or "0")
             raw_xml = self.rfile.read(length) if 0 < length <= 2 * 1024 * 1024 else b""
-            # 必须在 5s 内先回 success，再异步推理并主动推送答复到微信独立栏
             self._send_text(200, "success")
             if not raw_xml:
                 return
@@ -1175,7 +1172,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                         return
                     _WECOM_SEEN_MSG_IDS.append(msg_id)
             msg_type = (info.get("MsgType") or "").strip().lower()
-            if msg_type not in _WECOM_MESSAGE_TYPES:
+            if msg_type not in _WECOM_MESSAGE_TYPES or relay.intercept_primary(info):
                 return
 
             def _bg_reply() -> None:
@@ -1358,6 +1355,8 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
 
         def do_GET(self) -> None:
             clean = self.path.split("?", 1)[0].rstrip("/")
+            if relay.dispatch(self, "GET", clean):
+                return
             client_ip = self.client_address[0] if self.client_address else ""
             if clean == "/health":
                 if not guard.allow_public_http(client_ip):
@@ -1392,7 +1391,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                     return
                 self._send_json(200, {"ok": True, **_SENTINEL.status_dict()})
                 return
-            if clean == "/wecom-callback":
+            if clean in ("/wecom-callback", "/wecom/callback"):
                 self._handle_wecom_callback_get()
                 return
             if (
@@ -1425,7 +1424,9 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
 
         def do_POST(self) -> None:
             clean = self.path.split("?", 1)[0].rstrip("/")
-            if clean == "/wecom-callback":
+            if relay.dispatch(self, "POST", clean):
+                return
+            if clean in ("/wecom-callback", "/wecom/callback"):
                 self._handle_wecom_callback_post()
                 return
             if (
@@ -1624,7 +1625,6 @@ def main() -> int:
 
     _start_reminder_ticker()
 
-    # 同时监听 80（企微标准回调）、443（HTTPS 回调）、18443（手机直连 + 本机企微白名单代理）
     _start_port(80, handler_cls)
     tls_cert = ROOT_DIR / ".tls" / "cert.pem"
     tls_key = ROOT_DIR / ".tls" / "key.pem"

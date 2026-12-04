@@ -15,7 +15,7 @@ from app.config import ENV_FILE
 from core import self_evolve, upstream_radar
 from core.agy_quota import build_agy_quota_overview, get_cached_agy_quota
 from core.bootstrap import _instance_flags
-from core.cockpit_overview import public_slots_overview
+from core.cockpit_overview import cockpit_brand_name, public_slots_overview
 from core.isolation_guard import Ring0IntegrityGuard
 from core.paths import get_memory_dir
 from core.release_integrity import verify_release_manifest
@@ -113,6 +113,7 @@ def build_public_overview_payload(
     ov = public_slots_overview(resolve_effective_slots_summary(config_path=config_path, env_path=env_path))
     theme = resolve_theme()
     out: dict[str, Any] = {
+        "agent_name": cockpit_brand_name(live_server=True, data_dir=data_dir),
         "theme": theme,
         "onboarding": build_onboarding_overview(data_dir, brain_lit=bool(ov["any_provider_connected"]), theme=theme),
         "release_integrity": verify_release_manifest(ROOT_DIR),

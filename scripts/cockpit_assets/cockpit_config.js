@@ -65,6 +65,7 @@ async function hydrateLiveOverview(quotaOnly = false) {
 function applyOverviewSnapshot(ov) {
   if (!ov || typeof ov !== 'object') return;
   if ('theme' in ov) applyTheme(ov.theme);
+  if (isLive() && typeof ov.agent_name === 'string') applyIdentityBrand(ov.agent_name);
   if (isLive()) tourOverview(ov);
   DATA.overview = {
     ...DATA.overview, any_provider_connected: ov.any_provider_connected,
@@ -131,7 +132,7 @@ async function apiCall(path, method = 'GET', bodyObj = null) {
     await ensureUnlockedThen(async () => { await refreshSkills(); });
     throw new Error(data.error || '会话已锁定，请重新验证管理密码');
   }
-  if (resp.status === 401 && (path.startsWith('/api/config/') || path.startsWith('/api/lineage/'))) {
+  if (resp.status === 401 && ['/api/config/', '/api/lineage/', '/api/identity/'].some(prefix => path.startsWith(prefix))) {
     cfgMask.classList.remove('open');
     devVerifyMask.classList.remove('open');
     await ensureUnlockedThen(path.startsWith('/api/lineage/') ? openDevVerifyModal : loadConfigStateAndOpen);
@@ -453,8 +454,10 @@ function switchCfgTab(tab) {
   document.getElementById('tabBtnProviders')?.classList.toggle('on', tab === 'providers');
   document.getElementById('tabBtnRouting')?.classList.toggle('on', tab === 'routing');
   document.getElementById('tabBtnSecurity')?.classList.toggle('on', tab === 'security');
+  document.getElementById('tabBtnIdentity')?.classList.toggle('on', tab === 'identity');
   if (tab === 'providers') renderProvidersTab();
   else if (tab === 'routing') renderRoutingTab();
+  else if (tab === 'identity') void renderIdentityTab();
   else renderSecurityTab();
 }
 

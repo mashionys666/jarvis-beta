@@ -29,8 +29,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from app.config import load_dotenv  # noqa: E402
-
+WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
 
 def _strip_rich_tags(body: str) -> str:
     """企业微信纯文本通道：剥离 ==/!!/** 轻量高亮标记，保持纯文本整洁。"""
@@ -95,7 +94,7 @@ def _http_json(url: str, payload: dict | None = None, timeout: int = 15, extra_h
 
 def _wecom_proxy_headers(api_base: str) -> dict[str, str]:
     """当通过自建云端固定 IP 网关转发企业微信请求时，自动附带鉴权头防公网盗刷。"""
-    if "qyapi.weixin.qq.com" in api_base:
+    if urllib.parse.urlsplit(api_base).hostname == urllib.parse.urlsplit(WECOM_ORIGIN).hostname:
         return {}
     tok = os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()
     return {"X-Jarvis-Token": tok} if tok else {}
@@ -136,7 +135,7 @@ def send_wecom_app(
     agent_id = os.environ.get("WECOM_AGENT_ID", "").strip()
     secret = os.environ.get("WECOM_SECRET", "").strip()
     to_user = os.environ.get("WECOM_TO_USER", "@all").strip() or "@all"
-    api_base = os.environ.get("WECOM_PROXY_URL", "https://qyapi.weixin.qq.com").strip().rstrip("/")
+    api_base = os.environ.get("WECOM_PROXY_URL", WECOM_ORIGIN).strip().rstrip("/")
 
     if not (corp_id and agent_id and secret):
         return False, "SKIP_NO_WECOM_CONFIG"
@@ -232,6 +231,8 @@ def send_wechat(
     file_path: Path | None = None,
 ) -> tuple[bool, str]:
     """优先尝试企业微信自建应用（原生独立对话栏 + 原生收图收文件）；未配置或 60020 时降级 PushPlus 加密直链。"""
+    from app.config import load_dotenv
+
     load_dotenv()
     errors: list[str] = []
 
