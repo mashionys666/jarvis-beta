@@ -5,11 +5,11 @@
   .radar-modal {
     width: min(660px, calc(100vw - 24px)); max-height: calc(100vh - 28px);
     margin: auto; color-scheme: dark; color: var(--fg);
-    background: #09162a; border: 1px solid var(--bd-hi); border-radius: 16px;
+    background: var(--bg-deep); border: 1px solid var(--bd-hi); border-radius: 16px;
     box-shadow: 0 22px 62px rgba(0, 0, 0, 0.55); user-select: text;
   }
   .radar-modal[open] { display: flex; flex-direction: column; }
-  .radar-modal::backdrop { background: rgba(2, 6, 16, 0.72); backdrop-filter: blur(5px); }
+  .radar-modal::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); backdrop-filter: blur(5px); }
   .radar-header, .radar-toolbar, .radar-feedback {
     display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
     padding: 12px 18px;
@@ -28,13 +28,14 @@
   .radar-excerpt summary { color: var(--pri); cursor: pointer; }
   .radar-preview {
     margin-top: 8px; padding: 8px 10px; border: 1px solid var(--bd); border-radius: 8px;
-    color: #afc6df; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+    color: var(--mut); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
   }
   .radar-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .radar-meta .tag { white-space: normal; }
-  .radar-card .radar-detail { color: #afc6df; }
+  .radar-card .radar-detail { color: var(--mut); }
   .radar-card .radar-warning { color: var(--warn); }
   .radar-card a { display: inline-block; color: var(--pri); margin-top: 8px; font-size: 12px; }
+  .radar-card a:hover, .radar-card a:focus-visible { color: var(--cyan); }
   .radar-actions { margin-top: 12px; }
   .radar-modal button:disabled { opacity: 0.5; cursor: default; }
   .radar-modal :focus-visible, #radarBellBtn:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }

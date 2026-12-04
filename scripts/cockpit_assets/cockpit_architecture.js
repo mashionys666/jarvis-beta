@@ -252,7 +252,7 @@ function archEnsureExpanded(g) {
 }
 function archCardH(c) { return ARCH.CH + (archExpandedCards.has(c.id) && (c.children || []).length ? c.children.length * ARCH.ROWH + 12 : 0); }
 function archStatusColor(st) {
-  return ({ ok: '#34d399', warn: '#fbbf24', dormant: '#64748b', info: '#7dd3fc' })[st] || '#64748b';
+  return ({ ok: 'var(--ok)', warn: 'var(--warn)', info: 'var(--pri)' })[st] || 'var(--mut)';
 }
 
 function archComputeLayout(g) {
@@ -337,7 +337,7 @@ function renderArch() {
 
   let lh = '';
   Object.values(P.layers).forEach(L => {
-    const acc = L.layer.accent || '#38bdf8';
+    const acc = L.layer.accent || 'var(--acc)';
     lh += `<rect x="${L.x}" y="${L.y}" width="${L.w}" height="${L.h}" rx="16" fill="${esc(acc)}" fill-opacity="0.06" stroke="${esc(acc)}" stroke-opacity="0.42" stroke-width="1.2"/>`;
     lh += `<text class="arch-t-layer" x="${L.x + 20}" y="${L.y + 27}" fill="${esc(acc)}">${esc(L.layer.title)}</text>`;
     lh += `<text class="arch-t-sub" x="${L.x + 20}" y="${L.y + 45}">${esc(archClip(L.layer.subtitle, 70))}</text>`;
@@ -349,11 +349,11 @@ function renderArch() {
   let eh = '';
   edges.forEach(e => {
     const dashed = e.style === 'dashed';
-    const col = dashed ? '#fbbf24' : '#7dd3fc';
+    const col = dashed ? 'var(--warn)' : 'var(--pri)';
     eh += `<path class="arch-edge ${dashed ? 'dashed' : 'solid'}" d="${e.d}" stroke="${col}" marker-end="url(#${dashed ? 'archArrowDashed' : 'archArrowSolid'})"/>`;
     if (e.label) {
       const w = Math.max(34, e.label.length * 6.6 + 16);
-      eh += `<rect x="${(e.mx - w / 2).toFixed(1)}" y="${(e.my - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="9" fill="rgba(6,15,30,0.92)" stroke="${col}" stroke-opacity="0.5"/>`;
+      eh += `<rect x="${(e.mx - w / 2).toFixed(1)}" y="${(e.my - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="9" fill="var(--bg-deep)" stroke="${col}" stroke-opacity="0.5"/>`;
       eh += `<text class="arch-edge-label" x="${e.mx.toFixed(1)}" y="${(e.my + 3.6).toFixed(1)}">${esc(e.label)}</text>`;
     }
   });
@@ -371,7 +371,7 @@ function renderArch() {
     ch += `<text class="arch-t-sub" x="${Cd.x + 34}" y="${Cd.y + 40}">${esc(archClip(c.subtitle, 62))}</text>`;
     ch += `<text class="arch-t-badge" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 22}">${esc(archClip(c.badge, 20))}</text>`;
     if (kids.length) {
-      ch += `<text class="arch-t-badge" style="fill:#7ea0c4;font-weight:400" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 40}">${esc(tx('arch_items', { n: kids.length }))}</text>`;
+      ch += `<text class="arch-t-badge" style="fill:var(--mut);font-weight:400" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 40}">${esc(tx('arch_items', { n: kids.length }))}</text>`;
       ch += `<rect class="arch-hit" data-card-toggle="${esc(c.id)}" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${ARCH.CH}" rx="12"/>`;
       ch += `<g class="arch-toggle" data-card-toggle="${esc(c.id)}"><rect x="${Cd.x + Cd.w - 40}" y="${Cd.y + 13}" width="26" height="24" rx="7"/><text x="${Cd.x + Cd.w - 27}" y="${Cd.y + 30}">${open ? '−' : '+'}</text></g>`;
     }

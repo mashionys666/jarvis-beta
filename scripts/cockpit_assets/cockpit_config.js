@@ -85,7 +85,6 @@ function applyOverviewSnapshot(ov) {
     renderRouterDrawerBody(prevSim);
   } else if (inDrawer('memory')) {
     renderMemoryTreeExtra(DATA.memoryTree);
-    setOverviewText('drawerSub', overviewText('memories', { count: DATA.memoryTree?.total_entries || 0 }));
   }
 }
 
@@ -321,7 +320,7 @@ function renderDevVerifyModal() {
       </div>`;
   } else if (devVerifyState.enrolled) {
     const rebindSection = devVerifyState.rebindExpanded ? `
-      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed rgba(125,211,252,0.18);">
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--bd);">
         <label class="cfg-lbl">更换验证器设备（输入原验证器当前 6 位动态码或 jseal1: 根钥印章）</label>
         <div style="display:flex;gap:8px;">
           <input class="cfg-inp mono" id="dvRebindCurCode" maxlength="200" placeholder="当前 6 位动态码或 jseal1:…"/>

@@ -890,6 +890,7 @@ class HudBilingualTests(IsolatedCase):
         hud._status_text = jarvis_hud.hud_text("status_default", hud._ui_lang)
         hud._placeholder_active = False
         hud._draw_status_badge = mock.MagicMock()
+        hud._poll_theme = mock.Mock()
         for attr in ("btn_send", "btn_new", "btn_deck", "btn_bb", "btn_hide", "btn_quit", "_tray", "input_text"):
             setattr(hud, attr, mock.MagicMock())
         hud._post_ui = mock.MagicMock()
@@ -968,8 +969,8 @@ class HudBilingualTests(IsolatedCase):
         hud.btn_send.configure.assert_called_with(text="发送 ↵")
         hud._tray.set_tooltip.assert_called_with("Jarvis OS · 在线")
         self.assertEqual(hud._status_text, "AUTO · 在线")
-        self.assertEqual(jarvis_hud.hud_text("placeholder", "en"), "At your service, Sir… (Ctrl+V paste · Shift+Enter newline)")
-        self.assertTrue(jarvis_hud.hud_text("placeholder", "zh-CN").startswith("请讲，Sir…"))
+        self.assertEqual(jarvis_hud.hud_text("placeholder", "en"), "How may I help, Sir… (paste or drop files)")
+        self.assertEqual(jarvis_hud.hud_text("placeholder", "zh-CN"), "请讲，Sir…（支持粘贴或拖入文件）")
 
     def test_apply_language_keeps_live_route_status(self) -> None:
         hud = self._stub_hud()

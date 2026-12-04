@@ -1,24 +1,48 @@
-.guide-pill,.tour-pane button,.orbit button,.tour-dock button {
-  cursor:pointer;color:#def7ff;background:#102638;border:1px solid #3e6879;border-radius:18px;padding:6px 12px;font:inherit;
+.guide-pill, .tour-pane button, .orbit button, .tour-dock button, #releaseDialog button {
+  cursor: pointer; color: var(--cyan); background: var(--glass-hi); border: 1px solid var(--bd-hi);
+  border-radius: 18px; padding: 6px 12px; font: inherit;
+}
+.guide-pill:hover, .tour-pane button:hover, .orbit button:hover, .tour-dock button:hover, #releaseDialog button:hover {
+  border-color: var(--pri); color: var(--pri);
 }
 .guide-pill{white-space:nowrap;font-size:12px}
 .guide-pill[hidden]{display:none!important}
 .cfg-foot{display:flex;justify-content:flex-end;gap:14px;padding:10px 18px;border-top:1px solid var(--bd)}
 .cfg-foot-link{all:unset;cursor:pointer;color:var(--mut);font-size:11.5px}
 .cfg-foot-link:hover,.cfg-foot-link:focus-visible{color:var(--pri)}
-.tour-ring{position:fixed;pointer-events:none;z-index:13;border:2px solid #72ecff;border-radius:15px;box-shadow:0 0 18px #3ecbdf,0 0 0 200vmax rgba(3,7,16,.52)}
-.tour-pane,.orbit,.tour-dock{color:#e8f7ff;background:linear-gradient(135deg,#102b3be8,#102032f4);border:1px solid #51849c;border-radius:16px;backdrop-filter:blur(14px);padding:14px;box-shadow:0 7px 28px #00101980}
+.cfg-foot-link:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
+.tour-ring {
+  position: fixed; pointer-events: none; z-index: 13; border: 2px solid var(--pri); border-radius: 15px;
+  box-shadow: 0 0 18px var(--acc), 0 0 0 200vmax color-mix(in srgb, var(--bg) 52%, transparent);
+}
+.tour-pane, .orbit, .tour-dock {
+  color: var(--fg); background: linear-gradient(135deg, var(--glass-hi), var(--bg-deep));
+  border: 1px solid var(--bd-hi); border-radius: 16px; backdrop-filter: blur(14px);
+  padding: 14px; box-shadow: 0 7px 28px rgba(0, 0, 0, 0.5);
+}
 .tour-pane{position:fixed;z-index:15;max-width:min(365px,92vw);line-height:1.5}
 .tour-pane h3,.tour-dock h3{margin:0 0 5px;font-size:16px}.tour-pane p{margin:8px 0 14px;white-space:pre-line;overflow-wrap:anywhere}
-.tour-pane button,.tour-dock button{margin:3px}.tour-pane button:first-of-type,.tour-dock button:first-of-type{background:#225b6a}
+.tour-pane button,.tour-dock button{margin:3px}
+.tour-pane button:first-of-type, .tour-dock button:first-of-type {
+  background: color-mix(in srgb, var(--glass-hi), var(--acc) 24%);
+}
 .orbit{position:absolute;z-index:8;left:var(--x);top:var(--y);width:max-content;max-width:min(235px,44vw);padding:7px;animation:tour-drift 6s ease-in-out infinite alternate;animation-delay:var(--delay)}
-.orbit:nth-of-type(even){border-color:#af975e}
+.orbit:nth-of-type(even) { border-color: var(--acc); }
 .orbit summary{cursor:pointer;padding:3px 7px;font-size:13px}.orbit[open]{z-index:9}
-.orbit button{margin:3px 2px;padding:3px 8px;font-size:12px}.orbit input{display:block;width:100%;padding:6px;border-radius:6px;color:#effaff;background:#0b1a25;border:1px solid #3e6879}
+.orbit button{margin:3px 2px;padding:3px 8px;font-size:12px}
+.orbit input {
+  display: block; width: 100%; padding: 6px; border-radius: 6px;
+  color: var(--fg); background: var(--bg-deep); border: 1px solid var(--bd-hi);
+}
+.orbit input:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
 @keyframes tour-drift{from{transform:translate(-50%,-50%) translate(-5px,5px)}to{transform:translate(-50%,-50%) translate(5px,-5px)}}
 #tourOrbit:has(.orbit:hover,.orbit:focus-within,.orbit[open]) .orbit{animation-play-state:paused}
 .tour-dock{position:absolute;z-index:8;left:50%;bottom:4%;transform:translateX(-50%);width:max-content;text-align:center;max-width:94%}
-#releaseDialog{color:#dbf6ff;background:#102432;border:1px solid #588498;border-radius:16px;width:min(440px,92vw);padding:22px}#releaseDialog::backdrop{background:#03071085}
+#releaseDialog {
+  color: var(--fg); background: var(--bg-deep); border: 1px solid var(--bd-hi);
+  border-radius: 16px; width: min(440px, 92vw); padding: 22px;
+}
+#releaseDialog::backdrop { background: color-mix(in srgb, var(--bg) 52%, transparent); }
 #releaseDialog p{white-space:pre-line;overflow-wrap:anywhere}#releaseDialog h3{margin-top:0}
 @media(prefers-reduced-motion:reduce){.orbit{animation:none;transform:translate(-50%,-50%)}}
 @media(max-width:900px){.topbar{overflow-x:auto}.guide-pill{flex-shrink:0}}

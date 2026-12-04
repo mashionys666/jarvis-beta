@@ -14,7 +14,7 @@ import socket
 import sqlite3
 import sys
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,50 @@ def _line_count(path: Path) -> int:
     return len(path.read_text(encoding="utf-8", errors="replace").splitlines()) if path.exists() else 0
 
 
+_AGENDA_MARKUP = re.compile(
+    r"(?<![\\`])(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
+    r"|(?<![\\*])(?P<stars>\*{1,3})(?![\s*])(?P<emphasis>.+?)(?<![\s\\])(?P=stars)(?!\*)"
+    r"|(?<![\w\\])(?P<underscores>_{1,3})(?![\s_])(?P<underline>.+?)(?<![\s\\])(?P=underscores)(?!\w)"
+)
+_AGENDA_ISO_DATE = re.compile(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b")
+_AGENDA_SHORT_DATE = re.compile(r"(?<![\w:-])[0-9]{2}-[0-9]{2}$")
+
+
+def _strip_agenda_markup(text: str) -> str:
+    def unwrap(match: re.Match[str]) -> str:
+        if match["code"] is not None:
+            return match["code"]
+        return _strip_agenda_markup(match["emphasis"] or match["underline"])
+
+    return _AGENDA_MARKUP.sub(unwrap, text)
+
+
+def _agenda_date_fields(label: str, current_year: int) -> dict[str, str]:
+    fields = {"date": _plain_desc(label)}
+    if not _AGENDA_ISO_DATE.fullmatch(label):
+        return fields
+    try:
+        day = date.fromisoformat(label)
+    except ValueError:
+        return fields
+    fields["date_iso"] = label
+    if day.year == current_year:
+        fields["date"] = label[5:]
+    return fields
+
+
+def _match_agenda_task_date(text: str) -> re.Match[str] | None:
+    # A leap year accepts any valid yearless date, including February 29.
+    for pattern, prefix in ((_AGENDA_ISO_DATE, ""), (_AGENDA_SHORT_DATE, "2000-")):
+        for match in pattern.finditer(text):
+            try:
+                date.fromisoformat(prefix + match[0])
+            except ValueError:
+                continue
+            return match
+    return None
+
+
 def _parse_today_highlights(today_path: Path) -> dict[str, list[dict[str, Any]]]:
     """从 `dashboard/TODAY.md` 提取近期关键节点与待办事项。"""
     deadlines: list[dict[str, Any]] = []
@@ -110,6 +154,7 @@ def _parse_today_highlights(today_path: Path) -> dict[str, list[dict[str, Any]]]
     if not today_path.is_file():
         return {"deadlines": deadlines, "todos": todos}
 
+    current_year = date.today().year
     section = ""
     for raw_ln in today_path.read_text(encoding="utf-8", errors="replace").splitlines():
         ln = raw_ln.strip()
@@ -122,35 +167,28 @@ def _parse_today_highlights(today_path: Path) -> dict[str, list[dict[str, Any]]]
         if any(word in section for word in ("死线", "重点", "节点", "deadline")):
             m_dl = re.match(r"^[-*]\s*\*\*(.+?)\*\*[：:]\s*(.+)$", ln)
             if m_dl:
-                deadlines.append(
-                    {
-                        "date": _plain_desc(m_dl.group(1).strip()),
-                        "text": _plain_desc(m_dl.group(2).strip()),
-                    }
-                )
+                label = _strip_agenda_markup(m_dl.group(1)).strip()
+                deadlines.append({
+                    **_agenda_date_fields(label, current_year),
+                    "text": _plain_desc(_strip_agenda_markup(m_dl.group(2))),
+                })
             elif ln.startswith(("- ", "* ")):
-                deadlines.append({"date": "近期", "text": _plain_desc(ln[2:].strip())})
+                deadlines.append({"date": "近期", "text": _plain_desc(_strip_agenda_markup(ln[2:]))})
 
         elif "待办" in section or "todo" in section:
             m_td = re.match(r"^(?:\d+\.|[-*])\s*\[([ xX])\]\s*(.+)$", ln)
             if m_td:
                 done = m_td.group(1).lower() == "x"
-                body = m_td.group(2).strip()
+                body = _strip_agenda_markup(m_td.group(2).strip())
                 body = re.sub(r"\[tier:[^\]]+\]", "", body).strip()
-                date_tag = ""
-                m_dt = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", body)
+                date_fields = {"date": ""}
+                m_dt = _match_agenda_task_date(body)
                 if m_dt:
-                    date_tag = m_dt.group(1)[5:]
+                    date_fields = _agenda_date_fields(m_dt.group(), current_year)
                     body = (body[: m_dt.start()] + body[m_dt.end() :]).strip(" -·")
-                todos.append(
-                    {
-                        "done": done,
-                        "text": _plain_desc(body),
-                        "date": date_tag,
-                    }
-                )
+                todos.append({**date_fields, "done": done, "text": _plain_desc(body)})
 
-    return {"deadlines": deadlines[:8], "todos": todos[:12]}
+    return {"deadlines": deadlines, "todos": todos}
 
 
 def _discover_skills() -> list[tuple[str, str]]:

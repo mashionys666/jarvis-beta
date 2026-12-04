@@ -12,7 +12,6 @@ from core.i18n import get_lang, normalize_lang, t as _i18n_t
 
 HUD_TEXTS: dict[str, dict[str, str]] = {
     "zh-CN": {
-        "placeholder": "请讲，Sir…（Ctrl+V 粘图/文件 · Shift+Enter 换行）",
         "send": "发送 ↵",
         "act_new": "新话题",
         "act_deck": "总览",
@@ -50,7 +49,6 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "tip_toggle": "点击展开/收起控制条（新话题 · 总览 · 黑匣子 · 挂起 · 退出）",
     },
     "en": {
-        "placeholder": "At your service, Sir… (Ctrl+V paste · Shift+Enter newline)",
         "send": "Send ↵",
         "act_new": "New Topic",
         "act_deck": "Cockpit",
@@ -93,9 +91,12 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
 def hud_text(key: str, lang: str | None = None, **kwargs) -> str:
     """HUD 本地化文案（每次调用实时读取语言，支持热切换）；缺失回退 zh-CN。"""
     eff = normalize_lang(lang) if lang else get_lang()
-    val = HUD_TEXTS.get(eff, {}).get(key)
+    val = HUD_TEXTS.get(eff, {}).get(key, HUD_TEXTS["zh-CN"].get(key))
     if val is None:
-        val = HUD_TEXTS["zh-CN"].get(key, key)
+        locale_key = f"hud.{key}"
+        val = _i18n_t(locale_key, eff)
+        if val == locale_key:
+            val = key
     if kwargs:
         try:
             return val.format(**kwargs)
@@ -158,6 +159,35 @@ def _draw_rounded_rect(
         x1, y1,
     ]
     return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kwargs)
+
+
+def _make_startup_pill(
+    parent: tk.Frame, label: str, action: Callable[[], None], theme: dict, *, stretch: bool,
+) -> tk.Canvas:
+    pill = tk.Canvas(parent, bg=parent.cget("bg"), highlightthickness=0, bd=0, cursor="hand2")
+    button = tk.Button(
+        pill, text=label, command=action, bg=theme["BTN"], fg=theme["FG"],
+        activebackground=theme["INPUT"], activeforeground=theme["FG"],
+        bd=0, padx=0, pady=0, relief="flat", cursor="hand2", font=("Microsoft YaHei UI", 9),
+    )
+    pill.configure(width=1 if stretch else button.winfo_reqwidth() + 20, height=button.winfo_reqheight() + 6)
+    window = pill.create_window(0, 0, window=button)
+
+    def resize(event: tk.Event) -> None:
+        w, h = event.width, event.height
+        wrap = max(1, w - 20)
+        if stretch and wrap != int(button.cget("wraplength")):
+            button.configure(wraplength=wrap)
+            pill.configure(height=button.winfo_reqheight() + 6)
+        pill.delete("pill_bg")
+        _draw_rounded_rect(pill, 1, 1, w - 1, h - 1, r=h // 2, fill=theme["BTN"],
+                           outline=theme["dim"], tags="pill_bg")
+        pill.tag_lower("pill_bg")
+        pill.coords(window, w // 2, h // 2)
+
+    pill.bind("<Configure>", resize)
+    pill.bind("<ButtonRelease-1>", lambda _event: action())
+    return pill
 
 
 class _Tooltip:

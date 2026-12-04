@@ -26,69 +26,69 @@
   .ignition-banner:hover { background: var(--glass-hi); }
 
   /* === 能力矩阵抽屉 === */
-  .sk-card { background: rgba(12, 27, 50, 0.72); border: 1px solid rgba(125, 211, 252, 0.16); border-radius: 12px; margin-bottom: 9px; overflow: hidden; }
-  .sk-card.lit { border-color: rgba(52, 211, 153, 0.38); }
-  .sk-card.focus { border-color: var(--acc); box-shadow: 0 0 16px rgba(56, 189, 248, 0.28); }
+  .sk-card { background: var(--glass); border: 1px solid rgba(var(--pri-rgb), 0.16); border-radius: 12px; margin-bottom: 9px; overflow: hidden; }
+  .sk-card.lit { border-color: color-mix(in srgb, var(--ok) 38%, transparent); }
+  .sk-card.focus { border-color: var(--acc); box-shadow: 0 0 16px rgba(var(--pri-rgb), 0.28); }
   .sk-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 14px; cursor: pointer; }
-  .sk-head:hover { background: rgba(20, 44, 78, 0.5); }
+  .sk-head:hover { background: rgba(var(--pri-rgb), 0.08); }
   .sk-name { font-size: 13px; font-weight: 700; color: var(--fg); }
   .sk-sub { font-size: 11.5px; color: var(--mut); margin-top: 3px; line-height: 1.45; }
-  .sk-body { padding: 4px 14px 14px; border-top: 1px dashed rgba(125, 211, 252, 0.14); }
+  .sk-body { padding: 4px 14px 14px; border-top: 1px dashed rgba(var(--pri-rgb), 0.14); }
   .sk-guide { margin: 10px 0 8px 18px; font-size: 12px; color: var(--fg); opacity: .9; line-height: 1.7; }
   .sk-lbl { display: block; font-size: 11.5px; color: var(--mut); margin: 8px 0 4px; }
   .sk-inp {
     width: 100%; padding: 8px 11px; border-radius: 9px; outline: none;
-    background: rgba(5, 12, 24, 0.9); border: 1px solid var(--bd); color: var(--fg);
+    background: var(--bg-deep); border: 1px solid var(--bd); color: var(--fg);
     font-size: 12.5px; font-family: "Cascadia Mono", Consolas, monospace; user-select: text;
   }
   .sk-inp:focus { border-color: var(--acc); }
   .sk-actions { display: flex; gap: 8px; margin-top: 12px; }
   .sk-btn {
     padding: 6px 14px; border-radius: 999px; cursor: pointer; font-size: 12px; font-weight: 700;
-    background: rgba(18, 42, 74, 0.85); color: var(--pri); border: 1px solid var(--bd);
+    background: var(--glass); color: var(--pri); border: 1px solid var(--bd);
   }
-  .sk-btn:hover { border-color: var(--bd-hi); color: #fff; }
-  .sk-btn.pri { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; border-color: transparent; }
-  .sk-res { margin-top: 10px; padding: 9px 11px; border-radius: 9px; background: rgba(5, 12, 24, 0.82); border: 1px solid rgba(125, 211, 252, 0.14); font-size: 11.5px; line-height: 1.7; }
+  .sk-btn:hover, .sk-btn:focus-visible { border-color: var(--bd-hi); color: var(--fg); background: var(--glass-hi); }
+  .sk-btn.pri { background: linear-gradient(135deg, var(--pri), var(--acc)); color: var(--bg); border-color: transparent; }
+  .sk-res { margin-top: 10px; padding: 9px 11px; border-radius: 9px; background: var(--bg-deep); border: 1px solid rgba(var(--pri-rgb), 0.14); font-size: 11.5px; line-height: 1.7; }
   .sk-res .okc { color: var(--ok); } .sk-res .errc { color: var(--warn); }
-  .tag.dim { background: rgba(126, 160, 196, 0.12); color: var(--mut); border: 1px solid rgba(126, 160, 196, 0.28); }
+  .tag.dim { background: color-mix(in srgb, var(--mut) 12%, transparent); color: var(--mut); border: 1px solid color-mix(in srgb, var(--mut) 28%, transparent); }
 
   /* === 实时架构蓝图弹窗（纯矢量 SVG） === */
-  .arch-mask { position: fixed; inset: 0; z-index: 58; display: none; background: rgba(2, 6, 16, 0.80); backdrop-filter: blur(10px); padding: 14px; }
+  .arch-mask { position: fixed; inset: 0; z-index: 58; display: none; background: color-mix(in srgb, var(--bg) 80%, transparent); backdrop-filter: blur(10px); padding: 14px; }
   .arch-mask.open { display: flex; }
   .arch-shell {
     flex: 1; display: flex; flex-direction: column; min-width: 0; border-radius: 18px; overflow: hidden;
-    background: rgba(6, 15, 30, 0.94); border: 1px solid rgba(125, 211, 252, 0.30);
+    background: var(--bg-deep); border: 1px solid rgba(var(--pri-rgb), 0.30);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
   }
-  .arch-hd { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 18px; border-bottom: 1px solid rgba(125, 211, 252, 0.14); flex-wrap: wrap; }
+  .arch-hd { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 18px; border-bottom: 1px solid rgba(var(--pri-rgb), 0.14); flex-wrap: wrap; }
   .arch-title { font-size: 16px; font-weight: 700; color: var(--cyan); }
   .arch-sub { font-size: 11.5px; color: var(--mut); margin-top: 3px; }
   .arch-hd-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .arch-badge { font-size: 11px; padding: 3px 10px; border-radius: 99px; color: var(--ok); border: 1px solid rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.10); font-weight: 700; }
+  .arch-badge { font-size: 11px; padding: 3px 10px; border-radius: 99px; color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); background: color-mix(in srgb, var(--ok) 10%, transparent); font-weight: 700; }
   .arch-stats { font-size: 11.5px; color: var(--pri); }
-  .arch-btn { padding: 5px 12px; border-radius: 99px; cursor: pointer; font-size: 12px; background: rgba(18, 42, 74, 0.85); color: var(--pri); border: 1px solid var(--bd); }
-  .arch-btn:hover { border-color: var(--bd-hi); color: #fff; }
-  .arch-viewport { position: relative; flex: 1; overflow: hidden; cursor: grab; background: radial-gradient(circle at 50% 40%, rgba(14, 40, 74, 0.45), rgba(4, 9, 20, 0.2)); }
+  .arch-btn { padding: 5px 12px; border-radius: 99px; cursor: pointer; font-size: 12px; background: var(--glass); color: var(--pri); border: 1px solid var(--bd); }
+  .arch-btn:hover, .arch-btn:focus-visible { border-color: var(--bd-hi); color: var(--fg); background: var(--glass-hi); }
+  .arch-viewport { position: relative; flex: 1; overflow: hidden; cursor: grab; background: radial-gradient(circle at 50% 40%, var(--glass), var(--bg)); }
   .arch-viewport.drag { cursor: grabbing; }
   #archSvg { width: 100%; height: 100%; display: block; user-select: none; }
-  .arch-inspector { padding: 10px 18px; min-height: 44px; border-top: 1px solid rgba(125, 211, 252, 0.14); font-size: 12px; color: var(--mut); line-height: 1.6; user-select: text; }
+  .arch-inspector { padding: 10px 18px; min-height: 44px; border-top: 1px solid rgba(var(--pri-rgb), 0.14); font-size: 12px; color: var(--mut); line-height: 1.6; user-select: text; }
   .arch-inspector b { color: var(--cyan); }
   .arch-inspector .mono { color: var(--pri); }
-  .arch-card-rect { fill: rgba(10, 24, 46, 0.92); stroke: rgba(125, 211, 252, 0.28); stroke-width: 1; }
+  .arch-card-rect { fill: var(--glass-hi); stroke: rgba(var(--pri-rgb), 0.28); stroke-width: 1; }
   .arch-toggle { cursor: pointer; }
-  .arch-toggle rect { fill: rgba(18, 42, 74, 0.95); stroke: rgba(125, 211, 252, 0.45); }
-  .arch-toggle:hover rect { fill: rgba(30, 72, 120, 0.98); }
-  .arch-toggle text { fill: #e0f2fe; font-size: 15px; font-weight: 700; text-anchor: middle; pointer-events: none; }
+  .arch-toggle rect { fill: var(--glass-hi); stroke: rgba(var(--pri-rgb), 0.45); }
+  .arch-toggle:hover rect { fill: color-mix(in srgb, var(--glass-hi), var(--acc) 24%); }
+  .arch-toggle text { fill: var(--cyan); font-size: 15px; font-weight: 700; text-anchor: middle; pointer-events: none; }
   .arch-hit { fill: transparent; cursor: pointer; }
   .arch-child-hit { fill: transparent; cursor: pointer; }
-  .arch-child-hit:hover { fill: rgba(56, 189, 248, 0.10); }
-  .arch-child-hit.sel { fill: rgba(56, 189, 248, 0.22); stroke: rgba(125, 211, 252, 0.6); }
-  .arch-t-title { fill: #f0f7ff; font-size: 13px; font-weight: 700; pointer-events: none; }
-  .arch-t-sub { fill: #7ea0c4; font-size: 10.5px; pointer-events: none; }
-  .arch-t-badge { fill: #7dd3fc; font-size: 11px; font-weight: 700; font-family: "Cascadia Mono", Consolas, monospace; text-anchor: end; pointer-events: none; }
-  .arch-t-child { fill: #d6e8fa; font-size: 11px; font-family: "Cascadia Mono", Consolas, monospace; pointer-events: none; }
+  .arch-child-hit:hover { fill: rgba(var(--pri-rgb), 0.10); }
+  .arch-child-hit.sel { fill: rgba(var(--pri-rgb), 0.22); stroke: var(--bd-hi); }
+  .arch-t-title { fill: var(--fg); font-size: 13px; font-weight: 700; pointer-events: none; }
+  .arch-t-sub { fill: var(--mut); font-size: 10.5px; pointer-events: none; }
+  .arch-t-badge { fill: var(--pri); font-size: 11px; font-weight: 700; font-family: "Cascadia Mono", Consolas, monospace; text-anchor: end; pointer-events: none; }
+  .arch-t-child { fill: var(--fg); font-size: 11px; font-family: "Cascadia Mono", Consolas, monospace; pointer-events: none; }
   .arch-t-layer { font-size: 15px; font-weight: 700; pointer-events: none; }
   .arch-edge { fill: none; stroke-width: 1.8; opacity: .82; }
   .arch-edge.dashed { stroke-dasharray: 7 5; opacity: .7; }
-  .arch-edge-label { fill: #bcd9f2; font-size: 10.5px; text-anchor: middle; pointer-events: none; }
+  .arch-edge-label { fill: var(--cyan); font-size: 10.5px; text-anchor: middle; pointer-events: none; }

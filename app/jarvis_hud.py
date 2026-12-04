@@ -52,6 +52,7 @@ from app.hud_widgets import (  # noqa: E402
     _bind_hover,
     _draw_rounded_rect,
     _insert_markdown_text as _insert_markdown_text,
+    _make_startup_pill,
     _tray_label as _tray_label,
     _trim_temp_attachments,
     build_tray_menu_items as build_tray_menu_items,
@@ -91,6 +92,7 @@ from app.mobile_gateway import MobileGatewayServer  # noqa: E402
 from app.screen_context import capture_foreground_context, capture_screen_snapshot  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
+from core.bootstrap import is_onboarding_needed  # noqa: E402
 from core.daemons import (  # noqa: E402
     should_push_notifications,
     should_start_memory_sync,
@@ -109,6 +111,7 @@ from core.theme import resolve_theme  # noqa: E402
 from core.upstream_radar import maybe_trigger_background_radar_check  # noqa: E402
 
 CHROMA_KEY = "#010203"
+DOCK_INSET = 18
 
 # Preserve the legacy patch point for callers that replace the tray API.
 _Win32TrayIcon._menu_user32 = staticmethod(lambda: _USER32)
@@ -452,10 +455,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self._status_text = hud_text("busy_hint", eff) if self._slow_hint_shown and self._busy else hud_text("status_default", eff)
         if self._placeholder_active:
             try:
-                self.input_text.delete("1.0", "end")
-                self._placeholder_active = False
                 self._set_placeholder()
-            except Exception:
+            except tk.TclError:
                 pass
         tray = getattr(self, "_tray", None)
         if tray is not None:
@@ -467,7 +468,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             self._draw_status_badge()
         except Exception:
             pass
-        _ = old
 
     def _create_tray_image(self):
         from PIL import Image, ImageDraw
@@ -587,7 +587,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         # 附件胶囊条（有粘贴图片或选文件时动态显示在输入舱上方）
         self.attach_bar = tk.Frame(dock_holder, bg=CHROMA_KEY)
 
-        # 多行自适应圆角输入舱（1～5 行自动扩展 + Ctrl+V 粘图/文件 + 📎 选文件）
+        # 输入舱支持 1～4 行自适应，以及剪贴板或拖入的附件。
         self.dock_canvas = tk.Canvas(
             dock_holder, width=self._dock_width, height=self._dock_height, bg=CHROMA_KEY, highlightthickness=0, bd=0
         )
@@ -595,7 +595,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self.dock_canvas.bind("<Configure>", lambda _e: self._draw_input_dock())
 
         self.dock_inner = tk.Frame(self.dock_canvas, bg=self.INPUT_BG)
-        self.dock_win_id = self.dock_canvas.create_window(18, self._dock_height // 2, window=self.dock_inner, anchor="w")
+        self.dock_win_id = self.dock_canvas.create_window(DOCK_INSET, self._dock_height // 2, window=self.dock_inner, anchor="w")
 
         self.prompt_glyph = tk.Label(
             self.dock_inner, text="✦", bg=self.INPUT_BG, fg=t["primary"], font=("Segoe UI", 11)
@@ -614,7 +614,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
             relief="flat",
             bd=0,
             highlightthickness=0,
-            wrap="char",
+            wrap="none",
             spacing1=2,
             spacing3=2,
             font=("Microsoft YaHei UI", 10),
@@ -622,8 +622,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         )
         self.input_text.bind("<Return>", self._on_return_key)
         self.input_text.bind("<Shift-Return>", self._on_shift_return)
-        self.input_text.bind("<KeyRelease>", lambda _e: self._sync_input_height())
-        self.input_text.bind("<Control-v>", self._on_paste)
+        self.input_text.bind("<<Modified>>", self._on_input_modified)
+        self.input_text.bind("<Configure>", lambda _e: self._sync_input_height())
+        self.input_text.bind("<<Paste>>", self._on_paste)
         self.input_text.bind("<Control-V>", self._on_paste)
         self.input_text.bind("<Control-Shift-S>", lambda _e: self.capture_active_screen())
         self.input_text.bind("<Control-Shift-s>", lambda _e: self.capture_active_screen())
@@ -636,7 +637,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._input_buttons = btn_group
         # Reserve space for the controls before the text field fills the remaining width.
         btn_group.pack(side="right", anchor="center", padx=(10, 0))
-        self.input_text.pack(side="left", fill="both", expand=True, pady=2)
+        self.input_text.pack(side="left", anchor="center", fill="x", expand=True, pady=2)
 
         self.btn_snap = tk.Button(
             btn_group,
@@ -919,37 +920,43 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         if self._busy and not self.voice.listening:
             dot_col = _lerp_hex(t["accent"], t["primary"], (1 + math.sin(self._pulse_phase * 2.5)) * 0.5)
         c.create_oval(14, 14, 20, 20, fill=dot_col, outline="")
-        c.create_text(27, 17, text="J.A.R.V.I.S.", fill=t["primary"], font=("Segoe UI Semibold", 8), anchor="w")
-        c.create_text(101, 17, text=f"· {self._status_text[:(24 if self._ui_lang == 'en' else 17)]}", fill=self.MUTED, font=("Microsoft YaHei UI", 7), anchor="w")
+        title = c.create_text(27, 17, text="J.A.R.V.I.S.", fill=t["primary"], font=("Segoe UI Semibold", 8), anchor="w")
+        separator = c.bbox(title)[2] + 8
+        c.create_line(separator, 11, separator, 23, fill=t["mid"])
+        font = ("Microsoft YaHei UI", 7)
+        status = self._status_text
+        available = 207 - separator
+        if c.tk.call("font", "measure", font, status) > available:
+            while status and c.tk.call("font", "measure", font, status + "…") > available:
+                status = status[:-1]
+            status = status + "…" if status else ""
+        c.create_text(separator + 8, 17, text=status, fill=self.MUTED, font=font, anchor="w")
 
     # === 多行输入舱自适应高度（按真实像素包裹，杜绝高 DPI 下半截被裁切）===
 
+    def _on_input_modified(self, _event: tk.Event) -> None:
+        if self.input_text.edit_modified():
+            self.input_text.edit_modified(False)
+            self._sync_input_height()
+
     def _sync_input_height(self, force: bool = False) -> None:
-        if self._placeholder_active:
-            target_lines = 1
-        else:
-            try:
-                self.input_text.update_idletasks()
-                disp = self.input_text.count("1.0", "end", "displaylines")
-                n = int(disp[0]) if disp else 1
-            except Exception:
-                n = len(self.input_text.get("1.0", "end-1c").splitlines()) or 1
-            target_lines = max(1, min(5, n))
+        display_lines = None if self._placeholder_active else self.input_text.count("1.0", "end", "displaylines")
+        target_lines = max(1, min(4, display_lines[0] if display_lines else 1))
 
         if force or target_lines != self._input_lines:
             self._input_lines = target_lines
             self.input_text.configure(height=target_lines)
             self.dock_inner.update_idletasks()
-            req_h = self.dock_inner.winfo_reqheight()
-            dock_h = max(58, req_h + 22)
-            self._dock_height = dock_h
-            self.dock_canvas.configure(height=dock_h)
+            self._dock_height = max(58, self.dock_inner.winfo_reqheight() + 22)
+            self.dock_canvas.configure(height=self._dock_height)
             self._draw_input_dock()
+        if not self._placeholder_active:
+            self.input_text.see("insert")
 
     def _draw_input_dock(self) -> None:
         c = self.dock_canvas
         c.delete("dock_bg")
-        w = max(400, c.winfo_width() if c.winfo_width() > 10 else self._dock_width)
+        w = c.winfo_width() if c.winfo_ismapped() else int(c.cget("width"))
         h = max(56, self._dock_height, int(c.cget("height")))
         t = self.THEME
         outer_bd = t["dim"] if self._entry_focused else t["halo"]
@@ -958,8 +965,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         _draw_rounded_rect(c, 1, 1, w - 1, h - 1, r=20, fill=CHROMA_KEY, outline=outer_bd, width=1.2, tags="dock_bg")
         _draw_rounded_rect(c, 3, 3, w - 3, h - 3, r=18, fill=self.INPUT_BG, outline=inner_bd, width=1.5, tags="dock_bg")
         c.tag_lower("dock_bg")
-        c.coords(self.dock_win_id, 18, h // 2)
-        c.itemconfigure(self.dock_win_id, width=max(260, w - 36))
+        c.coords(self.dock_win_id, DOCK_INSET, h // 2)
+        c.itemconfigure(self.dock_win_id, width=max(1, w - 2 * DOCK_INSET))
 
     # === 粘贴截图/文件 & 文件选择器 ===
 
@@ -1081,9 +1088,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
                     return "break"
         except Exception:
             pass
-        # 普通文本粘贴：粘贴后异步同步高度
+        # 文本由 Tk 的默认粘贴处理插入，<<Modified>> 随后同步高度。
         self._clear_placeholder()
-        self.root.after(10, self._sync_input_height)
         return None
 
     def pick_files(self) -> None:
@@ -1133,29 +1139,22 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         if self._startup_mode is None:
             bar.pack_forget()
             return
-        bar.pack(fill="x", before=self.dock_canvas, pady=(0, 6))
-        english = self._ui_lang == "en"
-        if self._startup_mode == "welcome":
-            actions = [(hud_text("connect_brain", self._ui_lang), self.open_cockpit)]
-        else:
-            prompts = (
-                ("📋 Plan my priorities today", "💰 Log an expense or note", "👋 Learn my work habits")
-                if english else ("📋 帮我规划今天重点", "💰 记一笔开销或备忘", "👋 认识一下我的工作习惯")
+        starters = self._startup_mode == "starters"
+        gap = 3 if starters else 0
+        bar.pack(fill="x", before=self.dock_canvas, padx=DOCK_INSET - gap, pady=(0, 6))
+        if not starters:
+            pill = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang), self.open_cockpit, self.THEME, stretch=False)
+            pill.grid(row=0, column=0, sticky="w")
+            return
+        veteran = self._theme_name == "sovereign" or not is_onboarding_needed()
+        third = ("📅", "starter_deadlines") if veteran else ("👋", "starter_habits")
+        for column, (icon, key) in enumerate((("📋", "starter_priorities"), ("💰", "starter_expense"), third)):
+            text = hud_text(key, self._ui_lang)
+            pill = _make_startup_pill(
+                bar, f"{icon} {text}", lambda prompt=text: self._submit_text(prompt, []), self.THEME, stretch=True,
             )
-            actions = [(label, lambda text=label.split(" ", 1)[1]: self._submit_text(text, [])) for label in prompts]
-        for label, action in actions:
-            pill = tk.Canvas(bar, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="hand2")
-            pill.pack(side="left", padx=(0, 4))
-            button = tk.Button(
-                pill, text=label, command=action, bg=self.BTN_BG, fg=self.FG,
-                activebackground=self.INPUT_BG, activeforeground=self.FG,
-                bd=0, padx=0, pady=0, relief="flat", cursor="hand2", font=("Microsoft YaHei UI", 9),
-            )
-            w, h = button.winfo_reqwidth() + 20, button.winfo_reqheight() + 6
-            pill.configure(width=w, height=h)
-            _draw_rounded_rect(pill, 1, 1, w - 1, h - 1, r=h // 2, fill=self.BTN_BG, outline=self.THEME["dim"])
-            pill.create_window(w // 2, h // 2, window=button)
-            pill.bind("<ButtonRelease-1>", lambda _event, callback=action: callback())
+            bar.grid_columnconfigure(column, weight=1, uniform="starter")
+            pill.grid(row=0, column=column, sticky="nsew", padx=gap)
 
     def _dismiss_startup_actions(self) -> None:
         if self._startup_mode:
@@ -1238,18 +1237,19 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._draw_status_badge()
 
     def _set_placeholder(self) -> None:
-        if not self.input_text.get("1.0", "end-1c").strip():
+        if self._placeholder_active or not self.input_text.get("1.0", "end-1c").strip():
             self._placeholder_active = True
             self.input_text.delete("1.0", "end")
-            self.input_text.configure(fg=self.MUTED)
-            self.input_text.insert("1.0", hud_text("placeholder"))
+            self.input_text.configure(fg=self.MUTED, wrap="none", height=1)
+            self.input_text.insert("1.0", hud_text("placeholder", self._ui_lang))
             self._sync_input_height()
 
     def _clear_placeholder(self) -> None:
         if self._placeholder_active:
             self._placeholder_active = False
             self.input_text.delete("1.0", "end")
-            self.input_text.configure(fg=self.FG)
+            self.input_text.edit_reset()
+            self.input_text.configure(fg=self.FG, wrap="word")
 
     def _on_entry_focus_in(self, _e: tk.Event) -> None:
         self._entry_focused = True
@@ -1265,10 +1265,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         self._submit_from_input()
         return "break"
 
-    def _on_shift_return(self, _e: tk.Event):
+    def _on_shift_return(self, _e: tk.Event) -> None:
         self._clear_placeholder()
-        self.root.after(10, self._sync_input_height)
-        return None
 
     def trigger_voice(self) -> bool:
         return False
@@ -1478,7 +1476,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
         attachments = list(self._attachments)
         if not prompt and not attachments:
             return
-        self.input_text.delete("1.0", "end")
+        if not self._placeholder_active:
+            self.input_text.delete("1.0", "end")
         self._attachments.clear()
         self._render_attachments()
         self._sync_input_height()

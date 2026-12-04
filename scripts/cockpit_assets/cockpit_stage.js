@@ -332,12 +332,16 @@ function setOverviewText(id, value) {
   if (el) el.textContent = value;
 }
 
+function pendingTaskCount() {
+  return (DATA.today?.todos || []).filter(task => !task.done).length;
+}
+
 function refreshStageOverview() {
   const model = DATA.overview?.model_short;
   const label = model || overviewText('no_model');
   const { oaiUsed = 0, oaiCap = 0, oaiTripped } = DATA.apiBudget || {};
   const spent = `$${oaiUsed.toFixed(2)}/$${oaiCap.toFixed(0)}`;
-  const pending = (DATA.today?.todos || []).filter(task => !task.done).length;
+  const pending = pendingTaskCount();
   const worker = DATA.worker || {};
   const workerKey = worker.queued ? 'worker_queue' : worker.online ? 'worker_idle' : 'worker_offline';
 
@@ -447,22 +451,21 @@ function switchCapTab(tab, el) {
 function renderMemoryTreeExtra(mt) {
   const box = document.getElementById('memoryTreeExtraBox');
   if (!box) return;
-  if (!mt || typeof mt !== 'object') {
-    box.innerHTML = '<div class="d-desc">按需分卷（账本 / 随手备忘 / 灵感点子）待首次记录时自动建档。</div>';
-    return;
-  }
-  const drawers = Array.isArray(mt.drawers) ? mt.drawers : [];
-  const nameMap = { ledger: '日常收支账本', memo: '随手备忘', ideas: '灵感与想法' };
-  if (drawers.length) {
-    box.innerHTML = drawers.map(d => {
-      const rawKey = d.drawer || d.name || d.id || '分卷';
-      const label = d.label || nameMap[rawKey] || rawKey;
-      const cnt = d.entry_count ?? d.count ?? d.entries ?? '';
-      return `<div class="d-row" style="padding:4px 0;"><span class="d-name">${esc(label)}</span><span class="tag blue">${cnt !== '' ? (cnt + ' 条') : '已启用'}</span></div>`;
-    }).join('');
-  } else {
-    box.innerHTML = '<div class="d-desc">已就绪分卷：日常收支账本 · 随手备忘 · 灵感与想法（按日期检索）。</div>';
-  }
+  const drawers = Array.isArray(mt?.drawers) ? mt.drawers : [];
+  const entryCount = drawer => drawer.entry_count ?? drawer.count ?? drawer.entries;
+  const records = Number(mt?.total_entries ?? drawers.reduce((sum, drawer) => sum + (Number(entryCount(drawer)) || 0), 0));
+  const summary = overviewText(records ? 'vault_records' : 'vault_archived', {
+    vault: DATA.vault?.length || 0, records
+  });
+  const nameMap = { ledger: 'memory_ledger', notes: 'memory_notes', memo: 'memory_notes', ideas: 'memory_ideas' };
+  const details = records ? drawers.map(drawer => {
+    const key = drawer.drawer || drawer.name || drawer.id;
+    const label = drawer.label || (Object.hasOwn(nameMap, key) ? overviewText(nameMap[key]) : key) || overviewText('memory');
+    const count = entryCount(drawer);
+    const status = count == null ? overviewText('state_on') : overviewText('memory_records', { count });
+    return `<div class="d-row" style="padding:4px 0;"><span class="d-name">${esc(label)}</span><span class="tag blue">${esc(status)}</span></div>`;
+  }).join('') : '';
+  box.innerHTML = `<div class="d-desc" id="memoryTreeSummary">${esc(summary)}</div>${details}`;
 }
 
 function renderAgyQuota() {
@@ -533,18 +536,24 @@ function renderRouterDrawerBody(simValue = '') {
   renderAgyQuota();
 }
 
-function memoryDrawerContent() {
-  const tasks = DATA.today?.todos || [];
-  const deadlines = DATA.today?.deadlines || [];
-  const todoHtml = tasks.length
-    ? tasks.map(task => '<div class="d-row task-row' + (task.done ? ' done' : '') + '"><span>' +
-        esc(task.text) + '</span><time class="mono">' + esc(task.date) + '</time></div>').join('')
-    : '<div class="d-desc">' + esc(overviewText('no_todos')) + '</div>';
-  const deadlineHtml = deadlines.map(deadline =>
-    '<div class="d-row task-row"><span>' + esc(deadline.text) + '</span><time class="mono">' +
-    esc(deadline.date) + '</time></div>'
-  ).join('');
-  return drawerHeading('reminders') + '<div class="d-card">' + deadlineHtml + todoHtml + '</div>' +
+function agendaList(rows, milestone) {
+  if (!rows.length) {
+    return `<div class="d-card"><p class="d-desc">${esc(overviewText(milestone ? 'no_milestones' : 'no_todos'))}</p></div>`;
+  }
+  const items = rows.map(row => {
+    const label = row.date === '近期' ? overviewText('upcoming') : row.date;
+    const date = row.date_iso
+      ? `<time class="todo-date" datetime="${esc(row.date_iso)}">${esc(label)}</time>`
+      : label ? `<span class="todo-date">${esc(label)}</span>` : '';
+    const state = milestone ? ' milestone' : row.done ? ' done' : '';
+    return `<li class="todo-row${state}"><span class="todo-title">${esc(row.text)}</span>${date}</li>`;
+  });
+  return `<ul class="d-card todo-list">${items.join('')}</ul>`;
+}
+
+function agendaDrawerContent() {
+  return drawerHeading('milestones') + agendaList(DATA.today?.deadlines || [], true) +
+    drawerHeading('tasks') + agendaList(DATA.today?.todos || [], false) +
     drawerHeading('memory') + '<div class="d-card" id="memoryTreeExtraBox"></div>';
 }
 
@@ -563,7 +572,7 @@ function workerDrawerContent() {
 }
 
 function drawerHeading(key) {
-  return '<h2 class="sec-title">' + esc(overviewText(key)) + '</h2>';
+  return `<h2 class="sec-title" data-ui="overview.${esc(key)}">${esc(overviewText(key))}</h2>`;
 }
 
 function buildDrawerSection(section) {
@@ -571,7 +580,7 @@ function buildDrawerSection(section) {
     case 'router':
       return '<div id="routerDrawerBody"></div>';
     case 'memory':
-      return memoryDrawerContent();
+      return agendaDrawerContent();
     case 'entries':
       return drawerHeading('links') + (DATA.channels || []).map(channel =>
         drawerStatus('channel_' + channel.key, channel.on)).join('');
@@ -606,7 +615,9 @@ function openDrawer(kind, cardEl) {
     card.classList.toggle('active', cardEl ? card === cardEl : card.dataset.node === group);
   });
   drawerTitle.textContent = overviewText(group === 'kit' ? 'toolkit' : group);
-  drawerSub.textContent = group === 'agenda' ? overviewText('memories', { count: DATA.memoryTree?.total_entries || 0 }) : '';
+  drawerSub.textContent = group === 'agenda' ? overviewText('agenda_counts', {
+    tasks: pendingTaskCount(), milestones: DATA.today?.deadlines?.length || 0
+  }) : '';
   drawerBody.innerHTML = DRAWER_GROUPS[group].map(section =>
     '<section class="drawer-section">' + buildDrawerSection(section) + '</section>'
   ).join('');

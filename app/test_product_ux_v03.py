@@ -10,6 +10,7 @@ import json
 import os
 from html.parser import HTMLParser
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -237,6 +238,111 @@ class CockpitTests(unittest.TestCase):
         self.assertTrue("Next reminder 07:30" in page, "The next reminder time is missing")
         self.assertEqual(page.count("PrivateReminderBody"), 0)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to render the Agenda drawer")
+    def test_agenda_renders_separate_groups_dates_and_counts_in_both_languages(self):
+        year = datetime.now().year
+        today = self.data / "dashboard" / "TODAY.md"
+        today.parent.mkdir()
+        today.write_text(
+            f"## 置顶死线\n- **{year}-12-08**：Review `PAPER-42`\n"
+            "- **12-05**：Check **proofs**\n"
+            f"## 近期待办\n1. [ ] Review `demo-release` (15:00-17:25) {year + 1}-02-13 [tier:soft]\n"
+            "2. [ ] Draft **notes** 12-09\n3. [x] File 10-12 pages\n",
+            encoding="utf-8",
+        )
+        vault = self.data / "memory" / "vault"
+        vault.mkdir(parents=True)
+        for name in ("INDEX", "work", "life"):
+            (vault / f"{name}.md").write_text("# Example\n", encoding="utf-8")
+        builder._read_safe_memory_tree_snapshot.return_value = {"total_entries": 0, "drawers": []}
+        checks = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const page = fs.readFileSync(0, 'utf8');
+const ids = 'drawer drawerMask drawerTitle drawerSub drawerBody memoryTreeExtraBox archViewport ' +
+  'radarModal radarBellBtn radarScanBtn radarRetryBtn radarUnlockBtn';
+const noop = () => {};
+const elements = new Map(ids.split(' ').map(id => [id, {
+  addEventListener: noop, setAttribute: noop, querySelectorAll: () => [],
+  classList: { add: noop, remove: noop, toggle: noop },
+}]));
+const context = vm.createContext({
+  console, location: { protocol: 'file:' }, requestAnimationFrame: noop,
+  window: { addEventListener: noop },
+  document: {
+    documentElement: { dataset: {} }, addEventListener: noop, querySelectorAll: () => [],
+    getElementById: id => elements.get(id) || null,
+  },
+  getComputedStyle: () => ({ getPropertyValue: () => '' }),
+});
+vm.runInContext(page.split('<script>')[1].split('</script>')[0] + `
+  openDrawer('agenda');
+  const memoryBox = document.getElementById('memoryTreeExtraBox');
+  const result = { subtitle: drawerSub.textContent, body: drawerBody.innerHTML, memory: memoryBox.innerHTML };
+  applyOverviewSnapshot({ ...DATA.overview, memory_tree: { total_entries: 4, drawers: [] } });
+  result.updatedSubtitle = drawerSub.textContent;
+  result.updatedMemory = memoryBox.innerHTML;
+  console.log(JSON.stringify(result));
+`, context);
+"""
+        for lang, subtitle, memory, records, headings in (
+            ("zh-CN", "2 项待办 · 2 个节点", "已归档 2 个主题记忆库", "4 条记录", ("近期关键节点", "待办清单")),
+            ("en", "2 tasks · 2 milestones", "Archived 2 memory collections", "4 records", ("Upcoming milestones", "Tasks")),
+        ):
+            with self.subTest(lang=lang), mock.patch.object(theme, "is_creator_active", return_value=True):
+                page = builder.build_cockpit_html(live_server=True, lang=lang)
+                run = subprocess.run(
+                    [shutil.which("node"), "-e", checks], input=page, capture_output=True, encoding="utf-8", timeout=15,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                agenda = json.loads(run.stdout)
+                self.assertEqual(agenda["subtitle"], subtitle)
+                self.assertEqual(agenda["updatedSubtitle"], subtitle)
+                self.assertIn(memory, agenda["memory"])
+                self.assertIn(f"{memory} · {records}", agenda["updatedMemory"])
+                body = agenda["body"]
+                self.assertNotIn("`", body)
+                self.assertNotIn("**", body)
+                for label in (
+                    *headings, "Review PAPER-42", "Check proofs", "Review demo-release (15:00-17:25)",
+                    "Draft notes", "File 10-12 pages",
+                ):
+                    self.assertIn(label, body)
+                rows = [(attrs, parents) for tag, attrs, parents in CockpitMarkup(body).tags
+                        if tag == "li" and "todo-row" in attrs.get("class", "").split()]
+                self.assertEqual(len(rows), 5)
+                for (attrs, parents), milestone in zip(rows, (True, True, False, False, False), strict=True):
+                    self.assertIn("todo-list", parents[-1].get("class", "").split())
+                    self.assertEqual("milestone" in attrs["class"].split(), milestone)
+                self.assertEqual(
+                    re.findall(r'class="todo-date"[^>]*>([^<]+)</(?:time|span)>', body),
+                    ["12-08", "12-05", f"{year + 1}-02-13", "12-09"],
+                )
+                self.assertIn(f'datetime="{year}-12-08"', body)
+
+    def test_agenda_spacing_and_sovereign_control_colors(self):
+        with mock.patch.object(theme, "is_creator_active", return_value=True):
+            page = builder.build_cockpit_html(live_server=True)
+        self.assertEqual(CockpitMarkup(page).tags[0][1]["data-theme"], "sovereign")
+        css = page.split("<style>", 1)[1].split("</style>", 1)[0]
+        self.assertRegex(css, r"\.todo-date\s*\{[^}]*white-space:\s*nowrap\b")
+        self.assertRegex(css, r"\.todo-date\s*\{[^}]*flex-shrink:\s*0\b")
+        self.assertRegex(css, r"\.todo-row\s*\{[^}]*display:\s*flex\b")
+        self.assertRegex(css, r"\.todo-row\s*\{[^}]*border-bottom:\s*1px\s+solid\b")
+        self.assertRegex(css, r"\.todo-row:last-child\s*\{[^}]*border-bottom:\s*none\b")
+        shared_css = re.sub(r":root\s*\{[^}]*\}", "", css, count=1)
+        color_literals = re.compile(r"#([\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})\b"
+                                    r"|rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", re.I)
+        for match in color_literals.finditer(shared_css):
+            value = match[1]
+            if value:
+                if len(value) < 6:
+                    value = "".join(char * 2 for char in value)
+                red, green, blue = (int(value[i:i + 2], 16) for i in (0, 2, 4))
+            else:
+                red, green, blue = map(int, match.groups()[1:])
+            self.assertFalse(blue > red and blue >= green >= red, f"Shared blue CSS color: {match[0]}")
+
 
 class TourScriptTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise the tour script")
@@ -461,6 +567,77 @@ class Win32HudTests(unittest.TestCase):
     def test_title_bar_collapses_on_two_taps(self):
         hud = self._make_hud(fallback=True)
         self._assert_tap_gesture(hud, hud.status_canvas.master, native_binding=True)
+
+    def test_placeholder_language_wrap_and_real_input_height(self):
+        hud = self._make_hud(fallback=True)
+        hud.show_window()
+        hud.root.update()
+        entry = hud.input_text
+        for lang, placeholder in (
+            ("zh-CN", "请讲，Sir…（支持粘贴或拖入文件）"),
+            ("en", "How may I help, Sir… (paste or drop files)"),
+        ):
+            with self.subTest(lang=lang):
+                entry.event_generate("<FocusOut>")
+                hud.apply_language(lang)
+                hud.root.update_idletasks()
+                single_line_dock = hud.dock_canvas.winfo_height()
+                self.assertTrue(hud._placeholder_active)
+                self.assertEqual(entry.get("1.0", "end-1c"), placeholder)
+                self.assertEqual(entry.cget("wrap"), "none")
+                self.assertEqual(entry.cget("height"), 1)
+                for widget in (hud.prompt_glyph, hud.btn_send):
+                    center = widget.winfo_rooty() + widget.winfo_height() / 2
+                    entry_center = entry.winfo_rooty() + entry.winfo_height() / 2
+                    self.assertAlmostEqual(center, entry_center, delta=1)
+
+                entry.event_generate("<FocusIn>")
+                self.assertFalse(hud._placeholder_active)
+                self.assertEqual(entry.cget("wrap"), "word")
+                self.assertEqual(entry.get("1.0", "end-1c"), "")
+                entry.insert("1.0", "First line\nSecond line\n")
+                hud.root.update()
+                self.assertEqual(entry.cget("height"), 3)
+                self.assertGreater(hud.dock_canvas.winfo_height(), single_line_dock)
+
+                entry.insert("end-1c", "word " * 80)
+                hud.root.update()
+                self.assertEqual(entry.cget("height"), 4)
+                entry.delete("1.0", "end")
+                hud.root.update()
+                self.assertEqual(entry.cget("height"), 1)
+                self.assertEqual(hud.dock_canvas.winfo_height(), single_line_dock)
+
+    def test_startup_chips_align_with_dock_and_match_onboarding(self):
+        from app import hud_theme, jarvis_hud
+
+        hud = self._make_hud(fallback=True)
+        hud._startup_mode = "starters"
+        hud.show_window()
+        for lang, theme_name, needs_onboarding, expected in (
+            ("zh-CN", "sovereign", True, "查一下近期安排与死线"),
+            ("en", "standard", False, "Check upcoming deadlines"),
+            ("zh-CN", "standard", True, "认识一下我的工作习惯"),
+            ("en", "standard", True, "Learn my work habits"),
+        ):
+            with (
+                self.subTest(lang=lang, theme=theme_name, needs_onboarding=needs_onboarding),
+                mock.patch.object(jarvis_hud, "is_onboarding_needed", return_value=needs_onboarding),
+                mock.patch.object(jarvis_hud, "get_lang", return_value=lang),
+                mock.patch.object(hud_theme, "resolve_theme", return_value=theme_name),
+                mock.patch.object(hud, "_submit_text") as submit,
+            ):
+                hud._retheme(theme_name)
+                hud.apply_language(lang)
+                hud.root.update()
+                first, _, last = hud._startup_bar.winfo_children()
+                self.assertEqual(first.winfo_rootx(), hud.dock_inner.winfo_rootx())
+                self.assertEqual(last.winfo_rootx() + last.winfo_width(),
+                                 hud.dock_inner.winfo_rootx() + hud.dock_inner.winfo_width())
+                button, = last.winfo_children()
+                self.assertEqual(button.cget("text").split(" ", 1)[1], expected)
+                button.invoke()
+                submit.assert_called_once_with(expected, [])
 
     def _assert_warm_tk_colors(self, widget, colors):
         for color in {str(color).upper() for color in colors} - {"", "#010203"}:
