@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Collection
@@ -12,11 +13,19 @@ from contextlib import suppress
 from typing import Never
 
 from app import game_guard
+from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
 
 AgySessionKey = tuple[str, tuple[str, ...], str, str]  # model, extra directories, cwd, skill index hash
 PayloadBuilder = Callable[[str | None, set[str]], tuple[str, Collection[str]]]
+_LIVE_IDS: set[str] = set()
+_LIVE_IDS_LOCK = threading.Lock()
+
+
+def live_agy_conversation_ids() -> set[str]:
+    with _LIVE_IDS_LOCK:
+        return _LIVE_IDS.copy()
 
 
 class AgyWarmError(RuntimeError):
@@ -83,6 +92,10 @@ class AgyWarmSession:
         if self.stderr_task is not None and self.stderr_task is not asyncio.current_task():
             self.stderr_task.cancel()
         self.loaded_cards.clear()
+        if self.conversation_id:
+            retire_jarvis_agy_session(self.conversation_id)
+            with _LIVE_IDS_LOCK:
+                _LIVE_IDS.discard(self.conversation_id.lower())
 
     def _close_process(self) -> None:
         if self._job is not None:
@@ -199,6 +212,9 @@ class AgyWarmSession:
                 conv_id = frame.get("conversation_id")
                 if isinstance(conv_id, str) and conv_id.strip():
                     self.conversation_id = conv_id
+                    with _LIVE_IDS_LOCK:
+                        _LIVE_IDS.add(conv_id.lower())
+                    register_jarvis_agy_session(conv_id, active=True)
                     return
                 raise _TransportError("Antigravity 初始化帧缺少会话 ID。")
             if kind == "result":
@@ -295,6 +311,8 @@ class AgyWarmSession:
             ) from exc
         finally:
             self._busy = False
+        if self.turn_count:
+            register_jarvis_agy_session(self.conversation_id, active=True)
         self.turn_count += 1
         self.loaded_cards.update(new_cards)
         self.last_used_at = time.monotonic()

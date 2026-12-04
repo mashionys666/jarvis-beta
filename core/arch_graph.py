@@ -252,7 +252,7 @@ _BRAIN_RUNNERS = [
 ]
 _MEM_FILES = [
     "app/memory_tree.py", "app/context_ledger.py", "scripts/memory_guard.py", "scripts/memory_index.py",
-    "scripts/dream_consolidate.py", "scripts/blackbox_trim.py",
+    "scripts/dream_consolidate.py", "scripts/blackbox_trim.py", "core/agy_janitor.py",
 ]
 _RING0_SEAL = [
     "core/isolation_guard.py", "core/lineage.py", "core/paths.py", "core/settings.py", "core/bootstrap.py", "core/contracts.py",

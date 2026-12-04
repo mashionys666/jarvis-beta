@@ -1,6 +1,7 @@
 """Unit tests for privacy_scan and export_public_repo (temp dirs only)."""
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -31,7 +32,14 @@ def _w(root: Path, rel: str, text: str) -> None:
     p.write_text(text, encoding="utf-8")
 
 
-class PrivacyScanTests(unittest.TestCase):
+class IsolatedRuleTests(unittest.TestCase):
+    def setUp(self):
+        self.rules_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for scanner in (ps, sys.modules[exp.run_privacy_scan.__module__]):
+            self.enterContext(patch.object(scanner, "ROOT_DIR", self.rules_dir))
+
+
+class PrivacyScanTests(IsolatedRuleTests):
     def test_self_scan_clean(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -107,7 +115,7 @@ class PrivacyScanTests(unittest.TestCase):
             self.assertEqual([hit["rule"] for hit in hits], ["author_ip"])
 
 
-class ExportTests(unittest.TestCase):
+class ExportTests(IsolatedRuleTests):
     def test_export_excludes_private(self):
         with tempfile.TemporaryDirectory() as d:
             src, dst = Path(d) / "src", Path(d) / "out"
@@ -165,6 +173,7 @@ class ExportTests(unittest.TestCase):
     def test_nested_build_target_scanned(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d)
+            _w(self.rules_dir, ps.LOCAL_RULES_FILE, json.dumps({"strict_terms": [P_PRE]}))
             _w(src, "worker/daemon.py", "# " + P_PRE)
             result = exp.export_public_repo(src / "build" / "beta", source_dir=src, strict_scan=True)
             self.assertFalse(result["ok"])

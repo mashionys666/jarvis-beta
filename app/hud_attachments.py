@@ -1,15 +1,19 @@
-"""Prepare directory drops as bounded text attachments."""
+"""Prepare directory drops and maintain the local attachment cache."""
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
+import time
 from collections import deque
+from collections.abc import Collection
 from itertools import islice
 from pathlib import Path
 
 from app.doc_extract import ARCHIVE_EXTS, IMAGE_EXTS, READABLE_TEXT_EXTS, decode_readable_preview
+from core.paths import ROOT_DIR, require_plain_path
 
 
 VIDEO_EXTS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"})
@@ -27,11 +31,134 @@ _KEY_CONFIG_NAMES = {"pyproject.toml", "package.json", "requirements.txt", "go.m
 _TRUNCATED = "\n[目录清单已截断]\n".encode("utf-8")
 
 
-def _visible(info: os.stat_result) -> bool:
-    attributes = getattr(info, "st_file_attributes", 0)
-    return not stat.S_ISLNK(info.st_mode) and not attributes & (
-        stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_REPARSE_POINT
+def _is_reparse(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def _visible(info: os.stat_result) -> bool:
+    return not _is_reparse(info) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN
+
+
+def get_attachment_cache_dir(data_dir: Path) -> Path:
+    """Locate the dedicated attachment cache for an instance."""
+    data_dir = data_dir.absolute()
+    base = ROOT_DIR / "app" if data_dir == ROOT_DIR else data_dir
+    return base / ".attachments"
+
+
+def prune_attachment_cache(
+    attach_dir: Path,
+    *,
+    max_age_days: float = 7.0,
+    max_total_mb: float = 50.0,
+    max_files: int = 40,
+    dry_run: bool = False,
+    protected_paths: Collection[Path] = (),
+) -> dict:
+    """Prune staged files oldest first, reporting projected totals in a dry run."""
+    if (
+        not math.isfinite(max_age_days) or max_age_days < 0
+        or not math.isfinite(max_total_mb) or max_total_mb < 0
+        or not isinstance(max_files, int) or max_files < 0
+    ):
+        raise ValueError("attachment retention limits must be finite and nonnegative")
+
+    report = {
+        "dry_run": dry_run,
+        "deleted_count": 0,
+        "freed_bytes": 0,
+        "remaining_files": 0,
+        "remaining_bytes": 0,
+        "skipped_unsafe": 0,
+        "errors": 0,
+    }
+    try:
+        directory = require_plain_path(attach_dir)
+        directory_info = directory.lstat()
+        if _is_reparse(directory_info) or not stat.S_ISDIR(directory_info.st_mode):
+            report["skipped_unsafe"] += 1
+            return report
+        paths = list(directory.iterdir())
+    except FileNotFoundError:
+        return report
+    except ValueError:
+        report["skipped_unsafe"] += 1
+        return report
+    except OSError:
+        report["errors"] += 1
+        return report
+
+    files: list[tuple[Path, os.stat_result]] = []
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            report["errors"] += 1
+            continue
+        if _is_reparse(info):
+            report["skipped_unsafe"] += 1
+        elif stat.S_ISREG(info.st_mode):
+            files.append((path, info))
+
+    protected = {path.absolute() for path in protected_paths}
+    cutoff = time.time() - max_age_days * 86_400
+    max_bytes = max_total_mb * 1024 * 1024
+    remaining_files = len(files)
+    remaining_bytes = sum(info.st_size for _, info in files)
+    files.sort(key=lambda item: (item[1].st_mtime_ns, item[0].name))
+
+    for path, info in files:
+        if info.st_mtime >= cutoff and remaining_files <= max_files and remaining_bytes <= max_bytes:
+            break
+        if path in protected:
+            continue
+        if not dry_run:
+            try:
+                checked_dir = require_plain_path(attach_dir)
+                current_dir = directory.lstat()
+                if (
+                    checked_dir != directory or _is_reparse(current_dir)
+                    or not os.path.samestat(directory_info, current_dir)
+                ):
+                    report["skipped_unsafe"] += 1
+                    break
+            except ValueError:
+                report["skipped_unsafe"] += 1
+                break
+            except OSError:
+                report["errors"] += 1
+                break
+
+            try:
+                current = path.lstat()
+                if (
+                    _is_reparse(current) or not stat.S_ISREG(current.st_mode)
+                    or not os.path.samestat(info, current)
+                    or (info.st_size, info.st_mtime_ns) != (current.st_size, current.st_mtime_ns)
+                ):
+                    report["skipped_unsafe"] += 1
+                    continue
+                path.unlink()
+            except FileNotFoundError:
+                remaining_files -= 1
+                remaining_bytes -= info.st_size
+                continue
+            except OSError:
+                report["errors"] += 1
+                continue
+
+        report["deleted_count"] += 1
+        report["freed_bytes"] += info.st_size
+        remaining_files -= 1
+        remaining_bytes -= info.st_size
+
+    report["remaining_files"] = remaining_files
+    report["remaining_bytes"] = remaining_bytes
+    return report
 
 
 def _directory_manifest(directory: Path) -> bytearray:

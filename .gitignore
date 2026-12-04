@@ -52,6 +52,8 @@ logs/radar_*.json
 logs/radar_*.lock
 logs/skill_*.json
 logs/skill_*.lock
+logs/agy_*.json
+logs/agy_*.lock
 workspace/
 workspace/agent_exec/
 workspace/evolve_wt/

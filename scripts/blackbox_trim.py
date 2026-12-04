@@ -25,9 +25,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.paths import get_blackbox_dir  # noqa: E402
+from core.paths import get_blackbox_dir, get_data_dir  # noqa: E402
 
-BLACKBOX_DIR = get_blackbox_dir()
+BLACKBOX_DIR = get_blackbox_dir(get_data_dir(auto_bootstrap=False))
 _INIT_BLACKBOX_DIR = BLACKBOX_DIR
 
 

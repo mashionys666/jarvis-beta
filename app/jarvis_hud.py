@@ -30,7 +30,7 @@ from app.config import (  # noqa: E402
 )
 from app.context_ledger import _is_test_runtime  # noqa: E402
 from app.eq import build_eq_greeting  # noqa: E402
-from app.hud_attachments import DROP_FILE_EXTS, VIDEO_EXTS, build_directory_attachment  # noqa: E402
+from app.hud_attachments import DROP_FILE_EXTS, VIDEO_EXTS, build_directory_attachment, prune_attachment_cache  # noqa: E402
 from app.hud_orb import (  # noqa: E402
     ORB_PAL as ORB_PAL,
     NeuralSphereModel,
@@ -54,7 +54,6 @@ from app.hud_widgets import (  # noqa: E402
     _insert_markdown_text as _insert_markdown_text,
     _make_startup_pill,
     _tray_label as _tray_label,
-    _trim_temp_attachments,
     build_tray_menu_items as build_tray_menu_items,
     hud_text,
 )
@@ -1066,7 +1065,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
                 fname = f"clip_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
                 save_path = ATTACH_DIR / fname
                 clip.save(save_path, format="PNG")
-                _trim_temp_attachments(max_files=20)
+                prune_attachment_cache(ATTACH_DIR, protected_paths=(*self._attachments, save_path))
                 self._clear_placeholder()
                 self._add_attachment(save_path)
                 return "break"
@@ -1111,7 +1110,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets):
                 target_rect=rect,
                 hud_root=self.root if self._visible else None,
             )
-            _trim_temp_attachments(max_files=20)
+            prune_attachment_cache(ATTACH_DIR, protected_paths=(*self._attachments, snap_path))
             exe = str(self._prior_window_ctx.get("exe") or "").strip() if isinstance(self._prior_window_ctx, dict) else ""
             title = str(self._prior_window_ctx.get("title") or "").strip() if isinstance(self._prior_window_ctx, dict) else ""
             if exe or title:

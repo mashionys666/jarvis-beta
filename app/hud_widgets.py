@@ -6,7 +6,7 @@ import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from app.config import ATTACH_DIR, preview_reply, reply_blocks
+from app.config import preview_reply, reply_blocks
 from core.i18n import get_lang, normalize_lang, t as _i18n_t
 
 
@@ -123,15 +123,6 @@ def build_tray_menu_items(lang: str | None = None) -> list[tuple[int, str]]:
         (0, ""),
         (1005, _tray_label("tray.quit", "tray_quit", eff)),
     ]
-
-
-def _trim_temp_attachments(max_files: int = 20) -> None:
-    """保持临时粘贴截图目录不超过 max_files 张，避免占盘。"""
-    if not ATTACH_DIR.exists():
-        return
-    files = sorted((p for p in ATTACH_DIR.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime)
-    for old in files[:-max_files]:
-        old.unlink(missing_ok=True)
 
 
 def _draw_rounded_rect(

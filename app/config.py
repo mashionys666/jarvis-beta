@@ -15,6 +15,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app.eq import build_time_context  # noqa: E402
+from app.hud_attachments import get_attachment_cache_dir  # noqa: E402
 from app.tools import render_tool_schema  # noqa: E402
 from core.contracts import PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
@@ -28,7 +29,7 @@ from core.paths import (  # noqa: E402
 from core.settings import get_thesis_dir  # noqa: E402
 
 APP_DIR = Path(__file__).resolve().parent
-ATTACH_DIR = APP_DIR / ".attachments"
+ATTACH_DIR = get_attachment_cache_dir(get_data_dir(auto_bootstrap=False))
 ENV_FILE = ROOT_DIR / ".env"
 
 

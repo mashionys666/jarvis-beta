@@ -18,6 +18,7 @@ from unittest import mock
 from app import agy_warm_pool, backends, router, semantic_router
 from app.config import clamp_boss_view, format_wechat_body
 from app.doc_extract import extract_attachment_file
+from app.hud_theme import HUD_THEMES
 from app.hud_widgets import ChatBubble, _HudChatWidgets
 from app.orchestrator_helpers import _format_attachment_prompt
 from app.runners import AgyRunner
@@ -545,9 +546,7 @@ class ReplyPresentationTests(unittest.TestCase):
         hud._bubble_widgets = []
         hud._bubble_relayout_job = None
         hud._rendering_bubbles = False
-        hud.THEME = dict.fromkeys(("bubble_bg", "bubble_bd", "primary", "accent", "code_bg",
-                                   "code_fg", "halo", "mid"), "#35c8ea")
-        hud.FG = hud.FG_SOFT = hud.SELECT_BG = hud.MUTED = hud.VOICE_ACTIVE = "#000000"
+        hud.THEME = HUD_THEMES["standard"].copy()
         hud.chat_canvas = tk.Canvas(root)
         hud.chat_canvas.pack(fill="both", expand=True)
         hud.chat_scroll_canvas = tk.Canvas(root, width=8)
@@ -563,7 +562,7 @@ class ReplyPresentationTests(unittest.TestCase):
 
         self.assertFalse(bubble.expanded)
         self.assertNotIn("Reply line 15", bubble.display_text)
-        with mock.patch.object(root, "clipboard_append") as copy:
+        with mock.patch.object(root, "clipboard_clear"), mock.patch.object(root, "clipboard_append") as copy:
             button("Copy").invoke()
             copy.assert_called_once_with(full)
         button("[Show full reply ▾]").invoke()

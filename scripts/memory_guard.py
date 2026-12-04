@@ -10,6 +10,7 @@ Jarvis OS — 自动记忆自净与容量守卫（零 Token 本地执行）
 5. 联动执行混合式抽屉记忆引擎向上折叠汇总（app/memory_tree.py）与 INDEX.md 抽屉指针刷新。
 6. 联动执行黑匣子滚删控容（scripts/blackbox_trim.py）。
 7. 审计 Agy 两个技能作用域，并归档 60 天零命中的技能。
+8. 清理 Jarvis 的附件缓存、过期对话和已退役 Antigravity 会话。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -49,6 +51,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from app.context_ledger import ContextLedger  # noqa: E402
+from app.hud_attachments import get_attachment_cache_dir, prune_attachment_cache  # noqa: E402
 from app.memory_tree import (  # noqa: E402
     POINTER_SECTION_HEADER,
     MemoryTreeEngine,
@@ -59,12 +63,14 @@ from app.memory_tree import (  # noqa: E402
     has_active_default_engine,
     render_ram_pointer_block,
 )
+from core.agy_janitor import sweep_jarvis_agy_brain  # noqa: E402
 from core.paths import (  # noqa: E402
     get_dashboard_dir,
     get_data_dir,
     get_logs_dir,
     get_memory_dir,
     get_vault_dir,
+    require_plain_path,
 )
 from scripts.blackbox_trim import trim_blackbox  # noqa: E402
 
@@ -315,11 +321,82 @@ def _line_count(path: Path) -> int:
     return len(path.read_text(encoding="utf-8", errors="replace").splitlines())
 
 
+def _open_existing_ledger(data_dir: Path, *, read_only: bool) -> ContextLedger | None:
+    path = require_plain_path(get_memory_dir(data_dir) / "context_ledger.db")
+    if path.is_file():
+        return ContextLedger(path, read_only=read_only)
+    return None
+
+
+def _sweep_agy_with_ledger(
+    ledger: ContextLedger | None, *, data_dir: Path, brain_dir: Path | None = None, dry_run: bool = False,
+) -> dict:
+    from app.agy_warm_pool import live_agy_conversation_ids
+
+    active_ids, known_ids = ledger.list_historical_agy_conv_ids() if ledger is not None else (set(), set())
+    return sweep_jarvis_agy_brain(
+        brain_dir=brain_dir, data_dir=data_dir, active_ids=active_ids | live_agy_conversation_ids(),
+        seeded_owned_ids=known_ids, dry_run=dry_run,
+    )
+
+
+def run_agy_brain_janitor() -> dict:
+    """Run only the brain sweep after a runner reset."""
+    if _is_test_runtime():
+        return {"skipped": True}
+    data_dir = _base()
+    ledger = None
+    try:
+        ledger = _open_existing_ledger(data_dir, read_only=False)
+        return _sweep_agy_with_ledger(ledger, data_dir=data_dir)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return {"skipped": True, "error": type(exc).__name__}
+    finally:
+        if ledger is not None:
+            ledger.close()
+
+
+def run_storage_janitor(
+    *, data_dir: Path | None = None, brain_dir: Path | None = None, dry_run: bool = False,
+) -> dict:
+    """Sweep the instance's three stores, using a read-only ledger for previews."""
+    ledger_report = {"deleted_count": 0, "channels": [], "dry_run": dry_run}
+    result = {
+        "agy_brain": {"deleted_count": 0, "dry_run": dry_run, "skipped": True},
+        "attachments": {"deleted_count": 0, "dry_run": dry_run, "skipped": True},
+        "ledger": ledger_report,
+    }
+    base = data_dir if data_dir is not None else _base()
+    if _is_test_runtime() and (
+        (brain_dir is None and not os.environ.get("JARVIS_AGY_BRAIN_DIR"))
+        or base.resolve() in (_ORIG_ROOT_DIR, _ORIG_ROOT_DIR / "instance")
+    ):
+        ledger_report["skipped"] = True
+        return result
+
+    result["attachments"] = prune_attachment_cache(get_attachment_cache_dir(base), dry_run=dry_run)
+    ledger = None
+    try:
+        ledger = _open_existing_ledger(base, read_only=dry_run)
+        # Capture ownership while historical rows are still present.
+        result["agy_brain"] = _sweep_agy_with_ledger(ledger, data_dir=base, brain_dir=brain_dir, dry_run=dry_run)
+        if ledger is not None:
+            prune = ledger.preview_prune_old_turns if dry_run else ledger.prune_old_turns
+            ledger_report["deleted_count"], ledger_report["channels"] = prune()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        ledger_report["error"] = type(exc).__name__
+    finally:
+        if ledger is not None:
+            ledger.close()
+    return result
+
+
 def run_memory_guard(
     sweep_done_today: bool = True,
     *,
     tree_engine: MemoryTreeEngine | None = None,
     reference_date: date | None = None,
+    brain_dir: Path | None = None,
 ) -> dict:
     """执行一次零 Token 记忆自净、抽屉折叠汇总与红线巡检。"""
     today = reference_date or date.today()
@@ -401,6 +478,10 @@ def run_memory_guard(
     for scope, detail in skill_audit.items():
         alerts.extend(f"skills/{scope} {message}" for message in detail["violations"])
 
+    janitor = run_storage_janitor(data_dir=_base(), brain_dir=brain_dir)
+    if error := janitor["ledger"].get("error"):
+        alerts.append(f"对话账本清理失败 ({error})")
+
     return {
         "archived_entries": archived_count,
         "cold_start_lines": cold_total,
@@ -411,6 +492,7 @@ def run_memory_guard(
         "blackbox": bb_stats,
         "skill_audit": skill_audit,
         "archived_skills": archived_skills,
+        "janitor": janitor,
     }
 
 

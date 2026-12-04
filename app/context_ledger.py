@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +28,14 @@ if str(ROOT_DIR) not in sys.path:
 from core.paths import get_data_dir, get_memory_dir  # noqa: E402
 
 DEFAULT_LEDGER_PATH = get_memory_dir(get_data_dir(auto_bootstrap=False)) / "context_ledger.db"
+
+_PRUNABLE_TURN_SEQUENCES = """
+    SELECT seq FROM (
+        SELECT seq, ts, ROW_NUMBER() OVER (PARTITION BY channel ORDER BY ts DESC, seq DESC) AS age_rank
+        FROM turns
+    )
+    WHERE ts < ? AND age_rank > ?
+"""
 
 
 def _is_test_runtime() -> bool:
@@ -63,7 +72,9 @@ def _format_turn_block(turn: dict) -> str:
 class ContextLedger:
     """Thread-safe SQLite WAL conversation ledger with persisted session slots and working memory."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(self, db_path: Path | None = None, *, read_only: bool = False) -> None:
+        if read_only and db_path is None:
+            raise ValueError("read-only ledger requires an explicit database path")
         self._owned_tmp_dir: Path | None = None
         if db_path is not None:
             self.db_path = Path(db_path)
@@ -76,11 +87,25 @@ class ContextLedger:
             atexit.register(shutil.rmtree, td, True)
         else:
             self.db_path = get_memory_dir(get_data_dir(auto_bootstrap=False)) / "context_ledger.db"
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._fts_enabled = False
-        self._conn = self._connect()
-        self._init_schema()
+        self._has_turn_retention = True
+        if read_only:
+            uri = f"{self.db_path.absolute().as_uri()}?mode=ro"
+            # A closed WAL database can be read without creating its sidecars.
+            # Use SQLite's WAL-aware reader when a WAL file may contain newer rows.
+            wal_path = self.db_path.with_name(f"{self.db_path.name}-wal")
+            if not wal_path.exists():
+                uri += "&immutable=1"
+            self._conn = sqlite3.connect(uri, uri=True, timeout=15.0, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._has_turn_retention = self._conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'turn_retention'"
+            ).fetchone() is not None
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = self._connect()
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
@@ -110,6 +135,11 @@ class ContextLedger:
                 );
                 CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts);
                 CREATE INDEX IF NOT EXISTS idx_turns_channel_seq ON turns(channel, seq);
+
+                CREATE TABLE IF NOT EXISTS turn_retention (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    last_pruned_seq INTEGER NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS channel_sessions (
                     slot_key TEXT PRIMARY KEY,
@@ -178,9 +208,86 @@ class ContextLedger:
                 self._owned_tmp_dir = None
 
     def latest_seq(self) -> int:
+        """Return the highest committed turn sequence, including pruned turns."""
+        query = "SELECT COALESCE(MAX(seq), 0) AS m FROM turns"
+        if self._has_turn_retention:
+            query = """
+                SELECT MAX(
+                    COALESCE((SELECT MAX(seq) FROM turns), 0),
+                    COALESCE((SELECT last_pruned_seq FROM turn_retention WHERE singleton = 1), 0)
+                ) AS m
+            """
         with self._lock:
-            row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM turns").fetchone()
+            row = self._conn.execute(query).fetchone()
             return int(row["m"]) if row else 0
+
+    def list_historical_agy_conv_ids(self) -> tuple[set[str], set[str]]:
+        """Return active Antigravity session slots and all IDs known to this ledger."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT conversation_id AS conv_id, 1 AS active FROM channel_sessions
+                WHERE conversation_id != ''
+                UNION
+                SELECT session_ref AS conv_id, 0 AS active FROM turns
+                WHERE engine = 'agy' AND session_ref != ''
+                """
+            ).fetchall()
+        active = {row["conv_id"] for row in rows if row["active"]}
+        return active, {row["conv_id"] for row in rows}
+
+    @staticmethod
+    def _retention_params(keep_days: float, min_keep_per_channel: int) -> tuple[float, int]:
+        if (
+            not math.isfinite(keep_days) or keep_days < 0
+            or not isinstance(min_keep_per_channel, int) or min_keep_per_channel < 0
+        ):
+            raise ValueError("turn retention limits must be finite and nonnegative")
+        return time.time() - keep_days * 86_400, min_keep_per_channel
+
+    def preview_prune_old_turns(
+        self, *, keep_days: float = 30.0, min_keep_per_channel: int = 60,
+    ) -> tuple[int, list[str]]:
+        """Return the eligible turn count and affected channels using a read-only query."""
+        params = self._retention_params(keep_days, min_keep_per_channel)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT channel, COUNT(*) AS turn_count FROM turns
+                WHERE seq IN ({_PRUNABLE_TURN_SEQUENCES})
+                GROUP BY channel ORDER BY channel
+                """,
+                params,
+            ).fetchall()
+        return sum(row["turn_count"] for row in rows), [row["channel"] for row in rows]
+
+    def prune_old_turns(
+        self, *, keep_days: float = 30.0, min_keep_per_channel: int = 60,
+    ) -> tuple[int, list[str]]:
+        """Delete expired turns and return the count and sorted affected channels."""
+        params = self._retention_params(keep_days, min_keep_per_channel)
+        deleted_count = 0
+        last_pruned_seq = 0
+        channels: set[str] = set()
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                f"DELETE FROM turns WHERE seq IN ({_PRUNABLE_TURN_SEQUENCES}) RETURNING seq, channel",
+                params,
+            )
+            for row in rows:
+                deleted_count += 1
+                last_pruned_seq = max(last_pruned_seq, row["seq"])
+                channels.add(row["channel"])
+            if deleted_count:
+                self._conn.execute(
+                    """
+                    INSERT INTO turn_retention (singleton, last_pruned_seq) VALUES (1, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET
+                        last_pruned_seq = MAX(turn_retention.last_pruned_seq, excluded.last_pruned_seq)
+                    """,
+                    (last_pruned_seq,),
+                )
+        return deleted_count, sorted(channels)
 
     def append_turn(
         self,

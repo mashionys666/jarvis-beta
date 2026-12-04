@@ -6,6 +6,7 @@
 - `cockpit`  ：拉起原生感无地址栏全息总览桌面窗口（或管理本机守护服务）；
 - `sentinel` ：启动/单次触发超轻量远程唤醒哨兵；
 - `worker`   ：统一管控独立副业工坊守护进程；
+- `janitor`  ：查看或执行本机附件、对话账本与 Jarvis 自有 Antigravity 会话清理；
 - `evolve`   ：受控自迭代演进区创建、静态门禁审计、2FA 授权合入与一键原子回滚；
 - `lineage`  ：命令行查看开发者签名状态、签发挑战或校验 2FA 动态码；
 - `harden`   ：预览或提权部署 `jarvis-agent` 低权标准账户与 Ring-0 黄金密封核验；
@@ -734,6 +735,14 @@ def _cmd_update(args):
     return 0 if result["ok"] else 1
 
 
+def _cmd_janitor(args: argparse.Namespace) -> int:
+    from scripts.memory_guard import run_storage_janitor
+
+    result = run_storage_janitor(dry_run=args.dry_run)
+    print(json.dumps(result, ensure_ascii=False))
+    return int(bool(result["ledger"].get("error") or result["attachments"].get("errors")))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jarvis_ctl",
@@ -746,6 +755,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--apply", action="store_true")
     update.add_argument("--json", action="store_true")
+
+    janitor = sub.add_parser("janitor", help="清理附件、对话账本与 Jarvis 自有 Antigravity 会话")
+    janitor.add_argument("--dry-run", action="store_true", help="预览清理数量和可释放空间")
 
     p_install = sub.add_parser("install", help="初始化本机实例并创建桌面与开始菜单快捷方式")
     p_install.add_argument("--no-launch", action="store_true")
@@ -874,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dispatch = {
         "update": _cmd_update,
+        "janitor": _cmd_janitor,
         "install": _cmd_install,
         "hud": _cmd_hud,
         "cockpit": _cmd_cockpit,

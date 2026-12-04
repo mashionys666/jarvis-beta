@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import tempfile
+import threading
+import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from app import config
-from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool
+from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
 from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy
 from app.router import RouteDecision
+from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import Ring0IntegrityGuard
 from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir
@@ -33,6 +37,31 @@ _AGY_REPO_REFERENCE_RE = re.compile(
     r"|(?P<repo>jarvis[_ -]os|(?:\.[\\/])?(?:agents\.md|jarvis_ctl(?:\.py)?))(?![a-z0-9_-]|\.[a-z0-9_.-]))",
     re.IGNORECASE,
 )
+_AGY_SWEEP_LOCK = threading.Lock()
+_last_agy_sweep: float | None = None
+
+
+def _sweep_retired_agy_sessions() -> None:
+    from app.game_guard import is_fullscreen_or_game_active
+    from scripts.memory_guard import run_agy_brain_janitor
+
+    if is_fullscreen_or_game_active()[0]:
+        return
+    report = run_agy_brain_janitor()
+    if error := report.get("error"):
+        logging.getLogger(__name__).warning("Antigravity janitor failed (%s)", error)
+
+
+def _schedule_agy_brain_sweep() -> None:
+    global _last_agy_sweep
+    if os.environ.get("JARVIS_TEST_MODE") == "1":
+        return
+    with _AGY_SWEEP_LOCK:
+        now = time.monotonic()
+        if _last_agy_sweep is not None and now - _last_agy_sweep < 600:
+            return
+        threading.Thread(target=_sweep_retired_agy_sessions, name="JarvisAgyJanitor", daemon=True).start()
+        _last_agy_sweep = now
 
 
 def _is_repo_path(candidate: Path, root: Path, *, excluded: Sequence[Path] = ()) -> bool:
@@ -77,6 +106,7 @@ class AgyRunner:
     ) -> None:
         self._lineage_seal_path = seal_path
         self._conversation_id: str | None = None
+        self._one_off_conversation_id: str | None = None
         self._conversation_scope: tuple[tuple[str, ...], str, str] | None = None
         self._model_family: str = "gemini"
         self._active_in_ram: bool = False
@@ -95,6 +125,7 @@ class AgyRunner:
     def bind_persisted(self, conv_id: str | None, family: str) -> None:
         clean_id = (conv_id or "").strip() or None
         if self._conversation_id != clean_id or self._model_family != family:
+            self._retire_previous_one_off(clean_id)
             self._conversation_id = clean_id
             self._conversation_scope = None
             self._model_family = family
@@ -215,6 +246,7 @@ class AgyRunner:
                     return answer or "已完成，无额外输出。"
 
             if conv_id is None:
+                self._retire_previous_one_off(None)
                 self._conversation_id = None
                 self._conversation_scope = None
                 self._loaded_cards.clear()
@@ -244,9 +276,17 @@ class AgyRunner:
     def _remember_conversation(self, conv_id: str, key: AgySessionKey) -> None:
         scope = key[1:]
         if self._conversation_id != conv_id or self._conversation_scope != scope:
+            self._retire_previous_one_off(conv_id)
             self._loaded_cards.clear()
         self._conversation_id = conv_id
         self._conversation_scope = scope
+
+    def _retire_previous_one_off(self, next_id: str | None) -> None:
+        previous = self._one_off_conversation_id
+        if previous is not None and previous.lower() != (next_id or "").lower():
+            self._one_off_conversation_id = None
+            if previous.lower() not in live_agy_conversation_ids():
+                retire_jarvis_agy_session(previous)
 
     async def _ask_one_off(
         self, exe: str, route: RouteDecision, key: AgySessionKey, child_env: dict[str, str],
@@ -262,6 +302,7 @@ class AgyRunner:
             cmd.extend(["--add-dir", directory])
         if conv_id:
             cmd.extend(["--conversation", conv_id])
+        reported_id = None
 
         def track_proc(proc: asyncio.subprocess.Process | None) -> None:
             if epoch != self._reset_epoch:
@@ -269,20 +310,28 @@ class AgyRunner:
             self._active_proc = proc
 
         def track_conversation(conv: str) -> None:
+            nonlocal reported_id
+            reported_id = conv
             if epoch == self._reset_epoch:
                 self._remember_conversation(conv, key)
 
-        rc, out, err = await _b.run_agy_async(
-            cmd, payload.encode("utf-8"), cwd=Path(cwd), env=child_env,
-            timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
-            on_proc=track_proc, on_conversation=track_conversation,
-        )
-        if epoch != self._reset_epoch:
-            raise asyncio.CancelledError
-
-        result = _b.CliResult("agy", track_conversation)
-        result.feed(out.encode("utf-8"))
-        answer = result.finish()
+        try:
+            rc, out, err = await _b.run_agy_async(
+                cmd, payload.encode("utf-8"), cwd=Path(cwd), env=child_env,
+                timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
+                on_proc=track_proc, on_conversation=track_conversation,
+            )
+            if epoch != self._reset_epoch:
+                raise asyncio.CancelledError
+            result = _b.CliResult("agy", track_conversation)
+            result.feed(out.encode("utf-8"))
+            answer = result.finish()
+        finally:
+            if reported_id:
+                keep_session = epoch == self._reset_epoch and self._conversation_id == reported_id
+                register_jarvis_agy_session(reported_id, active=keep_session)
+                if keep_session:
+                    self._one_off_conversation_id = reported_id
         if (rc != 0 or result.failed) and (is_agy_quota_429(err) or is_agy_quota_429(result.error)):
             raise AgyQuotaExhaustedError()
         if rc != 0:
@@ -309,6 +358,7 @@ class AgyRunner:
         self._active_proc = None
         self._active_in_ram = False
         old_id = self._conversation_id
+        self._one_off_conversation_id = None
         self._conversation_id = None
         self._conversation_scope = None
         self._loaded_cards.clear()
@@ -317,6 +367,9 @@ class AgyRunner:
             for task in pending:
                 task.cancel()
         if old_id is not None:
+            retire_jarvis_agy_session(old_id)
+            if not _b._is_test_runtime():
+                _schedule_agy_brain_sweep()
             _b.append_blackbox("AGY 会话销毁", f"- reason: {reason}\n- old_conversation_id: `{old_id}`")
 
 
