@@ -118,7 +118,7 @@
     "scripts/cockpit_tour.js": "5d21781e304af027ef0b58ef7d8321f2920c9fa4838087c851b670cf7ea56be4",
     "scripts/desk_audit.py": "0c9a3b0edeaf4c217d36961c2054fa94de65eb33f20ce9540169fb73b204f675",
     "scripts/dream_consolidate.py": "2f2cd5c231b38836ed9bfd8effc535033e9ed15caa5282a658ae8a2ecf20ab74",
-    "scripts/export_public_repo.py": "1689bf8f9f3a720a8c720dc1836c75537c549dd732338fd44bcb0360548f3180",
+    "scripts/export_public_repo.py": "9a7db57d6d06b792c43d9bbc5c85fbe184ffa817d9ef55627e0c6140e6f89253",
     "scripts/feishu_hub.py": "7cdaf56b0b8cffc29ab222be0af78c45f6b485a43fd3af881a82e91f823e9c62",
     "scripts/heartbeat.py": "360f48d1f11ac24b832e8e659cbfbb2fe09ac2b3899b0ddad648afb1cafdb9d3",
     "scripts/init_friend_instance.py": "76c01a1464411dcb4fd63b132bcd0979795b7c0115294b0079a5941a8821e562",
@@ -166,6 +166,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-04T06:33:16.186338+00:00",
+  "signed_at": "2026-12-04T06:37:58.450146+00:00",
   "version": "0.3.2-beta"
 }
