@@ -13,18 +13,21 @@ import os
 import re
 import socket
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Protocol
 
 from app.brain_config import (
     find_custom_provider,
     get_brain_config,
     get_provider_display_tag,
+    inspect_codex_auth_status,
     match_custom_provider_in_text,
     resolve_auto_default_slots,
 )
 from app import model_sync
 from app.model_sync import get_model_tiers
+from core import agy_quota
 from core.i18n import get_lang, normalize_lang
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -74,6 +77,12 @@ class RouteDecision:
     reason: str
     fallbacks: tuple["RouteDecision", ...] = ()
     branches: tuple[OrchestraBranch, ...] = ()
+    quota_slot: str | None = field(default=None, compare=False, repr=False)
+    unshifted_route: RouteDecision | None = field(default=None, compare=False, repr=False)
+
+
+class _QuotaShiftSession(Protocol):
+    quota_shifted: bool
 
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".amr", ".ogg", ".flac", ".aac"}
@@ -168,6 +177,8 @@ _SLASH_EFFORT_SWITCH_RE = re.compile(
 
 _AUTO_RESTORE_NOUN_BODY = (
     r"auto|"
+    r"轻量(?:的)?(?:日常|聊天|对话)?(?:模式|模型|档|档位|通道)?|"
+    r"极速(?:的)?(?:日常|聊天|对话)?(?:模式|模型|档|档位|通道)?|"
     r"自动(?:日常|聊天|对话)?(?:模式|调度|路由|分配|模型|档|档位)?|"
     r"默认(?:日常|聊天|闲聊|对话|自动)?(?:模式|调度|路由|模型|档|档位)?|"
     r"日常(?:聊天|闲聊|对话|快答|普通|默认|自动)?(?:模式|模型|档|档位|通道|路由)?|"
@@ -398,7 +409,7 @@ def parse_standalone_switch(prompt: str) -> tuple[str | None, str | None]:
     m = _STANDALONE_SWITCH_RE.match(clean)
     if m:
         target = _normalize_switch_token(m.group(1))
-        eff = None if target == "auto" else extract_explicit_effort(clean)
+        eff = ("low" if _COMPOUND_LOW_RE.search(clean) else None) if target == "auto" else extract_explicit_effort(clean)
         return target, eff
     return None, None
 
@@ -840,7 +851,74 @@ def _slot_to_route(scfg: dict, reason_prefix: str, *, append_domestic: bool) -> 
     )
 
 
-def build_escalated_route(target: str, family_mode: str = "auto") -> RouteDecision:
+def _apply_agy_quota_shift(
+    route: RouteDecision, slot: str, session: _QuotaShiftSession | None, *, remember_slot: bool = False,
+) -> RouteDecision:
+    if (
+        slot not in ("research", "research_deep", "workload")
+        or route.provider != "agy"
+        or not any(alias in (route.model or "").lower() for alias in ("gemini", "hydrogen", "carbon", "neon", "argon"))
+    ):
+        return route
+    if remember_slot:
+        route = replace(route, quota_slot=slot)
+
+    snapshot = agy_quota.get_cached_agy_quota()
+    shifted, detail = (False, "") if snapshot is None else agy_quota.evaluate_gemini_quota_shift(
+        currently_shifted=getattr(session, "quota_shifted", False), snapshot=snapshot,
+    )
+    if session is not None:
+        session.quota_shifted = shifted
+    if not shifted:
+        return route
+
+    deep = slot != "research"
+    effort = "high" if deep else "medium"
+    if agy_quota.is_agy_3p_healthy(snapshot):
+        provider = "agy"
+        model = model_sync.DEFAULT_TIERS["opus_high" if deep else "sonnet_med"]
+    else:
+        codex = inspect_codex_auth_status()
+        if not codex.get("logged_in"):
+            return route
+        provider = "codex"
+        models = codex.get("models") or []
+        tiers = model_sync._derive_tiers([], models)
+        model = tiers["gpt_deep" if deep else "gpt_go"]
+        if models and model not in models:
+            model = next((name for name in models if name.startswith("gpt-")), "")
+            if not model:
+                return route
+
+    tail = tuple(
+        fallback for fallback in route.fallbacks
+        if (fallback.provider, fallback.model, fallback.effort) != (provider, model, effort)
+    )
+    return RouteDecision(
+        provider, model, effort, get_provider_display_tag(provider, model, effort),
+        f"[额度预警前置切流] {detail}，切换至 {model}",
+        (*tail, replace(route, fallbacks=())),
+        quota_slot=slot, unshifted_route=route,
+    )
+
+
+def _is_auto_quota_session(mode: str, session: _QuotaShiftSession | None) -> bool:
+    return mode.lower() == "auto" and str(getattr(session, "mode", mode)).lower() == "auto"
+
+
+def reuse_route_for_quota(
+    route: RouteDecision, mode: str, slot: str, session: _QuotaShiftSession, *, allow_quota_shift: bool = True,
+) -> RouteDecision:
+    original = route.unshifted_route or route
+    if not allow_quota_shift or not _is_auto_quota_session(mode, session):
+        return original
+    return _apply_agy_quota_shift(original, route.quota_slot or slot, session)
+
+
+def build_escalated_route(
+    target: str, family_mode: str = "auto", *, session: _QuotaShiftSession | None = None,
+    allow_quota_shift: bool = True,
+) -> RouteDecision:
     """当 Hydrogen (Low) 自判难度较高输出 [ESCALATE:...] 时升档；若当前锁定了模型家族则优先同族升档。"""
     t = get_model_tiers(force_refresh=False)
     g_go = t.get("gpt_go", "gpt-6.2-sol")
@@ -889,18 +967,39 @@ def build_escalated_route(target: str, family_mode: str = "auto") -> RouteDecisi
             else ("research_deep" if key in ("research_deep", "writing", "deep") else "research")
         )
     )
-    slot_override = resolve_configured_slot_route(mapped_slot, f"自主升档·{mapped_slot}")
-    if slot_override is not None:
-        return slot_override
+    route = resolve_configured_slot_route(mapped_slot, f"自主升档·{mapped_slot}")
+    if route is None:
+        if mapped_slot == "apex":
+            route = RouteDecision("agy", opus_h, "high", _short_tag(opus_h, "H"), f"自主升档·顶配王牌 {opus_h}", _with_domestic((fb_neon_h, fb_gpt_h)))
+        elif mapped_slot == "workload":
+            route = RouteDecision("codex", g_deep, "high", "Astra·H", f"自主升档·重度工程 {g_deep}(high)", _with_domestic((fb_neon_h,)))
+        elif mapped_slot == "research_deep":
+            route = RouteDecision("agy", neon_h, "high", _short_tag(neon_h, "H"), f"自主升档·深度综合 {neon_h}", _with_domestic((fb_gpt_h,)))
+        else:
+            route = RouteDecision("agy", carbon_h, "high", _short_tag(carbon_h, "H"), f"自主升档·中坚分析 {carbon_h}", _with_domestic((fb_gpt_h,)))
+    if allow_quota_shift and _is_auto_quota_session(fam, session):
+        return _apply_agy_quota_shift(route, mapped_slot, session, remember_slot=True)
+    return route
 
-    if key == "apex":
-        return RouteDecision("agy", opus_h, "high", _short_tag(opus_h, "H"), f"自主升档·顶配王牌 {opus_h}", _with_domestic((fb_neon_h, fb_gpt_h)))
-    if key in ("workload", "engineering"):
-        return RouteDecision("codex", g_deep, "high", "Astra·H", f"自主升档·重度工程 {g_deep}(high)", _with_domestic((fb_neon_h,)))
-    if key in ("research_deep", "writing", "deep"):
-        return RouteDecision("agy", neon_h, "high", _short_tag(neon_h, "H"), f"自主升档·深度综合 {neon_h}", _with_domestic((fb_gpt_h,)))
-    # research / balanced 默认升至 Carbon (High)
-    return RouteDecision("agy", carbon_h, "high", _short_tag(carbon_h, "H"), f"自主升档·中坚分析 {carbon_h}", _with_domestic((fb_gpt_h,)))
+
+def _audio_route(preclassified_slot: str | None) -> RouteDecision:
+    tiers = get_model_tiers(force_refresh=False)
+    carbon, neon = tiers["carbon_med"], tiers["neon_high"]
+    carbon_route = RouteDecision("agy", carbon, "medium", _short_tag(carbon, "M"), f"语音原生听觉·调研 {carbon}")
+    neon_route = RouteDecision("agy", neon, "high", _short_tag(neon, "H"), f"语音原生听觉·重度任务 {neon}")
+    if preclassified_slot in ("research_deep", "workload", "apex"):
+        return RouteDecision("agy", neon, "high", neon_route.tag, neon_route.reason, (carbon_route,))
+    if preclassified_slot == "research":
+        return RouteDecision("agy", carbon, "medium", carbon_route.tag, carbon_route.reason, (neon_route,))
+
+    fast_cfg = resolve_configured_slot_route("fast", "语音原生听觉极速直通")
+    if fast_cfg is not None and fast_cfg.provider == "agy" and not any(
+        key in (fast_cfg.model or "").lower() for key in ("claude", "opus", "sonnet")
+    ):
+        return fast_cfg
+    fast = tiers["fast"]
+    return RouteDecision("agy", fast, "low", _short_tag(fast, "L"),
+                         f"语音原生听觉极速直通：{fast}", (carbon_route, neon_route))
 
 
 def decide_route(
@@ -911,8 +1010,14 @@ def decide_route(
     force_deep: bool = False,
     explicit_effort: str | None = None,
     preclassified_slot: str | None = None,
+    *,
+    session: _QuotaShiftSession | None = None,
+    has_image: bool | None = None,
+    allow_quota_shift: bool = True,
 ) -> RouteDecision:
     """五层规范路由：日常/语音 Hydrogen 秒回 -> 调研/写作 Carbon·M/H & Neon·H -> 编码/烧Token重活 GPT-6.2 -> 仅点名/极难上 Claude。"""
+    if has_audio:
+        return _audio_route(preclassified_slot)
     clean_prompt = _strip_system_wrapper(prompt)
     classified = preclassified_slot in ("fast", "research", "research_deep", "workload", "apex")
     req_effort = (explicit_effort or "").strip().lower() or None
@@ -936,6 +1041,17 @@ def decide_route(
         is_deep = True
         if cap == "fast":
             cap = "research"
+    route = _decide_non_audio_route(clean_prompt, mode, cap, is_deep, req_effort)
+    needs_vision = has_attachments if has_image is None else has_image
+    if allow_quota_shift and not needs_vision and _is_auto_quota_session(mode, session):
+        slot = "research_deep" if cap == "research" and is_deep else cap
+        return _apply_agy_quota_shift(route, slot, session, remember_slot=True)
+    return route
+
+
+def _decide_non_audio_route(
+    clean_prompt: str, mode: str, cap: str, is_deep: bool, req_effort: str | None,
+) -> RouteDecision:
     # A supplied tier catalog represents the caller's simulated CLI fleet.
     if mode == "auto" and get_model_tiers is model_sync.get_model_tiers:
         defaults = resolve_auto_default_slots()
@@ -943,8 +1059,6 @@ def decide_route(
             slot = "apex" if cap == "orchestra" else cap
             if cap == "research" and is_deep:
                 slot = "research_deep"
-            if has_audio:
-                slot = "fast"
             fallback = defaults.get("fallback", {}).get("primary") or {}
             if fallback.get("provider_id") == "domestic" and not _is_overseas_reachable():
                 slot = "fallback"
@@ -963,20 +1077,6 @@ def decide_route(
         return RouteDecision("domestic", dom_model, "medium", "DeepSeek", "检测到未连海外代理：秒切 DeepSeek 接管")
 
     t = get_model_tiers(force_refresh=False)
-    fb_carbon_m = RouteDecision("agy", t["carbon_med"], "medium", _short_tag(t["carbon_med"], "M"), f"兜底：{t['carbon_med']}")
-    fb_neon_h = RouteDecision("agy", t["neon_high"], "high", _short_tag(t["neon_high"], "H"), f"兜底：{t['neon_high']}")
-
-    # 原声语音条附件必须锁定原生多模态听觉模型 Gemini 4（~6s 极速听懂，严禁落入无音频能力的 Codex）
-    if has_audio:
-        return RouteDecision(
-            "agy",
-            t["fast"],
-            "low",
-            _short_tag(t["fast"], "L"),
-            f"语音原生听觉极速直通：{t['fast']}",
-            (fb_carbon_m, fb_neon_h),
-        )
-
     g_go = t.get("gpt_go", "gpt-6.2-sol")
     g_deep = t.get("gpt_deep", "gpt-6.2-astra")
 

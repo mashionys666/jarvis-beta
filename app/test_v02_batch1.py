@@ -99,15 +99,19 @@ ConvertTo-Json -InputObject @($links) -Compress
                 self.assertFalse(bootstrap.is_onboarding_needed(root))
                 self.assertFalse(bootstrap.is_onboarding_needed())
 
-    def test_hud_routes_first_launch_and_honors_explicit_wake(self):
+    def test_hud_routes_first_launch_and_honors_forced_replacement(self):
         with mock.patch("core.bootstrap.is_onboarding_needed", return_value=True), \
                 mock.patch("app.cockpit_window.open_cockpit", return_value={}) as cockpit, \
-                mock.patch.object(jarvis_ctl, "try_ipc_control_hud", return_value={"ok": True}) as hud:
+                mock.patch.object(jarvis_ctl, "try_ipc_control_hud", return_value={"ok": True}) as hud, \
+                mock.patch.object(jarvis_ctl, "_replace_running_hud", return_value=True) as replace, \
+                mock.patch.object(jarvis_ctl, "spawn_detached_hud", return_value=123) as spawn:
             self.assertEqual(jarvis_ctl.main(["hud"]), 0)
             cockpit.assert_called_once()
             hud.assert_not_called()
             self.assertEqual(jarvis_ctl.main(["hud", "--force-hud"]), 0)
-            hud.assert_called_once_with("WAKE")
+            replace.assert_called_once_with()
+            spawn.assert_called_once()
+            hud.assert_not_called()
 
     def test_skill_snapshot_preserves_unfinished_onboarding(self):
         from scripts import cockpit_server
@@ -231,31 +235,42 @@ class ProviderTests(unittest.TestCase):
 
 
 class HudTests(unittest.TestCase):
-    def test_orbs_have_no_double_click_hide_binding(self):
+    def test_tk_orb_double_click_uses_the_drag_aware_handler(self):
         source = Path(__file__).with_name("jarvis_hud.py").read_text(encoding="utf-8")
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "bind":
-                if ast.unparse(node.func.value) in ("self._top", "self.orb_canvas"):
-                    self.assertNotEqual(ast.literal_eval(node.args[0]), "<Double-Button-1>")
+        bindings = [
+            node for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._bind_drag_surface"
+            and ast.unparse(node.args[0]) == "self.orb_canvas"
+        ]
+        binding, = bindings
+        self.assertTrue(any(keyword.arg == "double_click" and ast.literal_eval(keyword.value)
+                            for keyword in binding.keywords))
 
-    def test_occluded_taskbar_click_restores_hud_and_focus(self):
+    def test_taskbar_restore_dispatches_on_ui_thread(self):
         from app import jarvis_hud
 
         hud = mock.Mock()
         hud._visible = True
-        hud._syncing_taskbar = hud._quitting = False
-        hud._taskbar_win.state.return_value = "iconic"
+        hud._minimizing = hud._syncing_taskbar = hud._quitting = False
         hud._get_hwnd.return_value = 17
-        hud._orb_overlay._hwnd = 18
         hud.activate_window.side_effect = lambda: jarvis_hud.JarvisHUD.activate_window(hud)
-        hud.root.after_idle.side_effect = lambda callback: callback()
-        with mock.patch.object(jarvis_hud, "_USER32", create=True) as api, mock.patch.object(jarvis_hud, "force_foreground") as focus:
-            api.GetForegroundWindow.return_value = 19
-            jarvis_hud.JarvisHUD._on_taskbar_unmap(hud, SimpleNamespace(widget=hud._taskbar_win))
-            hud._set_taskbar_minimized.assert_called_once_with(False)
+        hud._queue_taskbar_restore.side_effect = lambda: jarvis_hud.JarvisHUD._queue_taskbar_restore(hud)
+        with (
+            mock.patch.object(jarvis_hud, "_USER32"),
+            mock.patch.object(jarvis_hud, "create_taskbar_proxy", return_value=(mock.Mock(), 18)),
+            mock.patch.object(jarvis_hud, "Win32SysCmdHook") as hook_type,
+            mock.patch.object(jarvis_hud, "force_foreground") as focus,
+        ):
+            jarvis_hud.JarvisHUD._init_taskbar_host(hud, Path("unused.ico"))
+            hook_type.call_args.args[1]()
+            hud._post_ui.assert_called_once_with(hud.activate_window)
+            hud.activate_window.assert_not_called()
+            hud._post_ui.call_args.args[0]()
             hud.hide_window.assert_not_called()
             hud.root.lift.assert_called_once()
-            hud.root.attributes.assert_called_once_with("-topmost", True)
+            self.assertEqual(hud.root.attributes.call_args_list, [
+                mock.call("-topmost", False), mock.call("-topmost", True),
+            ])
             hud._orb_overlay.lift.assert_called_once()
             focus.assert_called_once_with(17)
             hud.input_text.focus_force.assert_called_once()

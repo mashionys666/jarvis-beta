@@ -1,0 +1,650 @@
+const DATA = /*__COCKPIT_PAYLOAD__*/{};
+let activeDrawerKind = null;
+let CUR_LANG = (DATA.lang === 'en') ? 'en' : 'zh-CN';
+
+function loadPalette() {
+  const css = getComputedStyle(document.documentElement);
+  const names = ['g0', 'g1', 'g2', 'ring', 'ring2', 'edge', 'node-hi', 'node-lo', 'dot', 'dust-hi', 'dust-lo'];
+  return Object.fromEntries(names.map(name => [name, css.getPropertyValue(`--c-${name}`).trim()]));
+}
+
+let palette = loadPalette();
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  root.dataset.theme = theme === 'sovereign' ? 'sovereign' : 'standard';
+  palette = loadPalette();
+}
+
+function particleColor(name, alpha) {
+  return `rgba(${palette[name]}, ${alpha})`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function cockpitTextElement(tag, className, text = '') {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = text;
+  return el;
+}
+
+function formatCockpitDate(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(time)
+    ? new Date(time).toLocaleString(CUR_LANG, { dateStyle: 'medium', timeStyle: 'short' })
+    : '';
+}
+
+/* === 1. 原生 HTML5 Canvas 3D 粒子星核 (~760 粒子 + 斐波那契神经网 + 三倾角星尘环 + 鼠标视差与近距排斥) === */
+const stageEl = document.getElementById('stage');
+const coreCv = document.getElementById('coreCanvas');
+const coreCtx = coreCv?.getContext('2d');
+const linkCv = document.getElementById('linkCanvas');
+const linkCtx = linkCv?.getContext('2d');
+
+const STARDUST = [];
+const CORE_DOTS = [];
+const NET_NODES = [];
+const NET_EDGES = [];
+let hoverCardId = null;
+let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
+
+(function initParticles() {
+  let seed = 1337;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+
+  // 110 颗内核高频聚能粒子
+  for (let i = 0; i < 110; i++) {
+    CORE_DOTS.push({
+      theta: rnd() * Math.PI * 2,
+      r: 0.14 + rnd() * 0.28,
+      ix: (rnd() - 0.5) * 2.2,
+      iz: (rnd() - 0.5) * 2.0,
+      spd: (rnd() > 0.5 ? 1 : -1) * (0.014 + rnd() * 0.022),
+      sz: 0.9 + rnd() * 1.4,
+      ox: 0, oy: 0
+    });
+  }
+
+  // 150 颗中层斐波那契球面网络节点
+  const N = 150;
+  const phi = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < N; i++) {
+    const y = 1 - (i / (N - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const th = phi * i;
+    NET_NODES.push({ x: Math.cos(th) * r, y, z: Math.sin(th) * r, ox: 0, oy: 0 });
+  }
+  for (let i = 0; i < N; i++) {
+    const a = NET_NODES[i];
+    const near = [];
+    for (let j = i + 1; j < N; j++) {
+      const b = NET_NODES[j];
+      const d = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+      if (d < 0.44) near.push([d, j]);
+    }
+    near.sort((u, v) => u[0] - v[0]);
+    for (let k = 0; k < Math.min(2, near.length); k++) NET_EDGES.push([i, near[k][1]]);
+  }
+
+  // 500 颗外层三倾角星尘环粒子
+  const rings = [
+    { count: 220, tx: 0.42, tz: -0.26, rMin: 1.15, rMax: 1.56, dir: 1 },
+    { count: 165, tx: -0.58, tz: 0.34, rMin: 1.22, rMax: 1.66, dir: -0.82 },
+    { count: 115, tx: 1.05, tz: 0.16, rMin: 1.26, rMax: 1.62, dir: 0.64 }
+  ];
+  for (const rg of rings) {
+    for (let i = 0; i < rg.count; i++) {
+      STARDUST.push({
+        theta: rnd() * Math.PI * 2,
+        r: rg.rMin + rnd() * (rg.rMax - rg.rMin),
+        tx: rg.tx + (rnd() - 0.5) * 0.14,
+        tz: rg.tz + (rnd() - 0.5) * 0.14,
+        spd: rg.dir * (0.0028 + rnd() * 0.0046),
+        sz: 0.75 + rnd() * 1.45,
+        phase: rnd() * Math.PI * 2,
+        ox: 0, oy: 0
+      });
+    }
+  }
+})();
+
+let sw = 0, sh = 0, dpr = 1;
+function resizeStage() {
+  if (!stageEl || !coreCtx || !linkCtx) return;
+  const rect = stageEl.getBoundingClientRect();
+  sw = rect.width; sh = rect.height;
+  if (!sw || !sh) return;
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  coreCv.width = Math.round(sw * dpr); coreCv.height = Math.round(sh * dpr);
+  linkCv.width = Math.round(sw * dpr); linkCv.height = Math.round(sh * dpr);
+  coreCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  linkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+stageEl?.addEventListener('mousemove', e => {
+  const rect = stageEl.getBoundingClientRect();
+  pointer.x = e.clientX - rect.left;
+  pointer.y = e.clientY - rect.top;
+  pointer.nx = (pointer.x / Math.max(1, sw) - 0.5) * 2;
+  pointer.ny = (pointer.y / Math.max(1, sh) - 0.5) * 2;
+  pointer.active = true;
+});
+stageEl?.addEventListener('mouseleave', () => {
+  pointer.active = false; pointer.nx = 0; pointer.ny = 0;
+});
+
+document.querySelectorAll('.node-card').forEach(card => {
+  card.addEventListener('mouseenter', () => hoverCardId = card.dataset.node);
+  card.addEventListener('mouseleave', () => hoverCardId = null);
+  card.addEventListener('focus', () => hoverCardId = card.dataset.node);
+  card.addEventListener('blur', () => hoverCardId = null);
+});
+
+function proj3D(x, y, z, ay, ax, cx, cy, scale) {
+  const cyv = Math.cos(ay), syv = Math.sin(ay);
+  const cxv = Math.cos(ax), sxv = Math.sin(ax);
+  const x1 = x * cyv + z * syv;
+  const z1 = -x * syv + z * cyv;
+  const y2 = y * cxv - z1 * sxv;
+  const z2 = y * sxv + z1 * cxv;
+  const persp = 2.9 / (2.9 - z2 * 0.62);
+  return [cx + x1 * scale * persp, cy + y2 * scale * persp, z2];
+}
+
+function applyRepel(p, px, py) {
+  if (pointer.active) {
+    const dx = px - pointer.x, dy = py - pointer.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 1 && dist < 96) {
+      const f = (1 - dist / 96) * 14;
+      p.ox += ((dx / dist) * f - p.ox) * 0.22;
+      p.oy += ((dy / dist) * f - p.oy) * 0.22;
+      return [px + p.ox, py + p.oy];
+    }
+  }
+  p.ox *= 0.88; p.oy *= 0.88;
+  return [px + p.ox, py + p.oy];
+}
+
+let angY = 0, pulse = 0, paraX = 0, paraY = 0, animReq = null;
+
+function renderFrame() {
+  if (document.hidden) { animReq = null; return; }
+  if (sw > 0 && sh > 0) {
+    paraX += (pointer.nx * 0.22 - paraX) * 0.08;
+    paraY += (pointer.ny * 0.16 - paraY) * 0.08;
+    angY += 0.0065;
+    pulse += 0.042;
+
+    const cx = sw * 0.5 + pointer.nx * 8;
+    const cy = sh * 0.48 + pointer.ny * 6;
+    const scale = Math.min(sw, sh) * 0.215;
+    const ax = 0.34 + Math.sin(pulse * 0.35) * 0.10 + paraY;
+    const ay = angY + paraX;
+
+    coreCtx.clearRect(0, 0, sw, sh);
+    coreCtx.save();
+
+    const breath = 1 + Math.sin(pulse * 1.1) * 0.045;
+    const rg = coreCtx.createRadialGradient(cx, cy, 2, cx, cy, scale * 1.55 * breath);
+    rg.addColorStop(0, particleColor('g0', 0.40));
+    rg.addColorStop(0.23, particleColor('g1', 0.23));
+    rg.addColorStop(0.58, particleColor('g2', 0.09));
+    rg.addColorStop(1, particleColor('g2', 0));
+    coreCtx.fillStyle = rg;
+    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.6, 0, Math.PI * 2); coreCtx.fill();
+
+    coreCtx.strokeStyle = particleColor('ring', 0.20);
+    coreCtx.lineWidth = 1.1;
+    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.18, angY * 0.7, angY * 0.7 + 1.55); coreCtx.stroke();
+    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.18, angY * 0.7 + 2.8, angY * 0.7 + 4.2); coreCtx.stroke();
+    coreCtx.strokeStyle = particleColor('ring2', 0.22);
+    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.06, -angY * 1.1, -angY * 1.1 + 1.9); coreCtx.stroke();
+
+    coreCtx.globalCompositeOperation = 'lighter';
+
+    const projectedNet = NET_NODES.map(nd => {
+      const [px, py, pz] = proj3D(nd.x, nd.y, nd.z, ay, ax, cx, cy, scale * 0.88);
+      const [rx, ry] = applyRepel(nd, px, py);
+      return [rx, ry, pz];
+    });
+
+    coreCtx.lineWidth = 0.75;
+    for (let i = 0; i < NET_EDGES.length; i++) {
+      const [a, b] = NET_EDGES[i];
+      const pa = projectedNet[a], pb = projectedNet[b];
+      const mz = (pa[2] + pb[2]) * 0.5;
+      const alpha = 0.04 + Math.max(0, (mz + 1) * 0.5) * 0.18;
+      coreCtx.strokeStyle = particleColor('edge', alpha.toFixed(3));
+      coreCtx.beginPath(); coreCtx.moveTo(pa[0], pa[1]); coreCtx.lineTo(pb[0], pb[1]); coreCtx.stroke();
+    }
+
+    for (let i = 0; i < projectedNet.length; i++) {
+      const [px, py, pz] = projectedNet[i];
+      const nz = Math.max(0, Math.min(1, (pz + 1) * 0.5));
+      const rad = 0.9 + nz * 2.0;
+      const alpha = 0.18 + nz * 0.65;
+      coreCtx.fillStyle = particleColor(nz > 0.75 ? 'node-hi' : 'node-lo', alpha.toFixed(2));
+      coreCtx.beginPath(); coreCtx.arc(px, py, rad, 0, Math.PI * 2); coreCtx.fill();
+    }
+
+    for (let i = 0; i < CORE_DOTS.length; i++) {
+      const cp = CORE_DOTS[i];
+      cp.theta += cp.spd;
+      const lx = Math.cos(cp.theta) * cp.r, lz = Math.sin(cp.theta) * cp.r;
+      const cix = Math.cos(cp.ix), six = Math.sin(cp.ix);
+      const yr = -lz * six, zr = lz * cix;
+      const ciz = Math.cos(cp.iz), siz = Math.sin(cp.iz);
+      const xr = lx * ciz - yr * siz, yr2 = lx * siz + yr * ciz;
+      const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.7, ax, cx, cy, scale * 0.92);
+      const [rx, ry] = applyRepel(cp, px, py);
+      const alpha = Math.min(0.95, 0.45 + Math.max(0, pz + 0.4) * 0.45);
+      coreCtx.fillStyle = particleColor('dot', alpha.toFixed(2));
+      coreCtx.beginPath(); coreCtx.arc(rx, ry, cp.sz, 0, Math.PI * 2); coreCtx.fill();
+    }
+
+    for (let i = 0; i < STARDUST.length; i++) {
+      const sd = STARDUST[i];
+      sd.theta += sd.spd;
+      const lx = Math.cos(sd.theta) * sd.r, lz = Math.sin(sd.theta) * sd.r;
+      const ctxv = Math.cos(sd.tx), stxv = Math.sin(sd.tx);
+      const yr = -lz * stxv, zr = lz * ctxv;
+      const ctzv = Math.cos(sd.tz), stzv = Math.sin(sd.tz);
+      const xr = lx * ctzv - yr * stzv, yr2 = lx * stzv + yr * ctzv;
+      const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.4, ax * 0.7, cx, cy, scale);
+      const [rx, ry] = applyRepel(sd, px, py);
+      const nz = Math.max(0, Math.min(1, (pz + 1.6) / 3.2));
+      const tw = 0.78 + 0.22 * Math.sin(pulse * 1.4 + sd.phase);
+      const alpha = (0.14 + nz * 0.68) * tw;
+      const rad = (0.7 + nz * 1.25) * sd.sz;
+      coreCtx.fillStyle = particleColor(nz > 0.7 ? 'dust-hi' : 'dust-lo', alpha.toFixed(2));
+      coreCtx.beginPath(); coreCtx.arc(rx, ry, rad, 0, Math.PI * 2); coreCtx.fill();
+    }
+    coreCtx.restore();
+
+    // Connect the overview cards to the star core.
+    linkCtx.clearRect(0, 0, sw, sh);
+    const stRect = stageEl.getBoundingClientRect();
+    document.querySelectorAll('.node-card').forEach((card, idx) => {
+      const r = card.getBoundingClientRect();
+      const tx = r.left - stRect.left + r.width * 0.5;
+      const ty = r.top - stRect.top + r.height * 0.5;
+      const ang = Math.atan2(ty - cy, tx - cx);
+      const sx = cx + Math.cos(ang) * (scale * 0.98);
+      const sy = cy + Math.sin(ang) * (scale * 0.98);
+      const ex = tx - Math.cos(ang) * 44;
+      const ey = ty - Math.sin(ang) * 26;
+      const hi = hoverCardId === card.dataset.node;
+
+      linkCtx.strokeStyle = particleColor('ring', hi ? 0.35 : 0.08);
+      linkCtx.lineWidth = hi ? 1.6 : 1.0;
+      linkCtx.setLineDash([4, 6]);
+      linkCtx.beginPath(); linkCtx.moveTo(sx, sy); linkCtx.lineTo(ex, ey); linkCtx.stroke();
+      linkCtx.setLineDash([]);
+
+      const t = (pulse * (hi ? 0.55 : 0.28) + idx * 0.21) % 1;
+      const px = sx + (ex - sx) * t, py = sy + (ey - sy) * t;
+      linkCtx.fillStyle = particleColor('ring2', hi ? 0.85 : 0.30);
+      linkCtx.beginPath(); linkCtx.arc(px, py, hi ? 2.8 : 2.0, 0, Math.PI * 2); linkCtx.fill();
+    });
+  }
+  animReq = requestAnimationFrame(renderFrame);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !animReq) animReq = requestAnimationFrame(renderFrame);
+});
+window.addEventListener('resize', resizeStage);
+resizeStage();
+animReq = requestAnimationFrame(renderFrame);
+
+/* === 2. Overview and details === */
+const drawer = document.getElementById('drawer');
+const drawerMask = document.getElementById('drawerMask');
+const drawerTitle = document.getElementById('drawerTitle');
+const drawerSub = document.getElementById('drawerSub');
+const drawerBody = document.getElementById('drawerBody');
+let capTab = 'tools';
+let capFilter = '';
+
+const DRAWER_GROUPS = {
+  brain: ['router'],
+  agenda: ['memory'],
+  links: ['entries', 'cloud', 'worker'],
+  kit: ['skills', 'capabilities']
+};
+
+function inDrawer(section) {
+  return (DRAWER_GROUPS[activeDrawerKind] || [activeDrawerKind]).includes(section);
+}
+
+function overviewText(key, values) {
+  const label = uiT(`overview.${key}`);
+  return values ? fmtX(label, values) : label;
+}
+
+function setOverviewText(id, value) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = value;
+}
+
+function refreshStageOverview() {
+  const model = DATA.overview?.model_short;
+  const label = model || overviewText('no_model');
+  const { oaiUsed = 0, oaiCap = 0, oaiTripped } = DATA.apiBudget || {};
+  const spent = `$${oaiUsed.toFixed(2)}/$${oaiCap.toFixed(0)}`;
+  const pending = (DATA.today?.todos || []).filter(task => !task.done).length;
+  const worker = DATA.worker || {};
+  const workerKey = worker.queued ? 'worker_queue' : worker.online ? 'worker_idle' : 'worker_offline';
+
+  setOverviewText('brainPillVal', `${label} · ${spent}`);
+  document.getElementById('brainPillVal')?.classList.toggle('warn', Boolean(oaiTripped));
+  setOverviewText('kpiTodosVal', pending);
+  setOverviewText('brandTimeVal', String(DATA.scannedAt || '').slice(11, 16));
+  setOverviewText('coreCaption', model ? overviewText('model_online', { model }) : label);
+  setOverviewText('nodeBrainMetric', label);
+  setOverviewText('nodeBrainSub', overviewText('remaining_quota', { amount: `$${Math.max(0, oaiCap - oaiUsed).toFixed(2)}` }));
+  setOverviewText('nodeAgendaMetric', overviewText('pending', { count: pending }));
+  setOverviewText('nodeAgendaSub', DATA.nextReminder ? overviewText('next_reminder', { time: DATA.nextReminder }) : overviewText('no_reminder'));
+  setOverviewText('nodeLinksMetric', overviewText('online', { on: DATA.onlineChannels, total: DATA.totalChannels }));
+  setOverviewText('nodeLinksSub', `${overviewText(DATA.cloud?.online ? 'cloud_on' : 'cloud_off')} · ${overviewText(workerKey, { count: worker.queued })}`);
+  setOverviewText('nodeKitSub', overviewText('tool_count', { count: (DATA.tools || []).length }));
+}
+
+function getSlotMap() {
+  const map = {};
+  ((DATA.overview && DATA.overview.slots) || []).forEach(s => { map[s.slot] = s; });
+  return map;
+}
+
+function slotLabel(target, key = 'display_label') {
+  if (DATA.overview?.any_provider_connected === false || !target) return overviewText('no_model');
+  return (target[key] || '') + (target.unconnected ? ` · ${overviewText('state_off')}` : '');
+}
+
+function formatFallbackLine(slotItem) {
+  if (DATA.overview?.any_provider_connected === false) return '';
+  const parts = [];
+  if (slotItem.fallback_1?.display_label) parts.push(slotItem.fallback_1.display_label);
+  if (slotItem.fallback_2?.display_label) parts.push(slotItem.fallback_2.display_label);
+  return parts.length ? `${overviewText('route_fallback')} · ${parts.join(' → ')}` : '';
+}
+
+function evalRoute(txt) {
+  const s = (txt || '').trim();
+  const sm = getSlotMap();
+  let hit = 'fast';
+  if (/(用|换|切|让)\s*(claude\s*sonnet|sonnet)/i.test(s)) {
+    hit = 'sonnet_direct';
+  } else if (/(用|换|切|让)\s*(claude|opus|克劳德)|rebuttal|回复审稿人|严苛审稿|终审修改/i.test(s)) {
+    hit = 'apex';
+  } else if (/(用|换|切)\s*(deepseek|ds)/i.test(s)) {
+    hit = 'fallback';
+  } else if (/(用|换|切)\s*(gpt|codex)|代码|编码|业务逻辑|脚本|重构|排错|报错|bug|批量|全量|逐条/i.test(s) || s.length >= 600) {
+    hit = 'workload';
+  } else if (/深度|全面|彻底|精修|论文|综述|开题|答辩|latex/i.test(s)) {
+    hit = 'research_deep';
+  } else if (/调研|检索|对比|梳理|评估|规划|方案|周报|总结|润色|降重|摘要|看图|截图/i.test(s)) {
+    hit = 'research';
+  }
+
+  const slots = (DATA.overview && DATA.overview.slots) || [];
+  const grid = document.getElementById('simTierGrid');
+  const note = document.getElementById('simTierNote');
+  if (grid) {
+    grid.innerHTML = slots.map(sl => {
+      const priLbl = slotLabel(sl.primary);
+      const fbLbl = formatFallbackLine(sl);
+      return `<div class="tier-box ${sl.slot === hit ? 'on' : ''}">` +
+        `<div class="d-row"><span class="d-name">${esc(overviewText('slot_' + sl.slot) || sl.title)}</span>` +
+        `<span class="tag ${sl.is_custom ? 'ok' : 'blue'}">${esc(slotLabel(sl.primary, 'short_tag'))}</span></div>` +
+        `<div class="d-desc">${esc(overviewText('route_primary'))} · ${esc(priLbl)}</div>` +
+        (fbLbl ? `<div class="d-desc">${esc(fbLbl)}</div>` : '') +
+        `</div>`;
+    }).join('');
+  }
+  if (note) {
+    if (DATA.overview?.any_provider_connected === false) {
+      note.textContent = slotLabel(null);
+    } else if (hit === 'sonnet_direct' && DATA.overview?.connected_providers?.includes('agy')) {
+      note.textContent = 'Claude Sonnet';
+    } else {
+      const matched = sm[hit] || sm.fast || {};
+      note.textContent = overviewText('route_match', {
+        slot: overviewText('slot_' + matched.slot) || matched.title || hit,
+        model: slotLabel(matched.primary)
+      });
+    }
+  }
+}
+
+function renderCapList() {
+  const box = document.getElementById('capListBox');
+  if (!box) return;
+  const kw = capFilter.trim().toLowerCase();
+  const src = DATA[capTab] || [];
+  const filtered = kw ? src.filter(it => it.name.toLowerCase().includes(kw) || it.desc.toLowerCase().includes(kw)) : src;
+  if (!filtered.length) {
+    box.textContent = overviewText('no_matches');
+    return;
+  }
+  box.innerHTML = filtered.map(it =>
+    `<div class="item-row"><div class="item-key">${esc(it.name)}</div><div class="item-val">${esc(it.desc)}</div></div>`
+  ).join('');
+}
+
+function switchCapTab(tab, el) {
+  capTab = tab;
+  document.getElementById('capDrawerBody')?.querySelectorAll('.sub-tab').forEach(b => b.classList.remove('on'));
+  if (el) el.classList.add('on');
+  renderCapList();
+}
+
+function renderMemoryTreeExtra(mt) {
+  const box = document.getElementById('memoryTreeExtraBox');
+  if (!box) return;
+  if (!mt || typeof mt !== 'object') {
+    box.innerHTML = '<div class="d-desc">按需分卷（账本 / 随手备忘 / 灵感点子）待首次记录时自动建档。</div>';
+    return;
+  }
+  const drawers = Array.isArray(mt.drawers) ? mt.drawers : [];
+  const nameMap = { ledger: '日常收支账本', memo: '随手备忘', ideas: '灵感与想法' };
+  if (drawers.length) {
+    box.innerHTML = drawers.map(d => {
+      const rawKey = d.drawer || d.name || d.id || '分卷';
+      const label = d.label || nameMap[rawKey] || rawKey;
+      const cnt = d.entry_count ?? d.count ?? d.entries ?? '';
+      return `<div class="d-row" style="padding:4px 0;"><span class="d-name">${esc(label)}</span><span class="tag blue">${cnt !== '' ? (cnt + ' 条') : '已启用'}</span></div>`;
+    }).join('');
+  } else {
+    box.innerHTML = '<div class="d-desc">已就绪分卷：日常收支账本 · 随手备忘 · 灵感与想法（按日期检索）。</div>';
+  }
+}
+
+function renderAgyQuota() {
+  const quota = DATA.agy_quota;
+  const box = document.getElementById('agyQuotaBox');
+  if (!box) return;
+  box.textContent = '';
+  if (!quota?.available) return;
+  const card = cockpitTextElement('section', 'd-card');
+  const pctFormat = new Intl.NumberFormat(CUR_LANG, { maximumFractionDigits: 1 });
+  for (const [key, label] of [['gemini', 'Gemini'], ['claude', 'Claude']]) {
+    const group = cockpitTextElement('div', 'agy-quota-heading');
+    for (const [window, term] of [['5h', 'five_hour'], ['weekly', 'weekly']]) {
+      const pct = quota[`${key}_${window}_pct`];
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100) continue;
+      const caption = uiT(`quota.${term}`);
+      const row = cockpitTextElement('div', 'bar-row agy-quota-row');
+      const progress = document.createElement('progress');
+      progress.className = pct <= 15 ? 'bar-track low' : 'bar-track';
+      progress.max = 100;
+      progress.value = pct;
+      progress.setAttribute('aria-label', `${label} ${caption}`);
+      row.append(cockpitTextElement('span', '', caption), progress, cockpitTextElement('span', 'mono', `${pctFormat.format(pct)}%`));
+      group.append(row);
+    }
+    if (!group.childElementCount) continue;
+    group.prepend(cockpitTextElement('h3', 'd-name', label));
+    const reset = formatCockpitDate(quota[`${key}_5h_reset`]);
+    if (reset) group.append(cockpitTextElement('div', 'd-desc', fmtX(uiT('quota.reset'), { time: reset })));
+    card.append(group);
+  }
+  if (!card.childElementCount) return;
+  const heading = cockpitTextElement('h2', 'sec-title', uiT('quota.title'));
+  if (quota.stale) card.append(cockpitTextElement('p', 'd-desc', uiT('quota.stale')));
+  box.append(heading, card);
+}
+
+function drawerStatus(label, active, on = 'state_on', off = 'state_off') {
+  return '<div class="d-card d-row"><span class="d-name">' + esc(overviewText(label)) +
+    '</span><span class="tag ' + (active ? 'ok' : 'blue') + '">' + esc(overviewText(active ? on : off)) + '</span></div>';
+}
+
+function renderRouterDrawerBody(simValue = '') {
+  const container = document.getElementById('routerDrawerBody');
+  if (!container) return;
+  const budget = DATA.apiBudget || {};
+  const services = [
+    ['OpenAI', budget.oaiUsed, budget.oaiCap, budget.oaiPct, budget.oaiTripped],
+    ['Gemini', budget.gemUsed, budget.gemCap, budget.gemPct, budget.gemTripped]
+  ];
+  container.innerHTML = [
+    '<div class="d-card d-row"><span class="d-name">' + esc(overviewText('routing')) + '</span>' +
+      '<button type="button" class="chip-btn" onclick="openConfigCenter(DATA.overview?.any_provider_connected ? \'routing\' : \'providers\')">' +
+      esc(overviewText('settings')) + '</button></div>',
+    '<input class="sim-input" id="simBox" value="' + esc(simValue) + '" placeholder="' + esc(overviewText('route_prompt')) +
+      '" oninput="evalRoute(this.value)"/>',
+    '<div class="tier-mini" id="simTierGrid"></div>',
+    '<div class="d-card"><div class="mono" id="simTierNote"></div></div>',
+    '<div id="agyQuotaBox"></div>',
+    '<div class="sec-title">' + esc(overviewText('spend')) + '</div>'
+  ].join('') + services.map(([name, spent = 0, limit = 0, pct = 0, capped]) =>
+    '<div class="d-card"><div class="d-row"><span class="d-name">' + name +
+    '</span><span class="tag ' + (capped ? 'warn' : 'ok') + '">$' + spent.toFixed(2) + '/$' + limit.toFixed(0) +
+    '</span></div><progress class="bar-track" max="100" value="' + pct + '" aria-label="' +
+    esc(name + ' · ' + overviewText('spend')) + '"></progress></div>'
+  ).join('');
+  evalRoute(simValue);
+  renderAgyQuota();
+}
+
+function memoryDrawerContent() {
+  const tasks = DATA.today?.todos || [];
+  const deadlines = DATA.today?.deadlines || [];
+  const todoHtml = tasks.length
+    ? tasks.map(task => '<div class="d-row task-row' + (task.done ? ' done' : '') + '"><span>' +
+        esc(task.text) + '</span><time class="mono">' + esc(task.date) + '</time></div>').join('')
+    : '<div class="d-desc">' + esc(overviewText('no_todos')) + '</div>';
+  const deadlineHtml = deadlines.map(deadline =>
+    '<div class="d-row task-row"><span>' + esc(deadline.text) + '</span><time class="mono">' +
+    esc(deadline.date) + '</time></div>'
+  ).join('');
+  return drawerHeading('reminders') + '<div class="d-card">' + deadlineHtml + todoHtml + '</div>' +
+    drawerHeading('memory') + '<div class="d-card" id="memoryTreeExtraBox"></div>';
+}
+
+function workerDrawerContent() {
+  const worker = DATA.worker || {};
+  const metrics = [['queued', worker.queued], ['running', worker.running],
+    ['awaiting', worker.awaitingBoss], ['completed', worker.completed]];
+  return drawerHeading('worker') + drawerStatus('worker', worker.online) +
+    '<div class="metric-grid">' + metrics.map(([title, count]) =>
+      '<div class="metric-cell"><div class="metric-num mono">' + (count ?? 0) + '</div><div class="metric-lbl">' +
+      esc(overviewText(title)) + '</div></div>'
+    ).join('') + '</div>' +
+    '<div class="d-card"><div class="d-name">' + esc(overviewText('billing')) + '</div><div class="d-desc">' +
+    esc(overviewText('settled')) + ' ¥' + (worker.settledCny || 0).toFixed(2) + ' · ' +
+    esc(overviewText('unsettled')) + ' ¥' + (worker.pendingCny || 0).toFixed(2) + '</div></div>';
+}
+
+function drawerHeading(key) {
+  return '<h2 class="sec-title">' + esc(overviewText(key)) + '</h2>';
+}
+
+function buildDrawerSection(section) {
+  switch (section) {
+    case 'router':
+      return '<div id="routerDrawerBody"></div>';
+    case 'memory':
+      return memoryDrawerContent();
+    case 'entries':
+      return drawerHeading('links') + (DATA.channels || []).map(channel =>
+        drawerStatus('channel_' + channel.key, channel.on)).join('');
+    case 'cloud': {
+      const cloud = DATA.cloud || {};
+      return drawerHeading('cloud') + drawerStatus('cloud', cloud.online, 'state_ready', 'state_unavailable') +
+        drawerStatus('mobile', cloud.mobileAlive) + drawerStatus('standby', cloud.hasDeepSeek, 'state_ready', 'state_unavailable');
+    }
+    case 'worker':
+      return workerDrawerContent();
+    case 'skills':
+      return drawerHeading('skills') + '<div id="skillsDrawerBody"></div>';
+    case 'capabilities':
+      return '<section id="capDrawerBody">' +
+        '<input class="sim-input" placeholder="' + esc(overviewText('catalog_search')) + '" value="' + esc(capFilter) +
+        '" oninput="capFilter=this.value;renderCapList()"/><div class="sub-tabs">' +
+        ['tools', 'skills', 'modules'].map(key =>
+          '<button type="button" class="sub-tab ' + (capTab === key ? 'on' : '') + '" onclick="switchCapTab(\'' + key + '\', this)">' +
+          esc(overviewText(key)) + ' (' + (DATA[key] || []).length + ')</button>'
+        ).join('') + '</div><div id="capListBox"></div></section>';
+    default:
+      return '';
+  }
+}
+
+function openDrawer(kind, cardEl) {
+  if (!drawer || !drawerMask || !drawerTitle || !drawerSub || !drawerBody) return;
+  const group = DRAWER_GROUPS[kind] ? kind : Object.keys(DRAWER_GROUPS).find(key => DRAWER_GROUPS[key].includes(kind));
+  if (!group) return;
+  activeDrawerKind = group;
+  document.querySelectorAll('.node-card').forEach(card => {
+    card.classList.toggle('active', cardEl ? card === cardEl : card.dataset.node === group);
+  });
+  drawerTitle.textContent = overviewText(group === 'kit' ? 'toolkit' : group);
+  drawerSub.textContent = group === 'agenda' ? overviewText('memories', { count: DATA.memoryTree?.total_entries || 0 }) : '';
+  drawerBody.innerHTML = DRAWER_GROUPS[group].map(section =>
+    '<section class="drawer-section">' + buildDrawerSection(section) + '</section>'
+  ).join('');
+  drawerMask.classList.add('open');
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+
+  if (inDrawer('router')) {
+    renderRouterDrawerBody();
+    if (isLive()) void hydrateLiveOverview(true);
+  }
+  if (inDrawer('memory')) renderMemoryTreeExtra(DATA.memoryTree);
+  if (inDrawer('skills')) {
+    renderSkillsDrawer();
+    void refreshSkills();
+  }
+  if (inDrawer('capabilities')) renderCapList();
+}
+
+function closeDrawer() {
+  activeDrawerKind = null;
+  drawerMask?.classList.remove('open');
+  drawer?.classList.remove('open');
+  drawer?.setAttribute('aria-hidden', 'true');
+  document.querySelectorAll('.node-card').forEach(c => c.classList.remove('active'));
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    if (document.getElementById('authMask')?.classList.contains('open')) {
+      pendingUnlockCallback = null;
+      document.getElementById('authMask')?.classList.remove('open');
+    } else if (document.getElementById('devVerifyMask')?.classList.contains('open')) {
+      closeDevVerifyModal();
+    } else if (document.getElementById('cfgMask')?.classList.contains('open')) {
+      closeCfgModal();
+    } else {
+      closeDrawer();
+    }
+  }
+});

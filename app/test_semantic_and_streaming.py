@@ -55,7 +55,7 @@ class SemanticRoutingTests(unittest.TestCase):
         self.assertTrue(0 < timeout <= 2.2)
         self.assertEqual((body["temperature"], body["max_tokens"]), (0, 72))
         context = json.loads(body["messages"][-1]["content"])
-        self.assertEqual(context["recent_dialogue"], f"U: {'U'*160}\nA: {'A'*200}\nU: Q\nA: R")
+        self.assertEqual(context["recent_dialogue"], f"U: {'U'*140}\nA: {'A'*180}\nU: Q\nA: R")
 
     def test_deadline_and_test_network_guard(self):
         gate = threading.Event()

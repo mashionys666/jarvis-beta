@@ -1,0 +1,589 @@
+"""Localized HUD copy and reusable Tk widgets."""
+from __future__ import annotations
+
+import re
+import tkinter as tk
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from app.config import ATTACH_DIR, preview_reply, reply_blocks
+from core.i18n import get_lang, normalize_lang, t as _i18n_t
+
+
+HUD_TEXTS: dict[str, dict[str, str]] = {
+    "zh-CN": {
+        "placeholder": "请讲，Sir…（Ctrl+V 粘图/文件 · Shift+Enter 换行）",
+        "send": "发送 ↵",
+        "act_new": "新话题",
+        "act_deck": "总览",
+        "welcome": "欢迎，Sir。我还没有连接 AI 服务。\n打开总览舱，接好大脑，我们就能开始对话了。",
+        "connect_brain": "⚡ 打开总览舱 · 1 分钟点亮大脑",
+        "act_bb": "黑匣子",
+        "act_hide": "后台挂起",
+        "act_quit": "退出 ×",
+        "status_default": "AUTO · 在线",
+        "busy_hint": "稍等，正在核对细节",
+        "reset_bubble": "好，翻篇了。",
+        "new_session": "新会话",
+        "tray_tooltip": "Jarvis OS · 在线",
+        "tray_wake": "显示 / 隐藏 Jarvis",
+        "tray_cockpit": "打开总览舱",
+        "tray_blackbox": "打开今日黑匣子",
+        "tray_new_topic": "新话题（重置会话）",
+        "tray_switch_lang": "切换语言",
+        "tray_quit": "退出 Jarvis",
+        "lang_switch_target": "English",
+        "reply_error": "抱歉，Sir，刚才遇到一点小状况：{err}",
+        "logged": "已留底",
+        "copy_reply": "复制",
+        "reply_copied": "已复制 ✓",
+        "expand_reply": "[展开完整内容 ▾]",
+        "collapse_reply": "[收起 ▴]",
+        "drop_video_unavailable": "视频能力暂未启用，目前支持直接拖入图片、PDF、Office 文档、代码文件或文件夹。",
+        "tip_new": "清空上下文并自净记忆（Ctrl+N）",
+        "tip_deck": "实时重扫并打开全息架构与能力驾驶舱（Ctrl+D）",
+        "tip_bb": "查看今日黑匣子日志（Ctrl+L）",
+        "tip_hide": "挂起隐藏窗口（保持后台驻留与手机直连隧道 · Esc）",
+        "tip_quit": "彻底退出本机 Jarvis 并断开手机隧道，切回云端顶班（Ctrl+Q）",
+        "tip_send": "发送（Enter）· 换行（Shift+Enter）",
+        "tip_voice": "桌面语音暂未启用（规划预留）",
+        "tip_toggle": "点击展开/收起控制条（新话题 · 总览 · 黑匣子 · 挂起 · 退出）",
+    },
+    "en": {
+        "placeholder": "At your service, Sir… (Ctrl+V paste · Shift+Enter newline)",
+        "send": "Send ↵",
+        "act_new": "New Topic",
+        "act_deck": "Cockpit",
+        "welcome": "Welcome, Sir. I haven’t connected to an AI provider yet.\nOpen the Cockpit to connect one, and we can begin.",
+        "connect_brain": "⚡ Open Cockpit · Connect your AI in 1 minute",
+        "act_bb": "Blackbox",
+        "act_hide": "Hide",
+        "act_quit": "Quit ×",
+        "status_default": "AUTO · Online",
+        "busy_hint": "One moment, checking the details",
+        "reset_bubble": "Consider it wiped.",
+        "new_session": "New session",
+        "tray_tooltip": "Jarvis OS · Online",
+        "tray_wake": "Show / Hide Jarvis",
+        "tray_cockpit": "Open Cockpit",
+        "tray_blackbox": "Open today's Blackbox",
+        "tray_new_topic": "New topic (reset session)",
+        "tray_switch_lang": "Switch language",
+        "tray_quit": "Quit Jarvis",
+        "lang_switch_target": "中文",
+        "reply_error": "Apologies, Sir — a small hiccup just now: {err}",
+        "logged": "Logged",
+        "copy_reply": "Copy",
+        "reply_copied": "Copied ✓",
+        "expand_reply": "[Show full reply ▾]",
+        "collapse_reply": "[Show less ▴]",
+        "drop_video_unavailable": "Video parsing is not enabled yet — drop images, PDFs, Office docs, code files, or folders.",
+        "tip_new": "Clear context and tidy memory (Ctrl+N)",
+        "tip_deck": "Rescan and open the holographic architecture and skill cockpit (Ctrl+D)",
+        "tip_bb": "View today's blackbox log (Ctrl+L)",
+        "tip_hide": "Hide the window (stays resident with the phone tunnel · Esc)",
+        "tip_quit": "Fully quit Jarvis and drop the phone tunnel; the cloud takes over (Ctrl+Q)",
+        "tip_send": "Send (Enter) · newline (Shift+Enter)",
+        "tip_voice": "Desktop voice disabled (planned)",
+        "tip_toggle": "Toggle the control bar (New Topic · Cockpit · Blackbox · Hide · Quit)",
+    },
+}
+
+
+def hud_text(key: str, lang: str | None = None, **kwargs) -> str:
+    """HUD 本地化文案（每次调用实时读取语言，支持热切换）；缺失回退 zh-CN。"""
+    eff = normalize_lang(lang) if lang else get_lang()
+    val = HUD_TEXTS.get(eff, {}).get(key)
+    if val is None:
+        val = HUD_TEXTS["zh-CN"].get(key, key)
+    if kwargs:
+        try:
+            return val.format(**kwargs)
+        except (KeyError, IndexError, ValueError):
+            return val
+    return val
+
+
+def _tray_label(ui_key: str, hud_key: str, lang: str) -> str:
+    v = _i18n_t(ui_key, lang)
+    return hud_text(hud_key, lang) if v == ui_key else v
+
+
+def build_tray_menu_items(lang: str | None = None) -> list[tuple[int, str]]:
+    """构建托盘右键菜单项 ``(命令 ID, 文案)``，命令 ID 为 0 表示分隔线；每次弹出时实时取语言。"""
+    eff = normalize_lang(lang) if lang else get_lang()
+    switch = f"{_tray_label('tray.switch_lang', 'tray_switch_lang', eff)} -> {hud_text('lang_switch_target', eff)}"
+    return [
+        (1001, _tray_label("tray.wake_hud", "tray_wake", eff)),
+        (1002, _tray_label("tray.open_cockpit", "tray_cockpit", eff)),
+        (1003, hud_text("tray_blackbox", eff)),
+        (1004, _tray_label("tray.new_topic", "tray_new_topic", eff)),
+        (1006, switch),
+        (0, ""),
+        (1005, _tray_label("tray.quit", "tray_quit", eff)),
+    ]
+
+
+def _trim_temp_attachments(max_files: int = 20) -> None:
+    """保持临时粘贴截图目录不超过 max_files 张，避免占盘。"""
+    if not ATTACH_DIR.exists():
+        return
+    files = sorted((p for p in ATTACH_DIR.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime)
+    for old in files[:-max_files]:
+        old.unlink(missing_ok=True)
+
+
+def _draw_rounded_rect(
+    canvas: tk.Canvas,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    r: float = 15,
+    **kwargs,
+) -> int:
+    r = min(r, max(1.0, (x2 - x1) / 2), max(1.0, (y2 - y1) / 2))
+    pts = [
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kwargs)
+
+
+class _Tooltip:
+    """轻量悬停提示胶囊（零外部依赖，支持置顶悬浮窗）。"""
+
+    def __init__(
+        self,
+        widget: tk.Widget,
+        text: str,
+        delay_ms: int = 420,
+        *,
+        theme: Callable[[], dict] | None = None,
+    ) -> None:
+        self._widget = widget
+        self._text = text
+        self._delay_ms = delay_ms
+        self._theme = theme
+        self._job: str | None = None
+        self._win: tk.Toplevel | None = None
+        self._label: tk.Label | None = None
+        widget._hud_tooltip = self
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _e: tk.Event | None = None) -> None:
+        self._cancel()
+        self._job = self._widget.after(self._delay_ms, self._show)
+
+    def _cancel(self) -> None:
+        if self._job is not None:
+            try:
+                self._widget.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+
+    def _show(self) -> None:
+        from app.hud_theme import HUD_THEMES
+
+        self._job = None
+        if self._win is not None or not self._widget.winfo_exists():
+            return
+        try:
+            x = self._widget.winfo_rootx() + self._widget.winfo_width() // 2
+            y = self._widget.winfo_rooty() - 28
+            win = tk.Toplevel(self._widget)
+            self._win = win
+            win.wm_overrideredirect(True)
+            win.attributes("-topmost", True)
+            lbl = tk.Label(
+                win,
+                text=self._text,
+                font=("Microsoft YaHei UI", 8),
+                padx=8,
+                pady=3,
+            )
+            self._label = lbl
+            self._apply_theme(self._theme() if self._theme is not None else HUD_THEMES["standard"])
+            lbl.pack(padx=1, pady=1)
+            win.update_idletasks()
+            tw = win.winfo_reqwidth()
+            win.wm_geometry(f"+{max(8, x - tw // 2)}+{max(8, y)}")
+        except Exception:
+            self._hide()
+
+    def _apply_theme(self, theme: dict) -> None:
+        if self._win is not None and self._label is not None:
+            self._win.configure(bg=theme["tooltip_border"])
+            self._label.configure(bg=theme["tooltip_bg"], fg=theme["tooltip_fg"])
+
+    def _hide(self, _e: tk.Event | None = None) -> None:
+        self._cancel()
+        if self._win is not None:
+            win = self._win
+            self._win = None
+            self._label = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+
+def _bind_hover(
+    widget: tk.Widget,
+    normal_bg: str,
+    hover_bg: str,
+    normal_fg: str | None = None,
+    hover_fg: str | None = None,
+) -> None:
+    bound = hasattr(widget, "_hover_colors")
+    widget._hover_colors = ((normal_bg, normal_fg), (hover_bg, hover_fg))
+    if bound:
+        return
+
+    def _paint(hovered: bool) -> None:
+        bg, fg = widget._hover_colors[hovered]
+        cfg = {"bg": bg}
+        if fg is not None:
+            cfg["fg"] = fg
+        try:
+            widget.configure(**cfg)
+        except Exception:
+            pass
+
+    widget.bind("<Enter>", lambda _e: _paint(True), add="+")
+    widget.bind("<Leave>", lambda _e: _paint(False), add="+")
+
+
+_INLINE_MD_RE = re.compile(r"(\*\*[^*\n]+?\*\*|`[^`\n]+?`)")
+
+
+def _insert_markdown_text(txt_w: tk.Text, raw_text: str) -> None:
+    """将轻量 Markdown（**粗体**、`行内代码`、列表点）优雅渲染进只读 Text。"""
+    first = True
+    for kind, block in reply_blocks(raw_text.splitlines()):
+        for line in block:
+            if not first:
+                txt_w.insert("end", "\n")
+            first = False
+            if kind == "code":
+                txt_w.insert("end", line, "code")
+                continue
+            if line.startswith(("- ", "* ")):
+                txt_w.insert("end", "• ", "bullet")
+                line = line[2:]
+            pos = 0
+            for m in _INLINE_MD_RE.finditer(line):
+                if m.start() > pos:
+                    txt_w.insert("end", line[pos:m.start()])
+                tok = m.group(0)
+                if tok.startswith("**"):
+                    txt_w.insert("end", tok[2:-2], "bold")
+                else:
+                    txt_w.insert("end", f" {tok[1:-1]} ", "code")
+                pos = m.end()
+            if pos < len(line):
+                txt_w.insert("end", line[pos:])
+
+
+@dataclass
+class ChatBubble:
+    role: str  # "user" | "jarvis" | "error" | "thinking"
+    text: str
+    meta: str
+    expanded: bool = False
+
+    @property
+    def collapsible(self) -> bool:
+        return self.role == "jarvis" and (len(self.text) > 650 or len(self.text.splitlines()) > 12)
+
+    @property
+    def display_text(self) -> str:
+        return preview_reply(self.text) if self.collapsible and not self.expanded else self.text
+
+
+class _HudChatWidgets:
+    """Render and scroll the HUD chat bubbles."""
+
+    def _copy_to_clipboard(self, text: str, btn: tk.Button) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            btn.configure(text=hud_text("reply_copied", self._ui_lang), fg=self.THEME["voice"])
+            self.root.after(1200, lambda: btn.winfo_exists() and btn.configure(
+                text=hud_text("copy_reply", self._ui_lang), fg=self.THEME["MUTED"],
+            ))
+        except tk.TclError:
+            pass
+
+    def _toggle_bubble(self, bubble: ChatBubble) -> None:
+        bubble.expanded = not bubble.expanded
+        self._render_bubbles()
+
+    def _cancel_bubble_relayout(self) -> None:
+        if self._bubble_relayout_job is not None:
+            try:
+                self.root.after_cancel(self._bubble_relayout_job)
+            except Exception:
+                pass
+            self._bubble_relayout_job = None
+
+    def _on_chat_configure(self, event: tk.Event) -> None:
+        if not self._visible or event.widget is not self.chat_canvas:
+            return
+        if event.width < 100:
+            return
+        size = (int(event.width), int(event.height))
+        if size != self._last_chat_size:
+            self._render_bubbles()
+
+    def _render_bubbles(self, scroll_to_bottom: bool = False, _relayout_attempt: int = 0) -> None:
+        if self._rendering_bubbles:
+            return
+        self._rendering_bubbles = True
+        try:
+            self._render_bubbles_impl(scroll_to_bottom=scroll_to_bottom, _relayout_attempt=_relayout_attempt)
+        finally:
+            self._rendering_bubbles = False
+
+    def _render_bubbles_impl(self, scroll_to_bottom: bool = False, _relayout_attempt: int = 0) -> None:
+        self._cancel_bubble_relayout()
+        c = self.chat_canvas
+        for w in self._bubble_widgets:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._bubble_widgets.clear()
+        self._thinking_widget = None
+        c.delete("all")
+
+        # 窗口尚未完成首次映射时先延后到映射后重排，避免 1px 宽度导致逐字折行撑爆气泡
+        if not c.winfo_ismapped() or c.winfo_width() < 100:
+            if _relayout_attempt < 5 and self._visible:
+                self._bubble_relayout_job = self.root.after(
+                    50,
+                    lambda sb=scroll_to_bottom, att=_relayout_attempt + 1: (
+                        self._visible and self._render_bubbles(scroll_to_bottom=sb, _relayout_attempt=att)
+                    ),
+                )
+            return
+
+        t = self.THEME
+        cw = max(380, c.winfo_width())
+        ch = max(220, c.winfo_height())
+        self._last_chat_size = (int(c.winfo_width()), int(c.winfo_height()))
+        # 将临时测高窗口放在当前可见视口顶部，防止长对话滚动后 (0, 0) 离屏导致 winfo_width()==1 反复重排
+        vis_y = max(0, int(c.canvasy(0)))
+
+        max_text_w = int(cw * 0.84)
+        pad_x = 15
+        pad_y = 11
+        footer_h = 22
+
+        # 第一遍：构造只读 Text 并强制同步折行测算真实像素高度（彻底杜绝长回复截断）
+        measured: list[tuple[ChatBubble, tk.Text, int, int, int, int]] = []
+        total_h = 12
+        needs_relayout = False
+        for b in self._bubbles:
+            is_user = b.role == "user"
+            is_err = b.role == "error"
+            is_think = b.role == "thinking"
+
+            if is_user:
+                bg_fill, txt_col = t["user_bg"], t["FG"]
+            else:
+                bg_fill = t["danger_bg"] if is_err else t["bubble_bg"]
+                txt_col = t["danger"] if is_err else (t["FG_SOFT"] if is_think else t["FG"])
+
+            # 估算水平气泡宽（为粗体/行内代码留足横向余量）
+            display_text = b.display_text
+            plain_probe = display_text.replace("**", "").replace("`", "")
+            tmp_id = c.create_text(0, 0, text=plain_probe, font=("Microsoft YaHei UI", 10), width=max_text_w, anchor="nw")
+            bbox = c.bbox(tmp_id)
+            c.delete(tmp_id)
+            est_w = (bbox[2] - bbox[0]) if bbox else 120
+            est_h = (bbox[3] - bbox[1]) if bbox else 24
+            tw = max(110, min(max_text_w, est_w + 26))
+
+            txt_w = tk.Text(
+                c,
+                bg=bg_fill,
+                fg=txt_col,
+                selectbackground=t["SELECT"],
+                selectforeground=t["FG"],
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                wrap="char",
+                spacing1=2,
+                spacing2=3,
+                spacing3=2,
+                font=("Microsoft YaHei UI", 10),
+                cursor="xterm",
+                exportselection=True,
+            )
+            txt_w.tag_configure("bold", font=("Microsoft YaHei UI", 10, "bold"), foreground=t["FG"])
+            txt_w.tag_configure("code", font=("Consolas", 9), background=t["code_bg"], foreground=t["code_fg"])
+            txt_w.tag_configure("bullet", foreground=t["primary"])
+
+            if is_user or is_err or is_think:
+                txt_w.insert("1.0", display_text)
+            else:
+                _insert_markdown_text(txt_w, display_text)
+            txt_w.configure(state="disabled")
+            txt_w.bind("<MouseWheel>", self._on_chat_wheel)
+            self._bubble_widgets.append(txt_w)
+
+            # 放在可见区 (0, vis_y) 以使 Canvas 立即下发真实像素宽度，再用 -update 同步测高
+            win_id = c.create_window(0, vis_y, window=txt_w, width=tw, anchor="nw")
+            c.update_idletasks()
+            actual_w = txt_w.winfo_width()
+            if actual_w >= tw - 12:
+                try:
+                    ypix_raw = txt_w.tk.call(txt_w._w, "count", "-update", "-ypixels", "1.0", "end")
+                    dlines_raw = txt_w.tk.call(txt_w._w, "count", "-update", "-displaylines", "1.0", "end")
+                    ypix_val = int(ypix_raw) if ypix_raw else 0
+                    dlines_val = int(dlines_raw) if dlines_raw else 1
+                    th = max(26, ypix_val + 8, dlines_val * 22 + 6, est_h + 10)
+                except Exception:
+                    th = max(26, int(est_h * 1.25) + 14)
+            else:
+                # 兜底：若子控件尚未拿到真实像素宽，直接按 canvas 测高估算并延后精确重排一次
+                th = max(26, int(est_h * 1.25) + 14)
+                needs_relayout = True
+
+            bh = th + pad_y * 2 + footer_h
+            measured.append((b, txt_w, win_id, tw, th, bh))
+            total_h += bh + 12
+
+        y = max(8, ch - total_h)
+
+        # 第二遍：定位绘制圆角气泡并移动 Text 控件就位
+        for b, txt_w, win_id, tw, th, bh in measured:
+            is_user = b.role == "user"
+            is_err = b.role == "error"
+            is_think = b.role == "thinking"
+
+            if is_user:
+                bw = tw + pad_x * 2
+                bx2 = cw - 6
+                bx1 = bx2 - bw
+                by1 = y
+                by2 = by1 + bh
+                bg_fill, bd_col = t["user_bg"], t["user_bd"]
+            else:
+                bw = max(tw + pad_x * 2, 320 if b.collapsible else 196)
+                bx1 = 6
+                bx2 = bx1 + bw
+                by1 = y
+                by2 = by1 + bh
+                bg_fill = t["danger_bg"] if is_err else t["bubble_bg"]
+                bd_col = t["danger"] if is_err else (t["accent"] if is_think else t["bubble_bd"])
+
+            bg_id = _draw_rounded_rect(c, bx1, by1, bx2, by2, r=16, fill=bg_fill, outline=bd_col, width=1.3)
+            c.tag_lower(bg_id)
+            if not is_user:
+                accent_bar = t["danger"] if is_err else t["accent"]
+                c.create_line(bx1 + 3, by1 + 14, bx1 + 3, by2 - 14, fill=accent_bar, width=2.4)
+
+            c.coords(win_id, bx1 + pad_x, by1 + pad_y)
+            c.itemconfigure(win_id, width=tw, height=th)
+            c.tag_raise(win_id)
+            if is_think:
+                self._thinking_widget = txt_w
+
+            # 底部微标 + 一键复制按钮
+            if is_user:
+                c.create_text(bx2 - pad_x, by2 - 12, text=b.meta, fill=t["MUTED"], font=("Microsoft YaHei UI", 7), anchor="e")
+            else:
+                c.create_text(bx1 + pad_x, by2 - 12, text=b.meta, fill=t["MUTED"], font=("Microsoft YaHei UI", 7), anchor="w")
+                if not is_think:
+                    copy_btn = tk.Button(
+                        c,
+                        text=hud_text("copy_reply", self._ui_lang),
+                        bg=bg_fill,
+                        fg=t["MUTED"],
+                        activebackground=bg_fill,
+                        activeforeground=t["primary"],
+                        relief="flat",
+                        bd=0,
+                        cursor="hand2",
+                        font=("Microsoft YaHei UI", 7),
+                        padx=5,
+                        pady=0,
+                    )
+                    copy_btn.configure(command=lambda raw=b.text, btn=copy_btn: self._copy_to_clipboard(raw, btn))
+                    copy_btn.bind("<MouseWheel>", self._on_chat_wheel)
+                    _bind_hover(copy_btn, bg_fill, bg_fill, t["MUTED"], t["primary"])
+                    self._bubble_widgets.append(copy_btn)
+                    c.create_window(bx2 - pad_x + 2, by2 - 12, window=copy_btn, anchor="e")
+                    if b.collapsible:
+                        toggle_btn = tk.Button(
+                            c,
+                            text=hud_text("collapse_reply" if b.expanded else "expand_reply", self._ui_lang),
+                            command=lambda bubble=b: self._toggle_bubble(bubble),
+                            bg=bg_fill, fg=t["primary"],
+                            activebackground=bg_fill, activeforeground=t["FG"],
+                            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 7),
+                            padx=5, pady=0,
+                        )
+                        toggle_btn.bind("<MouseWheel>", self._on_chat_wheel)
+                        _bind_hover(toggle_btn, bg_fill, bg_fill, t["primary"], t["bright"])
+                        self._bubble_widgets.append(toggle_btn)
+                        copy_width = copy_btn.winfo_reqwidth()
+                        c.create_window(bx2 - pad_x - copy_width, by2 - 12, window=toggle_btn, anchor="e")
+
+            y = by2 + 12
+
+        content_h = max(ch, y + 10)
+        self._chat_overflow = (y + 10) > ch
+        c.configure(scrollregion=(0, 0, cw, content_h))
+        if scroll_to_bottom:
+            c.yview_moveto(1.0)
+        first, last = c.yview()
+        self._on_chat_yscroll(str(first), str(last))
+        if needs_relayout and _relayout_attempt < 1 and self._visible:
+            self._bubble_relayout_job = self.root.after(
+                60,
+                lambda sb=scroll_to_bottom, att=_relayout_attempt + 1: (
+                    self._visible and self._render_bubbles(scroll_to_bottom=sb, _relayout_attempt=att)
+                ),
+            )
+
+    def _on_chat_yscroll(self, first: str, last: str) -> None:
+        sc = self.chat_scroll_canvas
+        sc.delete("all")
+        try:
+            f0, f1 = float(first), float(last)
+        except ValueError:
+            return
+        if f0 <= 0.001 and f1 >= 0.999:
+            return
+        sh = max(40, sc.winfo_height() or 300)
+        t = self.THEME
+        sc.create_line(4, 8, 4, sh - 8, fill=t["halo"], width=2, capstyle="round")
+        y0 = 8 + f0 * (sh - 16)
+        y1 = max(y0 + 24, 8 + f1 * (sh - 16))
+        y1 = min(sh - 8, y1)
+        sc.create_line(4, y0, 4, y1, fill=t["scroll_thumb"], width=4, capstyle="round")
+
+    def _on_chat_wheel(self, event: tk.Event) -> None:
+        if not self._chat_overflow:
+            return
+        steps = int(-1 * (event.delta / 120)) * 2
+        if steps:
+            self.chat_canvas.yview_scroll(steps, "units")

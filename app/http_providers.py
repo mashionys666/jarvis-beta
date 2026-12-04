@@ -1,0 +1,997 @@
+"""HTTP protocol adapters, provider runners and connectivity checks for Jarvis."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import mimetypes
+import os
+import re
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from app.config import ENV_FILE
+
+
+# Resolve compatibility hooks at call time so patches to app.brain_config
+# stay visible and the re-export can load this module without a cycle.
+def should_use_proxy(base_url: str, use_proxy: str = "auto") -> bool:
+    import app.brain_config as _bc
+
+    mode = (use_proxy or "auto").strip().lower()
+    if mode == "direct":
+        return False
+    if mode == "proxy":
+        return True
+    try:
+        host = (urllib.parse.urlsplit(base_url).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if not host:
+        return False
+    if any(k in host for k in _bc.DOMESTIC_HOST_KEYWORDS):
+        return False
+    if host.startswith(("10.", "192.168.", "172.")):
+        return False
+    return True
+
+
+def build_smart_openers(base_url: str, use_proxy: str = "auto") -> list[urllib.request.OpenerDirector]:
+    """根据目标域名与代理模式选择直连或本地代理的 urllib Opener 序列。"""
+    import app.brain_config as _bc
+
+    if not _bc.should_use_proxy(base_url, use_proxy):
+        return [urllib.request.build_opener(urllib.request.ProxyHandler({}))]
+
+    proxy_env = _bc.resolve_working_proxy_env(os.environ)
+    px = _bc.detect_local_proxy_url(proxy_env)
+    if px:
+        return [
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px})),
+            urllib.request.build_opener(urllib.request.ProxyHandler({})),
+        ]
+    return [urllib.request.build_opener(urllib.request.ProxyHandler({}))]
+
+
+def _normalize_openai_chat_url(base_url: str) -> str:
+    b = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+    if b.endswith("/chat/completions"):
+        return b
+    parsed = urllib.parse.urlsplit(b)
+    if not parsed.path or parsed.path == "/":
+        return f"{b}/v1/chat/completions"
+    return f"{b}/chat/completions"
+
+
+def _normalize_openai_models_url(base_url: str) -> str:
+    b = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+    if b.endswith("/chat/completions"):
+        b = b[: -len("/chat/completions")]
+    if b.endswith("/models"):
+        return b
+    parsed = urllib.parse.urlsplit(b)
+    if not parsed.path or parsed.path == "/":
+        return f"{b}/v1/models"
+    return f"{b}/models"
+
+
+def _normalize_anthropic_messages_url(base_url: str) -> str:
+    b = (base_url or "https://api.anthropic.com").strip().rstrip("/")
+    if b.endswith("/v1/messages") or b.endswith("/messages"):
+        return b
+    if b.endswith("/v1"):
+        return f"{b}/messages"
+    return f"{b}/v1/messages"
+
+
+def _normalize_anthropic_models_url(base_url: str) -> str:
+    b = (base_url or "https://api.anthropic.com").strip().rstrip("/")
+    if b.endswith("/v1/messages"):
+        b = b[: -len("/messages")]
+    if b.endswith("/models"):
+        return b
+    if b.endswith("/v1"):
+        return f"{b}/models"
+    return f"{b}/v1/models"
+
+
+def _normalize_gemini_generate_url(base_url: str, model: str) -> str:
+    b = (base_url or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+    clean_model = (model or "gemini-2.5-flash").strip()
+    if clean_model.startswith("models/"):
+        clean_model = clean_model[len("models/") :]
+    if ":generateContent" in b:
+        url = b
+    elif re.search(r"/v1(?:beta)?$", b):
+        url = f"{b}/models/{clean_model}:generateContent"
+    else:
+        url = f"{b}/v1beta/models/{clean_model}:generateContent"
+    if "key=" in url.lower():
+        raise ValueError("Security violation: Gemini API key must NEVER appear in URL")
+    return url
+
+
+def _normalize_gemini_models_url(base_url: str) -> str:
+    b = (base_url or "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+    if b.endswith("/models"):
+        url = b
+    elif re.search(r"/v1(?:beta)?$", b):
+        url = f"{b}/models"
+    else:
+        url = f"{b}/v1beta/models"
+    if "key=" in url.lower():
+        raise ValueError("Security violation: Gemini API key must NEVER appear in URL")
+    return url
+
+
+def build_protocol_request(
+    protocol: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    *,
+    system_prompt: str = "",
+    history: Sequence[tuple[str, str]] = (),
+    user_text: str = "",
+    image_parts: Sequence[tuple[str, str]] = (),
+    max_tokens: int = 4096,
+    temperature: float = 0.3,
+    effort: str = "medium",
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """构造三大标准协议（`openai` / `anthropic` / `gemini`）的 `(url, headers, payload)`。"""
+    import app.brain_config as _bc
+
+    proto = (protocol or "openai").strip().lower()
+    key = (api_key or "").strip()
+    eff_model = (model or "").strip()
+
+    if proto == "anthropic":
+        url = _bc._normalize_anthropic_messages_url(base_url)
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "JarvisCore/1.0",
+        }
+        messages: list[dict[str, Any]] = []
+        for u_txt, a_txt in history:
+            if u_txt:
+                messages.append({"role": "user", "content": u_txt})
+            if a_txt:
+                messages.append({"role": "assistant", "content": a_txt})
+        if image_parts:
+            content_blocks: list[dict[str, Any]] = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": b64},
+                }
+                for mime, b64 in image_parts
+            ]
+            content_blocks.append({"type": "text", "text": user_text or "请查看附带的图片。"})
+            messages.append({"role": "user", "content": content_blocks})
+        else:
+            messages.append({"role": "user", "content": user_text})
+
+        payload: dict[str, Any] = {
+            "model": eff_model or "claude-sonnet-4-20250514",
+            "max_tokens": max(16, int(max_tokens)),
+            "temperature": float(temperature),
+            "messages": messages,
+        }
+        if system_prompt.strip():
+            payload["system"] = system_prompt.strip()
+        return url, headers, payload
+
+    if proto == "gemini":
+        eff_gem_model = eff_model or "gemini-2.5-flash"
+        url = _bc._normalize_gemini_generate_url(base_url, eff_gem_model)
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": key,
+            "User-Agent": "JarvisCore/1.0",
+        }
+        contents: list[dict[str, Any]] = []
+        for u_txt, a_txt in history:
+            if u_txt:
+                contents.append({"role": "user", "parts": [{"text": u_txt}]})
+            if a_txt:
+                contents.append({"role": "model", "parts": [{"text": a_txt}]})
+        user_parts: list[dict[str, Any]] = [
+            {"inlineData": {"mimeType": mime, "data": b64}}
+            for mime, b64 in image_parts
+        ]
+        user_parts.append({"text": user_text or "请查看附带的图片。"})
+        contents.append({"role": "user", "parts": user_parts})
+
+        payload = {
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": max(16, int(max_tokens)),
+                "temperature": float(temperature),
+            },
+        }
+        if system_prompt.strip():
+            payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
+        return url, headers, payload
+
+    # Default: OpenAI-compatible /chat/completions
+    url = _bc._normalize_openai_chat_url(base_url)
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {key}",
+        "User-Agent": "JarvisCore/1.0",
+    }
+    if "openrouter.ai" in (base_url or "").lower():
+        headers["HTTP-Referer"] = "https://jarvis-os.local"
+        headers["X-Title"] = "JarvisOS"
+
+    oai_messages: list[dict[str, Any]] = []
+    if system_prompt.strip():
+        oai_messages.append({"role": "system", "content": system_prompt.strip()})
+    for u_txt, a_txt in history:
+        if u_txt:
+            oai_messages.append({"role": "user", "content": u_txt})
+        if a_txt:
+            oai_messages.append({"role": "assistant", "content": a_txt})
+
+    if image_parts:
+        u_content: Any = [
+            {"type": "text", "text": user_text or "请查看附带的图片。"},
+            *[
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+                for mime, b64 in image_parts
+            ],
+        ]
+    else:
+        u_content = user_text
+    oai_messages.append({"role": "user", "content": u_content})
+
+    low_m = eff_model.lower()
+    is_reasoning_model = low_m.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+    payload = {
+        "model": eff_model or "gpt-4.1-mini",
+        "messages": oai_messages,
+    }
+    if is_reasoning_model:
+        payload["max_completion_tokens"] = max(16, int(max_tokens))
+    else:
+        payload["max_tokens"] = max(16, int(max_tokens))
+        payload["temperature"] = float(temperature)
+    return url, headers, payload
+
+
+def parse_protocol_response(protocol: str, resp_data: Mapping[str, Any]) -> str:
+    """从三大协议响应 JSON 中提取纯净文本回复。"""
+    proto = (protocol or "openai").strip().lower()
+    if proto == "anthropic":
+        blocks = resp_data.get("content")
+        if isinstance(blocks, list):
+            texts = [
+                str(b.get("text") or "")
+                for b in blocks
+                if isinstance(b, Mapping) and b.get("type") == "text"
+            ]
+            joined = "".join(texts).strip()
+            if joined:
+                return joined
+        err = resp_data.get("error")
+        if isinstance(err, Mapping) and err.get("message"):
+            raise RuntimeError(str(err["message"]))
+        return ""
+
+    if proto == "gemini":
+        candidates = resp_data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            fb = resp_data.get("promptFeedback")
+            reason = fb.get("blockReason") if isinstance(fb, Mapping) else "empty_candidates"
+            raise RuntimeError(f"Gemini 无候选输出 ({reason})")
+        first = candidates[0] if isinstance(candidates[0], Mapping) else {}
+        content = first.get("content") if isinstance(first.get("content"), Mapping) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        chunks = [
+            str(p.get("text") or "")
+            for p in parts
+            if isinstance(p, Mapping) and not p.get("thought") and isinstance(p.get("text"), str)
+        ]
+        return "".join(chunks).strip()
+
+    choices = resp_data.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0] if isinstance(choices[0], Mapping) else {}
+        msg = first.get("message") if isinstance(first.get("message"), Mapping) else {}
+        raw_content = msg.get("content")
+        if isinstance(raw_content, str) and raw_content.strip():
+            return raw_content.strip()
+        if isinstance(raw_content, list):
+            parts_txt = [
+                str(it.get("text") or "")
+                for it in raw_content
+                if isinstance(it, Mapping) and isinstance(it.get("text"), str)
+            ]
+            if "".join(parts_txt).strip():
+                return "".join(parts_txt).strip()
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning.strip():
+            return reasoning.strip()
+    if isinstance(resp_data.get("output_text"), str) and resp_data["output_text"].strip():
+        return str(resp_data["output_text"]).strip()
+    raise RuntimeError("接口未返回有效 choices 内容")
+
+
+def execute_protocol_call_sync(
+    *,
+    protocol: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    system_prompt: str = "",
+    history: Sequence[tuple[str, str]] = (),
+    user_text: str = "",
+    image_parts: Sequence[tuple[str, str]] = (),
+    use_proxy: str = "auto",
+    max_tokens: int = 4096,
+    temperature: float = 0.3,
+    effort: str = "medium",
+    timeout_sec: float = 90.0,
+) -> tuple[str, float]:
+    """同步执行通用多协议 HTTP 调用，返回 `(reply_text, latency_ms)`。"""
+    import app.brain_config as _bc
+
+    if not api_key or not api_key.strip():
+        raise RuntimeError("未配置 API Key。")
+    url, headers, payload = _bc.build_protocol_request(
+        protocol=protocol,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        system_prompt=system_prompt,
+        history=history,
+        user_text=user_text,
+        image_parts=image_parts,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        effort=effort,
+    )
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    openers = _bc.build_smart_openers(base_url, use_proxy)
+
+    t0 = time.perf_counter()
+    last_err: Exception | None = None
+    for idx, opener in enumerate(openers):
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+        attempt_timeout = min(timeout_sec, 12.0) if (idx == 0 and len(openers) > 1) else timeout_sec
+        try:
+            with opener.open(req, timeout=attempt_timeout) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            data = json.loads(raw_text)
+            if not isinstance(data, Mapping):
+                raise RuntimeError("响应 JSON 非对象格式")
+            reply = _bc.parse_protocol_response(protocol, data)
+            return reply, elapsed_ms
+        except urllib.error.HTTPError as he:
+            try:
+                err_body = he.read().decode("utf-8", errors="replace")[:260]
+            except Exception:
+                err_body = str(he)
+            clean_err = _bc.scrub_secret(err_body, api_key)
+            raise RuntimeError(f"HTTP {he.code}: {clean_err}") from he
+        except (urllib.error.URLError, TimeoutError, OSError) as net_exc:
+            last_err = net_exc
+            continue
+        except Exception as exc:
+            raise RuntimeError(_bc.scrub_secret(str(exc), api_key)) from exc
+
+    raise RuntimeError(_bc.scrub_secret(f"网络不可达 ({last_err})", api_key))
+
+
+def _encode_image_attachment(path: Path) -> tuple[str, str] | None:
+    import app.brain_config as _bc
+
+    if not path.is_file():
+        return None
+    try:
+        size = path.stat().st_size
+        if size <= 0 or size > _bc.MAX_VISION_IMAGE_BYTES:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    mime, _ = mimetypes.guess_type(path.name)
+    if not mime or not mime.startswith("image/"):
+        suf = path.suffix.lower()
+        mime = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".bmp": "image/bmp",
+        }.get(suf, "image/jpeg")
+    return mime, base64.b64encode(raw).decode("ascii")
+
+
+class CustomApiRunner:
+    """支持 OpenAI / Anthropic / Gemini 全协议、多模态看图与文档提取的通用 API 运行器。"""
+
+    def __init__(self, provider_id: str, *, config_path: Path | None = None) -> None:
+        self.provider_id = provider_id
+        self._config_path = config_path
+        self._recent_turns: list[tuple[str, str]] = []
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._recent_turns)
+
+    def _resolve_runtime_spec(self, requested_model: str | None) -> dict[str, str]:
+        import app.brain_config as _bc
+
+        pid = self.provider_id
+        cfg = _bc.get_brain_config(self._config_path)
+        env_map = _bc.read_dotenv_map()
+        _bc.load_dotenv()
+
+        if pid == "watergate_gemini":
+            ov = (cfg.get("builtin_overrides") or {}).get("watergate_gemini") or {}
+            base_url = str(ov.get("base_url") or "https://generativelanguage.googleapis.com/v1beta").strip()
+            api_key = (env_map.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+            models = ov.get("models") if isinstance(ov.get("models"), list) else []
+            default_m = models[0] if models else "gemini-2.5-flash"
+            return {
+                "name": "Gemini 官方 API 水闸",
+                "protocol": "gemini",
+                "base_url": base_url,
+                "api_key": api_key,
+                "model": (requested_model or default_m).strip(),
+                "use_proxy": "proxy",
+            }
+
+        if pid in ("watergate_openai", "watergate"):
+            ov = (cfg.get("builtin_overrides") or {}).get("watergate_openai") or {}
+            base_url = str(
+                ov.get("base_url")
+                or env_map.get("OPENAI_BASE_URL")
+                or os.environ.get("OPENAI_BASE_URL")
+                or "https://api.openai.com/v1"
+            ).strip()
+            api_key = (
+                env_map.get("OPENAI_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or env_map.get("OPENAI_BOUNTY_API_KEY")
+                or os.environ.get("OPENAI_BOUNTY_API_KEY")
+                or ""
+            ).strip()
+            default_m = (
+                env_map.get("OPENAI_API_GO_MODEL")
+                or os.environ.get("OPENAI_API_GO_MODEL")
+                or "gpt-4.1-mini"
+            ).strip()
+            return {
+                "name": "OpenAI 官方 API 水闸",
+                "protocol": "openai",
+                "base_url": base_url,
+                "api_key": api_key,
+                "model": (requested_model or default_m).strip(),
+                "use_proxy": "auto",
+            }
+
+        cprov = _bc.find_custom_provider(pid, config_path=self._config_path, only_enabled=True)
+        if cprov is None:
+            raise RuntimeError(f"自定义 API 渠道 `{pid}` 未找到或已被停用。")
+        eff_model = (
+            (requested_model or "").strip()
+            or str(cprov.get("default_model") or "").strip()
+            or (cprov["models"][0] if cprov.get("models") else "")
+        )
+        if not eff_model:
+            raise RuntimeError(f"自定义渠道「{cprov['name']}」尚未配置模型名称。")
+        return {
+            "name": str(cprov["name"]),
+            "protocol": str(cprov["protocol"]),
+            "base_url": str(cprov["base_url"]),
+            "api_key": str(cprov["api_key"]),
+            "model": eff_model,
+            "use_proxy": str(cprov.get("use_proxy") or "auto"),
+        }
+
+    async def ask(
+        self,
+        prompt: str,
+        route: Any,
+        vault_cards: list[tuple[str, str]],
+        guard_alerts: list[str],
+        attachments: list[Path] | None = None,
+        recent_handoff: str = "",
+    ) -> str:
+        import app.brain_config as _bc
+
+        spec = self._resolve_runtime_spec(getattr(route, "model", None))
+        image_parts: list[tuple[str, str]] = []
+        att_notes: list[str] = []
+
+        for p in attachments or []:
+            suf = p.suffix.lower()
+            if suf in _bc.IMAGE_EXTS:
+                encoded = _bc._encode_image_attachment(p)
+                if encoded is not None:
+                    image_parts.append(encoded)
+                    att_notes.append(f"\n[已附带多模态原图：{p.name}]")
+                else:
+                    att_notes.append(f"\n[图片附件 {p.name} 无法读取或超出 12MB 限制]")
+            else:
+                snippet, status = _bc.extract_attachment_file(p, max_chars=6000)
+                if status == "ok" and snippet is not None:
+                    att_notes.append(f"\n--- 附件 {p.name} ---\n{snippet}")
+                else:
+                    att_notes.append(f"\n[附件：{p.name}（格式 {suf or 'unknown'}）]")
+
+        identity_note = (
+            f"\n[本轮真实执行引擎（代码注入，严禁虚报其他模型）："
+            f"model={spec['model']} | tag={getattr(route, 'tag', spec['name'])} | 通道={spec['name']}]"
+        )
+        sys_prompt, user_turn_msg = _bc.build_cold_start_prompt(
+            prompt + "".join(att_notes) + identity_note,
+            vault_cards=vault_cards,
+            guard_alerts=guard_alerts,
+            include_agents=False,
+            recent_handoff=recent_handoff,
+            split_layout=True,
+        )
+        history = () if recent_handoff else tuple(self._recent_turns[-3:])
+        reply, _ms = await asyncio.to_thread(
+            _bc.execute_protocol_call_sync,
+            protocol=spec["protocol"],
+            base_url=spec["base_url"],
+            api_key=spec["api_key"],
+            model=spec["model"],
+            system_prompt=sys_prompt,
+            history=history,
+            user_text=user_turn_msg,
+            image_parts=image_parts,
+            use_proxy=spec["use_proxy"],
+            max_tokens=4096,
+            temperature=0.3,
+            effort=str(getattr(route, "effort", "medium") or "medium"),
+            timeout_sec=110.0,
+        )
+        clean_reply = reply.strip() or "已完成。"
+        self._recent_turns.append((prompt, clean_reply))
+        if len(self._recent_turns) > 3:
+            self._recent_turns = self._recent_turns[-3:]
+        return clean_reply
+
+    async def destroy(self, reason: str) -> None:
+        self._recent_turns.clear()
+
+
+def _resolve_api_credentials_for_spec(
+    provider_spec: str | Mapping[str, Any],
+    *,
+    config_path: Path | None = None,
+    env_path: Path = ENV_FILE,
+) -> dict[str, Any]:
+    """统一解析已保存渠道 ID 或前端弹窗草稿（未填新 Key 时自动回退读取已保存 Key，实现『免重输直接测通』）。"""
+    import app.brain_config as _bc
+
+    cfg = _bc.get_brain_config(config_path)
+    env_map = _bc.read_dotenv_map(env_path)
+    if isinstance(provider_spec, str):
+        raw: dict[str, Any] = {"provider_id": provider_spec}
+    else:
+        raw = dict(provider_spec)
+
+    pid = str(raw.get("provider_id") or raw.get("id") or "").strip()
+    if pid in ("agy", "codex"):
+        return {"provider_id": pid}
+
+    if pid == "domestic":
+        raw_key = raw.get("api_key")
+        key = (
+            (env_map.get("DOMESTIC_API_KEY") or os.environ.get("DOMESTIC_API_KEY") or "")
+            if _bc.is_masked_or_keep(str(raw_key) if raw_key is not None else None)
+            else str(raw_key or "").strip()
+        )
+        base_url = str(
+            raw.get("base_url")
+            or env_map.get("DOMESTIC_BASE_URL")
+            or os.environ.get("DOMESTIC_BASE_URL")
+            or "https://api.deepseek.com/v1"
+        ).strip()
+        model = str(
+            raw.get("model")
+            or raw.get("default_model")
+            or env_map.get("DOMESTIC_MODEL")
+            or os.environ.get("DOMESTIC_MODEL")
+            or "deepseek-chat"
+        ).strip()
+        return {
+            "provider_id": "domestic",
+            "protocol": "openai",
+            "base_url": base_url,
+            "api_key": key,
+            "model": model,
+            "use_proxy": "direct",
+        }
+
+    if pid in ("watergate_openai", "watergate"):
+        ov = (cfg.get("builtin_overrides") or {}).get("watergate_openai") or {}
+        raw_key = raw.get("api_key")
+        key = (
+            (
+                env_map.get("OPENAI_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or env_map.get("OPENAI_BOUNTY_API_KEY")
+                or os.environ.get("OPENAI_BOUNTY_API_KEY")
+                or ""
+            )
+            if _bc.is_masked_or_keep(str(raw_key) if raw_key is not None else None)
+            else str(raw_key or "").strip()
+        )
+        base_url = str(
+            raw.get("base_url")
+            or ov.get("base_url")
+            or env_map.get("OPENAI_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).strip()
+        model = str(
+            raw.get("model")
+            or env_map.get("OPENAI_API_GO_MODEL")
+            or os.environ.get("OPENAI_API_GO_MODEL")
+            or "gpt-4.1-mini"
+        ).strip()
+        return {
+            "provider_id": "watergate_openai",
+            "protocol": "openai",
+            "base_url": base_url,
+            "api_key": key,
+            "model": model,
+            "use_proxy": "auto",
+        }
+
+    if pid == "watergate_gemini":
+        ov = (cfg.get("builtin_overrides") or {}).get("watergate_gemini") or {}
+        raw_key = raw.get("api_key")
+        key = (
+            (env_map.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or "")
+            if _bc.is_masked_or_keep(str(raw_key) if raw_key is not None else None)
+            else str(raw_key or "").strip()
+        )
+        base_url = str(
+            raw.get("base_url")
+            or ov.get("base_url")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        ).strip()
+        models = ov.get("models") if isinstance(ov.get("models"), list) else []
+        model = str(raw.get("model") or (models[0] if models else "gemini-2.5-flash")).strip()
+        return {
+            "provider_id": "watergate_gemini",
+            "protocol": "gemini",
+            "base_url": base_url,
+            "api_key": key,
+            "model": model,
+            "use_proxy": "proxy",
+        }
+
+    # Custom provider (either saved or unsaved draft)
+    saved = _bc.find_custom_provider(pid, config_path=config_path, only_enabled=False) if pid else None
+    raw_key = raw.get("api_key")
+    if _bc.is_masked_or_keep(str(raw_key) if raw_key is not None else None):
+        key = str(saved.get("api_key") or "") if saved else ""
+    else:
+        key = str(raw_key or "").strip()
+
+    protocol = str(raw.get("protocol") or (saved.get("protocol") if saved else "openai")).strip().lower()
+    if protocol not in _bc.VALID_PROTOCOLS:
+        protocol = "openai"
+    base_url = str(raw.get("base_url") or (saved.get("base_url") if saved else "")).strip()
+    use_proxy = str(raw.get("use_proxy") or (saved.get("use_proxy") if saved else "auto")).strip().lower()
+
+    raw_models = raw.get("models")
+    parsed_models: list[str] = []
+    if isinstance(raw_models, str):
+        parsed_models = [x.strip() for x in re.split(r"[,，\n;]+", raw_models) if x.strip()]
+    elif isinstance(raw_models, Sequence):
+        parsed_models = [str(x).strip() for x in raw_models if str(x).strip()]
+    elif saved and saved.get("models"):
+        parsed_models = list(saved["models"])
+
+    model = (
+        str(raw.get("model") or "").strip()
+        or str(raw.get("default_model") or "").strip()
+        or (parsed_models[0] if parsed_models else "")
+        or (str(saved.get("default_model") or "") if saved else "")
+    )
+    return {
+        "provider_id": pid or "draft",
+        "protocol": protocol,
+        "base_url": base_url,
+        "api_key": key,
+        "model": model,
+        "use_proxy": use_proxy,
+    }
+
+
+def test_provider_connectivity(
+    provider_spec: str | Mapping[str, Any],
+    model: str | None = None,
+    *,
+    config_path: Path | None = None,
+    env_path: Path = ENV_FILE,
+) -> dict[str, Any]:
+    """一键实测任意订阅账号或 API 渠道（含弹窗中尚未保存的草稿凭据）。"""
+    import app.brain_config as _bc
+
+    spec = _bc._resolve_api_credentials_for_spec(provider_spec, config_path=config_path, env_path=env_path)
+    pid = spec["provider_id"]
+
+    if pid == "agy":
+        exe = _bc._find_agy_exe()
+        if not exe:
+            return {"ok": False, "latency_ms": 0, "model": "agy", "detail": "", "error": "本机未找到 agy.exe"}
+        t0 = time.perf_counter()
+        try:
+            rc, out, err = _bc.run_agy_sync([exe, "models"], timeout=12.0)
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            if rc != 0:
+                return {
+                    "ok": False,
+                    "latency_ms": elapsed_ms,
+                    "model": "agy",
+                    "detail": "",
+                    "error": (err or out or f"exit={rc}")[:200],
+                }
+            models: list[str] = []
+            for ln in out.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                parts = s.split("\t")
+                models.append(parts[-1].strip() if len(parts) >= 2 else s)
+            _bc.clear_agy_auth_breaker()
+            return {
+                "ok": True,
+                "latency_ms": elapsed_ms,
+                "model": model or (models[0] if models else "Gemini 4"),
+                "reply_preview": f"在线 · 可用模型 {len(models)} 个",
+                "detail": f"在线 · 可用模型 {len(models)} 个",
+                "sample_models": models[:10],
+                "error": "",
+            }
+        except Exception as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            return {"ok": False, "latency_ms": elapsed_ms, "model": "agy", "detail": "", "error": str(exc)[:220]}
+
+    if pid == "codex":
+        cmd = _bc._find_codex_cmd()
+        if not cmd:
+            return {"ok": False, "latency_ms": 0, "model": "codex", "detail": "", "error": "本机未安装 codex CLI"}
+        t0 = time.perf_counter()
+        try:
+            child_env = _bc.resolve_working_proxy_env(os.environ)
+            proc = subprocess.run(
+                [*cmd, "login", "status"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8.0,
+                env=child_env,
+                **_bc.win_subprocess_kwargs(),
+            )
+            status_txt = ((proc.stdout or "") + " " + (proc.stderr or "")).strip()
+            c_info = _bc.inspect_codex_auth_status()
+            if proc.returncode != 0 or ("not logged in" in status_txt.lower() and not c_info["logged_in"]):
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                return {
+                    "ok": False,
+                    "latency_ms": elapsed_ms,
+                    "model": "codex",
+                    "detail": "",
+                    "error": status_txt[:180] or "Codex 尚未登录，请点击「换号/重登」完成授权",
+                }
+            # 进一步验证代理至 OpenAI 端点网络连通
+            px = _bc.detect_local_proxy_url(child_env)
+            net_note = "直连/TUN"
+            if px:
+                ep = urllib.parse.urlsplit(px)
+                with socket.create_connection((ep.hostname or "127.0.0.1", ep.port or 7890), timeout=2.5):
+                    net_note = f"代理 {ep.hostname}:{ep.port}"
+            else:
+                with socket.create_connection(("api.openai.com", 443), timeout=2.5):
+                    pass
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            models = c_info["models"]
+            detail = f"在线 · {status_txt or 'OAuth 已登录'} ({net_note} · 模型 {len(models)} 个)"
+            return {
+                "ok": True,
+                "latency_ms": elapsed_ms,
+                "model": model or (models[0] if models else "gpt-6.2-sol"),
+                "reply_preview": detail,
+                "detail": detail,
+                "sample_models": models[:10],
+                "error": "",
+            }
+        except Exception as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "latency_ms": elapsed_ms,
+                "model": "codex",
+                "detail": "",
+                "error": f"Codex 网络或认证检测异常：{exc}"[:220],
+            }
+
+    eff_model = (model or spec.get("model") or "").strip()
+    api_key = str(spec.get("api_key") or "").strip()
+    base_url = str(spec.get("base_url") or "").strip()
+    protocol = str(spec.get("protocol") or "openai").strip().lower()
+    use_proxy = str(spec.get("use_proxy") or "auto").strip().lower()
+
+    if not api_key:
+        return {"ok": False, "latency_ms": 0, "model": eff_model, "reply_preview": "", "detail": "", "error": "未填写 API Key"}
+    if not base_url or base_url == "https://":
+        return {"ok": False, "latency_ms": 0, "model": eff_model, "reply_preview": "", "detail": "", "error": "未填写接口 Base URL"}
+    if not eff_model:
+        return {
+            "ok": False,
+            "latency_ms": 0,
+            "model": "",
+            "reply_preview": "",
+            "detail": "",
+            "error": "请先填写或拉取至少一个测试模型名称",
+        }
+
+    t0 = time.perf_counter()
+    try:
+        # OpenAI 官方默认地址的 gpt-6.2-* / responses 专属模型优先兼容 Responses API
+        if (
+            pid == "watergate_openai"
+            and "api.openai.com" in base_url.lower()
+            and ("6.2" in eff_model.lower() or "5." in eff_model.lower())
+        ):
+            from core.watergate import OpenAIResponsesTransport
+
+            tr = OpenAIResponsesTransport(proxy_url=_bc.detect_local_proxy_url() or None)
+            wg_res = tr.call(
+                model=eff_model,
+                user_message="Reply with OK only.",
+                api_key=api_key,
+                prefer_bounty_key=False,
+                effort="low",
+                max_output_tokens=64,
+                timeout_sec=20.0,
+            )
+            ms = int(round(wg_res.latency_ms))
+            prev = (wg_res.text or "OK").strip()[:60]
+            return {
+                "ok": True,
+                "latency_ms": ms,
+                "model": wg_res.model or eff_model,
+                "reply_preview": prev,
+                "detail": f"连通正常 ({ms} ms) · 回复: {prev}",
+                "error": "",
+            }
+
+        reply, elapsed_ms = _bc.execute_protocol_call_sync(
+            protocol=protocol,
+            base_url=base_url,
+            api_key=api_key,
+            model=eff_model,
+            user_text="Reply with OK only.",
+            use_proxy=use_proxy,
+            max_tokens=16,
+            temperature=0.0,
+            timeout_sec=20.0,
+        )
+        ms = int(round(elapsed_ms))
+        prev = (reply or "OK").strip()[:60]
+        return {
+            "ok": True,
+            "latency_ms": ms,
+            "model": eff_model,
+            "reply_preview": prev,
+            "detail": f"连通正常 ({ms} ms) · 回复: {prev}",
+            "error": "",
+        }
+    except Exception as exc:
+        ms = int(round((time.perf_counter() - t0) * 1000))
+        clean_err = _bc.scrub_secret(str(exc), api_key)[:240]
+        return {
+            "ok": False,
+            "latency_ms": ms,
+            "model": eff_model,
+            "reply_preview": "",
+            "detail": "",
+            "error": clean_err,
+        }
+
+
+def fetch_provider_models(
+    provider_spec: str | Mapping[str, Any],
+    *,
+    config_path: Path | None = None,
+    env_path: Path = ENV_FILE,
+) -> dict[str, Any]:
+    """一键向目标 API 供应商请求 `/models` 自动发现可用模型 ID 列表。"""
+    import app.brain_config as _bc
+
+    spec = _bc._resolve_api_credentials_for_spec(provider_spec, config_path=config_path, env_path=env_path)
+    pid = spec["provider_id"]
+    if pid == "agy":
+        st = _bc.inspect_agy_status()
+        return {"ok": True, "models": st["models"], "error": ""}
+    if pid == "codex":
+        st = _bc.inspect_codex_auth_status()
+        return {"ok": True, "models": st["models"], "error": ""}
+
+    api_key = str(spec.get("api_key") or "").strip()
+    base_url = str(spec.get("base_url") or "").strip()
+    protocol = str(spec.get("protocol") or "openai").strip().lower()
+    use_proxy = str(spec.get("use_proxy") or "auto").strip().lower()
+
+    if not api_key:
+        return {"ok": False, "models": [], "error": "请先填写 API Key 再拉取模型列表"}
+    if not base_url or base_url == "https://":
+        return {"ok": False, "models": [], "error": "请先填写接口 Base URL"}
+
+    if protocol == "gemini":
+        url = _bc._normalize_gemini_models_url(base_url)
+        headers = {"x-goog-api-key": api_key, "User-Agent": "JarvisCore/1.0"}
+    elif protocol == "anthropic":
+        url = _bc._normalize_anthropic_models_url(base_url)
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "JarvisCore/1.0",
+        }
+    else:
+        url = _bc._normalize_openai_models_url(base_url)
+        headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "JarvisCore/1.0"}
+
+    openers = _bc.build_smart_openers(base_url, use_proxy)
+    last_err: Exception | None = None
+    for idx, opener in enumerate(openers):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        t_out = 10.0 if (idx == 0 and len(openers) > 1) else 15.0
+        try:
+            with opener.open(req, timeout=t_out) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw_text)
+            models: list[str] = []
+            if isinstance(data, Mapping):
+                if isinstance(data.get("data"), list):
+                    for it in data["data"]:
+                        if isinstance(it, Mapping) and it.get("id"):
+                            models.append(str(it["id"]).strip())
+                elif isinstance(data.get("models"), list):
+                    for it in data["models"]:
+                        if isinstance(it, Mapping):
+                            mid = str(it.get("name") or it.get("id") or "").strip()
+                            if mid.startswith("models/"):
+                                mid = mid[len("models/") :]
+                            if mid:
+                                models.append(mid)
+            deduped = list(dict.fromkeys(models))
+            if not deduped:
+                return {"ok": False, "models": [], "error": "接口返回成功但未解析到模型列表，请手动添加模型名"}
+            return {"ok": True, "models": deduped[:120], "error": ""}
+        except urllib.error.HTTPError as he:
+            try:
+                body = he.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                body = str(he)
+            return {"ok": False, "models": [], "error": _bc.scrub_secret(f"HTTP {he.code}: {body}", api_key)}
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    return {"ok": False, "models": [], "error": _bc.scrub_secret(f"拉取失败: {last_err}", api_key)}

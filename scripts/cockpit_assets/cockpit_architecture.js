@@ -1,0 +1,517 @@
+
+/* === 4. 双语热切换 · 能力矩阵 · 实时架构蓝图 === */
+const BUNDLES = {};
+BUNDLES[DATA.lang || 'zh-CN'] = { skillMatrix: DATA.skillMatrix || [], archGraph: DATA.archGraph || { layers: [], edges: [], stats: {} } };
+if (DATA.altBundle && DATA.altBundle.lang) {
+  BUNDLES[DATA.altBundle.lang] = { skillMatrix: DATA.altBundle.skillMatrix || [], archGraph: DATA.altBundle.archGraph || { layers: [], edges: [], stats: {} } };
+}
+
+const X_I18N = {
+  'zh-CN': {
+    sk_guide: '三步点亮', sk_inputs: '配置项', sk_dep: '需先点亮', sk_running: '自检中…',
+    sk_saved: '配置已保存', sk_total: '总耗时', sk_empty: '暂无能力数据', sk_masked: '已保存，留空或保持脱敏值即不修改',
+    sk_locked: '请先验证本机管理密码', arch_stats: '{l} 层 · {c} 组件 · {sl}/{st} 技能',
+    arch_items: '{n} 项', arch_path: '路径', arch_kind: '类型', arch_status: '状态', arch_empty: '暂无架构数据',
+    arch_loading: '正在扫描…'
+  },
+  'en': {
+    sk_guide: 'Three steps', sk_inputs: 'Settings', sk_dep: 'Unlock first', sk_running: 'Verifying…',
+    sk_saved: 'Saved', sk_total: 'Total', sk_empty: 'No capability data', sk_masked: 'Saved. Leave blank or keep the masked value to keep it',
+    sk_locked: 'Please verify the local admin password first', arch_stats: '{l} layers · {c} components · {sl}/{st} skills',
+    arch_items: '{n} items', arch_path: 'Path', arch_kind: 'Kind', arch_status: 'Status', arch_empty: 'No architecture data',
+    arch_loading: 'Scanning…'
+  }
+};
+
+function fmtX(s, vars) { return String(s).replace(/\{(\w+)\}/g, (_, k) => (vars && vars[k] !== undefined ? vars[k] : '')); }
+function tx(key, vars) {
+  const d = X_I18N[CUR_LANG] || X_I18N['zh-CN'];
+  const v = d[key] !== undefined ? d[key] : (X_I18N['zh-CN'][key] !== undefined ? X_I18N['zh-CN'][key] : key);
+  return vars ? fmtX(v, vars) : v;
+}
+function uiT(path) {
+  const walk = (root) => {
+    let cur = root;
+    for (const p of String(path).split('.')) {
+      if (!cur || typeof cur !== 'object' || !(p in cur)) return '';
+      cur = cur[p];
+    }
+    return typeof cur === 'string' ? cur : '';
+  };
+  const ui = DATA.uiStrings || {};
+  return walk(ui[CUR_LANG]) || walk(ui['zh-CN']) || '';
+}
+function isLive() { return Boolean(DATA.liveServer) && location.protocol.startsWith('http'); }
+
+function adoptLangBundle() {
+  const b = BUNDLES[CUR_LANG];
+  if (b) { DATA.skillMatrix = b.skillMatrix; DATA.archGraph = b.archGraph; }
+}
+
+function applyLang() {
+  document.documentElement.lang = CUR_LANG;
+  document.querySelectorAll('[data-ui]').forEach(el => {
+    const v = uiT(el.dataset.ui);
+    if (v) el.textContent = (el.dataset.pre || '') + v;
+  });
+  document.querySelectorAll('[data-ui-label]').forEach(el => {
+    const label = uiT(el.dataset.uiLabel);
+    if (label) el.setAttribute('aria-label', label);
+  });
+  document.querySelectorAll('[data-x]').forEach(el => { el.textContent = tx(el.dataset.x); });
+  refreshStageOverview();
+  document.querySelectorAll('#langToggleBtn .lt').forEach(el => el.classList.toggle('on', el.dataset.lang === CUR_LANG));
+  updateSkillsNode();
+  updateIgnition();
+  const archMaskEl = document.getElementById('archMask');
+  if (archMaskEl && archMaskEl.classList.contains('open')) { archGraphCur = DATA.archGraph; renderArch(); }
+}
+
+function rerenderOpenPanels() {
+  if (activeDrawerKind) openDrawer(activeDrawerKind);
+}
+
+async function toggleCockpitLang() {
+  CUR_LANG = CUR_LANG === 'en' ? 'zh-CN' : 'en';
+  adoptLangBundle();
+  translateTour();
+  applyLang();
+  rerenderOpenPanels();
+  if (isLive()) {
+    try { await apiCall('/api/i18n/lang', 'POST', { lang: CUR_LANG }); } catch (_) {}
+    await refreshSkills();
+    if (document.getElementById('archMask')?.classList.contains('open')) await fetchArchGraph();
+  }
+}
+
+/* ---------------- 能力矩阵 ---------------- */
+let skExpanded = new Set();
+let skResults = {};
+let skFocus = null;
+
+function skillsLitCount() { return (DATA.skillMatrix || []).filter(s => s.state === 'LIT').length; }
+
+function updateSkillsNode() {
+  setOverviewText('nodeKitMetric', overviewText('enabled', { count: skillsLitCount() }));
+}
+
+function updateIgnition() {
+  const b = document.getElementById('ignitionBanner');
+  if (!b) return;
+  const brain = (DATA.skillMatrix || []).find(s => s.id === 'core.brain');
+  b.hidden = Boolean(DATA.overview?.any_provider_connected || brain?.state === 'LIT');
+}
+
+function ignitionOpen() {
+  skFocus = 'core.brain';
+  skExpanded.add('core.brain');
+  openDrawer('kit');
+}
+
+function skStateClass(st) {
+  if (st === 'LIT') return 'ok';
+  if (st === 'CONFIGURED') return 'blue';
+  if (st === 'DEGRADED' || st === 'BLOCKED') return 'warn';
+  return 'dim';
+}
+
+function skResultHtml(id) {
+  const r = skResults[id];
+  if (!r) return '';
+  if (r.running) return `<div class="sk-res">${esc(tx('sk_running'))}</div>`;
+  if (r.kind === 'save') {
+    return `<div class="sk-res"><span class="${r.ok ? 'okc' : 'errc'}">${r.ok ? '✓' : '⚠'} ${esc(r.message)}</span></div>`;
+  }
+  const rows = (r.steps || []).map(s =>
+    `<div><span class="${s.ok ? 'okc' : 'errc'}">${s.ok ? '✓' : '✗'}</span> ${esc(s.name)} <span class="mono" style="color:var(--pri)">${Number(s.ms || 0)} ms</span> <span style="opacity:.7">${esc(s.detail || '')}</span></div>`
+  ).join('');
+  const head = `<div><span class="${r.ok ? 'okc' : 'errc'}">${r.ok ? '✓' : '⚠'} ${esc(r.message || '')}</span> · ${esc(tx('sk_total'))} <span class="mono">${Number(r.latency_ms || 0)} ms</span></div>`;
+  return `<div class="sk-res">${head}${rows}</div>`;
+}
+
+function skillCardHtml(s) {
+  const open = skExpanded.has(s.id);
+  const sid = esc(s.id);
+  const stLabel = s.state_label || uiT('skills.state_' + String(s.state || '').toLowerCase());
+  let body = '';
+  if (open) {
+    const dep = (s.state === 'BLOCKED' && (s.depends_on || []).length)
+      ? `<div class="d-desc" style="color:var(--warn)">${esc(tx('sk_dep'))}: ${esc((s.depends_on || []).join(', '))}</div>` : '';
+    const guide = (s.guide_steps || []).length
+      ? `<div class="sk-lbl">${esc(tx('sk_guide'))}</div><ol class="sk-guide">${(s.guide_steps || []).map(g => `<li>${esc(g)}</li>`).join('')}</ol>` : '';
+    const fields = (s.fields || []).map(f =>
+      `<label class="sk-lbl">${esc(f.label)}${f.required ? ' *' : ''}</label>` +
+      `<input class="sk-inp" type="${f.secret ? 'password' : 'text'}" data-skill="${sid}" data-key="${esc(f.key)}" value="${esc(f.value_masked ?? f.value ?? '')}" placeholder="${esc(f.placeholder || '')}" autocomplete="off" onfocus="if(this.value.indexOf('****')>=0)this.select()"/>`
+    ).join('');
+    const saveBtn = (s.fields || []).length ? `<button class="sk-btn" onclick="saveSkill('${sid}')">${esc(uiT('skills.save_btn'))}</button>` : '';
+    body = `<div class="sk-body">${dep}${guide}${fields}` +
+      `<div class="sk-actions">${saveBtn}<button class="sk-btn pri" onclick="probeSkill('${sid}')">${esc(uiT('skills.verify_btn'))}</button></div>` +
+      `<div id="skRes_${sid}">${skResultHtml(s.id)}</div></div>`;
+  }
+  return `<div class="sk-card ${s.state === 'LIT' ? 'lit' : ''} ${skFocus === s.id ? 'focus' : ''}" id="skCard_${sid}">` +
+    `<div class="sk-head" onclick="toggleSkill('${sid}')"><div><div class="sk-name">${esc(s.title)}</div><div class="sk-sub">${esc(s.summary || s.subtitle)}</div></div>` +
+    `<span class="tag ${skStateClass(s.state)}">${esc(stLabel)}</span></div>${body}</div>`;
+}
+
+function renderSkillsDrawer() {
+  const container = document.getElementById('skillsDrawerBody');
+  if (!container || !drawerBody) return;
+  const sm = DATA.skillMatrix || [];
+  const keepScroll = drawerBody.scrollTop;
+  if (!sm.length) { container.textContent = tx('sk_empty'); return; }
+  container.innerHTML = [0, 1, 2].map(t =>
+    `<div class="sec-title">${esc(uiT('skills.tier' + t))}</div>` + sm.filter(s => Number(s.tier) === t).map(skillCardHtml).join('')
+  ).join('');
+  if (skFocus) {
+    const el = document.getElementById('skCard_' + skFocus);
+    if (el) el.scrollIntoView({ block: 'center' });
+    skFocus = null;
+  } else {
+    drawerBody.scrollTop = keepScroll;
+  }
+}
+
+function toggleSkill(id) {
+  if (skExpanded.has(id)) skExpanded.delete(id); else skExpanded.add(id);
+  renderSkillsDrawer();
+}
+
+function applySkillList(list) {
+  if (!Array.isArray(list)) return;
+  DATA.skillMatrix = list;
+  BUNDLES[CUR_LANG] = { ...(BUNDLES[CUR_LANG] || {}), skillMatrix: list, archGraph: DATA.archGraph };
+  updateSkillsNode();
+  updateIgnition();
+  if (inDrawer('skills')) renderSkillsDrawer();
+}
+
+async function refreshSkills() {
+  if (!isLive()) return;
+  try {
+    const { ok, data } = await apiCall(`/api/skills/list?lang=${encodeURIComponent(CUR_LANG)}`);
+    if (ok && Array.isArray(data.skills)) applySkillList(data.skills);
+  } catch (_) {}
+}
+
+function collectSkillValues(id) {
+  const vals = {};
+  document.querySelectorAll('.sk-inp').forEach(el => { if (el.dataset.skill === id) vals[el.dataset.key] = el.value; });
+  return vals;
+}
+
+function setSkResult(id, res) {
+  skResults[id] = res;
+  const box = document.getElementById('skRes_' + id);
+  if (box) box.innerHTML = skResultHtml(id);
+}
+
+async function saveSkill(id) {
+  await ensureUnlockedThen(async () => {
+    setSkResult(id, { running: true });
+    try {
+      const { ok, data } = await apiCall('/api/skills/save', 'POST', { skill_id: id, values: collectSkillValues(id), lang: CUR_LANG });
+      skResults[id] = { kind: 'save', ok, message: ok ? tx('sk_saved') : (data.error || '') };
+      if (Array.isArray(data.skills)) applySkillList(data.skills); else setSkResult(id, skResults[id]);
+    } catch (err) {
+      setSkResult(id, { kind: 'save', ok: false, message: String((err && err.message) || err) });
+    }
+  });
+}
+
+async function probeSkill(id) {
+  await ensureUnlockedThen(async () => {
+    setSkResult(id, { running: true });
+    try {
+      const { data } = await apiCall('/api/skills/probe', 'POST', { skill_id: id, values: collectSkillValues(id), lang: CUR_LANG });
+      skResults[id] = { kind: 'probe', ok: Boolean(data.ok), message: data.message || data.error || '', steps: data.steps || [], latency_ms: data.latency_ms || 0, state: data.state };
+      if (Array.isArray(data.skills)) applySkillList(data.skills); else setSkResult(id, skResults[id]);
+    } catch (err) {
+      setSkResult(id, { kind: 'probe', ok: false, message: String((err && err.message) || err), steps: [] });
+    }
+  });
+}
+
+/* ---------------- 实时架构蓝图（纯矢量 SVG） ---------------- */
+const ARCH = { W: 560, PAD: 18, HEAD: 58, CH: 52, ROWH: 25, CGAP: 12, COLGAP: 170, ROWGAP: 70 };
+ARCH.CARDW = ARCH.W - ARCH.PAD * 2;
+let archGraphCur = null;
+let archExpandedCards = null;
+let archView = { x: 20, y: 20, k: 0.6 };
+let archLayoutCache = null;
+let archSelChild = null;
+let archDragMoved = false;
+const archMaskEl = document.getElementById('archMask');
+const archVp = document.getElementById('archViewport');
+const archSceneEl = document.getElementById('archScene');
+const archInspector = document.getElementById('archInspectorBar');
+
+function archClip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+function archAllCards(g) { const out = []; ((g && g.layers) || []).forEach(l => (l.cards || []).forEach(c => out.push(c))); return out; }
+function archEnsureExpanded(g) {
+  if (archExpandedCards === null) archExpandedCards = new Set(archAllCards(g).filter(c => c.default_expanded).map(c => c.id));
+}
+function archCardH(c) { return ARCH.CH + (archExpandedCards.has(c.id) && (c.children || []).length ? c.children.length * ARCH.ROWH + 12 : 0); }
+function archStatusColor(st) {
+  return ({ ok: '#34d399', warn: '#fbbf24', dormant: '#64748b', info: '#7dd3fc' })[st] || '#64748b';
+}
+
+function archComputeLayout(g) {
+  const layers = [...g.layers].sort((a, b) => a.order - b.order);
+  const heights = layers.map(l => ARCH.HEAD + l.cards.reduce((s, c) => s + archCardH(c) + ARCH.CGAP, 0) + ARCH.PAD - ARCH.CGAP);
+  const rows = Math.ceil(layers.length / 2);
+  const rowTop = [], rowH = [];
+  let y = 0;
+  for (let r = 0; r < rows; r++) {
+    const h = Math.max(heights[r * 2] || 0, heights[r * 2 + 1] || 0);
+    rowTop.push(y); rowH.push(h); y += h + ARCH.ROWGAP;
+  }
+  const P = { layers: {}, cards: {}, width: 2 * ARCH.W + ARCH.COLGAP, height: Math.max(1, y - ARCH.ROWGAP) };
+  layers.forEach((l, i) => {
+    const col = i % 2, row = Math.floor(i / 2);
+    const lx = col * (ARCH.W + ARCH.COLGAP);
+    P.layers[l.id] = { x: lx, y: rowTop[row], w: ARCH.W, h: rowH[row], col, row, layer: l };
+    let cy = rowTop[row] + ARCH.HEAD;
+    l.cards.forEach(c => {
+      const h = archCardH(c);
+      P.cards[c.id] = { x: lx + ARCH.PAD, y: cy, w: ARCH.CARDW, h, col, card: c, layer: l };
+      cy += h + ARCH.CGAP;
+    });
+  });
+  return P;
+}
+
+function archComputeEdges(g, P) {
+  const ports = {};
+  const prep = [];
+  (g.edges || []).forEach(e => {
+    const a = P.cards[e.from], b = P.cards[e.to];
+    if (!a || !b) return;
+    let sa, sb, loop = false;
+    if (a.col === b.col) { sa = sb = (a.col === 0 ? 'R' : 'L'); loop = true; }
+    else { sa = a.col < b.col ? 'R' : 'L'; sb = sa === 'R' ? 'L' : 'R'; }
+    const ka = e.from + ':' + sa, kb = e.to + ':' + sb;
+    (ports[ka] = ports[ka] || []).push(e.id);
+    (ports[kb] = ports[kb] || []).push(e.id);
+    prep.push({ e, a, b, sa, sb, loop, ka, kb });
+  });
+  const portY = (card, key, id) => {
+    const arr = ports[key];
+    return card.y + ARCH.CH / 2 + (arr.indexOf(id) - (arr.length - 1) / 2) * 9;
+  };
+  const loopCount = [0, 0];
+  return prep.map(p => {
+    const x1 = p.sa === 'R' ? p.a.x + p.a.w : p.a.x;
+    const x2 = p.sb === 'R' ? p.b.x + p.b.w : p.b.x;
+    const y1 = portY(p.a, p.ka, p.e.id), y2 = portY(p.b, p.kb, p.e.id);
+    let c1x, c2x;
+    if (p.loop) {
+      const out = p.sa === 'R' ? 1 : -1;
+      const bulge = 48 + 20 * (loopCount[p.a.col]++);
+      c1x = x1 + out * bulge; c2x = x2 + out * bulge;
+    } else {
+      const dir = x2 >= x1 ? 1 : -1;
+      const k = Math.max(70, Math.abs(x2 - x1) * 0.45);
+      c1x = x1 + dir * k; c2x = x2 - dir * k;
+    }
+    return {
+      id: p.e.id, style: p.e.style, label: p.e.label || '',
+      d: `M${x1.toFixed(1)},${y1.toFixed(1)} C${c1x.toFixed(1)},${y1.toFixed(1)} ${c2x.toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`,
+      mx: (x1 + 3 * c1x + 3 * c2x + x2) / 8, my: (y1 + 3 * y1 + 3 * y2 + y2) / 8
+    };
+  });
+}
+
+function renderArch() {
+  const g = archGraphCur;
+  const layersG = document.getElementById('archLayersGroup');
+  const edgesG = document.getElementById('archEdgesGroup');
+  const cardsG = document.getElementById('archCardsGroup');
+  if (!g || !(g.layers || []).length) {
+    layersG.innerHTML = ''; edgesG.innerHTML = ''; cardsG.innerHTML = '';
+    archInspector.textContent = tx('arch_empty');
+    return;
+  }
+  archEnsureExpanded(g);
+  const P = archComputeLayout(g);
+  archLayoutCache = P;
+
+  let lh = '';
+  Object.values(P.layers).forEach(L => {
+    const acc = L.layer.accent || '#38bdf8';
+    lh += `<rect x="${L.x}" y="${L.y}" width="${L.w}" height="${L.h}" rx="16" fill="${esc(acc)}" fill-opacity="0.06" stroke="${esc(acc)}" stroke-opacity="0.42" stroke-width="1.2"/>`;
+    lh += `<text class="arch-t-layer" x="${L.x + 20}" y="${L.y + 27}" fill="${esc(acc)}">${esc(L.layer.title)}</text>`;
+    lh += `<text class="arch-t-sub" x="${L.x + 20}" y="${L.y + 45}">${esc(archClip(L.layer.subtitle, 70))}</text>`;
+    lh += `<text class="arch-t-badge" x="${L.x + L.w - 20}" y="${L.y + 27}" fill="${esc(acc)}">${esc(L.layer.badge)}</text>`;
+  });
+  layersG.innerHTML = lh;
+
+  const edges = archComputeEdges(g, P);
+  let eh = '';
+  edges.forEach(e => {
+    const dashed = e.style === 'dashed';
+    const col = dashed ? '#fbbf24' : '#7dd3fc';
+    eh += `<path class="arch-edge ${dashed ? 'dashed' : 'solid'}" d="${e.d}" stroke="${col}" marker-end="url(#${dashed ? 'archArrowDashed' : 'archArrowSolid'})"/>`;
+    if (e.label) {
+      const w = Math.max(34, e.label.length * 6.6 + 16);
+      eh += `<rect x="${(e.mx - w / 2).toFixed(1)}" y="${(e.my - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="9" fill="rgba(6,15,30,0.92)" stroke="${col}" stroke-opacity="0.5"/>`;
+      eh += `<text class="arch-edge-label" x="${e.mx.toFixed(1)}" y="${(e.my + 3.6).toFixed(1)}">${esc(e.label)}</text>`;
+    }
+  });
+  edgesG.innerHTML = eh;
+
+  let ch = '';
+  Object.values(P.cards).forEach(Cd => {
+    const c = Cd.card;
+    const open = archExpandedCards.has(c.id);
+    const kids = c.children || [];
+    ch += `<g class="arch-card" data-card-id="${esc(c.id)}">`;
+    ch += `<rect class="arch-card-rect" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${Cd.h}" rx="12"/>`;
+    ch += `<circle cx="${Cd.x + 18}" cy="${Cd.y + 25}" r="5" fill="${archStatusColor(c.status)}" filter="url(#archGlow)"/>`;
+    ch += `<text class="arch-t-title" x="${Cd.x + 34}" y="${Cd.y + 22}">${esc(archClip(c.title, 34))}</text>`;
+    ch += `<text class="arch-t-sub" x="${Cd.x + 34}" y="${Cd.y + 40}">${esc(archClip(c.subtitle, 62))}</text>`;
+    ch += `<text class="arch-t-badge" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 22}">${esc(archClip(c.badge, 20))}</text>`;
+    if (kids.length) {
+      ch += `<text class="arch-t-badge" style="fill:#7ea0c4;font-weight:400" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 40}">${esc(tx('arch_items', { n: kids.length }))}</text>`;
+      ch += `<rect class="arch-hit" data-card-toggle="${esc(c.id)}" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${ARCH.CH}" rx="12"/>`;
+      ch += `<g class="arch-toggle" data-card-toggle="${esc(c.id)}"><rect x="${Cd.x + Cd.w - 40}" y="${Cd.y + 13}" width="26" height="24" rx="7"/><text x="${Cd.x + Cd.w - 27}" y="${Cd.y + 30}">${open ? '−' : '+'}</text></g>`;
+    }
+    if (open) {
+      kids.forEach((k, i) => {
+        const ry = Cd.y + ARCH.CH + 6 + i * ARCH.ROWH;
+        const sel = archSelChild === k.id;
+        ch += `<rect class="arch-child-hit ${sel ? 'sel' : ''}" data-child="${esc(k.id)}" x="${Cd.x + 8}" y="${ry}" width="${Cd.w - 16}" height="${ARCH.ROWH - 3}" rx="6"/>`;
+        ch += `<g class="arch-child"><circle cx="${Cd.x + 22}" cy="${ry + 11}" r="3.4" fill="${archStatusColor(k.status)}" pointer-events="none"/>`;
+        ch += `<text class="arch-t-child" x="${Cd.x + 34}" y="${ry + 15}">${esc(archClip(k.label, 46))}</text>`;
+        ch += `<text class="arch-t-badge" style="font-weight:400" x="${Cd.x + Cd.w - 18}" y="${ry + 15}">${esc(archClip(k.badge, 22))}</text></g>`;
+      });
+    }
+    ch += `</g>`;
+  });
+  cardsG.innerHTML = ch;
+
+  const st = g.stats || {};
+  const stats = document.getElementById('archStats');
+  if (stats) stats.textContent = tx('arch_stats', { l: g.layers.length, c: st.components ?? 0, sl: st.skills_lit ?? 0, st: st.skills_total ?? 0 });
+  renderArchInspector();
+}
+
+function archFindChild(id) {
+  for (const c of archAllCards(archGraphCur)) {
+    for (const k of (c.children || [])) if (k.id === id) return { card: c, child: k };
+  }
+  return null;
+}
+
+function renderArchInspector() {
+  const hit = archSelChild ? archFindChild(archSelChild) : null;
+  if (!hit) { archInspector.textContent = uiT('arch.inspector_hint'); return; }
+  const k = hit.child;
+  archInspector.innerHTML =
+    `<b>${esc(k.label)}</b> · ${esc(tx('arch_kind'))} <span class="mono">${esc(k.kind)}</span> · ${esc(tx('arch_status'))} <span class="mono">${esc(k.status)}</span> · <span class="mono">${esc(k.badge)}</span><br/>` +
+    `${esc(tx('arch_path'))}: <span class="mono">${esc(k.path || hit.card.title)}</span> — ${esc(k.detail || '')}`;
+}
+
+function applyArchView() {
+  archSceneEl.setAttribute('transform', `translate(${archView.x.toFixed(1)},${archView.y.toFixed(1)}) scale(${archView.k.toFixed(4)})`);
+}
+
+function archFitView() {
+  const P = archLayoutCache;
+  if (!P) return;
+  const vw = archVp.clientWidth, vh = archVp.clientHeight;
+  if (!vw || !vh) return;
+  const pad = 36;
+  const k = Math.max(0.12, Math.min((vw - pad * 2) / P.width, (vh - pad * 2) / P.height, 1.1));
+  archView = { k, x: (vw - P.width * k) / 2, y: Math.max(pad / 2, (vh - P.height * k) / 2) };
+  applyArchView();
+}
+
+function toggleArchCard(id) {
+  if (archExpandedCards.has(id)) archExpandedCards.delete(id); else archExpandedCards.add(id);
+  renderArch();
+}
+function archExpandAll() { archExpandedCards = new Set(archAllCards(archGraphCur).map(c => c.id)); renderArch(); }
+function archCollapseAll() { archExpandedCards = new Set(); renderArch(); }
+
+async function fetchArchGraph() {
+  if (!isLive()) return false;
+  try {
+    const { ok, data } = await apiCall(`/api/architecture?lang=${encodeURIComponent(CUR_LANG)}`);
+    if (ok && data.graph) {
+      DATA.archGraph = data.graph;
+      BUNDLES[CUR_LANG] = { ...(BUNDLES[CUR_LANG] || {}), archGraph: data.graph, skillMatrix: DATA.skillMatrix };
+      archGraphCur = data.graph;
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+async function reloadArchGraph() {
+  archInspector.textContent = tx('arch_loading');
+  if (!(await fetchArchGraph())) { adoptLangBundle(); archGraphCur = DATA.archGraph; }
+  renderArch();
+}
+
+async function openArchModal() {
+  closeDrawer();
+  archMaskEl.classList.add('open');
+  archSelChild = null;
+  archGraphCur = DATA.archGraph;
+  renderArch();
+  archFitView();
+  if (isLive()) {
+    archInspector.textContent = tx('arch_loading');
+    await fetchArchGraph();
+    renderArch();
+    archFitView();
+  }
+}
+function closeArchModal() { archMaskEl.classList.remove('open'); }
+
+document.getElementById('archSvg')?.addEventListener('click', (ev) => {
+  if (archDragMoved) return;
+  const tgl = ev.target.closest('[data-card-toggle]');
+  if (tgl) { toggleArchCard(tgl.getAttribute('data-card-toggle')); return; }
+  const kid = ev.target.closest('[data-child]');
+  if (kid) { archSelChild = kid.getAttribute('data-child'); renderArch(); }
+});
+
+archVp.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  const r = archVp.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const nk = Math.min(2.6, Math.max(0.12, archView.k * Math.exp(-ev.deltaY * 0.0012)));
+  archView.x = mx - (mx - archView.x) * (nk / archView.k);
+  archView.y = my - (my - archView.y) * (nk / archView.k);
+  archView.k = nk;
+  applyArchView();
+}, { passive: false });
+
+(function bindArchPan() {
+  let drag = null;
+  archVp.addEventListener('mousedown', (ev) => {
+    if (ev.button !== 0) return;
+    drag = { sx: ev.clientX, sy: ev.clientY, ox: archView.x, oy: archView.y };
+    archDragMoved = false;
+  });
+  window.addEventListener('mousemove', (ev) => {
+    if (!drag) return;
+    const dx = ev.clientX - drag.sx, dy = ev.clientY - drag.sy;
+    if (Math.abs(dx) + Math.abs(dy) > 4) { archDragMoved = true; archVp.classList.add('drag'); }
+    if (archDragMoved) { archView.x = drag.ox + dx; archView.y = drag.oy + dy; applyArchView(); }
+  });
+  window.addEventListener('mouseup', () => {
+    if (!drag) return;
+    drag = null;
+    archVp.classList.remove('drag');
+    setTimeout(() => { archDragMoved = false; }, 0);
+  });
+})();
+
+window.addEventListener('resize', () => { if (archMaskEl.classList.contains('open')) archFitView(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && archMaskEl.classList.contains('open')) closeArchModal(); });
+
+adoptLangBundle();
+applyLang();
+if (isLive()) { refreshSkills(); }

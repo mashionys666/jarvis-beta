@@ -463,7 +463,7 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
             game_flag = {"on": True}
             routes_seen: list[tuple[str, str | None]] = []
 
-            async def _fake_runner_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff=""):
+            async def _fake_runner_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff="", **_):
                 routes_seen.append((route.provider, route.model))
                 return "执行完毕。"
 

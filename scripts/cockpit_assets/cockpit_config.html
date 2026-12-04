@@ -1,0 +1,38 @@
+
+  <!-- 本机管理密码验证窗 -->
+  <div class="cfg-mask" id="authMask">
+    <div class="auth-box" id="authBox"></div>
+  </div>
+
+  <!-- 动态按需挂载的二级小窗（平时隐藏，无常驻 DOM 内容） -->
+  <div class="cfg-mask" id="devVerifyMask">
+    <div class="auth-box" id="devVerifyBox" style="width:min(460px,94vw);"></div>
+  </div>
+
+  <!-- 模型与账号配置中心 -->
+  <div class="cfg-mask" id="cfgMask">
+    <div class="cfg-panel">
+      <div class="cfg-hd">
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:16px;font-weight:700;color:var(--cyan);" data-ui="overview.settings">设置</div>
+          </div>
+          <div class="cfg-tabs">
+            <button class="cfg-tab on" id="tabBtnProviders" onclick="switchCfgTab('providers')">账号与 API 渠道</button>
+            <button class="cfg-tab" id="tabBtnRouting" onclick="switchCfgTab('routing')">六档模型分配</button>
+            <button class="cfg-tab" id="tabBtnSecurity" onclick="switchCfgTab('security')">管理密码</button>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="cbtn danger" onclick="lockAndCloseCfg()" title="清除解锁会话并关闭">锁定退出</button>
+          <button class="drawer-close" onclick="closeCfgModal()" title="关闭窗口 (Esc)">×</button>
+        </div>
+      </div>
+      <div class="cfg-toast" id="cfgToast"></div>
+      <div class="cfg-body" id="cfgBody"></div>
+      <footer class="cfg-foot">
+        <button type="button" class="cfg-foot-link" id="tour-update" onclick="showUpdate()"></button>
+        <button type="button" class="cfg-foot-link" id="tourReplayBtn" onclick="closeCfgModal();startTour();"></button>
+      </footer>
+    </div>
+  </div>

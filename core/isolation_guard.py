@@ -54,9 +54,16 @@ RING0_PROTECTED_REL_PATHS: tuple[str, ...] = (
     "core/lineage.py",
     "core/isolation_guard.py",
     "core/self_evolve.py",
+    "core/triage_guard.py",
     "app/router.py",
+    "app/semantic_router.py",
     "app/backends.py",
+    "app/runners.py",
+    "app/agy_warm_pool.py",
+    "app/orchestrator_execution.py",
+    "app/orchestrator_helpers.py",
     "app/brain_config.py",
+    "app/http_providers.py",
 )
 
 # 允许透传给底层 agy / codex CLI 的安全系统与代理环境变量白名单（全大写匹配）

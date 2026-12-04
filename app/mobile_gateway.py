@@ -43,7 +43,7 @@ from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 MOBILE_PORT = 47292
-WECHAT_SYNC_WAIT_SEC = 55.0
+WECHAT_SYNC_WAIT_SEC = 150.0
 MOBILE_SYNC_WAIT_SEC = 50.0  # iPhone 快捷指令同步等待上限；超时自动无感转微信交付结果，绝不丢单
 MAX_ASK_BODY_BYTES = 36 * 1024 * 1024  # 支持多附件批量 Base64 透传（兼容 25MB 原始附件膨胀后 <=36MB）
 OUTBOX_DIR = ROOT_DIR / "app" / ".outbox"
@@ -399,12 +399,13 @@ class MobileGatewayServer:
                 def _alloc_attach_path(safe_orig: str) -> Path:
                     ATTACH_DIR.mkdir(parents=True, exist_ok=True)
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                    cand = ATTACH_DIR / f"mobile_{ts}_{safe_orig}"
+                    prefix = ".env-mobile_" if safe_orig.casefold().startswith(".env") else "mobile_"
+                    cand = ATTACH_DIR / f"{prefix}{ts}_{safe_orig}"
                     if not cand.exists():
                         return cand
                     seq = 2
                     while True:
-                        alt = ATTACH_DIR / f"mobile_{ts}_{seq}_{safe_orig}"
+                        alt = ATTACH_DIR / f"{prefix}{ts}_{seq}_{safe_orig}"
                         if not alt.exists():
                             return alt
                         seq += 1
@@ -527,12 +528,16 @@ class MobileGatewayServer:
                     if late:
                         threading.Thread(target=_deliver_late_to_wechat, args=(err_text, False), daemon=True).start()
 
+                voice_options = {"voice_without_transcript": True} if (
+                    source == "wechat" and body.get("voice_without_transcript") is True
+                ) else {}
                 gateway._orch.submit(
                     safe_prompt,
                     on_done=_on_done,
                     on_error=_on_err,
                     attachments=attachments,
                     channel="mobile",
+                    **voice_options,
                 )
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
                 if not done_evt.wait(timeout=wait_limit):
@@ -548,10 +553,9 @@ class MobileGatewayServer:
                                     "ok": True,
                                     "async_handoff": True,
                                     "reply": (
-                                        "This task has some weight — I'm working through it in the background "
-                                        "and will send the finished result right over."
+                                        "Still working through the details — I'll send the full result once ready."
                                         if get_lang() == "en" else
-                                        "这活儿体量不小，我正在后台持续处理，全部做好后直接发给您。"
+                                        "还在整理细节，弄完直接发给您。"
                                     ) if source == "wechat" else "收到，Sir，正在后台深算，算完直接发到您微信。",
                                 },
                             )

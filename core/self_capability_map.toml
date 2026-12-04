@@ -1,0 +1,106 @@
+schema_version = 1
+
+[[shims]]
+id = "agy_warm_stream_pool"
+upstream = "agy"
+domain = "CLI 流式会话"
+keywords = ["warm pool", "process pool", "session reuse", "persistent session", "stream-json", "streaming session", "stdio daemon"]
+github_query = "agent process pool"
+files = ["app/agy_warm_pool.py", "app/runners.py"]
+summary_zh = "复用常驻 agy 进程，通过 stream-json 协议保留会话。"
+pain_point_zh = "核对原生会话复用、流式协议和进程退出语义，评估能否减少预热池的维护成本。"
+replacement_zh = "若上游可复用会话，可减少重复启动 CLI，并收敛预热进程管理。"
+change_scope_zh = "中"
+risk_zh = "中"
+
+[[shims]]
+id = "quota_pre429_routing"
+upstream = "agy"
+domain = "CLI 配额路由"
+keywords = ["quota", "usage --json", "rate limit", "usage limits", "quota reset", "429"]
+github_query = "cli quota rate limit"
+files = ["core/agy_quota.py", "app/router.py"]
+summary_zh = "根据 agy 配额与重置时间，在收到 429 前切换模型。"
+pain_point_zh = "核对配额粒度、重置时间和刷新策略，判断是否还需要本地预判。"
+replacement_zh = "若上游提供更完整的配额信号，可缩短路由器刷新与切换分支。"
+change_scope_zh = "小"
+risk_zh = "中"
+adopted_upstream = "agy usage --json"
+
+[[shims]]
+id = "triage_dlp_hook"
+upstream = "both"
+domain = "工具结果脱敏"
+keywords = ["overwriteResult", "PostToolUse", "tool result redaction", "tool output redaction", "data loss prevention", "DLP hook", "tool result hook"]
+github_query = "agent hook redaction"
+files = ["core/triage_guard.py", "app/semantic_router.py"]
+summary_zh = "在路由与工具结果交界处拦截敏感内容，支持小任务预检。"
+pain_point_zh = "核对钩子覆盖范围、失败行为和结果重写时机，评估能否减少本地脱敏分支。"
+replacement_zh = "若钩子能在结果交给模型前重写内容，可把脱敏移到工具结果入口。"
+change_scope_zh = "小"
+risk_zh = "中"
+
+[[shims]]
+id = "ring0_integrity_guard"
+upstream = "both"
+domain = "本地完整性守卫"
+keywords = ["integrity guard", "sandbox", "process isolation", "job object", "protected files", "integrity manifest", "DPAPI"]
+github_query = "agent sandbox integrity"
+files = ["core/isolation_guard.py"]
+summary_zh = "隔离子进程权限，并用 Ring-0 密封检测核心文件篡改。"
+pain_point_zh = "核对文件保护、进程树回收与恢复语义，评估可以减少的自维护环节。"
+replacement_zh = "若上游隔离支持指定文件保护和子进程回收，可缩小本地守卫职责。"
+change_scope_zh = "中"
+risk_zh = "高"
+
+[[shims]]
+id = "office_archive_extract"
+upstream = "github"
+domain = "Office 文档与压缩包抽取"
+keywords = ["document extraction", "office archive", "docx", "xlsx", "pptx", "zip extraction", "archive extraction", "office parser"]
+github_query = "office document extraction"
+files = ["app/doc_extract.py"]
+summary_zh = "用标准库直接抽取 .docx、.pptx、.xlsx 和 .zip 内容供会话使用。"
+pain_point_zh = "对照格式覆盖、异常文件和资源限制，评估能否简化多格式解析。"
+replacement_zh = "若库覆盖当前格式与资源限制，可合并分散的抽取逻辑。"
+change_scope_zh = "中"
+risk_zh = "中"
+
+[[shims]]
+id = "desktop_win32_hud"
+upstream = "github"
+domain = "Windows 桌面 HUD"
+keywords = ["win32", "desktop overlay", "global hotkey", "layered window", "transparent overlay", "system tray", "window focus", "drag and drop", "file drop", "local voice"]
+github_query = "win32 overlay"
+files = ["app/jarvis_hud.py", "app/hud_win32.py"]
+summary_zh = "负责 Win32 浮窗、文件拖放、全局热键与焦点切换。"
+pain_point_zh = "评估低延迟窗口和文件拖放组件，关注轻量本地语音的后续接入。"
+replacement_zh = "若组件可以维持低延迟唤醒，并正确恢复焦点，可复用窗口与热键代码。"
+change_scope_zh = "中"
+risk_zh = "中"
+
+[[shims]]
+id = "four_tier_memory"
+upstream = "both"
+domain = "分层记忆"
+keywords = ["tiered memory", "layered memory", "memory compaction", "memory compression", "memory indexing", "memory retrieval", "long-term memory", "memory TTL", "cold start", "lazy loading"]
+github_query = "agent memory tiered"
+files = ["app/memory_tree.py", "scripts/memory_guard.py"]
+summary_zh = "按四层管理记忆生命周期，并在需要时加载领域胶囊。"
+pain_point_zh = "核对检索、归档与过期机制，评估能否减少冷启动和清理开销。"
+replacement_zh = "若原生索引支持按需读取和期限清理，可减少冷启动加载与巡检代码。"
+change_scope_zh = "中"
+risk_zh = "中"
+
+[[shims]]
+id = "dual_scope_skill_forge"
+upstream = "both"
+domain = "双作用域技能管理"
+keywords = ["skill forge", "skill registry", "skill discovery", "skill scope", "skill installation", "skill distillation", "user skills", "project skills", "agent skills", "token budget"]
+github_query = "agent skills registry"
+files = ["scripts/skill_forge.py"]
+summary_zh = "把已有流程提炼为项目或用户技能，并检查技能的令牌预算。"
+pain_point_zh = "核对技能加载优先级、注册和同步接口，评估能否减少跨作用域维护。"
+replacement_zh = "若原生注册表区分项目和用户技能，可减少重复注册与同步。"
+change_scope_zh = "小"
+risk_zh = "低"

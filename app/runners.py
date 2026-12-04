@@ -1,0 +1,646 @@
+"""本地 CLI、国内 API 与 OpenAI 水闸的会话驱动。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import tempfile
+import urllib.request
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from app import config
+from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool
+from app.game_guard import run_agy_async as _native_run_agy_async
+from app.policy import ButlerPolicy
+from app.router import RouteDecision
+from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
+from core.isolation_guard import Ring0IntegrityGuard
+from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir
+from core.skill_governance import compute_scope_skill_index_hash, ensure_butler_runtime_isolated
+from core.triage_guard import extract_unpasted_text
+
+# 从 app.backends 动态解析已有的运行钩子。
+
+
+_AGY_PATH_START = r"(?:[a-z]:[\\/]|[\\/]|(?:\.[\\/])?(?:app|core|scripts)[\\/])"
+_AGY_REPO_REFERENCE_RE = re.compile(
+    rf"(?P<quote>[`'\"])(?P<quoted>{_AGY_PATH_START}[^\r\n]*?)(?P=quote)"
+    r"|(?<![a-z0-9_./\\:-])(?:"
+    rf"(?P<bare>{_AGY_PATH_START}[^\s`'\"<>|,;，；。！？、()（）【】]*)"
+    r"|(?P<repo>jarvis[_ -]os|(?:\.[\\/])?(?:agents\.md|jarvis_ctl(?:\.py)?))(?![a-z0-9_-]|\.[a-z0-9_.-]))",
+    re.IGNORECASE,
+)
+
+
+def _is_repo_path(candidate: Path, root: Path, *, excluded: Sequence[Path] = ()) -> bool:
+    """Recognize a repository path without resolving arbitrary external paths."""
+    try:
+        absolute = candidate.expanduser().absolute()
+        lexical = Path(os.path.normpath(absolute))
+        if lexical.is_relative_to(root) and not any(lexical.is_relative_to(path) for path in excluded):
+            return absolute.resolve().is_relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False
+
+
+def resolve_agy_execution_cwd(
+    prompt: str, extra_dirs: Sequence[Path] = (), attachments: Sequence[Path] = (),
+) -> Path:
+    """Select the engine tree only for a repository reference in the current turn."""
+    root = ROOT_DIR.resolve()
+    for token in _AGY_REPO_REFERENCE_RE.finditer(extract_unpasted_text(prompt)):
+        if token.group("repo"):
+            return root
+        path = Path((token.group("quoted") or token.group("bare")).replace("\\", "/"))
+        if _is_repo_path(root / path, root):
+            return root
+
+    if any(_is_repo_path(Path(candidate), root) for candidate in extra_dirs):
+        return root
+    staging_dir = Path(os.path.normpath(config.ATTACH_DIR.expanduser().absolute()))
+    staging_dirs = (root / "app" / ".attachments", staging_dir)
+    if any(_is_repo_path(Path(candidate), root, excluded=staging_dirs) for candidate in attachments):
+        return root
+    return ensure_butler_runtime_isolated()
+
+
+class AgyRunner:
+    """驱动本机 Antigravity CLI（Gemini 3.8 Flash / Gemini 4 Neon / Claude Opus 5.5 账号态）。"""
+
+    def __init__(
+        self, ring0_guard: Ring0IntegrityGuard | None = None, *, seal_path: Path | None = None,
+        enable_warm_pool_in_test: bool = False,
+    ) -> None:
+        self._lineage_seal_path = seal_path
+        self._conversation_id: str | None = None
+        self._conversation_scope: tuple[tuple[str, ...], str, str] | None = None
+        self._model_family: str = "gemini"
+        self._active_in_ram: bool = False
+        self._active_proc: asyncio.subprocess.Process | None = None
+        self._loaded_cards: set[str] = set()
+        self._warm_pool = AgyWarmPool()
+        self._enable_warm_pool_in_test = enable_warm_pool_in_test
+        self._reset_epoch = 0
+        self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
+        self.last_ring0_restored: list[str] = []
+
+    @property
+    def is_alive(self) -> bool:
+        return self._active_in_ram
+
+    def bind_persisted(self, conv_id: str | None, family: str) -> None:
+        clean_id = (conv_id or "").strip() or None
+        if self._conversation_id != clean_id or self._model_family != family:
+            self._conversation_id = clean_id
+            self._conversation_scope = None
+            self._model_family = family
+            self._loaded_cards.clear()
+
+    def park(self) -> None:
+        """释放内存进程并保留已持久化的会话指针。"""
+        self._warm_pool.close()
+        self._active_in_ram = False
+
+    def uses_warm_pool(self, route: RouteDecision) -> bool:
+        import app.backends as _b
+
+        run = _b.run_agy_async
+        return bool(route.model) and (
+            run is _native_run_agy_async or getattr(run, "__module__", "") == "app.config"
+        ) and (self._enable_warm_pool_in_test or not _b._is_test_runtime())
+
+    @staticmethod
+    def _extra_dirs(attachments: Sequence[Path], cwd: Path) -> tuple[str, ...]:
+        import app.backends as _b
+
+        data_dir = get_data_dir(auto_bootstrap=False)
+        configured = (get_memory_dir(data_dir), get_dashboard_dir(data_dir), _b.THESIS_DIR)
+        directories = {path.resolve() for path in configured if path.is_dir()}
+        directories.update(path.expanduser().resolve().parent for path in attachments)
+        directories.discard(cwd)
+        directories.discard(ROOT_DIR.resolve())
+        return tuple(sorted(str(path) for path in directories))
+
+    def _execution_key(self, route: RouteDecision, cwd: Path, attachments: Sequence[Path]) -> AgySessionKey:
+        return route.model or "", self._extra_dirs(attachments, cwd), str(cwd), compute_scope_skill_index_hash(cwd)
+
+    def warm_conversation_id(
+        self, route: RouteDecision, attachments: list[Path] | None = None, *, prompt: str = "",
+    ) -> str | None:
+        if not self.uses_warm_pool(route):
+            return None
+        paths = attachments or []
+        cwd = resolve_agy_execution_cwd(prompt, attachments=paths)
+        return self._warm_pool.conversation_id(self._execution_key(route, cwd, paths))
+
+    async def ask(
+        self,
+        prompt: str,
+        route: RouteDecision,
+        vault_cards: list[tuple[str, str]],
+        guard_alerts: list[str],
+        attachments: list[Path] | None = None,
+        recent_handoff: str = "",
+        *,
+        warm_handoff: Callable[[str | None], str] | None = None,
+        scope_prompt: str | None = None,
+    ) -> str:
+        import app.backends as _b
+
+        exe = _b._find_agy_exe()
+        if not exe:
+            raise RuntimeError("未找到本机 agy.exe。")
+
+        cwd = resolve_agy_execution_cwd(prompt if scope_prompt is None else scope_prompt, attachments=attachments or [])
+        attachments = [path.expanduser().resolve() for path in attachments or []]
+        att_block = _b._format_attachment_prompt(attachments)
+        tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
+        key = self._execution_key(route, cwd, attachments)
+        epoch = self._reset_epoch
+
+        def build_payload(conv_id: str | None, loaded_cards: set[str]) -> tuple[str, list[str]]:
+            new_cards = [(name, card) for name, card in vault_cards if name not in loaded_cards]
+            handoff = recent_handoff or (warm_handoff(conv_id) if warm_handoff is not None else "")
+            if conv_id is None:
+                payload = _b.build_cold_start_prompt(
+                    f"{prompt}{tail_block}", vault_cards=new_cards, guard_alerts=guard_alerts,
+                    include_agents=False, recent_handoff=handoff,
+                )
+            else:
+                payload = _b.build_continuation_prompt(
+                    f"{prompt}{tail_block}", new_cards=new_cards, extra_context=handoff,
+                )
+            return str(payload), [name for name, _ in new_cards]
+
+        # 强制通过 isolation_guard 剥离 .env 全部后台机密，仅保留代理与基础系统运行环境
+        proxy_env = _b.resolve_working_proxy_env(os.environ)
+        child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
+        self.last_ring0_restored = []
+        active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
+        if active_guard is not None:
+            try:
+                if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                    active_guard.sync_host_baseline()
+                elif not active_guard.manifest_path.is_file():
+                    active_guard.sync_host_baseline()
+            except Exception:
+                pass
+            active_guard.enter_subprocess_guard()
+
+        try:
+            # Persisted IDs without a matching runtime scope can still seed a cold turn through the ledger.
+            conv_id = self._conversation_id if self._conversation_scope == key[1:] else None
+            loaded_cards = self._loaded_cards if conv_id else set()
+            if self.uses_warm_pool(route):
+                try:
+                    answer, conv_id = await self._warm_pool.ask(
+                        key, exe=exe, env=child_env, build_payload=build_payload,
+                        wall_timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
+                        enforce_guards=not _b._is_test_runtime(),
+                    )
+                except AgyWarmError as exc:
+                    if exc.invalid_model and not _b._is_test_runtime():
+                        self._refresh_models()
+                    if not exc.retry_one_off:
+                        raise
+                    conv_id = None
+                    loaded_cards = set()
+                else:
+                    self._remember_conversation(conv_id, key)
+                    self._active_in_ram = True
+                    return answer or "已完成，无额外输出。"
+
+            if conv_id is None:
+                self._conversation_id = None
+                self._conversation_scope = None
+                self._loaded_cards.clear()
+            payload, new_cards = build_payload(conv_id, loaded_cards)
+            return await self._ask_one_off(
+                exe, route, key, child_env, conv_id, payload, new_cards, epoch,
+            )
+        finally:
+            if active_guard is not None:
+                active_guard.exit_subprocess_guard()
+                if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                    try:
+                        v_res = active_guard.verify_and_restore(restore=True)
+                        self.last_ring0_restored = list(v_res.get("tampered_files") or [])
+                    except Exception:
+                        pass
+
+    @staticmethod
+    def _refresh_models() -> None:
+        import app.backends as _b
+
+        try:
+            _b.get_model_tiers(force_refresh=True)
+        except Exception:
+            pass
+
+    def _remember_conversation(self, conv_id: str, key: AgySessionKey) -> None:
+        scope = key[1:]
+        if self._conversation_id != conv_id or self._conversation_scope != scope:
+            self._loaded_cards.clear()
+        self._conversation_id = conv_id
+        self._conversation_scope = scope
+
+    async def _ask_one_off(
+        self, exe: str, route: RouteDecision, key: AgySessionKey, child_env: dict[str, str],
+        conv_id: str | None, payload: str, new_cards: list[str], epoch: int,
+    ) -> str:
+        import app.backends as _b
+
+        _, extra_dirs, cwd, _ = key
+        cmd = [exe, "--output-format", "stream-json", "--print-timeout", "0", "--dangerously-skip-permissions"]
+        if route.model:
+            cmd.extend(["--model", route.model])
+        for directory in extra_dirs:
+            cmd.extend(["--add-dir", directory])
+        if conv_id:
+            cmd.extend(["--conversation", conv_id])
+
+        def track_proc(proc: asyncio.subprocess.Process | None) -> None:
+            if epoch != self._reset_epoch:
+                raise asyncio.CancelledError
+            self._active_proc = proc
+
+        def track_conversation(conv: str) -> None:
+            if epoch == self._reset_epoch:
+                self._remember_conversation(conv, key)
+
+        rc, out, err = await _b.run_agy_async(
+            cmd, payload.encode("utf-8"), cwd=Path(cwd), env=child_env,
+            timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
+            on_proc=track_proc, on_conversation=track_conversation,
+        )
+        if epoch != self._reset_epoch:
+            raise asyncio.CancelledError
+
+        result = _b.CliResult("agy", track_conversation)
+        result.feed(out.encode("utf-8"))
+        answer = result.finish()
+        if (rc != 0 or result.failed) and (is_agy_quota_429(err) or is_agy_quota_429(result.error)):
+            raise AgyQuotaExhaustedError()
+        if rc != 0:
+            if "invalid model" in err.lower():
+                self._refresh_models()
+            raise RuntimeError(f"Antigravity ({route.tag}) 失败（exit={rc}）。")
+
+        if result.failed:
+            raise RuntimeError(f"Antigravity ({route.tag}) 执行失败。")
+        self._loaded_cards.update(new_cards)
+        self._active_in_ram = True
+        return answer or "已完成，无额外输出。"
+
+    async def destroy(self, reason: str) -> None:
+        import app.backends as _b
+
+        self._reset_epoch += 1
+        warm_tasks = self._warm_pool.close()
+        if self._active_proc and self._active_proc.returncode is None:
+            try:
+                self._active_proc.kill()
+            except Exception:
+                pass
+        self._active_proc = None
+        self._active_in_ram = False
+        old_id = self._conversation_id
+        self._conversation_id = None
+        self._conversation_scope = None
+        self._loaded_cards.clear()
+        if warm_tasks:
+            _, pending = await asyncio.wait(warm_tasks, timeout=1.0)
+            for task in pending:
+                task.cancel()
+        if old_id is not None:
+            _b.append_blackbox("AGY 会话销毁", f"- reason: {reason}\n- old_conversation_id: `{old_id}`")
+
+
+class CodexRunner:
+    """驱动本机 Codex CLI（--ephemeral 无痕模式，绝不污染 Codex 桌面端会话列表）。"""
+
+    def __init__(self, ring0_guard: Ring0IntegrityGuard | None = None, *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
+        self._active = False
+        self._recent_turns: list[tuple[str, str]] = []
+        self._active_proc: asyncio.subprocess.Process | None = None
+        self._loaded_cards: set[str] = set()
+        self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
+        self.last_ring0_restored: list[str] = []
+
+    @property
+    def is_alive(self) -> bool:
+        return self._active
+
+    async def ask(
+        self,
+        prompt: str,
+        route: RouteDecision,
+        vault_cards: list[tuple[str, str]],
+        guard_alerts: list[str],
+        attachments: list[Path] | None = None,
+        recent_handoff: str = "",
+    ) -> str:
+        import app.backends as _b
+
+        game_on, game_reason = _b.is_fullscreen_or_game_active()
+        if game_on:
+            raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Codex CLI ({game_reason})，自动切换纯内存 HTTPS 通道。")
+
+        base_cmd = _b._find_codex_cmd()
+        if not base_cmd:
+            raise RuntimeError("未找到本机 codex CLI。")
+
+        attachments = attachments or []
+        att_block = _b._format_attachment_prompt(attachments)
+        effort_cfg = f'model_reasoning_effort="{route.effort}"'
+        recent_block = ""
+        if not recent_handoff and self._recent_turns:
+            snippets = [f"老板：{u[:160]}\n贾维斯：{a[:200]}" for u, a in self._recent_turns[-3:]]
+            recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
+
+        payload = _b.build_cold_start_prompt(
+            f"{recent_block}{prompt}{att_block}{_b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))}",
+            vault_cards=vault_cards,
+            guard_alerts=guard_alerts,
+            include_agents=True,
+            recent_handoff=recent_handoff,
+        )
+        cmd = [
+            *base_cmd,
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-s",
+            "workspace-write",
+            "-c",
+            effort_cfg,
+            "-C",
+            str(_b.ROOT_DIR),
+        ]
+        if route.model:
+            cmd.extend(["-m", route.model])
+        extra_dirs: list[str] = []
+        if _b.THESIS_DIR.exists():
+            extra_dirs.append(str(_b.THESIS_DIR))
+        for p in attachments:
+            if p.suffix.lower() in _b.IMAGE_EXTS and p.exists():
+                cmd.extend(["-i", str(p)])
+            parent = str(p.parent)
+            if parent not in extra_dirs and parent.lower() != str(_b.ROOT_DIR).lower():
+                extra_dirs.append(parent)
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", d])
+
+        # 强制通过 isolation_guard 剥离 .env 全部后台机密，并在 WinJobProcessGuard 进程树围栏内执行
+        proxy_env = _b.resolve_working_proxy_env(os.environ)
+        child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
+        self.last_ring0_restored = []
+        active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
+        if active_guard is not None:
+            try:
+                if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                    active_guard.sync_host_baseline()
+                elif not active_guard.manifest_path.is_file():
+                    active_guard.sync_host_baseline()
+            except Exception:
+                pass
+            active_guard.enter_subprocess_guard()
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="jarvis-codex-") as tmp, _b.WinJobProcessGuard() as job_guard:
+                final_file = Path(tmp) / "last-message.txt"
+                cmd.extend(["-o", str(final_file), "-"])
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, cwd=str(_b.ROOT_DIR), env=child_env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **_b.win_subprocess_kwargs(below_normal=True),
+                )
+                self._active_proc = proc
+                job_guard.assign_pid(proc.pid)
+
+                def terminate() -> None:
+                    job_guard.terminate_and_close()
+                    if proc.returncode is None:
+                        _b.kill_process_tree(proc.pid)
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+
+                result = _b.CliResult("codex")
+                await _b.drain_cli_process(
+                    proc, payload.encode("utf-8"), result.feed, lambda _: None,
+                    idle=_b.CLI_IDLE_TIMEOUT_SEC, wall=_b.CLI_WALL_TIMEOUT_SEC, terminate=terminate,
+                )
+                out = result.finish()
+                if proc.returncode != 0 or result.failed:
+                    raise RuntimeError(f"GPT ({route.tag}) 失败（exit={proc.returncode}）。")
+                if not result.answer.strip() and final_file.is_file():
+                    out = final_file.read_text(encoding="utf-8").strip() or out
+        finally:
+            self._active_proc = None
+            if active_guard is not None:
+                active_guard.exit_subprocess_guard()
+                if not getattr(self, "_defer_ring0_to_orchestrator", False):
+                    try:
+                        v_res = active_guard.verify_and_restore(restore=True)
+                        self.last_ring0_restored = list(v_res.get("tampered_files") or [])
+                    except Exception:
+                        pass
+
+        self._active = True
+        self._recent_turns.append((prompt, out))
+        if len(self._recent_turns) > 3:
+            self._recent_turns = self._recent_turns[-3:]
+        for f, _ in vault_cards:
+            self._loaded_cards.add(f)
+
+        return out or "已完成，无额外输出。"
+
+    async def destroy(self, reason: str) -> None:
+        import app.backends as _b
+
+        if self._active_proc and self._active_proc.returncode is None:
+            try:
+                self._active_proc.kill()
+            except Exception:
+                pass
+        if not self._active and not self._recent_turns:
+            return
+        turns = len(self._recent_turns)
+        self._active = False
+        self._recent_turns.clear()
+        self._loaded_cards.clear()
+        _b.append_blackbox("Codex 无痕会话重置", f"- reason: {reason}\n- cleared_turns: {turns}")
+
+
+class DomesticOpenAIRunner:
+    """国内免 VPN 兜底引擎（纯标准库 urllib，兼容 DeepSeek / 智谱 / 硅基流动 / 通义千问 / Ollama）。"""
+
+    def __init__(self, *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
+        self._recent_turns: list[tuple[str, str]] = []
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._recent_turns)
+
+    def _call_sync(self, url: str, api_key: str, model: str, messages: list[dict]) -> str:
+        body = json.dumps({"model": model, "messages": messages, "temperature": 0.4}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return str(data["choices"][0]["message"]["content"]).strip()
+
+    async def ask(
+        self,
+        prompt: str,
+        route: RouteDecision,
+        vault_cards: list[tuple[str, str]],
+        guard_alerts: list[str],
+        attachments: list[Path] | None = None,
+        recent_handoff: str = "",
+    ) -> str:
+        import app.backends as _b
+
+        api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
+        if not api_key:
+            from app.config import load_dotenv
+
+            load_dotenv()
+            api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("未配置国内备用 DOMESTIC_API_KEY。")
+        base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+        model = route.model or os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        url = f"{base}/chat/completions"
+
+        # 为纯文本兜底模型内联读取文本/代码/Word(.docx)/可读PDF附件，图片则明确告知
+        att_notes: list[str] = []
+        for p in attachments or []:
+            suf = p.suffix.lower()
+            if suf in _b.IMAGE_EXTS:
+                att_notes.append(f"\n[附件图片：{p.name}（当前为纯文本 DeepSeek 兜底通道，暂无法看图，连上海外代理后自动走多模态）]")
+            else:
+                snippet, status = _b.extract_attachment_file(p, max_chars=6000)
+                if status == "ok" and snippet is not None:
+                    att_notes.append(f"\n--- 附件 {p.name} ---\n{snippet}")
+                else:
+                    att_notes.append(f"\n[附件：{p.name}（二进制格式 {suf or 'unknown'} 暂无法由纯文本兜底直读）]")
+
+        sys_prompt, user_turn_msg = _b.build_cold_start_prompt(
+            prompt + "".join(att_notes) + _b._runtime_identity_note(route, seal_path=self._lineage_seal_path),
+            vault_cards=vault_cards,
+            guard_alerts=guard_alerts,
+            include_agents=False,
+            recent_handoff=recent_handoff,
+            split_layout=True,
+        )
+        messages: list[dict] = [{"role": "system", "content": sys_prompt}]
+        if not recent_handoff:
+            for u, a in self._recent_turns[-3:]:
+                messages.append({"role": "user", "content": u})
+                messages.append({"role": "assistant", "content": a})
+        messages.append({"role": "user", "content": user_turn_msg})
+
+        reply = await asyncio.to_thread(self._call_sync, url, api_key, model, messages)
+        self._recent_turns.append((prompt, reply))
+        if len(self._recent_turns) > 3:
+            self._recent_turns = self._recent_turns[-3:]
+        return reply or "已完成。"
+
+    async def destroy(self, reason: str) -> None:
+        self._recent_turns.clear()
+
+
+class OpenAIWatergateRunner:
+    """OpenAI $40 API 赠金水闸顶班引擎（平时零消耗待命，仅当 OAuth 订阅滚动配额触顶/429/超时时在切 DeepSeek 前无缝接管）。"""
+
+    def __init__(self, policy_getter: Callable[[], ButlerPolicy], *, seal_path: Path | None = None) -> None:
+        self._lineage_seal_path = seal_path
+        self._policy_getter = policy_getter
+        self._recent_turns: list[tuple[str, str]] = []
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._recent_turns)
+
+    async def ask(
+        self,
+        prompt: str,
+        route: RouteDecision,
+        vault_cards: list[tuple[str, str]],
+        guard_alerts: list[str],
+        attachments: list[Path] | None = None,
+        recent_handoff: str = "",
+    ) -> str:
+        import app.backends as _b
+
+        policy = self._policy_getter()
+        watergate = policy.watergate
+        if watergate is None:
+            raise RuntimeError("未初始化 Butler ApiWatergate。")
+
+        att_notes: list[str] = []
+        for p in attachments or []:
+            suf = p.suffix.lower()
+            if suf in _b.IMAGE_EXTS:
+                att_notes.append(f"\n[附件图片：{p.name}（当前为纯文本 API 备勤通道，暂不传图）]")
+            else:
+                snippet, status = _b.extract_attachment_file(p, max_chars=6000)
+                if status == "ok" and snippet is not None:
+                    att_notes.append(f"\n--- 附件 {p.name} ---\n{snippet}")
+                else:
+                    att_notes.append(f"\n[附件：{p.name}]")
+
+        recent_block = ""
+        if not recent_handoff and self._recent_turns:
+            snippets = [f"老板：{u[:160]}\n贾维斯：{a[:200]}" for u, a in self._recent_turns[-3:]]
+            recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
+
+        sys_prompt, user_turn_msg = _b.build_cold_start_prompt(
+            f"{recent_block}{prompt}{''.join(att_notes)}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}",
+            vault_cards=vault_cards,
+            guard_alerts=guard_alerts,
+            include_agents=False,
+            recent_handoff=recent_handoff,
+            split_layout=True,
+        )
+        req_model = (route.model or "").strip()
+        is_deep = ("astra" in req_model.lower()) or (route.effort in ("high", "xhigh"))
+        wg_resp = await watergate.infer_async(
+            provider="openai",
+            model=req_model or None,
+            user_message=user_turn_msg,
+            system_instruction=sys_prompt,
+            effort=route.effort,
+            max_output_tokens=4096,
+            temperature=0.3,
+            timeout_sec=120.0,
+            is_deep=is_deep,
+            is_fast=(route.effort == "low"),
+        )
+        reply = (wg_resp.text or "").strip()
+        self._recent_turns.append((prompt, reply))
+        if len(self._recent_turns) > 3:
+            self._recent_turns = self._recent_turns[-3:]
+        return reply or "已完成。"
+
+    async def destroy(self, reason: str) -> None:
+        self._recent_turns.clear()

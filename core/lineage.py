@@ -954,8 +954,12 @@ def get_lineage_status(
     *,
     seal_path: Path | str | None = None,
     _test_pubkey_hex: str | None = None,
+    creator_only: bool = False,
 ) -> dict[str, Any]:
     """查询当前签名完整性、2FA 绑定状态与纯内存态开发者共鸣会话状态。"""
+    if creator_only:
+        with _STATE_LOCK:
+            return {"creator_verified": _CREATOR_VERIFIED_ACTIVE}
     target = _resolve_seal_path(seal_path)
     eff_pub = _resolve_test_pubkey_override(_test_pubkey_hex)
     with _STATE_LOCK:

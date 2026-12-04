@@ -8,11 +8,13 @@ import re
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
-from app import brain_config, router
+from app import brain_config, config, router
 from app.session_ctl import _is_test_runtime
+from core.triage_guard import TriageEnvelope, prepare_triage_envelope, redact_secrets
 
 
 @dataclass(frozen=True)
@@ -36,38 +38,106 @@ _NOD_RE = re.compile(
     r"[\s,，.。!！、])+",
     re.IGNORECASE,
 )
+_LIGHTWEIGHT_RE = re.compile(r"轻量|极速|低档|低配|\b(?:lightweight|fast|low)\b", re.IGNORECASE)
+_EXPLICIT_AUTO_RE = re.compile(
+    r"^(?:(?:jarvis|sir|boss|贾维斯)[,\s]*)?(?:请|麻烦|帮我|先|please\s+)*"
+    r"(?:(?:切换?(?:到|成|回)?|换(?:到|成|回)?|改(?:回|用|成)|恢复|设为|开启|用|保持|就用)\s*"
+    r"(?:轻量|极速|低档|低配|自动调度|默认路由)(?:模式|模型|档位?|通道)?|"
+    r"(?:switch\s+(?:back\s+)?to|use|enable|keep)\s+(?:the\s+)?"
+    r"(?:lightweight|fast|low|automatic|default)\s+(?:mode|model|routing)|"
+    r"(?:按|照)平时那样省着点用)|"
+    r"(?:后面|接下来|之后)[^。.!?\n]{0,18}(?:普通闲聊|日常聊天)[^。.!?\n]{0,24}(?:按平时那样|省着点用)",
+    re.IGNORECASE,
+)
+_NEGATED_SWITCH_RE = re.compile(
+    r"(?:不要|别|不必|无需|不用|暂不|不想|不)\s*(?:切|换|用|改|恢复|锁定)|"
+    r"\b(?:don't|do not|never|no need to)\s+(?:switch|use|set|restore|revert)\b",
+    re.IGNORECASE,
+)
 _SYSTEM = """Classify the latest utterance. Return only JSON like
 {"action":"route","slot":"fast","target_mode":null,"effort":null,"persistent_lock":false}.
-continue_prev: approval, nudge or refinement of the preceding proposal. query_status: current model/power.
-Questions about switches, timeouts or bugs are route/fast. switch_model: explicit imperative only,
-target gpt/gemini/claude/sonnet/domestic/orchestra/custom:<id>. Lock only for an ongoing channel change.
-effort: low/medium/high/xhigh when requested. restore_auto: return to default. reset_topic: start fresh.
-route slots: fast for chat, Q&A, reminders and ledger; research for summaries, emails and translations;
-research_deep for extensive research plus slides/reports; workload for actual coding, scripts or debugging;
-apex for adversarial review, rebuttal or explicit flagship."""
+continue_prev: ANY follow-up, answer to Jarvis's question, game/chat continuation, approval, nudge or refinement within the SAME ongoing topic MUST be continue_prev so the model never jumps mid-topic.
+query_status: current model/power. Questions about switches, timeouts or bugs are route/fast.
+switch_model: explicit imperative only, target gpt/gemini/claude/sonnet/domestic/orchestra/custom:<id>; Lock only for an ongoing channel change.
+restore_auto: return to default/auto or lightweight chat mode (set effort="low" when user asks for lightweight/fast/low model).
+effort: low/medium/high/xhigh when requested. reset_topic: start fresh.
+route slots (ONLY on a brand-new topic or clear jump to heavy deliverables): fast for chat, Q&A, quick game/web lookups, reminders and ledger; research for structured summaries, emails and translations; research_deep for multi-file research plus slides/reports; workload for actual coding, scripts or debugging; apex for adversarial review, rebuttal or explicit flagship."""
 
 
-def _heuristic(utterance: str, previous: object, has_attachments: bool) -> SemanticIntent:
-    if router.is_model_status_query(utterance):
+def _mode_cue(header: str) -> tuple[str | None, bool, str | None]:
+    if not header or _NEGATED_SWITCH_RE.search(header) or router.is_routing_meta_question(header):
+        return None, False, None
+    target, effort = router.parse_standalone_switch(header)
+    if target is not None:
+        if target == "auto" and _LIGHTWEIGHT_RE.search(header):
+            effort = "low"
+        return target, True, effort
+    target, persistent, wants_high = router.extract_switch_intent(header)
+    effort = router.extract_explicit_effort(header)
+    if target == "auto" or (target is None and _EXPLICIT_AUTO_RE.search(header)):
+        return "auto", True, "low" if _LIGHTWEIGHT_RE.search(header) else None
+    return target, persistent, effort or ("high" if wants_high else None)
+
+
+def enforce_control_permissions(intent: SemanticIntent, header: str) -> SemanticIntent:
+    """Authorize a session mutation against the leading user instruction."""
+    if intent.action == "reset_topic":
+        if router.parse_new_topic_intent(header)[0]:
+            return intent
+    elif intent.action in ("switch_model", "restore_auto"):
+        target, persistent, effort = _mode_cue(header)
+        if intent.action == "restore_auto":
+            if target == "auto" and (intent.effort != "low" or effort == "low"):
+                return intent
+        elif target and target == intent.target_mode and (not intent.persistent_lock or persistent):
+            return intent
+    elif not intent.persistent_lock:
+        return intent
+    return SemanticIntent("route", intent.slot, via=intent.via)
+
+
+def enforce_triage_permissions(intent: SemanticIntent, env: TriageEnvelope) -> SemanticIntent:
+    return enforce_control_permissions(intent, env.trusted_header)
+
+
+def select_authorized_session_control(
+    header: str, *candidates: dict[str, str | None] | None,
+) -> dict[str, str | None] | None:
+    for candidate in candidates:
+        if not candidate:
+            continue
+        operation = candidate.get("action")
+        mode = candidate.get("mode")
+        if operation == "reset_topic":
+            action = "reset_topic"
+        elif operation == "set_mode" and isinstance(mode, str) and mode:
+            action = "restore_auto" if mode == "auto" else "switch_model"
+        else:
+            continue
+        proposed = SemanticIntent(action, "fast", mode, candidate.get("effort"), persistent_lock=True)
+        if enforce_control_permissions(proposed, header).action == action:
+            return candidate
+    return None
+
+
+def _heuristic(
+    utterance: str, previous: object, has_attachments: bool, *, trusted_header: str | None = None,
+) -> SemanticIntent:
+    header = utterance if trusted_header is None else trusted_header
+    if router.is_model_status_query(header):
         return SemanticIntent("query_status", "fast")
-    if router.is_routing_meta_question(utterance):
+    if router.is_routing_meta_question(header):
         return SemanticIntent("route", "fast")
-    reset, remainder = router.parse_new_topic_intent(utterance)
-    cap, deep = router._classify_intent(remainder if reset else utterance, has_attachments)
+    reset, remainder = router.parse_new_topic_intent(header)
+    cap, deep = router._classify_intent((remainder or utterance) if reset else utterance, has_attachments)
     slot = "research_deep" if cap == "research" and deep else cap
     if slot == "orchestra":
         slot = "research_deep"
     if reset:
         return SemanticIntent("reset_topic", slot)
-    target, effort = router.parse_standalone_switch(utterance)
-    persistent = target is not None
-    if not target:
-        target, persistent, wants_high = router.extract_switch_intent(utterance)
-        effort = router.extract_explicit_effort(utterance)
-        if wants_high and effort is None:
-            effort = "high"
+    target, persistent, effort = _mode_cue(header)
     if target == "auto":
-        return SemanticIntent("restore_auto", slot, persistent_lock=True)
+        return SemanticIntent("restore_auto", "fast", effort=effort, persistent_lock=True)
     if target:
         return SemanticIntent("switch_model", slot, target, effort, persistent)
     if previous and not has_attachments and utterance.strip(" ，,。.!！") and _NOD_RE.fullmatch(utterance):
@@ -114,12 +184,12 @@ def _decode(result: str, previous: object) -> SemanticIntent:
     if not isinstance(persistent, bool):
         raise ValueError("invalid persistence")
     if action == "restore_auto":
-        return SemanticIntent(action, slot, persistent_lock=True, via="llm")
+        return SemanticIntent(action, "fast", effort="low" if effort == "low" else None, persistent_lock=True, via="llm")
     if action == "continue_prev" and not previous:
         action = "route"
     return SemanticIntent(action, slot, target if action == "switch_model" else None,
                           effort if action in ("route", "switch_model") else None,
-                          action == "switch_model" and persistent, "llm")
+                          persistent, "llm")
 
 
 def _remote(context: dict, deadline: float) -> SemanticIntent | None:
@@ -154,21 +224,33 @@ def _remote(context: dict, deadline: float) -> SemanticIntent | None:
 
 def classify_turn_intent(
     utterance: str, *, current_mode: str = "auto", last_route_summary=None, recent_dialogue=None,
-    has_attachments: bool = False, allow_network_in_test: bool = False,
+    has_attachments: bool = False, attachments: Sequence[Path] = (), allow_network_in_test: bool = False,
 ) -> SemanticIntent:
     deadline = time.monotonic() + _DEADLINE_SECONDS
     clean = router._strip_system_wrapper(utterance)
-    fallback = _heuristic(clean, last_route_summary, has_attachments)
+    env = prepare_triage_envelope(clean, attachments, thesis_dir=config.THESIS_DIR)
+    has_attachments = has_attachments or bool(attachments)
+    local_text = (env.trusted_header or env.sanitized_text) if env.force_local_only else clean
+    fallback = _heuristic(local_text, last_route_summary, has_attachments, trusted_header=env.trusted_header)
+    if env.force_local_only:
+        return fallback
     if _is_test_runtime() and not allow_network_in_test:
         return fallback
-    if (not clean or clean.startswith("/") or fallback.action in ("continue_prev", "query_status")
-            or router.is_routing_meta_question(clean)):
+    if (not env.sanitized_text or env.trusted_header.startswith("/")
+            or fallback.action in ("continue_prev", "query_status") or router.is_routing_meta_question(env.trusted_header)):
         return fallback
     # A DNS lookup or a trickling response may exceed urllib's per-operation timeout.
     # Bound caller latency and the number of background requests independently.
-    dialogue = "\n".join(f"U: {user[:160]}\nA: {assistant[:200]}" for user, assistant in (recent_dialogue or [])[-2:])
-    context = dict(current_mode=current_mode, last_route_summary=last_route_summary,
-                   recent_dialogue=dialogue, has_attachments=has_attachments, utterance=clean)
+    dialogue = "\n".join(
+        f"U: {redact_secrets(user, max_chars=140)}\nA: {redact_secrets(assistant, max_chars=180)}"
+        for user, assistant in (recent_dialogue or [])[-2:]
+    )
+    summary = {
+        name: redact_secrets(value, max_chars=80) for name, value in last_route_summary.items()
+        if name in ("slot", "effort", "model") and isinstance(value, str)
+    } if isinstance(last_route_summary, Mapping) else None
+    context = dict(current_mode=redact_secrets(current_mode, max_chars=80), last_route_summary=summary,
+                   recent_dialogue=dialogue, has_attachments=has_attachments, utterance=env.sanitized_text)
     if not _WORKERS.acquire(blocking=False):
         return fallback
     result = []
@@ -185,5 +267,5 @@ def classify_turn_intent(
 
     threading.Thread(target=fetch, name="semantic-router", daemon=True).start()
     if done.wait(max(0., deadline - time.monotonic())) and result and result[0]:
-        return result[0]
+        return enforce_triage_permissions(result[0], env)
     return fallback

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -125,6 +126,13 @@ def _continuation_reminder() -> str:
     return CONTINUATION_SYSTEM_REMINDER
 
 
+def _instance_path_note(data_dir: Path) -> str:
+    base = data_dir.as_posix()
+    if get_lang() == "en":
+        return f"Use absolute paths under `{base}` for instance references to `memory/`, `dashboard/`, and `logs/`."
+    return f"实例的 `memory/`、`dashboard/` 与 `logs/` 以 `{base}` 为基准，访问时使用绝对路径。"
+
+
 def _read_agents_with_local(max_lines: int = 85) -> list[str]:
     """读取 AGENTS.md 并叠加（去重后的）AGENTS.local.md 本地规则."""
     blocks: list[str] = []
@@ -153,12 +161,7 @@ def build_cold_start_sections(
     recent_handoff: str = "",
 ) -> tuple[str, str]:
     """拆分字节级稳定的 (static_system, semi_static_context)，不含任何分钟级动态时间戳或本轮用户输入。"""
-    data_dir = get_data_dir()
-    today_md = _read_text_safe(get_dashboard_dir(data_dir) / "TODAY.md", 100)
-    profile_md = _read_text_safe(get_memory_dir(data_dir) / "profile.md", 80)
-    rules_md = _read_text_safe(get_memory_dir(data_dir) / "rules.md", 60)
-    persona_md = _read_text_safe(get_memory_dir(data_dir) / "persona_model.md", 35)
-    vault_index = _read_text_safe(get_vault_dir(data_dir) / "INDEX.md", 25)
+    data_dir = get_data_dir().resolve()
 
     if get_lang() == "en":
         persona_blocks = [
@@ -175,10 +178,7 @@ def build_cold_start_sections(
         static_blocks = [b for b in persona_blocks if b] + [render_tool_schema()]
         if include_agents:
             static_blocks.extend(_read_agents_with_local(85))
-        return _assemble_cold_start(
-            static_blocks, today_md, profile_md, rules_md, persona_md, vault_index,
-            vault_cards, guard_alerts, recent_handoff,
-        )
+        return _assemble_cold_start(static_blocks, data_dir, vault_cards, guard_alerts, recent_handoff)
 
     static_blocks = [
         "【J.A.R.V.I.S. — 运行态人格与交互原则】",
@@ -192,40 +192,34 @@ def build_cold_start_sections(
     if include_agents:
         static_blocks.extend(_read_agents_with_local(85))
 
-    return _assemble_cold_start(
-        static_blocks, today_md, profile_md, rules_md, persona_md, vault_index,
-        vault_cards, guard_alerts, recent_handoff,
-    )
+    return _assemble_cold_start(static_blocks, data_dir, vault_cards, guard_alerts, recent_handoff)
 
 
 def _assemble_cold_start(
     static_blocks: list[str],
-    today_md: str,
-    profile_md: str,
-    rules_md: str,
-    persona_md: str,
-    vault_index: str,
+    data_dir: Path,
     vault_cards: list[tuple[str, str]] | None,
     guard_alerts: list[str] | None,
     recent_handoff: str,
 ) -> tuple[str, str]:
-    semi_blocks = [
-        "--- memory/profile.md ---",
-        profile_md,
-        "\n--- memory/rules.md ---",
-        rules_md,
-        "\n--- memory/persona_model.md（渐进式默契画像） ---",
-        persona_md,
-        "\n--- memory/vault/INDEX.md ---",
-        vault_index,
-        "\n--- dashboard/TODAY.md ---",
-        today_md,
-    ]
+    static_blocks.append(_instance_path_note(data_dir))
+    memory_dir = get_memory_dir(data_dir).resolve()
+    dash_dir = get_dashboard_dir(data_dir).resolve()
+    vault_dir = get_vault_dir(data_dir).resolve()
+    semi_blocks: list[str] = []
+    for path, label, max_lines in (
+        (memory_dir / "profile.md", "", 80),
+        (memory_dir / "rules.md", "", 60),
+        (memory_dir / "persona_model.md", "（渐进式默契画像）", 35),
+        (vault_dir / "INDEX.md", "", 25),
+        (dash_dir / "TODAY.md", "", 100),
+    ):
+        semi_blocks.extend([f"\n--- {path.as_posix()}{label} ---", _read_text_safe(path, max_lines)])
     if guard_alerts:
         semi_blocks.append(f"\n【记忆超限自检告警】：{'; '.join(guard_alerts)}（请顺手或择机压缩冗余）")
     if vault_cards:
         for fname, content in vault_cards:
-            semi_blocks.extend([f"\n--- [按需加载胶囊] memory/vault/{fname} ---", content])
+            semi_blocks.extend([f"\n--- [按需加载胶囊] {(vault_dir / fname).as_posix()} ---", content])
     if recent_handoff:
         semi_blocks.extend(["\n--- [近期工作记忆与对话衔接（请自然承接，勿当作新认识）] ---", recent_handoff])
 
@@ -283,10 +277,13 @@ def build_continuation_prompt(
     time_context: str | None = None,
 ) -> str | tuple[str, str]:
     """多轮续聊前缀稳定组装：静态续轮准则与增量胶囊在左，动态用户指令与时间戳严格置底。"""
+    data_dir = get_data_dir(auto_bootstrap=False).resolve()
+    static_system = f"{_continuation_reminder()}\n{_instance_path_note(data_dir)}"
     semi_parts: list[str] = []
     if new_cards:
+        vault_dir = get_vault_dir(data_dir).resolve()
         for fname, content in new_cards:
-            semi_parts.append(f"--- [按需加载胶囊] memory/vault/{fname} ---\n{content}")
+            semi_parts.append(f"--- [按需加载胶囊] {(vault_dir / fname).as_posix()} ---\n{content}")
     if extra_context and extra_context.strip():
         semi_parts.append(extra_context.strip())
     semi_static_context = "\n\n".join(semi_parts)
@@ -296,21 +293,106 @@ def build_continuation_prompt(
 
     if split_layout:
         return PromptLayout.assemble(
-            static_system=_continuation_reminder(),
+            static_system=static_system,
             semi_static_context=semi_static_context,
             dynamic_turn=dynamic_turn,
             time_context=eff_time,
         )
     return PromptLayout.assemble_flat_prompt(
-        static_system=_continuation_reminder(),
+        static_system=static_system,
         semi_static_context=semi_static_context,
         dynamic_turn=dynamic_turn,
         time_context=eff_time,
     )
 
 
+_REPLY_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_REPLY_ITEM = re.compile(
+    r"^[ \t]*(?:(?:[-+*•]|\d{1,9}[.)])[ \t]+|(?:\d{1,9}|[一二三四五六七八九十]+)[、．）][ \t]*)(?=\S)"
+)
+_DELIVERABLE_BLOCKS = {"code", "table", "list"}
+_HUD_CLAMP_TAIL = re.compile(
+    r"\n?…（(?:细节我都留着底，需要细看随时叫我|完整细节已入黑匣子，Ctrl\+L 查看)）\s*$"
+)
+
+
+def _reply_line_kind(line: str) -> str:
+    if _REPLY_FENCE.match(line):
+        return "code"
+    if line.lstrip().startswith("|"):
+        return "table"
+    if _REPLY_ITEM.match(line):
+        return "list"
+    return "prose" if line.strip() else "blank"
+
+
+def reply_blocks(lines: list[str]) -> Iterator[tuple[str, list[str]]]:
+    """Keep Markdown deliverables together, including fences and their indentation."""
+    kinds = [_reply_line_kind(line) for line in lines]
+    end = 0
+    while end < len(lines):
+        start = end
+        kind = kinds[start]
+        end += 1
+        if kind == "code":
+            marker = _REPLY_FENCE.match(lines[start])[1]
+            while end < len(lines):
+                closing = lines[end].strip()
+                end += 1
+                if len(closing) >= len(marker) and not closing.strip(marker[0]):
+                    break
+        elif kind == "list":
+            items = 1
+            indent = len(lines[start]) - len(lines[start].lstrip(" \t"))
+            while end < len(lines):
+                next_item = end
+                while next_item < len(lines) and kinds[next_item] == "blank":
+                    next_item += 1
+                if next_item == len(lines):
+                    break
+                line = lines[next_item]
+                next_indent = len(line) - len(line.lstrip(" \t"))
+                if kinds[next_item] == "list":
+                    items += 1
+                elif kinds[next_item] != "prose" or next_indent <= indent:
+                    break
+                end = next_item + 1
+            if items < 3:
+                kind = "prose"
+        else:
+            while end < len(lines) and kinds[end] == kind:
+                end += 1
+        yield kind, lines[start:end]
+
+
+def preview_reply(text: str, max_lines: int = 8, max_chars: int = 650) -> str:
+    preview: list[str] = []
+    for kind, block in reply_blocks(text.splitlines()):
+        lines_left = max_lines - len(preview)
+        chars_left = max_chars - sum(len(line) + 1 for line in preview)
+        if lines_left <= 0 or chars_left <= 0:
+            break
+        if kind in {"code", "table"}:
+            if len(block) > lines_left or len("\n".join(block)) > chars_left:
+                break
+            preview.extend(block)
+            continue
+        for line in block[:lines_left]:
+            if len(line) > chars_left:
+                preview.append(line[:chars_left - 1].rstrip() + "…")
+                return "\n".join(preview).rstrip()
+            preview.append(line)
+            chars_left -= len(line) + 1
+            if chars_left <= 0:
+                break
+    return "\n".join(preview).rstrip() or "…"
+
+
 def clamp_boss_view(text: str, max_lines: int = 5) -> str:
-    cleaned = [ln.rstrip() for ln in text.strip().splitlines() if ln.strip()]
+    lines = text.splitlines()
+    if any(kind in _DELIVERABLE_BLOCKS for kind, _ in reply_blocks(lines)):
+        return text
+    cleaned = [ln.rstrip() for ln in lines if ln.strip()]
     if not cleaned:
         return "办妥了，细节已留底备查。"
     if len(cleaned) <= max_lines:
@@ -320,17 +402,31 @@ def clamp_boss_view(text: str, max_lines: int = 5) -> str:
     return "\n".join(kept)
 
 
-def format_wechat_body(text: str, max_lines: int = 4, max_chars: int = 1600) -> str:
-    """微信回复正文格式化：保留极简行限，不出现桌面黑匣子/Ctrl+L 等技术提示。"""
-    s = (text or "").strip()
-    s = re.sub(
-        r"\n?…（(?:细节我都留着底，需要细看随时叫我|完整细节已入黑匣子，Ctrl\+L 查看)）\s*$",
-        "",
-        s,
-    ).strip()
-    cleaned = [ln.rstrip() for ln in s.splitlines() if ln.strip()]
+def format_wechat_body(text: str, max_lines: int = 5, max_chars: int = 2800) -> str:
+    """Preserve complete Markdown blocks within the WeChat body budget."""
+    if max_chars <= 0:
+        return ""
+    lines = (text or "").strip("\r\n").splitlines()
+    blocks = list(reply_blocks(lines))
+    if any(kind in _DELIVERABLE_BLOCKS for kind, _ in blocks):
+        parts: list[str] = []
+        size = 0
+        for _, block in blocks:
+            part = "\n".join(block)
+            size += len(part) + bool(parts)
+            if size > max_chars:
+                prefix = "\n".join(parts).rstrip("\n")
+                if not prefix:
+                    return "…"
+                return prefix + "\n…" if len(prefix) + 2 <= max_chars else prefix
+            parts.append(part)
+        return "\n".join(parts)
+
+    prose = _HUD_CLAMP_TAIL.sub("", "\n".join(lines))
+    cleaned = [ln.rstrip() for ln in prose.strip().splitlines() if ln.strip()]
     if not cleaned:
-        return "已完成。"
+        return "已完成。"[:max_chars]
+    max_lines = max(1, max_lines)
     if len(cleaned) > max_lines:
         cleaned = cleaned[:max_lines]
         if not cleaned[-1].endswith(("…", "...", "。", "！", "!", "？", "?")):

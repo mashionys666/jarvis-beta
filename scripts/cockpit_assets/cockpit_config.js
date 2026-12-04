@@ -1,0 +1,1199 @@
+
+/* === 3. 模型与账号配置中心 + 实时概览热同步 + 无痕彩蛋校验 === */
+const authMask = document.getElementById('authMask');
+const authBox = document.getElementById('authBox');
+const devVerifyMask = document.getElementById('devVerifyMask');
+const devVerifyBox = document.getElementById('devVerifyBox');
+const cfgMask = document.getElementById('cfgMask');
+const cfgBody = document.getElementById('cfgBody');
+const cfgToast = document.getElementById('cfgToast');
+
+let CFG_STATE = null;
+let activeCfgTab = 'providers';
+let editingCustom = null;
+let draftRoutingSlots = {};
+let toastTimer = null;
+let oauthPollTimer = null;
+let pendingUnlockCallback = null;
+
+const UI_TERM_MAP = [
+  [/\u7194\u65ad\u9700\u91cd\u767b/g, '需重新登录'],
+  [/\u7194\u65ad/g, '限流保护'],
+  [/\u6c34\u95f8/g, '备用额度'],
+  [/pbkdf\x32/gi, '单向哈希']
+];
+function cleanUiTerm(s) {
+  let out = String(s ?? '');
+  for (const [re, dst] of UI_TERM_MAP) out = out.replace(re, dst);
+  return out;
+}
+
+// 服务端在线模式下启用轻量心跳、关窗自动退出与页面加载实时模型对齐
+if (DATA.liveServer && location.protocol.startsWith('http')) {
+  const sendPing = () => fetch('/api/ping', { method: 'POST', keepalive: true }).catch(() => {});
+  setInterval(sendPing, 15000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) sendPing(); });
+  window.addEventListener('pagehide', () => {
+    if (navigator.sendBeacon) navigator.sendBeacon('/api/window-closed', '1');
+  });
+  hydrateLiveOverview();
+  setInterval(() => {
+    if (inDrawer('router') && !document.hidden) void hydrateLiveOverview(true);
+  }, 15000);
+}
+
+async function hydrateLiveOverview(quotaOnly = false) {
+  try {
+    const resp = await fetch(quotaOnly ? '/api/overview?quota=1' : '/api/overview', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { 'X-Cockpit-Req': '1' }
+    });
+    if (!resp.ok) return;
+    const body = await resp.json();
+    if (body && body.ok && body.overview) {
+      if (!quotaOnly) {
+        applyOverviewSnapshot(body.overview);
+      } else if (body.overview.agy_quota) {
+        DATA.agy_quota = body.overview.agy_quota;
+        if (inDrawer('router')) renderAgyQuota();
+      }
+    }
+  } catch (_) {}
+}
+
+function applyOverviewSnapshot(ov) {
+  if (!ov || typeof ov !== 'object') return;
+  if ('theme' in ov) applyTheme(ov.theme);
+  if (isLive()) tourOverview(ov);
+  DATA.overview = {
+    ...DATA.overview, any_provider_connected: ov.any_provider_connected,
+    connected_providers: ov.connected_providers, slots: ov.slots, model_short: ov.model_short
+  };
+  if (ov.memory_tree) {
+    DATA.memoryTree = ov.memory_tree;
+  }
+  if (ov.agy_quota && typeof ov.agy_quota === 'object') {
+    DATA.agy_quota = ov.agy_quota;
+  }
+  if (typeof ov.scanned_at === 'string') DATA.scannedAt = ov.scanned_at;
+  if (typeof ov.next_reminder === 'string') DATA.nextReminder = ov.next_reminder;
+  refreshStageOverview();
+  updateIgnition();
+  if (inDrawer('router')) {
+    const prevSim = document.getElementById('simBox')?.value || '';
+    renderRouterDrawerBody(prevSim);
+  } else if (inDrawer('memory')) {
+    renderMemoryTreeExtra(DATA.memoryTree);
+    setOverviewText('drawerSub', overviewText('memories', { count: DATA.memoryTree?.total_entries || 0 }));
+  }
+}
+
+function applyNewCfgState(newState) {
+  if (!newState) return;
+  CFG_STATE = newState;
+  syncDraftSlotsFromState();
+  if (isLive() && newState.overview) {
+    void hydrateLiveOverview();
+    if (newState.overview.any_provider_connected) void refreshSkills();
+  }
+}
+
+function showCfgToast(msg, ok = true) {
+  if (!cfgToast) return;
+  cfgToast.className = 'cfg-toast ' + (ok ? 'ok' : 'err');
+  cfgToast.innerHTML = `<span>${ok ? '✓ ' : '⚠ '}${esc(msg)}</span><button class="cbtn" style="padding:2px 8px;font-size:11px;" onclick="cfgToast.style.display='none'">关闭</button>`;
+  cfgToast.style.display = 'flex';
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { cfgToast.style.display = 'none'; }, 6000);
+}
+
+async function wakeDesktopHud() {
+  try {
+    const { ok, data } = await apiCall('/api/hud/wake', 'POST', {});
+    if (!ok) throw new Error(data.error || 'HUD launch failed');
+  } catch (err) { showCfgToast(err.message, false); }
+}
+
+async function apiCall(path, method = 'GET', bodyObj = null) {
+  const opts = {
+    method,
+    credentials: 'same-origin',
+    headers: { 'X-Cockpit-Req': '1' }
+  };
+  if (bodyObj !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(bodyObj);
+  }
+  const resp = await fetch(path, opts);
+  let data = {};
+  try { data = await resp.json(); } catch (_) {}
+  if (resp.status === 401 && ['/api/skills/save', '/api/skills/probe'].includes(path)) {
+    await ensureUnlockedThen(async () => { await refreshSkills(); });
+    throw new Error(data.error || '会话已锁定，请重新验证管理密码');
+  }
+  if (resp.status === 401 && (path.startsWith('/api/config/') || path.startsWith('/api/lineage/'))) {
+    cfgMask.classList.remove('open');
+    devVerifyMask.classList.remove('open');
+    await ensureUnlockedThen(path.startsWith('/api/lineage/') ? openDevVerifyModal : loadConfigStateAndOpen);
+    throw new Error(data.error || '会话已锁定，请重新验证管理密码');
+  }
+  return { status: resp.status, ok: resp.ok && data.ok !== false, data };
+}
+
+async function ensureUnlockedThen(actionFn) {
+  if (!DATA.liveServer || location.protocol === 'file:') {
+    authBox.innerHTML = `
+      <div class="auth-title">请通过总览桌面入口打开</div>
+      <div class="auth-sub">
+        当前浏览的是离线静态快照（<code>file://</code>），不包含任何密钥与写入接口。<br/><br/>
+        请在桌面悬浮窗点击「<b>总览</b>」按钮（或运行 <code>py -3 jarvis_ctl.py cockpit</code>）进入实时管理模式。
+      </div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button class="cbtn pri" onclick="authMask.classList.remove('open')">知道了</button>
+      </div>`;
+    authMask.classList.add('open');
+    return;
+  }
+
+  try {
+    const { data } = await apiCall('/api/auth/status');
+    if (data.overview) applyOverviewSnapshot(data.overview);
+    if (data.unlocked) {
+      await actionFn();
+      return;
+    }
+    pendingUnlockCallback = actionFn;
+    renderAuthModal(Boolean(data.initialized), Number(data.locked_sec || 0));
+  } catch (err) {
+    authBox.innerHTML = `
+      <div class="auth-title">本机配置服务未响应</div>
+      <div class="auth-sub">请从桌面悬浮窗重新点击「总览」启动本机微服务。（${esc(err.message)}）</div>
+      <div style="display:flex;justify-content:flex-end;"><button class="cbtn" onclick="authMask.classList.remove('open')">关闭</button></div>`;
+    authMask.classList.add('open');
+  }
+}
+
+async function openConfigCenter(targetTab = null) {
+  closeDrawer();
+  if (targetTab) activeCfgTab = targetTab;
+  await ensureUnlockedThen(loadConfigStateAndOpen);
+}
+
+function renderAuthModal(initialized, lockedSec = 0) {
+  if (!initialized) {
+    authBox.innerHTML = `
+      <div class="auth-title">首次使用 · 设置本机管理密码</div>
+      <div class="auth-sub">该密码仅以单向哈希保存在当前电脑本地（不上传云端、不入版本库），用于保护账号切换、API 密钥与模型路由设置。</div>
+      <label class="cfg-lbl">设置管理密码（至少 4 位）</label>
+      <input type="password" id="setupPw1" class="cfg-inp" placeholder="输入管理密码…" style="margin-bottom:10px;"/>
+      <label class="cfg-lbl">再次确认密码</label>
+      <input type="password" id="setupPw2" class="cfg-inp" placeholder="再次输入确认…" style="margin-bottom:12px;" onkeydown="if(event.key==='Enter')submitSetupPw()"/>
+      <div class="test-res err" id="authErrBox" style="margin-bottom:10px;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="cbtn" onclick="pendingUnlockCallback=null;authMask.classList.remove('open')">取消</button>
+        <button class="cbtn pri" onclick="submitSetupPw()">保存并继续</button>
+      </div>`;
+    authMask.classList.add('open');
+    setTimeout(() => document.getElementById('setupPw1')?.focus(), 50);
+  } else {
+    const lockHint = lockedSec > 0 ? `<div class="test-res err" style="display:block;margin-bottom:10px;">错误次数过多，请等待 ${lockedSec} 秒后再试</div>` : '';
+    authBox.innerHTML = `
+      <div class="auth-title">验证本机管理密码</div>
+      <div class="auth-sub">请输入本机管理密码以继续操作。</div>
+      ${lockHint}
+      <input type="password" id="loginPwInput" class="cfg-inp" placeholder="输入管理密码并按回车…" style="margin-bottom:12px;" onkeydown="if(event.key==='Enter')submitLoginPw()"/>
+      <div class="test-res err" id="authErrBox" style="margin-bottom:10px;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="cbtn" onclick="pendingUnlockCallback=null;authMask.classList.remove('open')">取消</button>
+        <button class="cbtn pri" onclick="submitLoginPw()">确认解锁 →</button>
+      </div>`;
+    authMask.classList.add('open');
+    setTimeout(() => document.getElementById('loginPwInput')?.focus(), 50);
+  }
+}
+
+async function submitSetupPw() {
+  const p1 = (document.getElementById('setupPw1')?.value || '').trim();
+  const p2 = (document.getElementById('setupPw2')?.value || '').trim();
+  const errEl = document.getElementById('authErrBox');
+  if (p1.length < 4) { errEl.textContent = '密码至少需要 4 位字符'; errEl.style.display = 'block'; return; }
+  if (p1 !== p2) { errEl.textContent = '两次输入的密码不一致'; errEl.style.display = 'block'; return; }
+  const { ok, data } = await apiCall('/api/auth/setup', 'POST', { password: p1 });
+  if (!ok) { errEl.textContent = data.error || '设置失败'; errEl.style.display = 'block'; return; }
+  authMask.classList.remove('open');
+  const cb = pendingUnlockCallback;
+  pendingUnlockCallback = null;
+  if (cb) await cb();
+  else await loadConfigStateAndOpen();
+}
+
+async function submitLoginPw() {
+  const pw = document.getElementById('loginPwInput')?.value || '';
+  const errEl = document.getElementById('authErrBox');
+  const { ok, data } = await apiCall('/api/auth/login', 'POST', { password: pw });
+  if (!ok) { errEl.textContent = data.error || '密码验证未通过'; errEl.style.display = 'block'; return; }
+  authMask.classList.remove('open');
+  const cb = pendingUnlockCallback;
+  pendingUnlockCallback = null;
+  if (cb) await cb();
+  else await loadConfigStateAndOpen();
+}
+
+/* ---------------- 左上角 J.A.R.V.I.S. 无痕 7 连击隐藏校验窗 ---------------- */
+const brandTitleEl = document.getElementById('brandTitle');
+let brandClickTimes = [];
+let devVerifyState = {
+  enrolled: false,
+  verified: false,
+  statusLabel: '',
+  enrollChallenge: '',
+  rebindExpanded: false,
+  pendingQrSvg: '',
+  pendingSecret: '',
+  feedbackOk: true,
+  feedbackMsg: ''
+};
+
+if (brandTitleEl) {
+  brandTitleEl.addEventListener('click', () => {
+    const now = performance.now();
+    brandClickTimes = brandClickTimes.filter(t => (now - t) <= 2500);
+    brandClickTimes.push(now);
+    if (brandClickTimes.length >= 7) {
+      brandClickTimes = [];
+      closeDrawer();
+      ensureUnlockedThen(openDevVerifyModal);
+    }
+  });
+}
+
+async function openDevVerifyModal() {
+  try {
+    const { ok, data } = await apiCall('/api/lineage/status');
+    if (ok) {
+      devVerifyState.enrolled = Boolean(data.enrolled || data.totp_bound);
+      devVerifyState.verified = Boolean(data.verified || data.creator_verified);
+      devVerifyState.statusLabel = data.status_label || (devVerifyState.enrolled ? '已绑定动态口令验证器' : '未绑定动态口令验证器');
+      devVerifyState.enrollChallenge = data.enroll_challenge || '';
+      applyTheme(devVerifyState.verified ? 'sovereign' : 'standard');
+    }
+  } catch (_) {}
+  devVerifyState.feedbackMsg = '';
+  renderDevVerifyModal();
+  devVerifyMask.classList.add('open');
+}
+
+async function refreshDevChallenge() {
+  try {
+    const { ok, data } = await apiCall('/api/lineage/challenge', 'POST', {});
+    if (ok && data.challenge) {
+      devVerifyState.enrollChallenge = data.challenge;
+      renderDevVerifyModal();
+    }
+  } catch (_) {}
+}
+
+function closeDevVerifyModal() {
+  devVerifyState.pendingQrSvg = '';
+  devVerifyState.pendingSecret = '';
+  devVerifyState.rebindExpanded = false;
+  devVerifyMask.classList.remove('open');
+}
+
+function renderDevVerifyModal() {
+  if (!devVerifyBox) return;
+  const stBadgeCls = devVerifyState.enrolled ? 'ok' : 'warn';
+  const stBadgeTxt = devVerifyState.statusLabel || (devVerifyState.enrolled ? '已绑定动态口令验证器' : '未绑定动态口令验证器');
+  const fbHtml = devVerifyState.feedbackMsg
+    ? `<div class="test-res ${devVerifyState.feedbackOk ? 'ok' : 'err'}" style="display:block;margin-bottom:10px;">${esc(devVerifyState.feedbackMsg)}</div>`
+    : '';
+
+  let bodyHtml = '';
+  if (devVerifyState.pendingQrSvg) {
+    bodyHtml = `
+      <div class="d-desc" style="margin-bottom:6px;">请使用手机 Authenticator 扫描下方二维码，并输入生成的 6 位动态码完成绑定：</div>
+      <div class="qr-frame">${devVerifyState.pendingQrSvg}</div>
+      <div class="mono" style="font-size:11px;color:var(--mut);text-align:center;margin-bottom:10px;word-break:break-all;">手动密钥：${esc(devVerifyState.pendingSecret)}</div>
+      <div style="display:flex;gap:8px;">
+        <input class="cfg-inp mono" id="dvConfirmCode" maxlength="6" placeholder="输入 6 位动态码…" onkeydown="if(event.key==='Enter')submitDevConfirm()"/>
+        <button class="cbtn pri" style="white-space:nowrap;" onclick="submitDevConfirm()">确认绑定</button>
+      </div>`;
+  } else if (devVerifyState.enrolled) {
+    const rebindSection = devVerifyState.rebindExpanded ? `
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed rgba(125,211,252,0.18);">
+        <label class="cfg-lbl">更换验证器设备（输入原验证器当前 6 位动态码或 jseal1: 根钥印章）</label>
+        <div style="display:flex;gap:8px;">
+          <input class="cfg-inp mono" id="dvRebindCurCode" maxlength="200" placeholder="当前 6 位动态码或 jseal1:…"/>
+          <button class="cbtn" style="white-space:nowrap;" onclick="startDevEnroll(true)">生成新二维码</button>
+        </div>
+      </div>` : `
+      <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
+        <button class="cbtn" style="font-size:11.5px;padding:4px 10px;" onclick="devVerifyState.rebindExpanded=true;renderDevVerifyModal()">更换验证器设备</button>
+        <span style="font-size:11px;color:var(--mut);">持续至撤销或进程退出</span>
+      </div>`;
+
+    bodyHtml = `
+      <label class="cfg-lbl">输入手机验证器上的 6 位动态码</label>
+      <div style="display:flex;gap:8px;">
+        <input class="cfg-inp mono" id="dvVerifyCode" maxlength="200" placeholder="6 位动态码…" onkeydown="if(event.key==='Enter')submitDevVerify()"/>
+        <button class="cbtn ok" style="white-space:nowrap;" onclick="submitDevVerify()">校验动态码</button>
+      </div>
+      ${rebindSection}`;
+  } else {
+    const chal = devVerifyState.enrollChallenge || '';
+    const cmdStr = chal ? `py -3 jarvis_ctl.py lineage --authorize-enroll ${chal}` : 'py -3 jarvis_ctl.py lineage --authorize-enroll';
+    bodyHtml = `
+      <div class="d-desc" style="margin-bottom:8px;">首次绑定须凭原作者离线 Ed25519 根私钥签发授权印章（防止非本人设备抢绑）：</div>
+      <div class="d-card" style="padding:8px 10px;margin-bottom:10px;">
+        <div class="cfg-row" style="margin-bottom:4px;">
+          <span style="font-size:11px;color:var(--mut);">一次性绑定挑战码（5 分钟有效）</span>
+          <button class="cbtn" style="padding:2px 8px;font-size:11px;" onclick="refreshDevChallenge()">刷新挑战</button>
+        </div>
+        <div class="mono" style="font-size:11px;color:var(--pri);word-break:break-all;">${esc(cmdStr)}</div>
+      </div>
+      <label class="cfg-lbl">粘贴原作者根私钥签发的 jseal1: 授权印章</label>
+      <div style="display:flex;gap:8px;">
+        <input class="cfg-inp mono" id="dvRootSealInput" placeholder="jseal1:chal:…" onkeydown="if(event.key==='Enter')startDevEnroll(false)"/>
+        <button class="cbtn pri" style="white-space:nowrap;" onclick="startDevEnroll(false)">核验并生成二维码</button>
+      </div>`;
+  }
+
+  devVerifyBox.innerHTML = `
+    <div class="cfg-row" style="margin-bottom:6px;">
+      <div class="auth-title" style="margin:0;">身份校验（2FA）</div>
+      <span class="tag ${stBadgeCls}">${esc(stBadgeTxt)}</span>
+    </div>
+    <div class="auth-sub" style="margin-bottom:12px;">仅用于原作者归属印记与老搭档交流语态共鸣；每个实例的当前使用者（Boss）始终保有最高控制与定制权。</div>
+    ${fbHtml}
+    ${bodyHtml}
+    <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+      <button class="cbtn" onclick="closeDevVerifyModal()">关闭</button>
+    </div>`;
+}
+
+async function startDevEnroll(isRebind) {
+  const curCode = isRebind ? (document.getElementById('dvRebindCurCode')?.value || '').trim() : '';
+  const authSeal = isRebind ? '' : (document.getElementById('dvRootSealInput')?.value || '').trim();
+  const { ok, data } = await apiCall('/api/lineage/enroll', 'POST', { current_code: curCode, auth_seal: authSeal });
+  if (!ok) {
+    devVerifyState.feedbackOk = false;
+    devVerifyState.feedbackMsg = data.error || '无法生成绑定二维码';
+    renderDevVerifyModal();
+    return;
+  }
+  devVerifyState.pendingQrSvg = data.qr_svg || '';
+  devVerifyState.pendingSecret = data.secret_b32 || '';
+  devVerifyState.feedbackMsg = '';
+  renderDevVerifyModal();
+}
+
+async function submitDevConfirm() {
+  const code = (document.getElementById('dvConfirmCode')?.value || '').trim();
+  const { ok, data } = await apiCall('/api/lineage/confirm', 'POST', { code });
+  if (!ok) {
+    devVerifyState.feedbackOk = false;
+    devVerifyState.feedbackMsg = data.error || '动态码校验未通过';
+    renderDevVerifyModal();
+    return;
+  }
+  devVerifyState.pendingQrSvg = '';
+  devVerifyState.pendingSecret = '';
+  devVerifyState.rebindExpanded = false;
+  devVerifyState.enrolled = true;
+  devVerifyState.verified = true;
+  devVerifyState.statusLabel = '已绑定动态口令验证器 · 当前会话已校验';
+  devVerifyState.feedbackOk = true;
+  devVerifyState.feedbackMsg = data.message || '动态口令验证器绑定成功';
+  applyTheme('sovereign');
+  void hydrateLiveOverview();
+  renderDevVerifyModal();
+}
+
+async function submitDevVerify() {
+  const code = (document.getElementById('dvVerifyCode')?.value || '').trim();
+  const { ok, data } = await apiCall('/api/lineage/verify', 'POST', { code });
+  devVerifyState.feedbackOk = ok;
+  devVerifyState.feedbackMsg = ok ? (data.message || '开发者身份校验通过') : (data.error || '动态码校验未通过');
+  if (ok) {
+    devVerifyState.verified = true;
+    devVerifyState.statusLabel = '已绑定动态口令验证器 · 当前会话已校验';
+    applyTheme('sovereign');
+    void hydrateLiveOverview();
+  }
+  renderDevVerifyModal();
+}
+
+/* ---------------- 配置中心主体逻辑 ---------------- */
+async function loadConfigStateAndOpen() {
+  const { ok, data } = await apiCall('/api/config/state');
+  if (!ok) return;
+  applyNewCfgState(data.state);
+  cfgMask.classList.add('open');
+  switchCfgTab(activeCfgTab);
+}
+
+function syncDraftSlotsFromState() {
+  draftRoutingSlots = JSON.parse(JSON.stringify((CFG_STATE && CFG_STATE.effective_slots) || {}));
+}
+
+function closeCfgModal() {
+  cfgMask.classList.remove('open');
+  if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+}
+
+async function lockAndCloseCfg() {
+  await apiCall('/api/auth/logout', 'POST', {});
+  CFG_STATE = null;
+  closeCfgModal();
+}
+
+function switchCfgTab(tab) {
+  activeCfgTab = tab;
+  document.getElementById('tabBtnProviders')?.classList.toggle('on', tab === 'providers');
+  document.getElementById('tabBtnRouting')?.classList.toggle('on', tab === 'routing');
+  document.getElementById('tabBtnSecurity')?.classList.toggle('on', tab === 'security');
+  if (tab === 'providers') renderProvidersTab();
+  else if (tab === 'routing') renderRoutingTab();
+  else renderSecurityTab();
+}
+
+function renderResultBox(id, res) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (res.ok) {
+    el.className = 'test-res ok';
+    el.textContent = `✓ ${cleanUiTerm(res.detail || ('连通正常 (' + res.latency_ms + ' ms)'))}`;
+  } else {
+    el.className = 'test-res err';
+    el.textContent = `✕ ${cleanUiTerm(res.error || '连接失败')}`;
+  }
+}
+
+async function runQuickTest(btnEl, resultBoxId, payload) {
+  const orig = btnEl.innerHTML;
+  btnEl.disabled = true;
+  btnEl.innerHTML = '测试中…';
+  try {
+    const { data } = await apiCall('/api/config/provider/test', 'POST', payload);
+    renderResultBox(resultBoxId, data);
+  } catch (e) {
+    renderResultBox(resultBoxId, { ok: false, error: e.message });
+  } finally {
+    btnEl.disabled = false;
+    btnEl.innerHTML = orig;
+  }
+}
+
+function startOauthProgressPolling() {
+  if (oauthPollTimer) clearInterval(oauthPollTimer);
+  oauthPollTimer = setInterval(async () => {
+    if (!cfgMask.classList.contains('open')) {
+      clearInterval(oauthPollTimer); oauthPollTimer = null; return;
+    }
+    try {
+      const { ok, data } = await apiCall('/api/config/oauth/status');
+      if (!ok) return;
+      if (data.state) {
+        data.state.oauth_flows = data.flows || {};
+        applyNewCfgState(data.state);
+      }
+      const flows = data.flows || {};
+      const anyRunning = Object.values(flows).some(f => f && f.status === 'running');
+      if (activeCfgTab === 'providers') renderProvidersTab();
+      if (!anyRunning) {
+        clearInterval(oauthPollTimer); oauthPollTimer = null;
+      }
+    } catch (_) {}
+  }, 2500);
+}
+
+async function triggerOauthAction(target, btnEl) {
+  const orig = btnEl.innerHTML;
+  btnEl.disabled = true;
+  btnEl.innerHTML = '请稍候…';
+  try {
+    const { ok, data } = await apiCall('/api/config/oauth/launch', 'POST', { target });
+    if (data.state) applyNewCfgState(data.state);
+    showCfgToast(cleanUiTerm(data.message || data.error || '操作已提交'), ok);
+    if (activeCfgTab === 'providers') renderProvidersTab();
+    if (ok && data.status === 'running') startOauthProgressPolling();
+  } catch (e) {
+    showCfgToast(e.message, false);
+  } finally {
+    btnEl.disabled = false;
+    btnEl.innerHTML = orig;
+  }
+}
+
+/* ---------------- Tab 1: 账号与 API 渠道 ---------------- */
+function renderProvidersTab() {
+  if (!CFG_STATE) return;
+  const bpMap = {};
+  (CFG_STATE.builtin_providers || []).forEach(p => bpMap[p.id] = p);
+  const agy = bpMap.agy || {};
+  const codex = bpMap.codex || {};
+  const dom = bpMap.domestic || {};
+  const oai = bpMap.watergate_openai || {};
+  const gem = bpMap.watergate_gemini || {};
+  const customs = CFG_STATE.custom_providers || [];
+  const flows = CFG_STATE.oauth_flows || {};
+  const apiReady = [dom, oai, gem, ...customs].some(p => p.connected);
+
+  const renderOauthCard = (p, targetKey, friendlyName, installUrl) => {
+    const fl = flows[targetKey];
+    const flowHtml = fl && fl.message
+      ? `<div class="test-res ${fl.status === 'error' ? 'err' : (fl.status === 'done' ? 'ok' : 'info')}" style="display:block;">${esc(cleanUiTerm(fl.message))}</div>`
+      : '';
+    return `
+      <details class="cfg-card" ${p.healthy || fl?.message ? 'open' : ''}>
+        <summary style="cursor:pointer">
+          <span class="d-name">${esc(friendlyName)}</span>
+          <span class="tag ${p.healthy ? 'ok' : ''}">${p.healthy ? '已就绪 · 已登录' : esc(p.badge || '待检查')}</span>
+        </summary>
+        <div class="d-desc">${esc(cleanUiTerm(p.detail || ''))}</div>
+        <div class="mdl-pills">${(p.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
+        <div class="cfg-row" style="margin-top:auto;padding-top:4px;">
+          <div style="display:flex;gap:7px;flex-wrap:wrap;">
+            ${!p.installed ? `<a class="cbtn" href="${installUrl}" target="_blank" rel="noopener noreferrer">安装 CLI</a>` : ''}
+            <button class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)">${p.healthy ? '切换账号 / 重登' : '登录账号'}</button>
+            ${p.healthy ? `<button class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})">连通测试</button>` : ''}
+            ${targetKey === 'agy' && p.healthy ? '<button class="cbtn" onclick="triggerOauthAction(\'refresh_models\', this)">刷新模型</button>' : ''}
+          </div>
+        </div>
+        ${flowHtml}
+        <div class="test-res" id="tres_${targetKey}"></div>
+      </details>`;
+  };
+
+  let editorHtml = '';
+  if (editingCustom !== null) {
+    const ec = editingCustom;
+    const tplBtns = (CFG_STATE.templates || []).map(t =>
+      `<button class="chip-btn" onclick="applyProviderTemplate('${esc(t.template_id)}')">${esc(t.name)}</button>`
+    ).join('');
+    const modelsStr = (ec.models || []).join(', ');
+    editorHtml = `
+      <div class="cfg-card hi" style="margin-bottom:16px;">
+        <div class="cfg-row">
+          <span class="d-name" style="color:var(--cyan);font-size:14px;">${ec._isEdit ? '编辑自定义 API 渠道' : '新增第三方 API 渠道（点下方模板自动填好地址与协议）'}</span>
+          <button class="cbtn" onclick="editingCustom=null;renderProvidersTab()">收起</button>
+        </div>
+        <div class="chip-row" style="margin:2px 0 4px;">${tplBtns}</div>
+        <div class="cfg-grid-3" style="margin-bottom:6px;">
+          <div>
+            <label class="cfg-lbl">渠道名称（如：硅基流动 / OpenRouter）</label>
+            <input class="cfg-inp" id="ec_name" value="${esc(ec.name || '')}" placeholder="例如：硅基流动"/>
+          </div>
+          <div>
+            <label class="cfg-lbl">对话唤醒简称（逗号分隔，发“切到 简称”即可切换）</label>
+            <input class="cfg-inp" id="ec_aliases" value="${esc((ec.aliases || []).join(', '))}" placeholder="例如：硅基, sf"/>
+          </div>
+          <div>
+            <label class="cfg-lbl">接口协议格式</label>
+            <select class="cfg-sel" id="ec_protocol">
+              <option value="openai" ${ec.protocol==='openai'?'selected':''}>OpenAI 兼容 (/chat/completions)</option>
+              <option value="anthropic" ${ec.protocol==='anthropic'?'selected':''}>Anthropic Claude 原生 (/v1/messages)</option>
+              <option value="gemini" ${ec.protocol==='gemini'?'selected':''}>Google Gemini 原生 (:generateContent)</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-grid-3" style="margin-bottom:6px;">
+          <div>
+            <label class="cfg-lbl">接口地址 Base URL</label>
+            <input class="cfg-inp mono" id="ec_base_url" value="${esc(ec.base_url || '')}" placeholder="https://api.siliconflow.cn/v1"/>
+          </div>
+          <div>
+            <label class="cfg-lbl">API Key ${ec.has_key ? `(已存 ${esc(ec.api_key_masked)}，留空保持不变)` : ''}</label>
+            <input type="password" class="cfg-inp mono" id="ec_api_key" value="" placeholder="${ec.has_key ? '留空沿用原密钥，输入新值即覆盖' : '粘贴 sk-... 密钥'}"/>
+          </div>
+          <div>
+            <label class="cfg-lbl">网络代理策略</label>
+            <select class="cfg-sel" id="ec_proxy">
+              <option value="auto" ${(ec.use_proxy||'auto')==='auto'?'selected':''}>自动分流（按目标域名选择直连或本机代理）</option>
+              <option value="direct" ${ec.use_proxy==='direct'?'selected':''}>强制直连</option>
+              <option value="proxy" ${ec.use_proxy==='proxy'?'selected':''}>强制走本机代理 (:7890)</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-grid-2" style="margin-bottom:6px;">
+          <div>
+            <div class="cfg-row" style="margin-bottom:3px;">
+              <label class="cfg-lbl" style="margin:0;">可用模型 ID 列表（逗号分隔）</label>
+              <button class="cbtn" style="padding:2px 9px;font-size:11px;" onclick="pullDraftModels(this)">拉取模型列表</button>
+            </div>
+            <input class="cfg-inp mono" id="ec_models" value="${esc(modelsStr)}" placeholder="deepseek-ai/DeepSeek-V3, deepseek-ai/DeepSeek-R1"/>
+            <div class="mdl-pills" id="ec_fetched_pills" style="margin-top:5px;"></div>
+          </div>
+          <div>
+            <label class="cfg-lbl">默认模型（留空默认取列表第 1 个）</label>
+            <input class="cfg-inp mono" id="ec_default_model" value="${esc(ec.default_model || '')}" placeholder="例如：deepseek-ai/DeepSeek-V3"/>
+          </div>
+        </div>
+        <div class="cfg-row" style="padding-top:4px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="cbtn ok" onclick="testCustomDraft(this)">连通测试</button>
+            <button class="cbtn pri" onclick="saveCustomDraft(this)">保存并启用</button>
+            <button class="cbtn" onclick="editingCustom=null;renderProvidersTab()">取消</button>
+          </div>
+        </div>
+        <div class="test-res" id="tres_custom_draft"></div>
+      </div>`;
+  }
+
+  const customCardsHtml = customs.length ? customs.map((cp, idx) => `
+    <div class="cfg-card" style="opacity:${cp.enabled ? '1' : '0.62'}">
+      <div class="cfg-row">
+        <div style="display:flex;align-items:center;gap:7px;">
+          <span class="d-name">${esc(cp.name)}</span>
+          <span class="tag blue">${esc(cp.protocol.toUpperCase())}</span>
+        </div>
+        <span class="tag ${cp.enabled ? 'ok' : 'warn'}">${cp.enabled ? '已启用' : '已停用'}</span>
+      </div>
+      <div class="mono" style="font-size:11px;color:var(--mut);word-break:break-all;">${esc(cp.base_url)} · Key: ${cp.has_key ? esc(cp.api_key_masked) : '未配'}</div>
+      <div class="mdl-pills">${(cp.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
+      <div class="d-desc" style="margin:0;font-size:11.5px;color:var(--pri);">对话切换口令：「切到 ${esc((cp.aliases && cp.aliases[0]) || cp.name)}」</div>
+      <div class="cfg-row" style="margin-top:auto;padding-top:4px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="cbtn ok" onclick="runQuickTest(this, 'tres_cp_${idx}', {provider_id:'${esc(cp.id)}'})">连通测试</button>
+          <button class="cbtn" onclick="openEditCustom(${idx})">编辑</button>
+          <button class="cbtn" onclick="toggleCustomProvider('${esc(cp.id)}', ${!cp.enabled})">${cp.enabled ? '停用' : '启用'}</button>
+          <button class="cbtn danger" onclick="deleteCustomProvider('${esc(cp.id)}', '${esc(cp.name)}')">删除</button>
+        </div>
+      </div>
+      <div class="test-res" id="tres_cp_${idx}"></div>
+    </div>`).join('') : `<div class="d-card"><div class="d-desc">尚未添加第三方 API 渠道。点击右上角「<b>+ 新增 API 渠道</b>」可接入硅基流动、OpenRouter、阿里云百炼、Kimi 或任意兼容接口。</div></div>`;
+
+  cfgBody.innerHTML = `
+    <div class="sec-title" style="margin-top:0;">第一步：连接你的 AI 大脑（任选任意一种方式即可点亮）</div>
+    <details class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
+    <summary style="cursor:pointer"><b>API Key 快速接入</b>（推荐新手 · 支持 DeepSeek / OpenAI / Gemini / 硅基流动 / OpenRouter 等）${apiReady ? '<span class="tag ok">已就绪</span>' : ''}</summary>
+    <div class="cfg-grid-3">
+      <div class="cfg-card">
+        <div class="cfg-row">
+          <span class="d-name">直连备用 API</span>
+          <span class="tag ${dom.has_key ? 'ok' : 'warn'}">${dom.has_key ? esc(dom.api_key_masked) : '未配密钥'}</span>
+        </div>
+        <div>
+          <label class="cfg-lbl">接口地址 Base URL</label>
+          <input class="cfg-inp mono" id="bi_dom_url" value="${esc(dom.base_url || 'https://api.deepseek.com/v1')}"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">API Key（留空保持不变）</label>
+          <input type="password" class="cfg-inp mono" id="bi_dom_key" placeholder="${dom.has_key ? '已存 ' + esc(dom.api_key_masked) : '输入 DOMESTIC_API_KEY'}"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">默认模型</label>
+          <input class="cfg-inp mono" id="bi_dom_model" value="${esc(dom.default_model || 'deepseek-chat')}"/>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
+          <button class="cbtn ok" onclick="testBuiltinDom(this)">连通测试</button>
+          <button class="cbtn pri" onclick="saveBuiltinDom(this)">保存</button>
+          <button class="cbtn" onclick="syncDomToEcs(this)" title="同步至云端节点供本机关机时顶班使用">同步至云端</button>
+        </div>
+        <div class="test-res" id="tres_bi_dom"></div>
+      </div>
+
+      <div class="cfg-card">
+        <div class="cfg-row">
+          <span class="d-name">OpenAI 官方按量备用</span>
+          <span class="tag ${oai.has_key ? 'ok' : 'warn'}">${oai.has_key ? esc(oai.api_key_masked) : '未配密钥'}</span>
+        </div>
+        <div>
+          <label class="cfg-lbl">接口地址 Base URL</label>
+          <input class="cfg-inp mono" id="bi_oai_url" value="${esc(oai.base_url || 'https://api.openai.com/v1')}"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">API Key（留空保持不变）</label>
+          <input type="password" class="cfg-inp mono" id="bi_oai_key" placeholder="${oai.has_key ? '已存 ' + esc(oai.api_key_masked) : '输入 OPENAI_API_KEY'}"/>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1.2fr;gap:6px;">
+          <div>
+            <label class="cfg-lbl">主管家月上限 ($)</label>
+            <input type="number" step="0.5" class="cfg-inp mono" id="bi_oai_cap" value="${esc(oai.monthly_cap_usd ?? 12)}"/>
+          </div>
+          <div>
+            <label class="cfg-lbl">默认模型</label>
+            <input class="cfg-inp mono" id="bi_oai_go" value="${esc(oai.go_model || 'gpt-6.2-sol')}"/>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
+          <button class="cbtn ok" onclick="testBuiltinOai(this)">连通测试</button>
+          <button class="cbtn pri" onclick="saveBuiltinOai(this)">保存</button>
+        </div>
+        <div class="test-res" id="tres_bi_oai"></div>
+      </div>
+
+      <div class="cfg-card">
+        <div class="cfg-row">
+          <span class="d-name">Gemini 官方按量备用</span>
+          <span class="tag ${gem.has_key ? 'ok' : 'warn'}">${gem.has_key ? esc(gem.api_key_masked) : '未配密钥'}</span>
+        </div>
+        <div>
+          <label class="cfg-lbl">接口地址 Base URL</label>
+          <input class="cfg-inp mono" id="bi_gem_url" value="${esc(gem.base_url || 'https://generativelanguage.googleapis.com/v1beta')}"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">API Key（留空保持不变）</label>
+          <input type="password" class="cfg-inp mono" id="bi_gem_key" placeholder="${gem.has_key ? '已存 ' + esc(gem.api_key_masked) : '输入 GEMINI_API_KEY'}"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">主管家月上限 ($ USD)</label>
+          <input type="number" step="0.5" class="cfg-inp mono" id="bi_gem_cap" value="${esc(gem.monthly_cap_usd ?? 28)}"/>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
+          <button class="cbtn ok" onclick="testBuiltinGem(this)">连通测试</button>
+          <button class="cbtn pri" onclick="saveBuiltinGem(this)">保存</button>
+        </div>
+        <div class="test-res" id="tres_bi_gem"></div>
+      </div>
+    </div>
+
+    <div class="cfg-row" style="margin:14px 0 8px;">
+      <span class="sec-title" style="margin:0;">自定义第三方 API 渠道</span>
+      <button class="cbtn pri" onclick="openNewCustom()">+ 新增 API 渠道</button>
+    </div>
+    ${editorHtml}
+    <div class="cfg-grid-2">${customCardsHtml}</div>
+    </details>
+    ${renderOauthCard(codex, 'codex', 'OpenAI Codex (ChatGPT 订阅 CLI)', 'https://developers.openai.com/codex/cli/')}
+    ${renderOauthCard(agy, 'agy', 'Google Antigravity (Gemini / Claude 订阅 CLI)', 'https://antigravity.google/')}
+  `;
+}
+
+function testBuiltinDom(btn) {
+  const k = document.getElementById('bi_dom_key')?.value.trim();
+  runQuickTest(btn, 'tres_bi_dom', {
+    provider_id: 'domestic',
+    base_url: document.getElementById('bi_dom_url')?.value.trim(),
+    api_key: k || '__KEEP__',
+    model: document.getElementById('bi_dom_model')?.value.trim()
+  });
+}
+async function saveBuiltinDom(btn) {
+  const k = document.getElementById('bi_dom_key')?.value.trim();
+  btn.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/config/provider/save', 'POST', {
+      action: 'save_builtin', id: 'domestic',
+      base_url: document.getElementById('bi_dom_url')?.value.trim(),
+      default_model: document.getElementById('bi_dom_model')?.value.trim(),
+      api_key: k || '__KEEP__'
+    });
+    if (data.state) applyNewCfgState(data.state);
+    showCfgToast(ok ? '直连备用 API 已保存' : data.error, ok);
+    renderProvidersTab();
+  } finally { btn.disabled = false; }
+}
+async function syncDomToEcs(btn) {
+  const orig = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '同步中…';
+  try {
+    const { ok, data } = await apiCall('/api/config/sync-ecs', 'POST', {});
+    showCfgToast(data.message || data.error, ok);
+  } catch (e) { showCfgToast(e.message, false); }
+  finally { btn.disabled = false; btn.innerHTML = orig; }
+}
+
+function testBuiltinOai(btn) {
+  const k = document.getElementById('bi_oai_key')?.value.trim();
+  runQuickTest(btn, 'tres_bi_oai', {
+    provider_id: 'watergate_openai',
+    base_url: document.getElementById('bi_oai_url')?.value.trim(),
+    api_key: k || '__KEEP__',
+    model: document.getElementById('bi_oai_go')?.value.trim()
+  });
+}
+async function saveBuiltinOai(btn) {
+  const k = document.getElementById('bi_oai_key')?.value.trim();
+  btn.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/config/provider/save', 'POST', {
+      action: 'save_builtin', id: 'watergate_openai',
+      base_url: document.getElementById('bi_oai_url')?.value.trim(),
+      monthly_cap_usd: Number(document.getElementById('bi_oai_cap')?.value || 12),
+      go_model: document.getElementById('bi_oai_go')?.value.trim(),
+      api_key: k || '__KEEP__'
+    });
+    if (data.state) applyNewCfgState(data.state);
+    showCfgToast(ok ? 'OpenAI 备用配置已保存' : data.error, ok);
+    renderProvidersTab();
+  } finally { btn.disabled = false; }
+}
+
+function testBuiltinGem(btn) {
+  const k = document.getElementById('bi_gem_key')?.value.trim();
+  runQuickTest(btn, 'tres_bi_gem', {
+    provider_id: 'watergate_gemini',
+    base_url: document.getElementById('bi_gem_url')?.value.trim(),
+    api_key: k || '__KEEP__',
+    model: 'gemini-2.5-flash'
+  });
+}
+async function saveBuiltinGem(btn) {
+  const k = document.getElementById('bi_gem_key')?.value.trim();
+  btn.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/config/provider/save', 'POST', {
+      action: 'save_builtin', id: 'watergate_gemini',
+      base_url: document.getElementById('bi_gem_url')?.value.trim(),
+      monthly_cap_usd: Number(document.getElementById('bi_gem_cap')?.value || 28),
+      api_key: k || '__KEEP__'
+    });
+    if (data.state) applyNewCfgState(data.state);
+    showCfgToast(ok ? 'Gemini 备用配置已保存' : data.error, ok);
+    renderProvidersTab();
+  } finally { btn.disabled = false; }
+}
+
+function openNewCustom() {
+  const firstTpl = (CFG_STATE.templates || [])[0] || {};
+  editingCustom = {
+    _isEdit: false, id: '', name: firstTpl.name || '', aliases: firstTpl.aliases || [],
+    protocol: firstTpl.protocol || 'openai', base_url: firstTpl.base_url || 'https://',
+    use_proxy: firstTpl.use_proxy || 'auto', models: firstTpl.models || [],
+    default_model: (firstTpl.models && firstTpl.models[0]) || '', has_key: false
+  };
+  renderProvidersTab();
+}
+function openEditCustom(idx) {
+  const cp = (CFG_STATE.custom_providers || [])[idx];
+  if (!cp) return;
+  editingCustom = { ...JSON.parse(JSON.stringify(cp)), _isEdit: true };
+  renderProvidersTab();
+}
+function applyProviderTemplate(tplId) {
+  const tpl = (CFG_STATE.templates || []).find(t => t.template_id === tplId);
+  if (!tpl || !editingCustom) return;
+  editingCustom.id = editingCustom._isEdit ? editingCustom.id : tpl.id;
+  editingCustom.name = tpl.name;
+  editingCustom.aliases = tpl.aliases || [];
+  editingCustom.protocol = tpl.protocol;
+  editingCustom.base_url = tpl.base_url;
+  editingCustom.use_proxy = tpl.use_proxy || 'auto';
+  editingCustom.models = tpl.models || [];
+  editingCustom.default_model = (tpl.models && tpl.models[0]) || '';
+  renderProvidersTab();
+}
+function collectCustomForm() {
+  const k = document.getElementById('ec_api_key')?.value.trim();
+  const modelsRaw = document.getElementById('ec_models')?.value || '';
+  const models = modelsRaw.split(/[,，\n;]+/).map(s => s.trim()).filter(Boolean);
+  return {
+    id: editingCustom?.id || '',
+    name: document.getElementById('ec_name')?.value.trim() || '自定义 API',
+    aliases: (document.getElementById('ec_aliases')?.value || '').split(/[,，\s;]+/).map(s => s.trim()).filter(Boolean),
+    protocol: document.getElementById('ec_protocol')?.value || 'openai',
+    base_url: document.getElementById('ec_base_url')?.value.trim() || '',
+    use_proxy: document.getElementById('ec_proxy')?.value || 'auto',
+    api_key: k ? k : '__KEEP__',
+    models,
+    default_model: document.getElementById('ec_default_model')?.value.trim() || (models[0] || ''),
+    enabled: editingCustom?.enabled !== false
+  };
+}
+function testCustomDraft(btn) {
+  const form = collectCustomForm();
+  runQuickTest(btn, 'tres_custom_draft', { ...form, provider_id: form.id || 'draft', model: form.default_model });
+}
+async function pullDraftModels(btn) {
+  const form = collectCustomForm();
+  const orig = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '拉取中…';
+  try {
+    const { ok, data } = await apiCall('/api/config/provider/models', 'POST', { ...form, provider_id: form.id || 'draft' });
+    if (!ok) { renderResultBox('tres_custom_draft', { ok: false, error: data.error }); return; }
+    const fetched = data.models || [];
+    const curInput = document.getElementById('ec_models');
+    if (curInput && !curInput.value.trim()) {
+      curInput.value = fetched.slice(0, 6).join(', ');
+      const defInp = document.getElementById('ec_default_model');
+      if (defInp && !defInp.value.trim() && fetched[0]) defInp.value = fetched[0];
+    }
+    const pillBox = document.getElementById('ec_fetched_pills');
+    if (pillBox) {
+      pillBox.innerHTML = fetched.slice(0, 40).map(m =>
+        `<span class="mdl-pill" style="cursor:pointer;" title="点击加入可用模型" onclick="addFetchedModelPill('${esc(m)}')">+ ${esc(m)}</span>`
+      ).join('');
+    }
+    showCfgToast(`已获取 ${fetched.length} 个模型，点击下方标签可快速添加`, true);
+  } catch (e) {
+    renderResultBox('tres_custom_draft', { ok: false, error: e.message });
+  } finally { btn.disabled = false; btn.innerHTML = orig; }
+}
+function addFetchedModelPill(m) {
+  const inp = document.getElementById('ec_models');
+  if (!inp) return;
+  const list = inp.value.split(/[,，\n;]+/).map(s => s.trim()).filter(Boolean);
+  if (!list.includes(m)) list.push(m);
+  inp.value = list.join(', ');
+  const defInp = document.getElementById('ec_default_model');
+  if (defInp && !defInp.value.trim()) defInp.value = m;
+}
+async function saveCustomDraft(btn) {
+  const form = collectCustomForm();
+  btn.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/config/provider/save', 'POST', { action: 'upsert_custom', ...form });
+    if (!ok) { showCfgToast(data.error || '保存失败', false); return; }
+    applyNewCfgState(data.state);
+    editingCustom = null;
+    showCfgToast(`渠道「${form.name}」已保存`, true);
+    renderProvidersTab();
+  } finally { btn.disabled = false; }
+}
+async function toggleCustomProvider(id, enabled) {
+  const { ok, data } = await apiCall('/api/config/provider/save', 'POST', { action: 'toggle_custom', id, enabled });
+  if (ok && data.state) { applyNewCfgState(data.state); renderProvidersTab(); }
+}
+async function deleteCustomProvider(id, name) {
+  if (!confirm(`确定删除自定义渠道「${name}」吗？`)) return;
+  const { ok, data } = await apiCall('/api/config/provider/save', 'POST', { action: 'delete_custom', id });
+  if (ok && data.state) { applyNewCfgState(data.state); showCfgToast(`已删除 ${name}`, true); renderProvidersTab(); }
+}
+
+/* ---------------- Tab 2: 六档模型分配（严格同步模型真实档位，零虚标） ---------------- */
+function extractAgyBakedEffort(modelName) {
+  const m = String(modelName || '').match(/\(\s*(xhigh|high|medium|low)\s*\)\s*$|-(xhigh|high|medium|low)\s*$/i);
+  if (!m) return null;
+  return (m[1] || m[2] || '').toLowerCase();
+}
+
+function getProviderCatalogForRouting() {
+  const list = [];
+  (CFG_STATE.builtin_providers || []).filter(p => (p.connected ?? p.healthy) && p.models?.length).forEach(p => {
+    list.push({ id: p.id, name: cleanUiTerm(p.name), models: p.models || [] });
+  });
+  (CFG_STATE.custom_providers || []).filter(c => c.enabled && c.has_key && c.models?.length).forEach(c => {
+    list.push({ id: `custom:${c.id}`, name: `${c.name}`, models: c.models || [] });
+  });
+  return list;
+}
+
+function renderRoutingTab() {
+  if (!CFG_STATE) return;
+  const catalog = getProviderCatalogForRouting();
+  if (!catalog.length) {
+    cfgBody.innerHTML = '<div class="d-card">连接上方任一账号或 API Key 后，系统将自动为您分配六档模型（也可随时微调）。</div>';
+    return;
+  }
+  const catMap = {};
+  catalog.forEach(p => catMap[p.id] = p);
+
+  const presetLabels = {
+    system_default: '系统默认自动对齐',
+    default_dual_oauth: '双订阅常规方案',
+    dec08_post_gpt: '停 GPT 后 · 全 Gemini + API 方案',
+    pure_api: '纯 API 独立方案',
+    custom: '自定义手动分配'
+  };
+  const curPresetLbl = presetLabels[CFG_STATE.active_preset] || CFG_STATE.active_preset;
+
+  const renderTierSelector = (slotKey, tierKey, labelTxt, allowNone) => {
+    const slotObj = draftRoutingSlots[slotKey] || {};
+    const cur = slotObj[tierKey] || {};
+    const curPid = cur.provider_id || (allowNone ? 'none' : '');
+    const provModels = (catMap[curPid]?.models || []).slice();
+
+    const provOpts = [
+      ...(!catMap[curPid] && curPid !== 'none' ? ['<option value="" selected disabled>未连接 · 请选择</option>'] : []),
+      ...(allowNone ? [`<option value="none" ${curPid==='none'?'selected':''}>— 不设${labelTxt} —</option>`] : []),
+      ...catalog.map(p => `<option value="${esc(p.id)}" ${p.id===curPid?'selected':''}>${esc(p.name)}</option>`)
+    ].join('');
+
+    const disabledAttr = !catMap[curPid] ? 'disabled' : '';
+    const mdlOpts = curPid === 'none'
+      ? '<option value="">—</option>'
+      : provModels.map(m => `<option value="${esc(m)}" ${m===cur.model?'selected':''}>${esc(m)}</option>`).join('');
+
+    const bakedEff = curPid === 'agy' ? extractAgyBakedEffort(cur.model) : null;
+    const eff = bakedEff || cur.effort || 'medium';
+    return `
+      <div class="slot-tier-row">
+        <span style="font-size:11.5px;font-weight:700;color:${tierKey==='primary'?'var(--cyan)':'var(--mut)'};">${labelTxt}</span>
+        <select class="cfg-sel" onchange="onSlotProvChange('${slotKey}','${tierKey}',this.value)">${provOpts}</select>
+        <select class="cfg-sel mono" ${disabledAttr} onchange="onSlotModelChange('${slotKey}','${tierKey}',this.value)">${mdlOpts}</select>
+        <select class="cfg-sel" ${disabledAttr} onchange="onSlotEffortChange('${slotKey}','${tierKey}',this.value)">
+          <option value="low" ${eff==='low'?'selected':''}>思考: 低</option>
+          <option value="medium" ${eff==='medium'?'selected':''}>思考: 中</option>
+          <option value="high" ${eff==='high'?'selected':''}>思考: 高</option>
+          <option value="xhigh" ${eff==='xhigh'?'selected':''}>思考: 极高</option>
+        </select>
+        <button class="cbtn" style="padding:5px 7px;" ${disabledAttr} title="手动输入模型 ID" onclick="promptCustomSlotModel('${slotKey}','${tierKey}')">✎</button>
+      </div>`;
+  };
+
+  const slotCards = (CFG_STATE.slot_definitions || []).map(sd => `
+    <div class="cfg-card">
+      <div class="cfg-row">
+        <div>
+          <div class="d-name" style="font-size:14px;color:var(--cyan);">${esc(sd.title)}</div>
+          <div class="d-desc" style="margin-top:2px;">${esc(sd.subtitle)}</div>
+        </div>
+        <button class="cbtn ok" onclick="testSlotPrimary('${esc(sd.slot)}', this)">实测本档</button>
+      </div>
+      ${renderTierSelector(sd.slot, 'primary', '主力模型', false)}
+      ${renderTierSelector(sd.slot, 'fallback_1', '备选 1', true)}
+      ${renderTierSelector(sd.slot, 'fallback_2', '备选 2', true)}
+      <div class="test-res" id="tres_slot_${esc(sd.slot)}"></div>
+    </div>`).join('');
+
+  cfgBody.innerHTML = `
+    <div class="cfg-card hi" style="margin-bottom:14px;">
+      <div class="cfg-row">
+        <div>
+          <span style="font-size:12.5px;color:var(--mut);">当前生效方案：</span>
+          <b style="font-size:13.5px;color:var(--ok);">${esc(curPresetLbl)}</b>
+        </div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap;">
+          <button class="cbtn" onclick="applyRoutingPreset('default_dual_oauth')">双订阅常规档</button>
+          <button class="cbtn pri" onclick="applyRoutingPreset('dec08_post_gpt')">全 Gemini + API 档</button>
+          <button class="cbtn" onclick="applyRoutingPreset('pure_api')">纯 API 档</button>
+          <button class="cbtn" onclick="applyRoutingPreset('system_default')">恢复系统默认</button>
+        </div>
+      </div>
+    </div>
+    <div class="cfg-grid-2">${slotCards}</div>
+    <div style="display:flex;justify-content:flex-end;gap:10px;padding-top:4px;">
+      <button class="cbtn pri" style="padding:10px 24px;font-size:13.5px;" onclick="saveCustomRoutingSlots(this)">保存六档模型分配（立即同步生效）</button>
+    </div>
+  `;
+}
+
+function onSlotProvChange(slotKey, tierKey, newPid) {
+  if (!draftRoutingSlots[slotKey]) draftRoutingSlots[slotKey] = {};
+  if (newPid === 'none') {
+    draftRoutingSlots[slotKey][tierKey] = null;
+  } else {
+    const cat = getProviderCatalogForRouting().find(p => p.id === newPid);
+    const firstModel = (cat && cat.models && cat.models[0]) || '';
+    const baked = newPid === 'agy' ? extractAgyBakedEffort(firstModel) : null;
+    const prevEff = baked || draftRoutingSlots[slotKey][tierKey]?.effort || 'medium';
+    draftRoutingSlots[slotKey][tierKey] = { provider_id: newPid, model: firstModel, effort: prevEff };
+  }
+  renderRoutingTab();
+}
+function onSlotModelChange(slotKey, tierKey, newModel) {
+  const item = draftRoutingSlots[slotKey]?.[tierKey];
+  if (!item) return;
+  item.model = newModel;
+  if (item.provider_id === 'agy') {
+    const baked = extractAgyBakedEffort(newModel);
+    if (baked) item.effort = baked;
+    renderRoutingTab();
+  }
+}
+function onSlotEffortChange(slotKey, tierKey, newEff) {
+  const item = draftRoutingSlots[slotKey]?.[tierKey];
+  if (!item) return;
+  item.effort = newEff;
+  if (item.provider_id === 'agy' && item.model) {
+    const effCap = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' }[newEff] || 'Medium';
+    const candidate = item.model.replace(/\(\s*(xhigh|high|medium|low)\s*\)\s*$/i, `(${effCap})`);
+    const cat = getProviderCatalogForRouting().find(p => p.id === 'agy');
+    if (cat && (cat.models || []).includes(candidate)) {
+      item.model = candidate;
+    } else {
+      const baked = extractAgyBakedEffort(item.model);
+      if (baked) item.effort = baked;
+    }
+    renderRoutingTab();
+  }
+}
+function promptCustomSlotModel(slotKey, tierKey) {
+  const cur = draftRoutingSlots[slotKey]?.[tierKey];
+  if (!cur) return;
+  const typed = prompt('请输入该渠道要调用的模型 ID：', cur.model || '');
+  if (typed !== null && typed.trim()) {
+    cur.model = typed.trim();
+    if (cur.provider_id === 'agy') {
+      const baked = extractAgyBakedEffort(cur.model);
+      if (baked) cur.effort = baked;
+    }
+    renderRoutingTab();
+  }
+}
+function testSlotPrimary(slotKey, btn) {
+  const pri = draftRoutingSlots[slotKey]?.primary;
+  if (!pri || !pri.provider_id) return;
+  const pid = pri.provider_id.startsWith('custom:') ? pri.provider_id.slice(7) : pri.provider_id;
+  runQuickTest(btn, `tres_slot_${slotKey}`, { provider_id: pid, model: pri.model });
+}
+async function applyRoutingPreset(presetName) {
+  const { ok, data } = await apiCall('/api/config/routing/save', 'POST', { preset: presetName });
+  if (ok && data.state) {
+    applyNewCfgState(data.state);
+    showCfgToast(data.message || '预设已应用并生效', true);
+    renderRoutingTab();
+  } else {
+    showCfgToast(data.error || '切换预设失败', false);
+  }
+}
+async function saveCustomRoutingSlots(btn) {
+  btn.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/config/routing/save', 'POST', {
+      active_preset: 'custom',
+      routing_slots: draftRoutingSlots
+    });
+    if (ok && data.state) {
+      applyNewCfgState(data.state);
+      showCfgToast(data.message || '六档模型分配已保存并同步更新', true);
+      renderRoutingTab();
+    } else {
+      showCfgToast(data.error || '保存失败', false);
+    }
+  } finally { btn.disabled = false; }
+}
+
+/* ---------------- Tab 3: 管理密码 ---------------- */
+function renderSecurityTab() {
+  cfgBody.innerHTML = `
+    <div class="cfg-grid-2">
+      <div class="cfg-card">
+        <div class="d-name" style="font-size:14px;color:var(--cyan);">修改本机管理密码</div>
+        <div>
+          <label class="cfg-lbl">当前管理密码</label>
+          <input type="password" class="cfg-inp" id="sec_cur_pw" placeholder="输入当前密码…"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">新管理密码（至少 4 位）</label>
+          <input type="password" class="cfg-inp" id="sec_new_pw1" placeholder="输入新密码…"/>
+        </div>
+        <div>
+          <label class="cfg-lbl">确认新密码</label>
+          <input type="password" class="cfg-inp" id="sec_new_pw2" placeholder="再次输入新密码…"/>
+        </div>
+        <div style="padding-top:4px;">
+          <button class="cbtn pri" onclick="submitChangePw(this)">更新管理密码</button>
+        </div>
+      </div>
+
+      <div class="cfg-card">
+        <div class="d-name" style="font-size:14px;color:var(--cyan);">本机访问与密钥保护规则</div>
+        <div class="d-desc" style="line-height:1.7;">
+          1. <b>本地回环绑定</b>：配置服务仅监听 <code>127.0.0.1:47295</code>，不向局域网或公网暴露端口。<br/>
+          2. <b>全链路密钥脱敏</b>：静态 <code>jarvis_cockpit.html</code> 不包含任何密钥，查询接口仅返回掩码。<br/>
+          3. <b>防暴力试错</b>：密码哈希存储于 <code>app/.cockpit_auth.json</code>，连续输错 5 次锁定 5 分钟。<br/>
+          4. <b>关窗自动回收</b>：关闭总览窗口约 12 秒后，本机微服务端进程自动退出。
+        </div>
+        <div style="margin-top:auto;padding-top:8px;">
+          <button class="cbtn danger" onclick="lockAndCloseCfg()">立即锁定并退出</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function submitChangePw(btn) {
+  const cur = document.getElementById('sec_cur_pw')?.value || '';
+  const n1 = (document.getElementById('sec_new_pw1')?.value || '').trim();
+  const n2 = (document.getElementById('sec_new_pw2')?.value || '').trim();
+  if (n1.length < 4) { showCfgToast('新密码至少需要 4 位字符', false); return; }
+  if (n1 !== n2) { showCfgToast('两次输入的新密码不一致', false); return; }
+  btn.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/auth/change-password', 'POST', { current_password: cur, new_password: n1 });
+    showCfgToast(data.message || data.error, ok);
+    if (ok) renderSecurityTab();
+  } finally { btn.disabled = false; }
+}

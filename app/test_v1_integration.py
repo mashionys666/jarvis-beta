@@ -136,7 +136,7 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
         routes_seen: list[str | None] = []
         statuses_seen: list[str] = []
 
-        async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff=""):
+        async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff="", **_):
             routes_seen.append(route.model)
             if "按平时那样省着点用" in prompt:
                 return "明白，已为您切回日常智能调度。[SESSION_CTL:auto]"
@@ -190,9 +190,11 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
                 self.assertIsNone(orch._channels["desktop"].sticky_mode)
                 self.assertEqual(orch.active_mode, "auto")
 
-                # CLI session_ctl pending file also switches channel cleanly
+                # Pending agent output needs a matching control cue from the user.
                 session_ctl.write_pending_session_ctl("set_mode", mode="sonnet", effort="high", channel="desktop")
                 self._ask_sync(orch, "收到请回复")
+                self.assertIsNone(orch._channels["desktop"].sticky_mode)
+                self._ask_sync(orch, "切到 Sonnet 高档")
                 self.assertEqual(orch._channels["desktop"].sticky_mode, "sonnet")
                 self.assertEqual(orch._channels["desktop"].sticky_effort, "high")
             finally:
@@ -438,8 +440,8 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
             "打开全息总览.vbs",
         ):
             self.assertNotIn(banned_copy, hud_src)
-        self.assertIn("好，翻篇了。", hud_src)
-        self.assertIn("稍等，正在核对细节", hud_src)
+        self.assertEqual(jarvis_hud.hud_text("reset_bubble", "zh-CN"), "好，翻篇了。")
+        self.assertEqual(jarvis_hud.hud_text("busy_hint", "zh-CN"), "稍等，正在核对细节")
         self.assertIn("from app.cockpit_window import open_cockpit", hud_src)
 
         # 3. Verify 0~8s wordless rhythm vs >8s calm status on lightweight HUD stub

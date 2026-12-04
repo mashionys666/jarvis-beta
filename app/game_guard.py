@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.cli_stream import CliResult, drain_cli_process
+from core.agy_quota import is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -880,6 +881,7 @@ async def run_agy_async(
         rolling = {"stdout": "", "stderr": ""}
         auth_hit = False
         invalid_model = False
+        quota_exhausted = False
 
         def terminate() -> None:
             job_guard.terminate_and_close()
@@ -891,7 +893,7 @@ async def run_agy_async(
                     pass
 
         def consume(chunk: bytes, pipe: str) -> None:
-            nonlocal auth_hit, invalid_model
+            nonlocal auth_hit, invalid_model, quota_exhausted
             if streamed is not None and pipe == "stdout":
                 streamed.feed(chunk)
                 if streamed.has_frames:
@@ -907,6 +909,8 @@ async def run_agy_async(
                 terminate()
             if "invalid model" in text.lower():
                 invalid_model = True
+            if pipe == "stderr" and streamed is not None:
+                quota_exhausted |= is_agy_quota_429(text)
             if streamed is None:
                 (stdout_chunks if pipe == "stdout" else stderr_chunks).append(chunk)
 
@@ -927,6 +931,8 @@ async def run_agy_async(
             "status": "ERROR" if streamed.failed else "OK",
         }, ensure_ascii=False)
         err_str = "invalid model" if invalid_model else ""
+        if (proc.returncode or streamed.failed) and (quota_exhausted or is_agy_quota_429(streamed.error)):
+            err_str = "HTTP 429"
         auth_hit = auth_hit or is_agy_auth_error_text(streamed.error)
     else:
         out_str = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()

@@ -96,9 +96,9 @@ ORCHESTRA_PERSPECTIVE_CONTRACT = SchemaContract(
 def find_agy_exe() -> str | None:
     found = shutil.which("agy")
     if found:
-        return found
+        return str(Path(found).resolve())
     candidate = Path(os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe"))
-    return str(candidate) if candidate.exists() else None
+    return str(candidate.resolve()) if candidate.exists() else None
 
 
 def find_codex_cmd() -> list[str] | None:
@@ -245,6 +245,8 @@ class ButlerPolicy(OrchestraPolicy):
         flat_prompt: str,
         tiers: dict[str, str],
     ) -> TaskResult:
+        from app.runners import resolve_agy_execution_cwd
+
         exe = find_agy_exe()
         if not exe:
             raise RuntimeError("未找到本机 agy.exe。")
@@ -259,15 +261,21 @@ class ButlerPolicy(OrchestraPolicy):
             "--model",
             model_name,
         ]
-        if task.execution_mode == ExecutionMode.AGENTIC_WORKSPACE and THESIS_DIR.exists():
-            cmd.extend(["--add-dir", str(THESIS_DIR)])
+        cwd = resolve_agy_execution_cwd(
+            task.metadata.get("agy_scope_prompt") or "",
+            attachments=task.metadata.get("agy_scope_attachments", ()),
+        )
+        if task.execution_mode == ExecutionMode.AGENTIC_WORKSPACE and THESIS_DIR.is_dir():
+            thesis_dir = THESIS_DIR.resolve()
+            if thesis_dir not in (cwd, ROOT_DIR.resolve()):
+                cmd.extend(["--add-dir", str(thesis_dir)])
 
         t0 = time.perf_counter()
         try:
             rc, out, err = await run_agy_async(
                 cmd,
                 flat_prompt.encode("utf-8"),
-                cwd=ROOT_DIR,
+                cwd=cwd,
                 timeout=max(30.0, float(task.timeout_sec)),
             )
         except asyncio.TimeoutError:

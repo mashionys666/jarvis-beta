@@ -420,7 +420,7 @@ class StickyModeAndTruthfulDisclosureTests(unittest.TestCase):
             routes_seen: list[tuple[str, str | None]] = []
             game_flag = {"on": False}
 
-            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff=""):
+            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff="", **_):
                 routes_seen.append((route.provider, route.model))
                 return "这是由真实目标模型给出的严谨分析结论。"
 
@@ -575,7 +575,7 @@ class ColloquialUpgradeAndZeroLeakEscalateTests(unittest.TestCase):
             calls: list[tuple[str | None, str]] = []
             game_flag = {"on": False}
 
-            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff=""):
+            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff="", **_):
                 calls.append((route.model, prompt))
                 if len(calls) == 1:
                     return "[ESCALATE:research_deep]"
@@ -738,7 +738,7 @@ class ColloquialUpgradeAndZeroLeakEscalateTests(unittest.TestCase):
         try:
             routes_seen: list[str | None] = []
 
-            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff=""):
+            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff="", **_):
                 routes_seen.append(route.model)
                 return "收到，请发相关文献，我按 Neon High 为您搭建 PPT 与讲稿。"
 
@@ -789,7 +789,7 @@ class ColloquialUpgradeAndZeroLeakEscalateTests(unittest.TestCase):
         try:
             routes_seen: list[tuple[str | None, str, str]] = []
 
-            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff=""):
+            async def _fake_agy_ask(prompt, route, vault_cards, guard_alerts, attachments=None, recent_handoff="", **_):
                 routes_seen.append((route.model, route.effort, route.tag))
                 return "Sonnet 审阅完成。"
 

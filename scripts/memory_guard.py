@@ -9,6 +9,7 @@ Jarvis OS — 自动记忆自净与容量守卫（零 Token 本地执行）
 4. 审计冷启动总行数是否触碰红线（TODAY ≤ 100 / profile+rules ≤ 120 / INDEX ≤ 25 / 单胶囊 ≤ 60）。
 5. 联动执行混合式抽屉记忆引擎向上折叠汇总（app/memory_tree.py）与 INDEX.md 抽屉指针刷新。
 6. 联动执行黑匣子滚删控容（scripts/blackbox_trim.py）。
+7. 审计 Agy 两个技能作用域，并归档 60 天零命中的技能。
 """
 
 from __future__ import annotations
@@ -385,6 +386,21 @@ def run_memory_guard(
         if cnt > BUDGETS["vault_card"]:
             alerts.append(f"vault/{fname} 超限 ({cnt}/{BUDGETS['vault_card']})")
 
+    from core.skill_governance import archive_stale_skills, audit_skills
+
+    archived_skills = []
+    try:
+        archived_skills = archive_stale_skills()
+    except (ImportError, OSError, ValueError) as exc:
+        alerts.append(f"技能归档失败 ({exc})")
+    try:
+        skill_audit = audit_skills()
+    except ImportError as exc:
+        skill_audit = {}
+        alerts.append(f"技能预算审计失败 ({exc})")
+    for scope, detail in skill_audit.items():
+        alerts.extend(f"skills/{scope} {message}" for message in detail["violations"])
+
     return {
         "archived_entries": archived_count,
         "cold_start_lines": cold_total,
@@ -393,6 +409,8 @@ def run_memory_guard(
         "memory_tree": tree_stats,
         "alerts": alerts,
         "blackbox": bb_stats,
+        "skill_audit": skill_audit,
+        "archived_skills": archived_skills,
     }
 
 

@@ -16,11 +16,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import threading
+import time
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +37,11 @@ CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 LEGACY_IPC_HOST = "127.0.0.1"
 LEGACY_IPC_PORT = 47291
+HUD_MUTEX_NAME = "Local\\JarvisOS_DesktopHUD_Mutex"
+HUD_REPLACE_GRACE_SEC = 2.5
+HUD_TERMINATE_WAIT_SEC = 1.0
+PYTHON_PROCESS_NAME = re.compile(r"python[\d.]*w?(?:\.exe)?", re.IGNORECASE)
+WINDOWS_EPOCH_SECONDS = 11_644_473_600
 
 
 def resolve_gui_python() -> str:
@@ -50,6 +60,7 @@ def try_ipc_control_hud(
 ) -> dict[str, Any]:
     """优先通过 Win32 鉴权命名管道向运行中的 HUD 发送控制指令；兼容旧版回环唤醒。"""
     act = (action or "WAKE").strip().upper()
+    quit_deadline = time.monotonic() + HUD_REPLACE_GRACE_SEC if act == "QUIT" else None
     try:
         from core.ipc_bus import IpcBusClient
 
@@ -60,7 +71,9 @@ def try_ipc_control_hud(
         res = client.call("hud.control", {"action": act}, timeout=0.8)
         return {"ok": True, "via": "named_pipe", "result": res}
     except Exception as pipe_exc:
-        if not allow_legacy_fallback or act == "STATUS":
+        if not allow_legacy_fallback or act == "STATUS" or (
+            quit_deadline is not None and time.monotonic() >= quit_deadline
+        ):
             return {"ok": False, "via": "named_pipe", "error": str(pipe_exc)}
 
     try:
@@ -74,16 +87,239 @@ def try_ipc_control_hud(
     return {"ok": False, "via": "none", "error": "HUD not running"}
 
 
-def spawn_detached_hud(*, hidden: bool = False, mode: str | None = None, hotkey: str | None = None) -> int:
+def _hud_instance_exists() -> bool:
+    """Probe the running HUD's mutex without taking ownership."""
+    if sys.platform != "win32":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenMutexW(0x00100000, False, HUD_MUTEX_NAME)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 2  # ERROR_FILE_NOT_FOUND
+    kernel32.CloseHandle(handle)
+    return True
+
+
+def _hud_script_argument(argv: list[str]) -> Path | None:
+    """Identify a HUD script in Python's script position, not in application arguments."""
+    arguments = iter(argv[1:])
+    for arg in arguments:
+        if arg == "--":
+            arg = next(arguments, "")
+            break
+        if not arg.startswith("-"):
+            break
+        if arg in {"-W", "-X", "--check-hash-based-pycs"}:
+            next(arguments, None)
+        elif not (arg.startswith(("-W", "-X")) or re.fullmatch(r"-[bBdEiIOPqRsSuvx]+", arg)):
+            return None
+    else:
+        return None
+    script = Path(arg)
+    if script.name.lower() == "jarvis_hud.py":
+        return script
+    if script.name.lower() != "jarvis_ctl.py" or next(arguments, None) != "hud":
+        return None
+    ctl_arguments = set(arguments)
+    if "--foreground" not in ctl_arguments and ctl_arguments.intersection({"deck", "reset", "quit", "status"}):
+        return None
+    return script
+
+
+def _is_local_hud_script(script: Path, cwd: str | None = None) -> bool:
+    if not script.is_absolute():
+        if not cwd:
+            return False
+        script = Path(cwd) / script
+    try:
+        return script.resolve() in (ROOT_DIR / "jarvis_ctl.py", ROOT_DIR / "app" / "jarvis_hud.py")
+    except (OSError, RuntimeError):
+        return False
+
+
+class _HudProcess:
+    """Keep a verified Windows process handle through termination and exit."""
+
+    def __init__(self, kernel32, handle: int) -> None:
+        self._kernel32 = kernel32
+        self._handle = handle
+
+    def is_running(self) -> bool:
+        return self._kernel32.WaitForSingleObject(self._handle, 0) != 0
+
+    def terminate(self) -> None:
+        self._kernel32.TerminateProcess(self._handle, 1)
+
+    def close(self) -> None:
+        self._kernel32.CloseHandle(self._handle)
+
+
+def _windows_hud_candidates(timeout: float):
+    """Find absolute launcher paths on installations predating the psutil dependency."""
+    # CIM reports command lines without the working directory needed to resolve relative scripts.
+    script = """
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$items = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'python%.exe'" |
+    Where-Object { $_.CommandLine -and $_.CreationDate } | ForEach-Object {
+        @{pid = $_.ProcessId; command = $_.CommandLine; created = $_.CreationDate.ToFileTimeUtc()}
+    })
+ConvertTo-Json -InputObject $items -Compress
+"""
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            check=True, capture_output=True, encoding="utf-8", timeout=timeout, creationflags=CREATE_NO_WINDOW,
+        )
+        rows = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    for row in rows:
+        count = ctypes.c_int()
+        argv = shell32.CommandLineToArgvW(row["command"], ctypes.byref(count))
+        if not argv:
+            continue
+        try:
+            arguments = argv[:count.value]
+        finally:
+            kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
+        path = _hud_script_argument(arguments)
+        if path is not None and _is_local_hud_script(path):
+            yield row["pid"], row["created"] / 10_000_000 - WINDOWS_EPOCH_SECONDS
+
+
+def _hud_candidates(timeout: float):
+    try:
+        import psutil
+    except ImportError:
+        yield from _windows_hud_candidates(timeout)
+        return
+
+    current_pid = os.getpid()
+    for pid in psutil.pids():
+        if pid == current_pid:
+            continue
+        try:
+            proc = psutil.Process(pid)
+            if not PYTHON_PROCESS_NAME.fullmatch(proc.name()):
+                continue
+            path = _hud_script_argument(proc.cmdline())
+            if path is not None and _is_local_hud_script(path, None if path.is_absolute() else proc.cwd()):
+                yield proc.pid, proc.create_time()
+        except psutil.Error:
+            continue
+
+
+def _win32_process_start(kernel32, handle) -> float | None:
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not kernel32.GetProcessTimes(handle, *(ctypes.byref(stamp) for stamp in times)):
+        return None
+    created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    return created / 10_000_000 - WINDOWS_EPOCH_SECONDS
+
+
+def _find_hud_processes(started_before: float, timeout: float) -> list[_HudProcess]:
+    if sys.platform != "win32":
+        return []
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    current_pid = os.getpid()
+    protected_pids = {current_pid, os.getppid()}  # The Windows venv redirector may share this HUD's argv.
+    current_session = wintypes.DWORD()
+    if not kernel32.ProcessIdToSessionId(current_pid, ctypes.byref(current_session)):
+        return []
+    if __name__ == "__main__":
+        # Concurrent force commands can only terminate processes older than the caller.
+        caller_started = _win32_process_start(kernel32, kernel32.GetCurrentProcess())
+        if caller_started is not None:
+            started_before = min(started_before, caller_started)
+    processes = []
+    for pid, expected_start in _hud_candidates(timeout):
+        if pid in protected_pids or expected_start >= started_before:
+            continue
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        handle = kernel32.OpenProcess(0x00101001, False, pid)
+        if not handle:
+            continue
+        session = wintypes.DWORD()
+        if (kernel32.ProcessIdToSessionId(pid, ctypes.byref(session))
+                and session.value == current_session.value):
+            actual_start = _win32_process_start(kernel32, handle)
+            # CIM exposes creation time to the nearest microsecond.
+            if actual_start is not None and abs(actual_start - expected_start) < 0.00001:
+                processes.append(_HudProcess(kernel32, handle))
+                continue
+        kernel32.CloseHandle(handle)
+    return processes
+
+
+def _wait_for_hud_exit(processes: list[_HudProcess], quit_request: threading.Thread, deadline: float) -> bool:
+    while quit_request.is_alive() or _hud_instance_exists() or any(proc.is_running() for proc in processes):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+    return True
+
+
+def _replace_running_hud() -> bool:
+    started_before = time.time()
+    deadline = time.monotonic() + HUD_REPLACE_GRACE_SEC
+    # A connected but stalled named pipe can block the synchronous IPC client.
+    quit_request = threading.Thread(target=try_ipc_control_hud, args=("QUIT",), name="JarvisHudQuit", daemon=True)
+    quit_request.start()
+    processes = _find_hud_processes(started_before, max(0.05, deadline - time.monotonic()))
+    try:
+        if _wait_for_hud_exit(processes, quit_request, deadline):
+            return True
+        for proc in processes:
+            if proc.is_running():
+                proc.terminate()
+        # Wait for the mutex to close and for the QUIT sender to finish before starting a new listener.
+        return _wait_for_hud_exit(processes, quit_request, time.monotonic() + HUD_TERMINATE_WAIT_SEC)
+    finally:
+        for proc in processes:
+            proc.close()
+
+
+def spawn_detached_hud(
+    *, hidden: bool = False, mode: str | None = None, hotkey: str | None = None,
+    idle_minutes: float | None = None, force_hud: bool = False,
+) -> int:
     """在独立无黑框后台进程中拉起桌面悬浮窗。"""
     exe = resolve_gui_python()
-    cmd = [exe, str(ROOT_DIR / "jarvis_ctl.py"), "hud", "--force-hud", "--foreground"]
+    cmd = [exe, str(ROOT_DIR / "jarvis_ctl.py"), "hud", "--foreground", "--skip-onboarding"]
+    if force_hud:
+        cmd.append("--force-hud")
     if hidden:
         cmd.append("--hidden")
     if mode:
         cmd.extend(["--mode", mode])
     if hotkey:
         cmd.extend(["--hotkey", hotkey])
+    if idle_minutes is not None:
+        cmd.extend(["--idle-minutes", str(idle_minutes)])
     flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
     proc = subprocess.Popen(
         cmd,
@@ -99,7 +335,16 @@ def spawn_detached_hud(*, hidden: bool = False, mode: str | None = None, hotkey:
 
 def _cmd_hud(args: argparse.Namespace) -> int:
     action = str(args.action or "wake").strip().upper()
-    if action == "WAKE" and not args.force_hud and not args.hidden:
+    replace = args.force_hud and action == "WAKE"
+    if replace and not _replace_running_hud():
+        error = "旧 HUD 进程或 IPC 未完成退出，无法启动替换实例。"
+        if args.json:
+            print(json.dumps({"ok": False, "error": error}, ensure_ascii=False))
+        else:
+            print(error, file=sys.stderr)
+        return 1
+
+    if action == "WAKE" and not (replace or args.skip_onboarding or args.hidden):
         from core.bootstrap import is_onboarding_needed
 
         if is_onboarding_needed():
@@ -129,35 +374,26 @@ def _cmd_hud(args: argparse.Namespace) -> int:
         finally:
             sys.argv = orig_argv
 
-    if args.hidden:
+    if args.hidden and not replace:
         probe = try_ipc_control_hud("STATUS", allow_legacy_fallback=False)
         if probe["ok"]:
             if args.json:
                 print(json.dumps({"ok": True, "status": "already_running", **probe}, ensure_ascii=False))
             return 0
-        pid = spawn_detached_hud(hidden=True, mode=args.mode, hotkey=args.hotkey)
-        if args.json:
-            print(json.dumps({"ok": True, "status": "spawned_hidden", "pid": pid}, ensure_ascii=False))
-        return 0
+    elif not replace:
+        ipc_res = try_ipc_control_hud(action)
+        if ipc_res["ok"] or action != "WAKE":
+            if args.json:
+                print(json.dumps(ipc_res, ensure_ascii=False))
+            elif not ipc_res["ok"]:
+                print(f"HUD 当前未运行（action={action}）：{ipc_res.get('error', '')}", file=sys.stderr)
+            return 0 if ipc_res["ok"] else 1
 
-    ipc_res = try_ipc_control_hud(action)
-    if ipc_res["ok"]:
-        if args.json:
-            print(json.dumps(ipc_res, ensure_ascii=False))
-        return 0
-
-    if action == "WAKE":
-        pid = spawn_detached_hud(hidden=False, mode=args.mode, hotkey=args.hotkey)
-        out = {"ok": True, "via": "spawned_new", "pid": pid}
-        if args.json:
-            print(json.dumps(out, ensure_ascii=False))
-        return 0
-
+    pid = spawn_detached_hud(hidden=args.hidden, mode=args.mode, hotkey=args.hotkey, idle_minutes=args.idle_minutes)
     if args.json:
-        print(json.dumps(ipc_res, ensure_ascii=False))
-    else:
-        print(f"HUD 当前未运行（action={action}）：{ipc_res.get('error', '')}", file=sys.stderr)
-    return 1
+        status = {"status": "spawned_hidden"} if args.hidden else {"via": "spawned_new"}
+        print(json.dumps({"ok": True, "pid": pid, **status}, ensure_ascii=False))
+    return 0
 
 
 def _install_shortcuts(desktop: Path | None, start_menu: Path | None) -> None:
@@ -362,6 +598,31 @@ def _cmd_evolve(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_radar(args: argparse.Namespace) -> int:
+    from core.upstream_radar import RadarConflictError, decide_radar_item, list_radar_items, scan_upstream_radar
+
+    output: dict[str, Any] = {}
+    try:
+        if args.scan:
+            output["scan"] = scan_upstream_radar(scan_github=not args.no_github, include_github=not args.no_github)
+        if args.decide:
+            item_id, action = args.decide
+            output["item"] = decide_radar_item(item_id, action)
+        if args.list or not output:
+            output["items"] = list_radar_items()
+    except RadarConflictError:
+        print("该条目已处理，请刷新进化雷达收件箱。", file=sys.stderr)
+        return 1
+    except KeyError:
+        print("未找到该进化雷达条目。", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print("进化雷达收件箱暂不可用。", file=sys.stderr)
+        return 1
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_lineage(args: argparse.Namespace) -> int:
     from core import lineage
 
@@ -501,7 +762,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="控制动作（默认 wake：优先走鉴权命名管道秒唤醒）",
     )
     p_hud.add_argument("--hidden", action="store_true", help="静默启动至后台托盘")
-    p_hud.add_argument("--force-hud", action="store_true", help="直接唤醒助手并跳过首次引导")
+    p_hud.add_argument("--force-hud", action="store_true", help="退出旧 HUD 后启动替换实例，跳过首次引导")
+    p_hud.add_argument("--skip-onboarding", action="store_true", help=argparse.SUPPRESS)
     p_hud.add_argument("--foreground", action="store_true", help="在当前进程直接承载 HUD 主循环")
     p_hud.add_argument("--mode", default="", help="可选初始路由模式")
     p_hud.add_argument("--hotkey", default="", help="可选全局唤醒快捷键")
@@ -542,6 +804,13 @@ def build_parser() -> argparse.ArgumentParser:
     ev_sub.add_parser("rollback", help="一键原子回滚最近一次合入的演进变更")
     ev_rm = ev_sub.add_parser("discard", help="丢弃并清理指定演进沙箱分支")
     ev_rm.add_argument("session_id", help="演进会话 ID")
+
+    radar = sub.add_parser("radar", help="查看进化雷达收件箱、巡检或记录决策")
+    radar.add_argument("--scan", action="store_true", help="立即检查上游和 GitHub")
+    radar.add_argument("--no-github", action="store_true", help="本次巡检仅使用本机 CLI")
+    radar.add_argument("--list", action="store_true", help="列出收件箱条目")
+    radar.add_argument("--decide", nargs=2, metavar=("ID", "ACTION"), help="记录 accept、snooze 或 ignore")
+    sub.add_parser("skills", help="审批技能提案、审计作用域与维护技能版本")
 
     # 6. lineage
     p_ln = sub.add_parser("lineage", help="开发者身份校验状态查询与命令行验证")
@@ -593,9 +862,15 @@ def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if not raw_args:
         raw_args = ["hud", "wake"]
+    if raw_args[0] == "skills":
+        from scripts.skill_forge import main as skill_forge
+
+        return skill_forge(raw_args[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_args)
+    if args.subcmd == "radar" and args.decide and args.decide[1] not in ("accept", "snooze", "ignore"):
+        parser.error("radar --decide 的操作必须是 accept、snooze 或 ignore")
 
     dispatch = {
         "update": _cmd_update,
@@ -605,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
         "sentinel": _cmd_sentinel,
         "worker": _cmd_worker,
         "evolve": _cmd_evolve,
+        "radar": _cmd_radar,
         "lineage": _cmd_lineage,
         "harden": _cmd_harden,
         "build": _cmd_build,

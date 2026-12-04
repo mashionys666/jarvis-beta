@@ -51,7 +51,6 @@ from app.brain_config import (  # noqa: E402
     get_masked_cockpit_state,
     is_masked_or_keep,
     read_dotenv_map,
-    resolve_effective_slots_summary,
     save_brain_config,
     scrub_secret,
     test_provider_connectivity,
@@ -66,13 +65,16 @@ from core.arch_graph import (  # noqa: E402
 )
 from core.i18n import get_lang, normalize_lang, set_lang  # noqa: E402
 from core.bootstrap import _instance_flags, save_icebreaker_answers, skip_onboarding
-from core.release_integrity import verify_release_manifest
 from core.updater import apply_update, check_for_updates
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host, get_ssh_key_path  # noqa: E402
+from core.upstream_radar import maybe_trigger_background_radar_check
 from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resolve_working_proxy_env  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
+from scripts.cockpit_inbox_api import (
+    CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
+)
 
 COCKPIT_HOST = "127.0.0.1"
 COCKPIT_PORT = 47295
@@ -110,90 +112,6 @@ def _to_plain_dict(obj: Any) -> dict[str, Any]:
         if isinstance(res, Mapping):
             return dict(res)
     return {}
-
-
-def read_memory_tree_overview() -> dict[str, Any] | None:
-    """若存在 `app/memory_tree.py`，零副作用读取记忆抽屉指针概览供总览舱展示。"""
-    try:
-        from app import memory_tree  # type: ignore[import-not-found]
-    except Exception:
-        return None
-
-    has_active = getattr(memory_tree, "has_active_default_engine", None)
-    get_eng = getattr(memory_tree, "get_default_engine", None)
-    if callable(has_active) and callable(get_eng):
-        try:
-            if not has_active():
-                return {"ready": True, "count": 0, "total_entries": 0, "drawers": []}
-            drawers = get_eng().list_drawers()
-            total_entries = sum(int(d.get("entry_count") or 0) for d in drawers if isinstance(d, Mapping))
-            return {
-                "ready": True,
-                "count": len(drawers),
-                "total_entries": total_entries,
-                "drawers": drawers,
-            }
-        except Exception:
-            pass
-
-    for fn_name in (
-        "get_drawer_overview",
-        "get_memory_overview",
-        "get_tree_overview",
-        "get_overview",
-        "summarize_drawers",
-        "get_summary",
-        "list_drawers",
-    ):
-        fn = getattr(memory_tree, fn_name, None)
-        if callable(fn):
-            try:
-                raw = fn()
-                if isinstance(raw, Mapping):
-                    return dict(raw)
-                if isinstance(raw, list):
-                    return {"ready": True, "drawers": raw, "count": len(raw)}
-            except Exception:
-                continue
-    return None
-
-
-def build_public_overview_payload(
-    *,
-    data_dir: Path | None = None,
-    config_path: Path | None = None,
-    env_path: Path = ENV_FILE,
-) -> dict[str, Any]:
-    """构造免密只读概览快照（严禁包含任何 API Key、掩码密钥或 2FA 信息），供前端实时对齐六档模型。"""
-    ov = resolve_effective_slots_summary(config_path=config_path, env_path=env_path)
-    out: dict[str, Any] = {
-        "onboarding": dict(**_instance_flags(data_dir), brain_lit=bool(ov["any_provider_connected"])),
-        "release_integrity": verify_release_manifest(ROOT_DIR),
-        "active_preset": ov["active_preset"],
-        "has_custom_routing": ov["has_custom_routing"],
-        "any_provider_connected": ov["any_provider_connected"],
-        "connected_providers": ov["connected_providers"],
-        "custom_provider_count": ov["custom_provider_count"],
-        "custom_aliases": ov["custom_aliases"],
-        "slots": ov["slots"],
-        "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    mem_ov = read_memory_tree_overview()
-    if mem_ov is not None:
-        out["memory_tree"] = mem_ov
-    return out
-
-
-def _refresh_static_cockpit_html_safe(config_path: Path | None = None) -> None:
-    """当正式大脑配置更新时，同步重新烘焙 `dashboard/jarvis_cockpit.html`，杜绝静态快照陈旧虚标。"""
-    try:
-        if config_path is not None and config_path.resolve() != resolve_brain_config_path().resolve():
-            return
-        from scripts.build_cockpit import build_cockpit
-
-        build_cockpit()
-    except Exception:
-        pass
 
 
 class CockpitAuthManager:
@@ -818,12 +736,12 @@ class CockpitHttpServer(ThreadingHTTPServer):
         super().__init__(server_address, _CockpitRequestHandler)
         self.auth = auth_manager or CockpitAuthManager()
         self.env_path = env_path
+        skill_data_dir = None
         if data_dir is not None:
-            self.effective_data_dir = Path(data_dir)
+            skill_data_dir = Path(data_dir)
         elif Path(env_path).resolve() != Path(ENV_FILE).resolve():
-            self.effective_data_dir = Path(env_path).resolve().parent
-        else:
-            self.effective_data_dir = get_data_dir(auto_bootstrap=False)
+            skill_data_dir = Path(env_path).resolve().parent
+        self.effective_data_dir = skill_data_dir or get_data_dir(auto_bootstrap=False)
         if config_path is not None:
             self.config_path = Path(config_path)
         elif self.effective_data_dir != ROOT_DIR:
@@ -835,6 +753,8 @@ class CockpitHttpServer(ThreadingHTTPServer):
         self._shutdown_triggered = False
         self.onboarding_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self.inbox_api = CockpitInboxApi(self.effective_data_dir, skill_data_dir=skill_data_dir)
+        maybe_trigger_background_radar_check(data_dir=self.effective_data_dir)
         if enable_auto_shutdown:
             t = threading.Thread(target=self._auto_shutdown_loop, name="CockpitIdleWatchdog", daemon=True)
             t.start()
@@ -994,6 +914,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if self.server.inbox_api.handle(self, path):
+            return
 
         if path in ("/", "/index.html"):
             if not self._check_host_and_origin(require_csrf_header=False):
@@ -1004,7 +926,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             req_lang = (qs.get("lang") or [""])[0].strip()
             eff_lang = normalize_lang(req_lang) if req_lang else get_lang(self.server.effective_data_dir)
-            html_doc = build_cockpit_html(live_server=True, lang=eff_lang)
+            html_doc = build_cockpit_html(live_server=True, lang=eff_lang, data_dir=self.server.effective_data_dir,
+                                         config_path=self.server.config_path, env_path=self.server.env_path)
             self._send_html(html_doc)
             return
 
@@ -1074,6 +997,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/overview":
             if not self._check_host_and_origin(require_csrf_header=True):
+                return
+            if parsed.query == "quota=1":
+                self._send_json(200, {"ok": True, "overview": build_public_overview_payload(quota_only=True)})
                 return
             self.server.touch_activity(clear_window_closed=True)
             overview = build_public_overview_payload(
@@ -1168,6 +1094,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if self.server.inbox_api.handle(self, path):
+            return
 
         if path == "/api/window-closed":
             if not self._check_host_and_origin(require_csrf_header=False):

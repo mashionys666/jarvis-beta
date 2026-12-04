@@ -10,6 +10,9 @@ orders/*
 logs/blackbox/
 logs/.agy_auth_state.json
 logs/.headless_bin/
+logs/skill_proposals.json
+logs/skill_usage.json
+.agents/skills_archive/
 
 # Python 与系统临时产物
 __pycache__/
@@ -45,6 +48,10 @@ logs/*_seen.json
 logs/*_latest.md
 logs/.cockpit_oauth_*.ps1
 logs/ring0_audit.jsonl
+logs/radar_*.json
+logs/radar_*.lock
+logs/skill_*.json
+logs/skill_*.lock
 workspace/
 workspace/agent_exec/
 workspace/evolve_wt/

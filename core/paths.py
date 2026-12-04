@@ -11,10 +11,51 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 
 ROOT_DIR: Path = Path(__file__).resolve().parent.parent
+
+
+def require_plain_path(path: Path) -> Path:
+    """Resolve a path after rejecting symlinks and reparse points along the entire path."""
+    expanded = path.expanduser()
+    if ".." in expanded.parts:
+        raise ValueError(f"Parent traversal in path: {path}")
+    absolute = expanded.absolute()
+    for component in (*reversed(absolute.parents), absolute):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(f"Symlink or reparse point in path: {component}")
+    return absolute.resolve()
+
+
+def get_butler_runtime_dir(data_dir: Path | None = None) -> Path:
+    """Return the resolved Butler runtime directory outside the engine tree."""
+    root = ROOT_DIR.resolve()
+    override = os.environ.get("JARVIS_BUTLER_RUNTIME_DIR", "").strip()
+    if override:
+        target = Path(override)
+    else:
+        base = require_plain_path(data_dir) if data_dir is not None else None
+        if base is not None and not base.is_relative_to(root):
+            target = base / "butler_runtime"
+        else:
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            fallback = "AppData/Local" if sys.platform == "win32" else ".local/share"
+            local_dir = Path(local_app_data) if local_app_data else Path.home() / fallback
+            target = local_dir / "JarvisOS" / "butler_runtime"
+
+    resolved = require_plain_path(target)
+    if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+        raise ValueError(f"Butler runtime overlaps the Jarvis OS repository: {resolved}")
+    return resolved
 
 
 def is_instance_initialized(inst_dir: Path) -> bool:

@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from core.cockpit_overview import public_slots_overview
 from core.i18n import normalize_lang
 from core.paths import get_data_dir
 
@@ -61,6 +62,13 @@ _BANNED_REPLACE: dict[str, str] = {
     "原初血脉": "",
     "生父": "",
     "认主": "",
+    "负责": "处理",
+    "赋能": "支持",
+    "全方位": "",
+    "一站式": "",
+    "启动加载": "读取",
+    "胶囊": "条目",
+    "Capsules": "Records",
 }
 _BANNED_ORDERED = sorted(_BANNED_REPLACE, key=len, reverse=True)
 _ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s\"'`，。；、)）]*")
@@ -231,13 +239,16 @@ _CARDS: dict[str, tuple[str, str, str, str]] = {
 }
 
 _SHELL_DESKTOP = [
-    "jarvis_ctl.py", "app/jarvis_hud.py", "app/cockpit_window.py", "app/wake_jarvis.py", "app/hotkey.py",
+    "jarvis_ctl.py", "app/jarvis_hud.py", "app/hud_orb.py", "app/hud_widgets.py", "app/hud_win32.py",
+    "app/hud_theme.py", "app/hud_attachments.py", "app/cockpit_window.py", "app/wake_jarvis.py", "app/hotkey.py",
     "app/voice.py", "app/screen_context.py", "scripts/build_cockpit.py", "scripts/cockpit_server.py",
 ]
 _SHELL_BUS = ["core/ipc_bus.py", "app/mobile_gateway.py", "core/i18n.py", "app/eq.py", "app/config.py", "app/doc_extract.py"]
 _BRAIN_RUNNERS = [
-    "app/router.py", "app/brain_config.py", "app/backends.py", "app/session_ctl.py", "app/model_sync.py",
-    "app/game_guard.py", "core/orchestra.py", "core/watergate.py",
+    "app/router.py", "app/brain_config.py", "app/http_providers.py", "app/backends.py", "app/runners.py",
+    "app/semantic_router.py", "app/agy_warm_pool.py",
+    "app/orchestrator_execution.py", "app/orchestrator_helpers.py", "app/session_ctl.py", "app/model_sync.py",
+    "app/game_guard.py", "core/orchestra.py", "core/watergate.py", "core/agy_quota.py",
 ]
 _MEM_FILES = [
     "app/memory_tree.py", "app/context_ledger.py", "scripts/memory_guard.py", "scripts/memory_index.py",
@@ -245,9 +256,10 @@ _MEM_FILES = [
 ]
 _RING0_SEAL = [
     "core/isolation_guard.py", "core/lineage.py", "core/paths.py", "core/settings.py", "core/bootstrap.py", "core/contracts.py",
+    "core/triage_guard.py", "core/theme.py", "core/cockpit_overview.py",
 ]
 _RING0_EVOLVE = [
-    "core/self_evolve.py", "worker/win_sandbox.py", "app/policy.py", "scripts/privacy_scan.py",
+    "core/self_evolve.py", "core/upstream_radar.py", "core/skill_governance.py", "worker/win_sandbox.py", "app/policy.py", "scripts/privacy_scan.py",
     "scripts/build_native_core.py", "scripts/export_public_repo.py",
 ]
 _CLOUD_RELAY = [
@@ -325,7 +337,7 @@ def _brain_slot_children(lang: str, cfg: Path, env: Path) -> tuple[list[dict[str
     try:
         from app.brain_config import resolve_effective_slots_summary
 
-        summary = resolve_effective_slots_summary(config_path=cfg, env_path=env)
+        summary = public_slots_overview(resolve_effective_slots_summary(config_path=cfg, env_path=env))
     except Exception:
         return [], "", "warn", 0
     custom = int(summary.get("custom_provider_count") or 0)
@@ -544,19 +556,17 @@ def _build_layers(
     # remaining core/*.py are attached after the explicit lists (see below)
 
     # --- cloud / worker ---
-    host = ""
-    port = 0
+    relay_configured = False
     try:
-        from core.settings import get_cloud_host, get_cloud_port
+        from core.settings import get_cloud_host
 
-        host = (get_cloud_host(env_file=env) or "").strip()
-        port = int(get_cloud_port(env_file=env))
+        relay_configured = bool((get_cloud_host(env_file=env) or "").strip())
     except Exception:
-        host, port = "", 0
+        pass
     relay_children: list[dict[str, Any]] = [
-        _info_child("relay:node", _L(lang, "云端中继节点", "Cloud relay node"), str(port) if host else "-",
-                    "ok" if host else "dormant",
-                    _L(lang, f"已配置，端口 {port}" if host else "尚未配置，可在能力矩阵中填写", f"Configured, port {port}" if host else "Not configured; set it in the Capability Matrix"))
+        _info_child("relay:node", _L(lang, "云端中继", "Cloud relay"), "ON" if relay_configured else "-",
+                    "ok" if relay_configured else "dormant",
+                    _L(lang, "已配置" if relay_configured else "未配置", "Configured" if relay_configured else "Unconfigured"))
     ]
     relay_children += _attach(_CLOUD_RELAY, modules, seen, lang)
     worker_root = None
@@ -655,12 +665,11 @@ def build_architecture_graph(
     eff_lang = normalize_lang(lang)
     eff_root = Path(root_dir).resolve() if root_dir else ROOT_DIR
     eff_data = Path(data_dir).resolve() if data_dir else get_data_dir(auto_bootstrap=False)
-    eff_env = (
-        Path(env_path).resolve()
-        if env_path
-        else (eff_data / ".env" if (eff_data / ".env").is_file() else eff_root / ".env")
-    )
-    eff_cfg = Path(config_path).resolve() if config_path else (eff_root / "app" / ".brain_config.json")
+    eff_env = Path(env_path).resolve() if env_path else eff_data / ".env"
+    if env_path is None and data_dir is None and eff_data == eff_root / "instance" and not eff_env.is_file():
+        eff_env = eff_root / ".env"
+    default_cfg = eff_root / "app" / ".brain_config.json" if eff_data == eff_root else eff_data / "brain_config.json"
+    eff_cfg = Path(config_path).resolve() if config_path else default_cfg
 
     modules = _discover_modules(eff_root, eff_lang)
     layers, components, skills_lit, skills_total = _build_layers(eff_lang, eff_root, eff_data, eff_cfg, eff_env, modules)

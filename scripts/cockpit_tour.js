@@ -1,6 +1,6 @@
 const TOUR_I18N = {
   'zh-CN': {
-    guide:'? 引导', hud:'🚀 唤起助手', update:'检查更新', close:'关闭',
+    guide:'引导', replay:'重新查看引导', update:'检查更新', close:'关闭',
     first:'第 1 步（共 3 步）· 先点亮你的 AI 大脑',
     connect:'⚡ 立即连接模型', explain:'Jarvis 需要绑定一个你自己的订阅账号（Codex / Antigravity）或填入任意 API Key（如 DeepSeek、硅基流动、OpenAI）才能开始思考。',
     explore:'先逛逛 / 跳过引导', second:'第 2 步 · 初次见面，认识一下',
@@ -16,7 +16,7 @@ const TOUR_I18N = {
     current:'已是最新版本', applied:'更新已完成', offline:'请通过桌面总览入口打开实时配置舱。', owner:'当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。'
   },
   en: {
-    guide:'? Guide', hud:'🚀 Open HUD', update:'Update', close:'Close',
+    guide:'Guide', replay:'Replay guide', update:'Check for updates', close:'Close',
     first:'Step 1 of 3 · Ignite Your AI Brain',connect:'⚡ Connect a model',
     explain:'Connect your Codex or Antigravity subscription, or enter an API key from DeepSeek, SiliconFlow or OpenAI to start.',
     explore:'Explore / Skip guide', second:'Step 2 of 3 · Getting acquainted',
@@ -33,18 +33,29 @@ const TOUR_I18N = {
   }
 };
 const tourCopy = () => TOUR_I18N[CUR_LANG] || TOUR_I18N['zh-CN'];
-let tourStarted = false, tourWaiting = false, tourTimer, tourAnchor, tourStatus, tourRelease;
+let tourStarted = false, tourWaiting = false, tourTimer, tourAnchor, tourStatus = DATA.onboarding, tourRelease;
 function tourLabels(){
-  const t=tourCopy();
-  for(const key of ['guide','update']) document.getElementById('tour-'+key).textContent=t[key];
+  const t = tourCopy();
+  const labels = {
+    'tour-guide': uiT('overview.guide') || t.guide,
+    'tour-update': t.update,
+    tourReplayBtn: uiT('overview.replay_guide') || t.replay
+  };
+  for (const [id, label] of Object.entries(labels)) {
+    const button = document.getElementById(id);
+    if (button) button.textContent = label;
+  }
 }
 function tourOverview(ov){
   if(ov.release_integrity) tourRelease=ov.release_integrity;
   if(ov.onboarding) tourStatus=ov.onboarding;
+  const vet = !!tourStatus?.veteran;
+  const guide = document.getElementById('tour-guide');
+  if (guide) guide.hidden = vet;
   if(tourWaiting && ov.any_provider_connected){
     closeCfgModal(); tourIcebreaker(); return;
   }
-  if(!tourStarted && tourStatus?.needs_onboarding) startTour();
+  if(!tourStarted && !vet && tourStatus?.needs_onboarding) startTour();
 }
 function dismissTour(){
   tourWaiting=false;clearInterval(tourTimer);tourAnchor=null;
@@ -61,6 +72,7 @@ function tourButton(parent,label,action){
 function positionTour(){
   if(!tourAnchor)return;
   const rect=tourAnchor.getBoundingClientRect(), ring=document.getElementById('tourRing'), pane=document.getElementById('tourPane');
+  if (!ring || !pane) return;
   Object.assign(ring.style,{left:rect.left-4+'px',top:rect.top-4+'px',width:rect.width+8+'px',height:rect.height+8+'px'});
   pane.style.left=Math.max(8,Math.min(innerWidth-pane.offsetWidth-8,rect.right-pane.offsetWidth))+'px';
   pane.style.top=Math.max(8,rect.bottom+pane.offsetHeight+12<innerHeight?rect.bottom+12:rect.top-pane.offsetHeight-12)+'px';
@@ -86,10 +98,11 @@ function startTour(){
   if(tourStatus?.brain_lit ?? DATA.overview.any_provider_connected){tourIcebreaker();return;}
   spotlight('#cfgLaunchBtn',t.first,t.explain,[
     [t.connect,async()=>{dismissTour();tourWaiting=true;tourTimer=setInterval(hydrateLiveOverview,3000);await openConfigCenter('providers')}],
-    [t.explore,()=>tourStatus?.needs_onboarding?tourPost('/api/onboarding/skip',{},dismissTour):dismissTour()]]);
+    [t.explore,()=>isLive() && tourStatus?.needs_onboarding?tourPost('/api/onboarding/skip',{},dismissTour):dismissTour()]]);
 }
 function tourIcebreaker(saved={}){
-  dismissTour();const t=tourCopy(), stage=document.getElementById('coreCanvas').parentElement;
+  dismissTour();const t=tourCopy(), stage=document.getElementById('coreCanvas')?.parentElement;
+  if (!stage) return;
   const group=tourElement('div',stage);group.id='tourOrbit';
   const answers={...saved};
   ['address','role','priority_todo','style'].forEach((key,i)=>{
@@ -113,8 +126,8 @@ function tourIcebreaker(saved={}){
     }));
   });
   const dock=tourElement('div',group,'','tour-dock');tourElement('h3',dock,t.second);
-  if(!tourStatus?.is_owner_repo)tourButton(dock,t.done,()=>tourPost('/api/onboarding/complete',answers,tourFinish));
-  tourButton(dock,t.skip,()=>tourStatus?.is_owner_repo?tourFinish():tourPost('/api/onboarding/skip',{},tourFinish));
+  if(isLive() && !tourStatus?.is_owner_repo)tourButton(dock,t.done,()=>tourPost('/api/onboarding/complete',answers,tourFinish));
+  tourButton(dock,t.skip,()=>!isLive() || tourStatus?.is_owner_repo?tourFinish():tourPost('/api/onboarding/skip',{},tourFinish));
 }
 function translateTour(){
   tourLabels();
@@ -128,10 +141,11 @@ function translateTour(){
 }
 function tourFinish(){
   const t=tourCopy();
-  spotlight('[data-node="skills"]',t.third,t.skills,[[t.chat,()=>tourPost('/api/hud/wake',{},dismissTour)],[t.stay,dismissTour]]);
+  spotlight('[data-node="kit"]',t.third,t.skills,[[t.chat,()=>tourPost('/api/hud/wake',{},dismissTour)],[t.stay,dismissTour]]);
 }
 async function showUpdate(){
   const t=tourCopy(), dialog=document.getElementById('releaseDialog');
+  if (!dialog) return;
   dialog.replaceChildren();tourElement('h3',dialog,t.update);
   const info=tourElement('p',dialog,'…');
   tourElement('p',dialog,t.protect);

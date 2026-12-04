@@ -8,9 +8,7 @@ import hmac
 import http.client
 import json
 import os
-import secrets
 import shutil
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -21,8 +19,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import re
 
@@ -37,13 +34,20 @@ from app.doc_extract import (  # noqa: E402
     sniff_extension_from_bytes,
 )
 from app.router import (  # noqa: E402
+    AUDIO_EXTS,
     MODE_LABELS,
+    _strip_system_wrapper,
     extract_explicit_mode,
     is_model_status_query,
     parse_new_topic_intent,
     parse_standalone_mode_switch,
 )
+from core.triage_guard import extract_trusted_header  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
+from scripts.cloud_runtime import (  # noqa: E402
+    _ConnectionGuard, _HardenedHTTPServer, _RateGuard, _SentinelHub, _start_port,
+    spool_worker_callback, write_waf_event,
+)
 from scripts.mail_watch import get_active_pending_followups, resolve_pending_followups  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 from scripts.wecom_crypto import parse_encrypted_post, verify_echostr  # noqa: E402
@@ -56,188 +60,29 @@ STAGE_MAX_FILES = 10
 STAGE_MAX_BYTES = 25 * 1024 * 1024  # 单批上限 25MB 原始字节
 STAGE_ACK_DEBOUNCE_SEC = 1.5  # 连发多文件防刷屏合并回执窗口
 IMAGE_BURST_DEBOUNCE_SEC = 3.5  # 相册连发多图自动聚合并发窗口
+_VIDEO_TYPES = frozenset({"video", "shortvideo"})
+_WECOM_MESSAGE_TYPES = frozenset({"text", "image", "voice", "file"}) | _VIDEO_TYPES
+_VIDEO_UNAVAILABLE_REPLY = "当前暂未开启视频解析能力，您可以截图或发文件给我处理。"
+_RAW_MEDIA_OFFLINE_REPLY = (
+    "收到，Sir。图片与原声语音条需要您的电脑在线才能调用多模态主脑处理"
+    "（或您可直接用微信语音转文字发我，关机也能回）。"
+)
 OFFLINE_FILE_MAX_CHARS = 12000
 WORKER_GATEWAY_PORT = int(os.environ.get("JARVIS_WORKER_PORT", "18444") or "18444")
 WORKER_SPOOL_DIR = Path(os.environ.get("JARVIS_WORKER_SPOOL_DIR", "/var/spool/jarvis-worker"))
 WAF_LOG_PATH = Path(os.environ.get("JARVIS_WAF_LOG", "/var/log/jarvis-waf.log"))
 WAF_LOG_MAX_BYTES = 5 * 1024 * 1024
 WAF_LOG_KEEP_BYTES = 2_500_000
-MAX_ACTIVE_CONNS_TOTAL = int(os.environ.get("JARVIS_MAX_ACTIVE_CONNS", "96") or "96")
-MAX_ACTIVE_CONNS_PER_IP = int(os.environ.get("JARVIS_MAX_CONNS_PER_IP", "16") or "16")
 _WORKER_SEM = threading.BoundedSemaphore(12)
-_WAF_LOG_LOCK = threading.Lock()
-_SAFE_IP_TOKEN_RE = re.compile(r"^[0-9a-fA-F:.]{3,64}$")
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _normalize_client_ip(ip: str) -> str:
-    s = (ip or "").strip()
-    if s.startswith("::ffff:"):
-        s = s[7:]
-    return s
-
-
-def _is_exempt_ip(ip: str) -> bool:
-    s = _normalize_client_ip(ip)
-    return not s or s == "::1" or s.startswith("127.")
-
-
 def _record_waf_event(ip: str, status_code: int, method: str = "-", raw_path: str = "-") -> None:
-    """将外部触发 401/403/429 的恶意请求写入 /var/log/jarvis-waf.log 供 fail2ban 内核封禁（>5MB 自动截断保留后半）."""
-    norm_ip = _normalize_client_ip(ip)
-    if _is_exempt_ip(norm_ip) or not _SAFE_IP_TOKEN_RE.match(norm_ip):
-        return
-    clean_method = re.sub(r"[^A-Za-z0-9_-]", "", (method or "-")[:16]) or "-"
-    clean_path = re.sub(r"[\x00-\x20\x7f]+", "", (raw_path or "-").split("?", 1)[0])[:80] or "/"
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"{ts} [JARVIS-WAF] status={int(status_code)} ip={norm_ip} method={clean_method} path={clean_path}\n".encode("utf-8")
-    with _WAF_LOG_LOCK:
-        try:
-            if not WAF_LOG_PATH.parent.exists():
-                return
-            if WAF_LOG_PATH.exists() and WAF_LOG_PATH.stat().st_size >= WAF_LOG_MAX_BYTES:
-                with open(WAF_LOG_PATH, "rb+") as rfp:
-                    size = rfp.seek(0, os.SEEK_END)
-                    keep_from = max(0, size - WAF_LOG_KEEP_BYTES)
-                    rfp.seek(keep_from, os.SEEK_SET)
-                    tail = rfp.read()
-                    nl = tail.find(b"\n")
-                    if 0 <= nl < len(tail) - 1:
-                        tail = tail[nl + 1 :]
-                    rfp.seek(0, os.SEEK_SET)
-                    rfp.write(tail)
-                    rfp.truncate()
-            with open(WAF_LOG_PATH, "ab") as fp:
-                fp.write(line)
-        except OSError:
-            pass
-
-
-class _ConnectionGuard:
-    """入口层并发连接信号量保护：限制单外部 IP <= 16、全局活跃外部连接 <= 96，本机 127.0.0.1 豁免."""
-
-    def __init__(self, max_total: int = MAX_ACTIVE_CONNS_TOTAL, max_per_ip: int = MAX_ACTIVE_CONNS_PER_IP) -> None:
-        self._lock = threading.Lock()
-        self._max_total = max(1, int(max_total))
-        self._max_per_ip = max(1, int(max_per_ip))
-        self._active_total = 0
-        self._per_ip: dict[str, int] = {}
-
-    def try_acquire(self, ip: str) -> bool:
-        norm = _normalize_client_ip(ip)
-        if _is_exempt_ip(norm):
-            return True
-        with self._lock:
-            cur_ip = self._per_ip.get(norm, 0)
-            if self._active_total >= self._max_total or cur_ip >= self._max_per_ip:
-                return False
-            self._active_total += 1
-            self._per_ip[norm] = cur_ip + 1
-            return True
-
-    def release(self, ip: str) -> None:
-        norm = _normalize_client_ip(ip)
-        if _is_exempt_ip(norm):
-            return
-        with self._lock:
-            self._active_total = max(0, self._active_total - 1)
-            rem = self._per_ip.get(norm, 0) - 1
-            if rem <= 0:
-                self._per_ip.pop(norm, None)
-            else:
-                self._per_ip[norm] = rem
+    write_waf_event(ip, status_code, method, raw_path, WAF_LOG_PATH, WAF_LOG_MAX_BYTES, WAF_LOG_KEEP_BYTES)
 
 
 def _spool_worker_callback(raw_path: str, raw_body: bytes) -> bool:
-    """当 127.0.0.1:18444 瞬时重启不可达时，将原始路径与回调密文落盘 spool/（硬限 200 条 / 50MB）."""
-    try:
-        WORKER_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
-        existing = list(WORKER_SPOOL_DIR.glob("*.bin"))
-        if len(existing) >= 200 or sum(p.stat().st_size for p in existing) >= 50 * 1024 * 1024:
-            return False
-        fname = f"{int(time.time() * 1000)}_{secrets.token_hex(4)}.bin"
-        fd, tmp_p = tempfile.mkstemp(prefix=".sp_", suffix=".tmp", dir=str(WORKER_SPOOL_DIR))
-        with os.fdopen(fd, "wb") as fp:
-            fp.write(raw_path.encode("utf-8") + b"\n" + raw_body)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.chmod(tmp_p, 0o644)
-        os.replace(tmp_p, WORKER_SPOOL_DIR / fname)
-        return True
-    except Exception:
-        return False
-
-
-class _RateGuard:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._hits: dict[str, deque[float]] = {}
-        self._public_hits: dict[str, deque[float]] = {}
-        self._fails: dict[str, int] = {}
-        self._locked: dict[str, float] = {}
-
-    def _prune_if_oversized_locked(self, now: float) -> None:
-        if len(self._hits) > 2048:
-            stale = [k for k, dq in self._hits.items() if not dq or (now - dq[-1]) > 120.0]
-            for k in stale:
-                self._hits.pop(k, None)
-        if len(self._public_hits) > 2048:
-            stale_p = [k for k, dq in self._public_hits.items() if not dq or (now - dq[-1]) > 120.0]
-            for k in stale_p:
-                self._public_hits.pop(k, None)
-        if len(self._locked) > 2048:
-            expired = [k for k, exp in self._locked.items() if now >= exp]
-            for k in expired:
-                self._locked.pop(k, None)
-
-    def allow(self, ip: str) -> tuple[bool, str]:
-        norm = _normalize_client_ip(ip)
-        if _is_exempt_ip(norm):
-            return True, ""
-        now = time.monotonic()
-        with self._lock:
-            self._prune_if_oversized_locked(now)
-            if now < self._locked.get(norm, 0.0):
-                return False, f"鉴权失败已锁定，请 {int(self._locked[norm] - now)}s 后重试。"
-            dq = self._hits.setdefault(norm, deque())
-            while dq and (now - dq[0]) > 60.0:
-                dq.popleft()
-            if len(dq) >= 30:
-                return False, "请求过于频繁，已触发限流保护。"
-            dq.append(now)
-        return True, ""
-
-    def allow_public_http(self, ip: str, limit_per_min: int = 120) -> bool:
-        """防按流量计费被死循环恶意刷页面或高频目录扫描：单外部 IP 公共页/404 每分钟上限 120 次."""
-        norm = _normalize_client_ip(ip)
-        if _is_exempt_ip(norm):
-            return True
-        now = time.monotonic()
-        with self._lock:
-            self._prune_if_oversized_locked(now)
-            if now < self._locked.get(norm, 0.0):
-                return False
-            dq = self._public_hits.setdefault(norm, deque())
-            while dq and (now - dq[0]) > 60.0:
-                dq.popleft()
-            if len(dq) >= limit_per_min:
-                return False
-            dq.append(now)
-        return True
-
-    def record_auth(self, ip: str, ok: bool) -> None:
-        norm = _normalize_client_ip(ip)
-        if _is_exempt_ip(norm):
-            return
-        with self._lock:
-            if ok:
-                self._fails.pop(norm, None)
-                return
-            c = self._fails.get(norm, 0) + 1
-            self._fails[norm] = c
-            if c >= 5:
-                self._locked[norm] = time.monotonic() + 900.0
-                self._fails[norm] = 0
+    return spool_worker_callback(raw_path, raw_body, WORKER_SPOOL_DIR)
 
 
 _CLOUD_TURN_LOCK = threading.Lock()
@@ -349,10 +194,12 @@ class _StageBasket:
         self.hold_mode: bool = False
         self.updated_at: float = 0.0
         self.seq: int = 0
+        self.generation = 0
         self.ack_timer: threading.Timer | None = None
         self.burst_timer: threading.Timer | None = None
 
     def cancel_timers(self) -> None:
+        self.generation += 1
         if self.ack_timer is not None:
             self.ack_timer.cancel()
             self.ack_timer = None
@@ -388,102 +235,6 @@ _AUTO_WAKE_HINT_RE = re.compile(
 )
 
 
-class _SentinelHub:
-    """管理云端节点与家庭电脑轻量 Wake Sentinel 之间的长轮询唤醒与回执。"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
-        self._active_polls = 0
-        self._last_seen_mono = 0.0
-        self._last_host = ""
-        self._pending_cmd: dict | None = None
-        self._acks: dict[str, dict] = {}
-
-    def touch(self) -> None:
-        with self._lock:
-            self._last_seen_mono = time.monotonic()
-
-    def mark_disconnected(self) -> None:
-        with self._lock:
-            if self._active_polls == 0:
-                self._last_seen_mono = 0.0
-
-    def is_online(self, stale_sec: float = 45.0) -> bool:
-        with self._lock:
-            if self._active_polls > 0:
-                return True
-            return self._last_seen_mono > 0.0 and (time.monotonic() - self._last_seen_mono) <= stale_sec
-
-    def status_dict(self, stale_sec: float = 45.0) -> dict:
-        with self._lock:
-            now = time.monotonic()
-            age = round(now - self._last_seen_mono, 1) if self._last_seen_mono > 0.0 else None
-            online = self._active_polls > 0 or (self._last_seen_mono > 0.0 and (now - self._last_seen_mono) <= stale_sec)
-            return {
-                "online": online,
-                "active_polls": self._active_polls,
-                "host": self._last_host,
-                "last_seen_age_sec": age,
-            }
-
-    def poll(self, host: str = "", timeout: float = 25.0) -> dict | None:
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        with self._cond:
-            self._active_polls += 1
-            self._last_seen_mono = time.monotonic()
-            if host:
-                self._last_host = host[:64]
-            try:
-                while self._pending_cmd is None:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        return None
-                    self._cond.wait(timeout=rem)
-                cmd = self._pending_cmd
-                self._pending_cmd = None
-                return cmd
-            finally:
-                self._active_polls = max(0, self._active_polls - 1)
-
-    def ack(self, cmd_id: str, result: dict) -> None:
-        with self._cond:
-            if cmd_id:
-                self._acks[cmd_id] = result
-                while len(self._acks) > 32:
-                    oldest = next(iter(self._acks))
-                    self._acks.pop(oldest, None)
-            self._cond.notify_all()
-
-    def enqueue_and_wait(self, action: str = "wake_full", timeout: float = 35.0) -> dict:
-        with self._cond:
-            now = time.monotonic()
-            online = self._active_polls > 0 or (self._last_seen_mono > 0.0 and (now - self._last_seen_mono) <= 45.0)
-            if not online:
-                return {"ok": False, "error": "sentinel_offline"}
-            cmd_id = f"{action}-{int(time.time() * 1000)}-{threading.get_ident()}"
-            self._pending_cmd = {"id": cmd_id, "action": action, "ts": time.time()}
-            self._cond.notify_all()
-            deadline = time.monotonic() + max(0.5, float(timeout))
-            while cmd_id not in self._acks:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    if self._pending_cmd and self._pending_cmd.get("id") == cmd_id:
-                        self._pending_cmd = None
-                    return {"ok": False, "error": "sentinel_ack_timeout"}
-                self._cond.wait(timeout=rem)
-            return self._acks.pop(cmd_id)
-
-    def reset_for_test(self) -> None:
-        with self._cond:
-            self._active_polls = 0
-            self._last_seen_mono = 0.0
-            self._last_host = ""
-            self._pending_cmd = None
-            self._acks.clear()
-            self._cond.notify_all()
-
-
 _SENTINEL = _SentinelHub()
 
 
@@ -502,18 +253,14 @@ def _should_auto_wake_desktop(
 ) -> bool:
     if require_desktop:
         return True
-    q = (probe_text or "").strip()
+    q = extract_trusted_header(_strip_system_wrapper(probe_text))
     if _SLASH_HIGH_MODE_RE.match(q):
         return True
     if parse_standalone_mode_switch(q) in _HIGH_DESKTOP_MODES:
         return True
     if extract_explicit_mode(q) in _HIGH_DESKTOP_MODES:
         return True
-    if q and _AUTO_WAKE_HINT_RE.search(q):
-        return True
-    if has_attachments and extract_explicit_mode(q) in _HIGH_DESKTOP_MODES:
-        return True
-    return False
+    return bool(q and _AUTO_WAKE_HINT_RE.search(q))
 
 
 def _reset_wecom_stage_for_test() -> None:
@@ -530,6 +277,17 @@ def _prune_basket_if_expired_locked(basket: _StageBasket, now: float) -> None:
         and (now - basket.updated_at) > STAGE_TTL_SEC
     ):
         basket.clear_all()
+
+
+def _take_staged_attachments(user_key: str) -> tuple[list[dict], _StageBasket | None, int]:
+    with _STAGE_LOCK:
+        basket = _WECOM_STAGE.get(user_key)
+        if basket is None:
+            return [], None, 0
+        _prune_basket_if_expired_locked(basket, time.monotonic())
+        items = [*basket.items, *basket.burst_images]
+        basket.clear_all()
+        return items, basket, basket.generation
 
 
 def _parse_content_disposition_filename(disp: str) -> str:
@@ -558,16 +316,20 @@ def _cloud_standby_standalone_switch_reply(target_mode: str, staged_count: int =
     return f"Sir，您的电脑当前未启动，云端节点当前正由轻量 DeepSeek 顶班待命，您直接发任务即可。{tail}"
 
 
-def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str = "") -> str:
+def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None) -> str:
     """当本机电脑关机/休眠时，由云端节点结合 synced 账本上下文调用 DeepSeek 顶班回复（防断片失忆 & 严禁伪造高阶模型身份）。"""
-    probe_text = (raw_user_text or user_text).strip()
+    raw_query = user_text if raw_user_text is None else raw_user_text
+    probe_text = extract_trusted_header(_strip_system_wrapper(raw_query))
     is_reset_cmd, reset_remainder = parse_new_topic_intent(probe_text)
     if is_reset_cmd:
         _mark_cloud_reset()
+        probe_text = reset_remainder
+        raw_reset, raw_remainder = parse_new_topic_intent(raw_query)
+        if raw_reset:
+            reset_remainder = raw_remainder
         if not reset_remainder:
             return "已开启全新云端会话窗口（长期记忆档案仍保留），Sir，请讲新话题。"
-        probe_text = reset_remainder
-        user_text = reset_remainder
+        user_text = reset_remainder + user_text[len(raw_query):] if user_text.startswith(raw_query) else reset_remainder
 
     standalone_switch = parse_standalone_mode_switch(probe_text)
     if standalone_switch is not None:
@@ -681,11 +443,9 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str = "") -> str:
             ]
             reply = esc_inline_re.sub("", _call_ds(retry_msgs)).strip() or "收到，Sir，请发具体文件或补充要求，我直接为您处理。"
     if requested_high_mode:
-        header = f"（注：电脑未启动，云端无法调用 {requested_label}，以下由云端 DeepSeek 先行应急处理：）"
-        clamped = f"{header}\n{format_wechat_body(reply)}\n——DeepSeek"
-    else:
-        clamped = f"{format_wechat_body(reply)}\n——DeepSeek"
-    mem_user = (probe_text or user_text).strip()
+        reply = f"（注：电脑未启动，云端无法调用 {requested_label}，以下由云端 DeepSeek 先行应急处理：）\n{reply}"
+    clamped = f"{format_wechat_body(reply, max_lines=4)}\n——DeepSeek"
+    mem_user = (reset_remainder if is_reset_cmd else raw_query or user_text).strip()
     with _CLOUD_TURN_LOCK:
         _CLOUD_RECENT_TURNS.append((time.monotonic(), mem_user[:1200], clamped))
     _append_ecs_turn(mem_user, clamped, model)
@@ -695,7 +455,7 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str = "") -> str:
 def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]) -> str:
     """电脑未开机时，在云端直接解析多份纯文本/代码/BibTeX/Word(.docx)（及可选PDF）交 DeepSeek 分析；纯图片/不可读二进制据实说明。"""
     clean_q = (user_text or "").strip()
-    standalone_switch = parse_standalone_mode_switch(clean_q) if clean_q else None
+    standalone_switch = parse_standalone_mode_switch(extract_trusted_header(_strip_system_wrapper(clean_q)))
     if standalone_switch is not None:
         return _cloud_standby_standalone_switch_reply(standalone_switch, staged_count=len(staged_items))
 
@@ -713,7 +473,7 @@ def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]
     if not parsed_docs:
         only_media = all(st in ("image", "audio") for _, st in unparsed_items)
         if only_media and not clean_q:
-            return "收到，Sir。图片与原声语音条需要您的电脑在线才能调用多模态主脑处理（或您可直接用微信语音转文字发我，关机也能回）。"
+            return _RAW_MEDIA_OFFLINE_REPLY
         names_str = "、".join(f"《{n}》" for n, _ in unparsed_items[:5])
         return (
             f"收到，Sir。您的电脑当前未启动，云端轻量节点无法离线解析图片或复杂二进制附件（{names_str}）；"
@@ -731,7 +491,7 @@ def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]
     if unparsed_names and unparsed_names not in ans:
         note = f"（另：{unparsed_names} 因电脑未启动暂无法离线解析。）"
         body = ans[:-len("\n——DeepSeek")].strip() if ans.endswith("\n——DeepSeek") else ans
-        ans = f"{format_wechat_body(body)}\n{note}\n——DeepSeek"
+        ans = f"{format_wechat_body(body, max_lines=3)}\n{note}\n——DeepSeek"
     return ans
 
 
@@ -920,7 +680,7 @@ def _answer_payload_unified(payload: dict, fallback_text: str, secret_token: str
         if desk.get("reply"):
             return str(desk["reply"])
     if require_desktop:
-        return "收到，Sir。图片与原声语音条需要您的电脑在线才能调用多模态主脑处理（或您可直接用微信语音转文字发我，关机也能回）。"
+        return _RAW_MEDIA_OFFLINE_REPLY
     return _cloud_deepseek_fallback(fallback_text, raw_user_text=fallback_text)
 
 
@@ -932,6 +692,7 @@ def _answer_with_staged_attachments(
     is_voice_recog: bool = False,
 ) -> str:
     """将攒齐的多份附件与老板指令一次性打包发往本机 /ask；若本机未开机则自动走云端离线文档提取+DeepSeek顶班。"""
+    audio_items = [it for it in staged_items if it.get("kind") == "audio" or it["ext"].lower() in AUDIO_EXTS]
     att_payload = [
         {
             "name": str(it["name"]),
@@ -948,6 +709,14 @@ def _answer_with_staged_attachments(
             names_preview += f" 等{len(staged_items)}个"
         prefix_icon = "🎙 " if is_voice_recog else ""
         payload["display_label"] = f"[附件:{names_preview}] {prefix_icon}{clean_q}"
+    elif audio_items:
+        companion_count = len(staged_items) - len(audio_items)
+        prompt_txt = (
+            "请直接听取附带的老板语音，并结合一并附带的暂存文件或图片完成老板交代的指令。"
+            if companion_count else "请直接听取附带的老板语音，像面对面对话一样自然回答或执行其中的指令。"
+        )
+        display = f"[微信语音条 + {companion_count}个附件]" if companion_count else "[微信语音条]"
+        payload = {"text": prompt_txt + "回复中请勿提及音频文件。", "display_label": display, "voice_without_transcript": True}
     else:
         if len(staged_items) == 1:
             prompt_txt = "Sir 从微信发来一张图片，请直接结合上下文分析回答。"
@@ -967,7 +736,7 @@ def _answer_with_staged_attachments(
     )
     if desk is None and _SENTINEL.is_online() and _should_auto_wake_desktop(
         clean_q,
-        require_desktop=has_image,
+        require_desktop=has_image or (bool(audio_items) and not clean_q),
         has_attachments=True,
     ):
         desk = _try_wake_desktop_and_retry(raw, secret_token, is_wechat=True)
@@ -977,18 +746,25 @@ def _answer_with_staged_attachments(
         if desk.get("reply"):
             return str(desk["reply"])
 
-    return _cloud_offline_attachments_fallback(clean_q, staged_items)
+    if audio_items and not clean_q:
+        return _RAW_MEDIA_OFFLINE_REPLY
+    offline_items = [it for it in staged_items if it not in audio_items]
+    if not offline_items:
+        return _cloud_deepseek_fallback(clean_q, raw_user_text=clean_q)
+    return _cloud_offline_attachments_fallback(clean_q, offline_items)
 
 
 def _schedule_stage_ack_locked(user_key: str, basket: _StageBasket) -> None:
     if basket.ack_timer is not None:
         basket.ack_timer.cancel()
 
+    generation = basket.generation
+
     def _fire_ack() -> None:
         msg = ""
         with _STAGE_LOCK:
             b = _WECOM_STAGE.get(user_key)
-            if b is None or not b.items or not b.ack_recent_names:
+            if b is not basket or b.generation != generation or b.ack_timer is not t or not b.ack_recent_names:
                 return
             b.ack_timer = None
             recent = list(b.ack_recent_names)
@@ -1022,10 +798,12 @@ def _schedule_image_burst_locked(user_key: str, basket: _StageBasket, secret_tok
     if basket.burst_timer is not None:
         basket.burst_timer.cancel()
 
+    generation = basket.generation
+
     def _fire_burst() -> None:
         with _STAGE_LOCK:
             b = _WECOM_STAGE.get(user_key)
-            if b is None or not b.burst_images:
+            if b is not basket or b.generation != generation or b.burst_timer is not t or not b.burst_images:
                 return
             b.burst_timer = None
             if b.hold_mode or b.items:
@@ -1051,7 +829,10 @@ def _schedule_image_burst_locked(user_key: str, basket: _StageBasket, secret_tok
 def _process_wecom_message(info: dict, secret_token: str) -> None:
     """统一处理企微回调解密后的消息（支持多文件/多图攒齐暂存、相册连发去抖聚合与文字一键打包触发）。"""
     msg_type = (info.get("MsgType") or "").strip().lower()
-    if msg_type not in ("text", "image", "voice", "file"):
+    if msg_type not in _WECOM_MESSAGE_TYPES:
+        return
+    if msg_type in _VIDEO_TYPES:
+        send_wechat("J.A.R.V.I.S.", _VIDEO_UNAVAILABLE_REPLY)
         return
     user_key = (info.get("FromUserName") or "default").strip() or "default"
 
@@ -1134,7 +915,8 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         user_q = (info.get("Content") or "").strip()
         if not user_q:
             return
-        if _WAKE_FULL_RE.match(user_q):
+        control_text = extract_trusted_header(user_q)
+        if _WAKE_FULL_RE.match(control_text):
             if _is_desktop_tunnel_alive():
                 send_wechat("J.A.R.V.I.S.", "⚡ 电脑端 Jarvis HUD 已在线，当前可直接走满血主脑，Sir。")
                 return
@@ -1153,7 +935,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             else:
                 send_wechat("J.A.R.V.I.S.", f"❌ 远程拉起失败：{res.get('error', 'unknown_error')}")
             return
-        if _STAGE_HOLD_RE.match(user_q):
+        if _STAGE_HOLD_RE.match(control_text):
             with _STAGE_LOCK:
                 basket = _WECOM_STAGE.setdefault(user_key, _StageBasket())
                 now = time.monotonic()
@@ -1172,7 +954,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             )
             return
 
-        if _STAGE_CLEAR_RE.match(user_q):
+        if _STAGE_CLEAR_RE.match(control_text):
             with _STAGE_LOCK:
                 basket = _WECOM_STAGE.get(user_key)
                 if basket is not None:
@@ -1180,59 +962,39 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             send_wechat("J.A.R.V.I.S.", "🗑 已清空暂存的附件。")
             return
     else:  # voice
-        recog = (info.get("Recognition") or "").strip()
-        if not recog:
-            media_id = (info.get("MediaId") or "").strip()
-            if not media_id:
-                return
-            amr_bytes = _wecom_fetch_media(media_id)
-            aud_bytes, ext = _amr_to_wav_if_possible(amr_bytes)
-            with _STAGE_LOCK:
-                basket = _WECOM_STAGE.get(user_key)
-                staged_for_voice: list[dict] = []
-                if basket is not None:
-                    now = time.monotonic()
-                    _prune_basket_if_expired_locked(basket, now)
-                    basket.cancel_timers()
-                    staged_for_voice = [*basket.items, *basket.burst_images]
-                    basket.clear_all()
-            if staged_for_voice:
-                att_list = [
-                    {
-                        "name": str(it["name"]),
-                        "ext": str(it["ext"]),
-                        "b64": base64.b64encode(it["raw_bytes"]).decode("ascii"),
-                    }
-                    for it in staged_for_voice
-                ]
-                att_list.append(
-                    {
-                        "name": f"voice_{int(time.time())}{ext}",
-                        "ext": ext,
-                        "b64": base64.b64encode(aud_bytes).decode("ascii"),
-                    }
-                )
-                payload = {
-                    "text": "请直接听取附带的老板语音音频，并结合一并附带的暂存文件/图片完成老板交代的指令（严禁在回复里提“音频文件”字样）。",
-                    "display_label": f"[微信语音条 + {len(staged_for_voice)}个附件]",
-                    "attachments": att_list,
-                }
-                ans = _answer_payload_unified(payload, "", secret_token, require_desktop=True)
-            else:
-                payload = {
-                    "text": "请直接听取附带的老板语音音频，像面对面对话一样自然回答或执行其中的指令（严禁在回复里提“音频文件”字样）。",
-                    "display_label": "[微信语音条]",
-                    "file_base64": base64.b64encode(aud_bytes).decode("ascii"),
-                    "file_ext": ext,
-                }
-                ans = _answer_payload_unified(payload, "", secret_token, require_desktop=True)
-            if ans:
-                send_wechat("J.A.R.V.I.S.", ans)
+        user_q = (info.get("Recognition") or "").strip()
+        media_id = (info.get("MediaId") or "").strip()
+        if not user_q and not media_id:
             return
-        user_q = recog
+        staged, claimed_basket, generation = _take_staged_attachments(user_key)
+        if media_id and (staged or not user_q):
+            try:
+                raw_audio = _wecom_fetch_media(media_id)
+                if not raw_audio:
+                    raise ValueError("empty voice media")
+                audio, ext = _amr_to_wav_if_possible(raw_audio)
+                staged.append({"name": f"voice_{int(time.time())}{ext}", "ext": ext, "raw_bytes": audio, "kind": "audio"})
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+                if not user_q:
+                    with _STAGE_LOCK:
+                        basket = _WECOM_STAGE.get(user_key)
+                        if staged and basket is not None and basket is claimed_basket and basket.generation == generation and not basket.updated_at:
+                            basket.items.extend(staged)
+                            basket.updated_at = time.monotonic()
+                    send_wechat("J.A.R.V.I.S.", "暂时未能读取这条语音，Sir。请重发语音或发文字指令。")
+                    return
+        if staged:
+            ans = _answer_with_staged_attachments(user_q, staged, secret_token, is_voice_recog=bool(user_q))
+        else:
+            payload = _attach_pending_mail_hint(user_q)
+            payload["display_label"] = f"🎙 {user_q}"
+            ans = _answer_payload_unified(payload, user_q, secret_token)
+        if ans:
+            send_wechat("J.A.R.V.I.S.", ans)
+        return
 
     # 纯模型切换口令：不消耗暂存篮里的附件，允许老板“先传文件 -> 切模型 -> 发分析指令”
-    if parse_standalone_mode_switch(user_q) is not None:
+    if parse_standalone_mode_switch(control_text) is not None:
         staged_cnt = 0
         with _STAGE_LOCK:
             basket = _WECOM_STAGE.get(user_key)
@@ -1249,23 +1011,11 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             send_wechat("J.A.R.V.I.S.", ans)
         return
 
-    with _STAGE_LOCK:
-        basket = _WECOM_STAGE.get(user_key)
-        staged: list[dict] = []
-        if basket is not None:
-            now = time.monotonic()
-            _prune_basket_if_expired_locked(basket, now)
-            basket.cancel_timers()
-            staged = [*basket.items, *basket.burst_images]
-            basket.clear_all()
-
+    staged, _, _ = _take_staged_attachments(user_key)
     if staged:
-        ans = _answer_with_staged_attachments(user_q, staged, secret_token, is_voice_recog=(msg_type == "voice"))
+        ans = _answer_with_staged_attachments(user_q, staged, secret_token)
     else:
-        vp = _attach_pending_mail_hint(user_q)
-        if msg_type == "voice":
-            vp["display_label"] = f"🎙 {user_q}"
-        ans = _answer_payload_unified(vp, user_q, secret_token, require_desktop=False)
+        ans = _answer_payload_unified(_attach_pending_mail_hint(user_q), user_q, secret_token)
 
     if ans:
         send_wechat("J.A.R.V.I.S.", ans)
@@ -1423,8 +1173,8 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                     if msg_id in _WECOM_SEEN_MSG_IDS:
                         return
                     _WECOM_SEEN_MSG_IDS.append(msg_id)
-            msg_type = info.get("MsgType", "").lower()
-            if msg_type not in ("text", "image", "voice", "file"):
+            msg_type = (info.get("MsgType") or "").strip().lower()
+            if msg_type not in _WECOM_MESSAGE_TYPES:
                 return
 
             def _bg_reply() -> None:
@@ -1834,36 +1584,6 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                 self._send_json(500, {"ok": False, "reply": f"云端顶班异常：{exc}"})
 
     return CloudHandler
-
-
-class _HardenedHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    request_queue_size = 128
-
-    def process_request_thread(self, request, client_address) -> None:
-        if isinstance(request, ssl.SSLSocket):
-            try:
-                request.settimeout(20.0)
-                request.do_handshake()
-            except Exception:
-                self.shutdown_request(request)
-                return
-        super().process_request_thread(request, client_address)
-
-
-def _start_port(port: int, handler_cls, tls: tuple[Path, Path] | None = None) -> ThreadingHTTPServer | None:
-    try:
-        srv = _HardenedHTTPServer(("0.0.0.0", port), handler_cls)
-        if tls:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(certfile=str(tls[0]), keyfile=str(tls[1]))
-            srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
-        threading.Thread(target=srv.serve_forever, name=f"JarvisCloud-{port}", daemon=True).start()
-        print(f"Jarvis Cloud Node listening on 0.0.0.0:{port} (tls={bool(tls)})", flush=True)
-        return srv
-    except OSError as exc:
-        print(f"Port {port} skipped: {exc}", flush=True)
-        return None
 
 
 def _is_desktop_tunnel_alive() -> bool:

@@ -1,10 +1,6 @@
 ---
 name: memory-consolidation
-description: >-
-  Consolidate, deduplicate, and prune Jarvis_OS four-tier memory files (TODAY,
-  profile, rules, vault cards, inbox) and blackbox logs to keep cold-start
-  context under 245 lines. Use when the user says "整理记忆", when memory_guard
-  reports budget overflow, or during weekly maintenance.
+description: Consolidate Jarvis memory and blackbox logs for 整理记忆, memory_guard budget alerts, or weekly maintenance.
 ---
 
 # Memory Consolidation — 四层记忆睡眠瘦身与自净 SOP

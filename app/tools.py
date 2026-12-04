@@ -71,8 +71,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="skill_forge",
-        purpose="技能自结晶与踩坑进化：将跑通的多步复杂工作流沉淀为 .agents/skills/<slug>/SKILL.md，或追加实战踩坑并支持快照回滚",
-        command='py -3 scripts/skill_forge.py [--list | --create "<slug>" --desc "<用途与触发词>" --body "<步骤>" | --patch-pitfall "<slug>" --note "<经验>" | --rollback "<slug>"]',
+        purpose="提交已跑通的日常工作流供老板审批。实际采用已挂载技能时记录命中，可为现有技能追加踩坑经验",
+        command='py -3 scripts/skill_forge.py --scope runtime [--list | --propose "<slug>" --desc "<触发词>" --body "<步骤>" --reason "<理由>" | --record-hit "<slug>" | --patch-pitfall "<slug>" --note "<经验>" | --rollback "<slug>"]',
     ),
     AtomicTool(
         name="pc_control",
@@ -106,7 +106,7 @@ PURPOSE_EN: dict[str, str] = {
     "worker_ctl": "One-way absolute control over the isolated Jarvis-Worker twin (numeric status, start/restart, graceful stop or kill, pause/resume, clear queue, quota allocation, dispatch configured pipeline jobs, approve/reject tickets, push ledger; responses pass a strict anti-injection numeric whitelist)",
     "timer_remind": "Minute-level countdowns, fixed-time alarms and recurring reminders (fills the gap of todo_manage handling day-level deadlines only), local and cloud 24h on-time pushes",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
-    "skill_forge": "Skill crystallization and pitfall evolution: distill a proven multi-step workflow into .agents/skills/<slug>/SKILL.md, or append hard-won pitfalls with snapshot rollback",
+    "skill_forge": "Propose proven day-to-day workflows for the boss to review, record hits on mounted skills, and save pitfalls for existing skills",
     "pc_control": "Whitelisted local PC control: routine actions run directly (status / remote screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown); risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
     "memory_drawer": "Dynamic drawer memory (ledger / expenses / quick notes / ideas): when the boss says to log an expense or memo, or asks about the ledger, this month's spending or the last note, call this tool first to store or query by natural date, using zero chat context",
     "session_ctl": "Controlled session model and topic switching: when the boss asks in complex phrasing to go back to the daily model, switch model family or start a new topic, trigger a persistent state switch (API-only channels may append `[SESSION_CTL:<auto|sonnet|claude|gpt|gemini|reset_topic>]` to the reply)",
@@ -179,7 +179,10 @@ def render_tool_schema(lang: str | None = None) -> str:
             pruned = True
             continue
         purpose = PURPOSE_EN.get(t.name, t.purpose) if en else t.purpose
-        lines.append(f"- {t.name}: {purpose} -> `{t.command}`")
+        command = t.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.session_ctl", "app/session_ctl.py")
+        command = re.sub(r"(?<=py -3 )((?:app|scripts)/[a-z_]+\.py)\b",
+                         lambda match: f'"{(_ROOT / match[1]).resolve()}"', command)
+        lines.append(f"- {t.name}: {purpose} -> `{command}`")
     if pruned:
         if en:
             lines.append(

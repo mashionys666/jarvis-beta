@@ -1,0 +1,372 @@
+"""调度通道状态、提示词拼接与 Ring-0 保护辅助函数。"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+from typing import Callable
+
+from app import memory_tree
+from app.brain_config import CustomApiRunner
+from app.doc_extract import extract_attachment_file
+from app.policy import ButlerPolicy
+from app.router import RouteDecision
+from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner
+from core import lineage
+from core.contracts import ContextFirewall
+from core.i18n import get_lang, normalize_lang
+from core.isolation_guard import Ring0IntegrityGuard
+from core.paths import ROOT_DIR
+
+
+ESCALATE_RE = re.compile(
+    r"^\s*\[ESCALATE\s*:\s*(research|research_deep|workload|apex|orchestrate|orchestra|balanced|writing|engineering|deep)\]\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+ESCALATE_INLINE_RE = re.compile(r"\[ESCALATE\s*:\s*[a-z_]+\]", re.IGNORECASE)
+
+
+def _strip_escalate_tags(text: str) -> str:
+    return ESCALATE_INLINE_RE.sub("", text or "").strip()
+
+
+class BrainNotReadyError(RuntimeError):
+    """core.brain 技能尚未点火（无 CLI 订阅登录态亦无任何 API Key）：由外层转为温和引导，绝不抛裸异常。"""
+
+
+def brain_not_ready_message(lang: str | None = None) -> str:
+    """首次运行大脑未点火的温和引导（打开驾驶舱完成「大脑点火」）。"""
+    en = (normalize_lang(lang) if lang else get_lang()) == "en"
+    if en:
+        return (
+            "Sir, my brain isn't ignited yet. Open the Cockpit (Ctrl+D or the tray menu) and complete Brain Ignition: "
+            "sign in to a CLI subscription (agy / codex) or paste any API key. Once it's lit, I'm all yours."
+        )
+    return (
+        "Sir，我的大脑还没点火。请打开驾驶舱（Ctrl+D 或托盘菜单），完成「大脑点火」："
+        "登录任一 CLI 订阅（agy / codex），或粘贴任意一个 API Key，点亮后我即刻待命。"
+    )
+
+
+_STATUS_EN_PAIRS: tuple[tuple[str, str], ...] = (
+    ("在线 · ", "Online · "),
+    ("新会话 · ", "New session · "),
+    ("待机 · ", "Standby · "),
+    ("备援 · ", "Fallback · "),
+    ("AUTO 智能调度", "AUTO Smart Routing"),
+    ("游戏静音延后自净", "game mute, cleanup deferred"),
+    ("已自净释放", "released after cleanup"),
+    ("开发者身份已校验", "creator verified"),
+    ("本机·锁", "Local·Locked "),
+    ("本机·AUTO", "Local·AUTO"),
+    ("本机游戏静音", "Local game mute"),
+    ("本机断梯兜底", "Local offline fallback"),
+    ("执行异常", "Execution error"),
+    ("大脑未点火", "brain not ignited"),
+)
+
+
+def _localize_status(text: str) -> str:
+    """状态栏文案本地化：zh-CN 原样保留，en 翻译已知中文片段。"""
+    if get_lang() != "en":
+        return text
+    out = text
+    for zh, en in _STATUS_EN_PAIRS:
+        out = out.replace(zh, en)
+    return out
+
+
+def _l(zh: str, en: str) -> str:
+    return en if get_lang() == "en" else zh
+
+
+def _is_boss_creator(seal_path: Path | None = None) -> bool:
+    """判断当前运行环境是否为创造者本人实例（好友独立实例含 `.friend_instance` 标记时返回 False）。"""
+    if lineage.is_friend_instance(seal_path):
+        return False
+    seal = Path(seal_path or lineage.DEFAULT_SEAL_PATH)
+    return seal.is_file() or lineage.DEFAULT_SOVEREIGN_ROOT_DPAPI.is_file()
+
+
+def _active_creator_prompt_block(seal_path: Path | None = None) -> str:
+    """当内存态开发者校验会话处于激活期时，返回动态挂载的原作者体感共鸣片段。"""
+    try:
+        st = lineage.get_lineage_status(seal_path=seal_path)
+        if st.get("creator_verified"):
+            return lineage.build_creator_mode_prompt(boss_is_creator=_is_boss_creator(seal_path))
+    except Exception:
+        pass
+    return ""
+
+
+def _runtime_identity_note(route: RouteDecision, *, seal_path: Path | None = None) -> str:
+    """生成注入动态尾部的大脑真名标识与（校验激活时的）开发者共鸣语态，杜绝虚报身份且不击穿静态缓存。"""
+    import app.backends as _b
+
+    base = (
+        f"\n[本轮真实执行引擎（代码注入，严禁虚报其他模型）："
+        f"model={route.model or route.provider} | tag={route.tag} | 通道={route.reason}]"
+    )
+    creator_block = _b._active_creator_prompt_block(seal_path)
+    if creator_block:
+        return f"{base}\n\n{creator_block}"
+    return base
+
+
+_DRAWER_TOPIC_QUERY_RE = re.compile(
+    r"(?:账单|账本|账目|记账|我的账|的账|查账|算账|花了|花费|花销|开销|支出|收入|进账|收支|消费|多少钱|报销|流水|"
+    r"备忘录?|随手记|随手备忘|笔记|记了什么|记的什么|写了什么|灵感|点子|脑洞|新想法|"
+    r"\bexpenses?\b|\bspent\b|\bspending\b|\bledger\b|\bnotes?\b|\bmemos?\b|\bideas?\b|\bhow\s+much\b|\bwhat\s+did\s+i\b)",
+    re.IGNORECASE,
+)
+_DRAWER_PURE_WRITE_RE = re.compile(
+    r"^(?:sir[,，\s]*|boss[,，\s]*|贾维斯[,，\s]*|jarvis[,，\s]*)?"
+    r"(?:请|麻烦|帮我|先)?(?:记一?笔账?|记个?(?:账|开销|花费|备忘|随手备忘|灵感|点子)|记下|记录一?下|写一?条备忘|添一?笔"
+    r"|(?:please\s+)?(?:log|record|note\s+down|jot\s+down|add)\s+(?:an?\s+)?(?:expense|spend|note|memo|idea))",
+    re.IGNORECASE,
+)
+_DRAWER_QUESTION_HINT_RE = re.compile(
+    r"(?:查|看|翻|找|多少|哪些|什么|汇总|统计|合计|[？?]"
+    r"|\bhow\s+(?:much|many)\b|\bwhat\b|\bwhich\b|\bshow\b|\blist\b|\btotal\b|\bsummar(?:y|ize)\b)",
+    re.IGNORECASE,
+)
+
+
+def _prefetch_memory_drawer_context(
+    utterance: str,
+    *,
+    engine: memory_tree.MemoryTreeEngine | None = None,
+    reference_date: str | None = None,
+) -> str:
+    """当用户询问账单/花销/备忘且带时间线索（如『前天我的账』『本月开销』）时，毫秒级预取树状抽屉记录注入动态上下文。"""
+    clean = (utterance or "").strip()
+    if not clean or not _DRAWER_TOPIC_QUERY_RE.search(clean):
+        return ""
+    if _DRAWER_PURE_WRITE_RE.match(clean) and not _DRAWER_QUESTION_HINT_RE.search(clean):
+        return ""
+
+    start_iso, _, _, _ = memory_tree.resolve_date_range(clean, reference_date=reference_date)
+    if start_iso is None and not _DRAWER_QUESTION_HINT_RE.search(clean):
+        return ""
+
+    if engine is None and not memory_tree.has_active_default_engine():
+        return ""
+
+    try:
+        res = memory_tree.query_drawer(
+            clean,
+            limit=25,
+            reference_date=reference_date,
+            engine=engine,
+        )
+        fmt = str(res.get("formatted") or "").strip()
+        if fmt:
+            return f"--- [抽屉记忆按需循迹结果（本机权威记录，请直接据此作答）] ---\n{fmt}"
+    except Exception:
+        pass
+    return ""
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".amr", ".ogg", ".flac", ".aac"}
+TEXT_EXTS = {
+    ".txt", ".md", ".py", ".kt", ".java", ".json", ".yaml", ".yml", ".toml",
+    ".xml", ".csv", ".log", ".tex", ".bib", ".sql", ".sh", ".ps1", ".bat", ".ini",
+}
+
+_ARCHIVE_PREVIEW_LABELS = {
+    ".docx": "Word 附件正文预提取",
+    ".pptx": "PowerPoint 附件正文预提取",
+    ".xlsx": "Excel 附件正文预提取",
+    ".zip": "ZIP 附件清单与文本预览",
+}
+
+
+def _format_attachment_prompt(attachments: list[Path]) -> str:
+    if not attachments:
+        return ""
+    lines = ["\n[老板附带的本地媒体/文件（请直接读取处理）]"]
+    previews: list[str] = []
+    for p in attachments:
+        suf = p.suffix.lower()
+        kind = "图片" if suf in IMAGE_EXTS else ("语音音频" if suf in AUDIO_EXTS else "文件")
+        lines.append(f"- ({kind}) {p}")
+        label = _ARCHIVE_PREVIEW_LABELS.get(suf)
+        if label:
+            txt, status = extract_attachment_file(p, max_chars=8000)
+            if status == "ok" and txt:
+                preview = ContextFirewall.wrap_untrusted(f"attachment:{p.name}", txt, max_chars=8000)
+                previews.append(f"\n--- [{label}：{p.name}] ---\n{preview}")
+    return "\n".join(lines) + "\n" + "".join(previews)
+
+
+PROTECTED_CORE_FILES = (
+    ROOT_DIR / "AGENTS.md",
+    ROOT_DIR / "memory" / "rules.md",
+    ROOT_DIR / "memory" / "profile.md",
+    ROOT_DIR / "dashboard" / "HEARTBEAT.md",
+    ROOT_DIR / ".env",
+    ROOT_DIR / ".github" / "workflows" / "jarvis_cloud_watch.yml",
+    ROOT_DIR / "app" / "backends.py",
+    ROOT_DIR / "app" / "orchestrator_execution.py",
+    ROOT_DIR / "app" / "orchestrator_helpers.py",
+    ROOT_DIR / "app" / "runners.py",
+    ROOT_DIR / "app" / "policy.py",
+    ROOT_DIR / "app" / "mobile_gateway.py",
+)
+EXACT_CONFIRM_SET = {
+    "确认", "确认修改", "确认改", "同意", "同意修改", "准了",
+    "可以改", "改吧", "没问题改吧", "好的改吧", "ok", "yes", "confirm",
+}
+EXACT_CANCEL_SET = {"取消", "算了", "别改", "不要改", "不改", "cancel", "no"}
+PUNCT_STRIP_RE = re.compile(r"[\s，,。\.！!？?~～、；;：:\"'“”‘’]+")
+
+
+def _normalize_short_reply(text: str) -> str:
+    return PUNCT_STRIP_RE.sub("", text.strip().lower())
+
+
+def _is_exact_confirm(text: str) -> bool:
+    """整句精确匹配二次确认，杜绝 'token'/'book'/'执行脚本' 等子串误放行。"""
+    norm = _normalize_short_reply(text)
+    return bool(norm) and norm in EXACT_CONFIRM_SET
+
+
+def _is_exact_cancel(text: str) -> bool:
+    norm = _normalize_short_reply(text)
+    return bool(norm) and norm in EXACT_CANCEL_SET
+
+
+def _resolve_active_ring0_guard(
+    explicit_guard: Ring0IntegrityGuard | None = None,
+) -> Ring0IntegrityGuard | None:
+    """获取当前生效的 Ring-0 密码学完整性守卫（测试态下若未显式注入守卫则跳过锁真实主仓文件，零干扰单测 mock）。"""
+    import app.backends as _b
+
+    if explicit_guard is not None:
+        return explicit_guard
+    if _b._is_test_runtime():
+        return None
+    return _b.Ring0IntegrityGuard()
+
+
+def _snapshot_core_files(
+    guard: Ring0IntegrityGuard | None = None,
+) -> dict[str, object]:
+    """在启动子进程前同步宿主主人（Boss）手工编辑的最新基准，仅锁定 CLI 子进程执行窗口内的越界篡改。"""
+    import app.backends as _b
+
+    active = _b._resolve_active_ring0_guard(guard)
+    if active is None:
+        return {}
+    try:
+        active.sync_host_baseline()
+    except Exception:
+        return {}
+    return {"_ring0_guard": active}
+
+
+def _detect_and_revert_core_changes(
+    before: dict[str, object] | None,
+    allow_modify: bool,
+    *,
+    guard: Ring0IntegrityGuard | None = None,
+) -> list[str]:
+    """向后兼容委托钩子：通过 `Ring0IntegrityGuard.verify_and_restore` 原子恢复未授权篡改，或刷新获批密封。"""
+    import app.backends as _b
+
+    active = guard
+    if active is None and isinstance(before, dict):
+        cand = before.get("_ring0_guard")
+        if isinstance(cand, _b.Ring0IntegrityGuard):
+            active = cand
+    if active is None:
+        return []
+
+    if allow_modify:
+        verdict = active.verify_and_restore(restore=False)
+        touched = list(verdict.get("tampered_files") or [])
+        if touched:
+            active.seal_golden_state(_internal_gate_bypass=True)
+        return touched
+
+    verdict = active.verify_and_restore(restore=True)
+    return list(verdict.get("tampered_files") or [])
+
+
+class _ChannelState:
+    """单通道独立上下文与并发锁（desktop / mobile 彻底隔离，并发互不阻塞、不串台）。"""
+
+    def __init__(
+        self,
+        name: str,
+        policy_getter: Callable[[], ButlerPolicy],
+        ring0_guard: Ring0IntegrityGuard | None = None,
+        seal_path: Path | None = None,
+    ) -> None:
+        self.name = name
+        self._policy_getter = policy_getter
+        self._ring0_guard = ring0_guard
+        self._lineage_seal_path = seal_path
+        self.runners: dict[
+            str,
+            AgyRunner | CodexRunner | OpenAIWatergateRunner | DomesticOpenAIRunner | CustomApiRunner,
+        ] = {}
+        for provider in ("agy", "codex", "watergate", "domestic"):
+            self.get_runner(provider)
+        self.lock: asyncio.Lock | None = None
+        self.turn_count: int = 0
+        self.last_active: float = time.monotonic()
+        self.awaiting_core_confirm: bool = False
+        self.busy: bool = False
+        self.pending_ledger_reset = False
+        self.orchestra_handoff: list[tuple[str, str]] = []
+        self.sticky_mode: str | None = None
+        self.sticky_high_tier: bool = False
+        self.sticky_effort: str | None = None
+        self.quota_shifted: bool = False
+        self.last_fallback_reason: str = ""
+        self.last_actual_tag: str = ""
+        self.last_actual_model: str = ""
+        self.last_actual_reason: str = ""
+        self.last_route: RouteDecision | None = None
+        self.last_slot = "fast"
+        self.recent_dialogue: list[tuple[str, str]] = []
+
+    def clear_routing_context(self) -> None:
+        self.last_route = None
+        self.last_slot = "fast"
+        self.recent_dialogue.clear()
+
+    def get_runner(
+        self, provider: str
+    ) -> AgyRunner | CodexRunner | OpenAIWatergateRunner | DomesticOpenAIRunner | CustomApiRunner:
+        import app.backends as _b
+
+        if provider == "watergate_openai":
+            ov = (_b.get_brain_config().get("builtin_overrides") or {}).get("watergate_openai") or {}
+            b_url = str(ov.get("base_url") or "https://api.openai.com/v1").strip().lower()
+            if "api.openai.com" in b_url:
+                provider = "watergate"
+        if provider in self.runners:
+            return self.runners[provider]
+
+        if provider in ("agy", "codex"):
+            cli_type = _b.AgyRunner if provider == "agy" else _b.CodexRunner
+            runner = cli_type(ring0_guard=self._ring0_guard, seal_path=self._lineage_seal_path)
+            runner._defer_ring0_to_orchestrator = True  # type: ignore[attr-defined]
+        elif provider == "watergate":
+            runner = _b.OpenAIWatergateRunner(self._policy_getter, seal_path=self._lineage_seal_path)
+        elif provider == "domestic":
+            runner = _b.DomesticOpenAIRunner(seal_path=self._lineage_seal_path)
+        elif provider in ("watergate_gemini", "watergate_openai") or provider.startswith("custom:"):
+            runner = _b.CustomApiRunner(provider)
+        else:
+            raise KeyError(f"未知的推理后端渠道：{provider}")
+        self.runners[provider] = runner
+        return runner
+
+    def any_alive(self) -> bool:
+        return any(r.is_alive for r in self.runners.values())

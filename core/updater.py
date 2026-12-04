@@ -165,15 +165,11 @@ def apply_update(root_dir: Path = ROOT_DIR, *, archive_bytes: bytes | None = Non
                 (build / ".updating").unlink()
     except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
         return dict(ok=False, error=str(exc))
-    if restart_hud:
-        from jarvis_ctl import try_ipc_control_hud, spawn_detached_hud
-        if try_ipc_control_hud("STATUS")["ok"] and try_ipc_control_hud("QUIT")["ok"]:
-            import time
-            for _ in range(20):
-                if not try_ipc_control_hud("STATUS")["ok"]:
-                    break
-                time.sleep(0.1)
-            spawn_detached_hud()
+    if restart_hud and root == ROOT_DIR:
+        from jarvis_ctl import _hud_instance_exists, spawn_detached_hud
+
+        if _hud_instance_exists():
+            spawn_detached_hud(force_hud=True)
     return result
 
 
