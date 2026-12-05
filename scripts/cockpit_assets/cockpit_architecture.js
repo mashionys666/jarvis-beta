@@ -12,14 +12,14 @@ const X_I18N = {
     sk_saved: '配置已保存', sk_total: '总耗时', sk_empty: '暂无能力数据', sk_masked: '已保存，留空或保持脱敏值即不修改',
     sk_locked: '请先验证本机管理密码', arch_stats: '{l} 层 · {c} 组件 · {sl}/{st} 技能',
     arch_items: '{n} 项', arch_path: '路径', arch_kind: '类型', arch_status: '状态', arch_empty: '暂无架构数据',
-    arch_loading: '正在扫描…'
+    arch_failed: '架构数据生成失败：{error}', arch_loading: '正在扫描…'
   },
   'en': {
     sk_guide: 'Three steps', sk_inputs: 'Settings', sk_dep: 'Unlock first', sk_running: 'Verifying…',
     sk_saved: 'Saved', sk_total: 'Total', sk_empty: 'No capability data', sk_masked: 'Saved. Leave blank or keep the masked value to keep it',
     sk_locked: 'Please verify the local admin password first', arch_stats: '{l} layers · {c} components · {sl}/{st} skills',
     arch_items: '{n} items', arch_path: 'Path', arch_kind: 'Kind', arch_status: 'Status', arch_empty: 'No architecture data',
-    arch_loading: 'Scanning…'
+    arch_failed: 'Architecture graph failed: {error}', arch_loading: 'Scanning…'
   }
 };
 
@@ -326,9 +326,12 @@ function renderArch() {
   const layersG = document.getElementById('archLayersGroup');
   const edgesG = document.getElementById('archEdgesGroup');
   const cardsG = document.getElementById('archCardsGroup');
+  const stats = document.getElementById('archStats');
   if (!g || !(g.layers || []).length) {
     layersG.innerHTML = ''; edgesG.innerHTML = ''; cardsG.innerHTML = '';
-    archInspector.textContent = tx('arch_empty');
+    archLayoutCache = null;
+    if (stats) stats.textContent = '';
+    archInspector.textContent = g && g.error ? tx('arch_failed', { error: g.error }) : tx('arch_empty');
     return;
   }
   archEnsureExpanded(g);
@@ -390,7 +393,6 @@ function renderArch() {
   cardsG.innerHTML = ch;
 
   const st = g.stats || {};
-  const stats = document.getElementById('archStats');
   if (stats) stats.textContent = tx('arch_stats', { l: g.layers.length, c: st.components ?? 0, sl: st.skills_lit ?? 0, st: st.skills_total ?? 0 });
   renderArchInspector();
 }

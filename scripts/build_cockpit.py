@@ -13,6 +13,7 @@ import re
 import socket
 import sqlite3
 import sys
+import traceback
 import urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -487,8 +488,9 @@ def _lang_bundle(lg: str, data_dir: Path | None, config_path: Path | None, env_p
         skills = []
     try:
         graph = build_architecture_graph(lg, **options)
-    except Exception:
-        graph = {"lang": lg, "layers": [], "edges": [], "stats": {}}
+    except Exception as exc:
+        traceback.print_exc()
+        graph = {"lang": lg, "layers": [], "edges": [], "stats": {}, "error": f"{type(exc).__name__}: {exc}"}
     return {"lang": lg, "skillMatrix": skills, "archGraph": graph}
 
 

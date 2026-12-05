@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -971,12 +972,16 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "lang": get_lang(self.server.effective_data_dir)})
                 return
             if path == "/api/architecture":
-                graph = build_architecture_graph(
-                    eff_lang,
-                    data_dir=self.server.effective_data_dir,
-                    config_path=self.server.config_path,
-                    env_path=self.server.env_path,
-                )
+                try:
+                    graph = build_architecture_graph(
+                        eff_lang,
+                        data_dir=self.server.effective_data_dir,
+                        config_path=self.server.config_path,
+                        env_path=self.server.env_path,
+                    )
+                except Exception as exc:
+                    traceback.print_exc()
+                    graph = {"lang": eff_lang, "layers": [], "edges": [], "stats": {}, "error": f"{type(exc).__name__}: {exc}"}
                 self._send_json(200, {"ok": True, "graph": graph})
                 return
             skills = self._skills_snapshot(eff_lang)

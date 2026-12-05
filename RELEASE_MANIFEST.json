@@ -46,7 +46,7 @@
     "app/test_agy_janitor.py": "2b3484237cca8acffea06fd8e3d49f28e8a2c8a83c503a62737999de1dd07739",
     "app/test_brain_config_and_cockpit.py": "f0b30bf7a3334289aeca977b75e3ba57e8e86dc14ca336f19c9168348d9657a5",
     "app/test_cli_bootstrap_onboarding.py": "1b50d834ccbd50ef19d23dc74461208d15ec3254b0a5d471ede1ab6ff857f882",
-    "app/test_cockpit_arch_and_skills.py": "d832b1ffce5fefb57897e0ba465b6ebcd8124ce1420dac6ba52737ff6f36fae8",
+    "app/test_cockpit_arch_and_skills.py": "724f4b044cd29323040f8c1a836cf2860a7615c004b266d928ec85b7ca693415",
     "app/test_cockpit_ui.py": "e50b18b20ed48227972b965f2573930cfa966686322a06ec448eadf7923756f0",
     "app/test_context_ledger.py": "11717ca1f711157b2bcc669d186da84abb63b335edc065d703e32c9a60b21b8c",
     "app/test_game_guard.py": "94dabac509e8aa5eb00e5f19cc933234d75f32dda02d1fcf5daf9d7f5015a932",
@@ -77,7 +77,7 @@
     "core/__init__.py": "511d83a11e4295bc28395b528ef8023e105d0af4e8279594e1e573db76ac3526",
     "core/agy_janitor.py": "f08dbe4c4b4cae953bce215937f5db8a97572403272acccd0ac1af217f0ccda6",
     "core/agy_quota.py": "ce823b6e5adcc1157790d76f0f3d302c4932e11e437b33966154a5f06ea2e9cf",
-    "core/arch_graph.py": "aac68271519e04f2489562a76992dbab6e4599afc65e3e6bfd604306df795701",
+    "core/arch_graph.py": "48162564ac74fe1cb673da91f36a3493019241845eb746604af3b2f4ca870ebc",
     "core/bootstrap.py": "b38ff6117ff6e56df59bbdbc211c5da8b9b11e0d741fc55f74032ee54d7ad439",
     "core/cockpit_overview.py": "3c3c579ee0a83525809d885102954d27d1fcbc391e47f84d086d3ac728107699",
     "core/contracts.py": "41b08f5e3d4de89507899b91d96f263f8849e3e8745d9f73fc016f217ce982f1",
@@ -113,7 +113,7 @@
     "locales/zh-CN/ui.toml": "b884f29107a08d23686ee57245672cdb540f14653a150dd88881f2735d08c14f",
     "requirements.txt": "6ac4671f162b31b1d5d091e650f801522f7bb3cca2da9afd7ee10b824f6c830a",
     "scripts/blackbox_trim.py": "3da491a326e1598f31c40ad92d1ccc725ce4e2e1253e24e3535ba93f7fb8c70b",
-    "scripts/build_cockpit.py": "7a969a88d2e4c0b6e8a0cc545e429de89eadd8470e4417b850d10bd2306bc03f",
+    "scripts/build_cockpit.py": "2c7fe3f8d7fb32c646838aece3288b32e88acb4e5b9b614d8d450570d5722b25",
     "scripts/build_native_core.py": "b29d32981c407949f7858b9fec5398f53ad34d1b46df1b81864185974bf88f37",
     "scripts/capability_scout.py": "8fde959d86259eb1a8bc11aedda5d01aba26f171807a456adb6ac12842be5f0b",
     "scripts/cloud_node.py": "6accd1a9f52fef10f121d259ce5fdaaa22eb8e1d185b3499de54fbd089915b80",
@@ -122,7 +122,7 @@
     "scripts/cloud_runtime.py": "039e5873db53f3224ac53ecaefb904940f46996be5ae8e1810d0e65f3aa80602",
     "scripts/cockpit_assets/cockpit_architecture.css": "94e8de73de61f47e320108ec9273c7d88b0e16771e52d238a24e3387294df349",
     "scripts/cockpit_assets/cockpit_architecture.html": "482d06a0e56fc3d837d52490a65c878923128085d08ce39f4831246eed09be37",
-    "scripts/cockpit_assets/cockpit_architecture.js": "9118870658e658bea36f228456795a01f91d4ec93a31943f2b0b77d875c46d92",
+    "scripts/cockpit_assets/cockpit_architecture.js": "3c060ce14c7838d40a4fcfa3ac0e599a5ba37e05c3951593b97e60b10a0b3375",
     "scripts/cockpit_assets/cockpit_base.css": "2bf7ac0b200ad62381e81352e94f88ca56b88a196470136ccf453d56ad0ebd44",
     "scripts/cockpit_assets/cockpit_config.css": "ece114fa788de4fa0bb948cc72bc065ddbfd47fe7a0897f56c53c4a24b6184b2",
     "scripts/cockpit_assets/cockpit_config.html": "96b10a375e2cea6adc5c4e1bca1a621b1874e1de5aa1edf3a89e46eb64969e86",
@@ -134,7 +134,7 @@
     "scripts/cockpit_cli_bootstrap.py": "836cf08add3aee765ce0a6920c3031c3dec73d2d2d9a46e214d328b0a1b7dffb",
     "scripts/cockpit_identity_api.py": "6d00e388da71a37368020dba50a894fb717df90995261b266849e06116aac1b3",
     "scripts/cockpit_inbox_api.py": "a97557db818a57558bc813955f2e999a2bf48d2d4aec8947166a6e73128509d1",
-    "scripts/cockpit_server.py": "eb5b910a048a99d812570f63ca5bafe8fd22765b0f6bca10559410c0576dafe9",
+    "scripts/cockpit_server.py": "7400c7ed8796da2aa26934eddb232554164484aecf5a5021f52d269e582762b8",
     "scripts/cockpit_tour.css": "fad919636f4c5b16db7b7ed5d6e501b5f4c8f3ddec5172bb724122f6b5687f76",
     "scripts/cockpit_tour.js": "adcf328c5bbf3939e6f2da0ef7581cdeca4f9f79f8c5e3333ab8b8be7e5c5d29",
     "scripts/desk_audit.py": "0c9a3b0edeaf4c217d36961c2054fa94de65eb33f20ce9540169fb73b204f675",
@@ -188,6 +188,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-04T10:42:28.310118+00:00",
-  "version": "0.5.0-beta"
+  "signed_at": "2026-12-05T08:16:55.902687+00:00",
+  "version": "0.2.0-beta"
 }

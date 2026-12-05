@@ -70,11 +70,11 @@ function mk(id) {
 }
 const ctx = {
   console, Math, JSON, Promise, Set, Map, Date, Array, Object, String, Number, Boolean, RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent,
-  document: { getElementById: mk, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, documentElement: { lang: '' }, hidden: false, createElement: () => mk('c' + Math.random()), body: mk('body') },
+  document: { getElementById: mk, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, documentElement: { lang: '', dataset: {} }, hidden: false, createElement: () => mk('c' + Math.random()), body: mk('body') },
   window: { addEventListener() {}, devicePixelRatio: 1, innerWidth: 1400, innerHeight: 800 },
   location: { protocol: 'file:' }, fetch: () => Promise.reject(new Error('offline')),
   requestAnimationFrame: () => 1, cancelAnimationFrame() {}, setInterval() { return 0; }, setTimeout() { return 0; }, clearTimeout() {}, clearInterval() {},
-  performance: { now: () => 0 }, navigator: {}, getComputedStyle: () => ({})
+  performance: { now: () => 0 }, navigator: {}, getComputedStyle: () => ({ getPropertyValue: () => '' })
 };
 ctx.window.document = ctx.document;
 vm.createContext(ctx);
@@ -96,10 +96,11 @@ out.childrenToggle = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
 vm.runInContext('archFitView()', ctx);
 vm.runInContext("CUR_LANG = 'en'; adoptLangBundle(); applyLang(); archGraphCur = DATA.archGraph; renderArch();", ctx);
 out.statsEn = store.archStats.textContent;
-out.skillsNode = store.nodeSkillsMetric.textContent;
+out.skillsNode = store.nodeKitMetric.textContent;
+out.litSkills = vm.runInContext("DATA.skillMatrix.filter(skill => skill.state === 'LIT').length", ctx);
 out.langEn = ctx.document.documentElement.lang;
-vm.runInContext('renderSkillsDrawer()', ctx);
-out.skillCards = cnt(store.drawerBody.innerHTML, /class="sk-card/g);
+vm.runInContext("openDrawer('kit')", ctx);
+out.skillCards = cnt(store.skillsDrawerBody.innerHTML, /class="sk-card/g);
 console.log(JSON.stringify(out));
 """
 
@@ -145,6 +146,19 @@ class _OfflineBase(unittest.TestCase):
 
 
 class TestArchGraphLiveIntrospection(_OfflineBase):
+    def test_real_repository_graph_in_both_languages(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            env = data / "empty.env"
+            env.write_text("", encoding="utf-8")
+            for lang in ("zh-CN", "en"):
+                with self.subTest(lang=lang):
+                    graph = build_architecture_graph(lang, root_dir=ROOT_DIR, data_dir=data, env_path=env)
+                    self.assertNotIn("error", graph)
+                    self.assertGreaterEqual(len(graph["layers"]), 1)
+                    self.assertGreaterEqual(sum(len(layer["cards"]) for layer in graph["layers"]), 1)
+                    self.assertIsInstance(graph["edges"], list)
+
     def test_modules_capsules_and_slots_update_in_real_time(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
@@ -282,15 +296,15 @@ class TestGeneratedHtml(_OfflineBase):
             for marker in (
                 'id="archSvg"', 'id="archMask"', 'id="archInspectorBar"', 'id="archViewport"', "archExpandAll", "archCollapseAll",
                 "archFitView", "reloadArchGraph", "toggleArchCard", "archArrowSolid", "archArrowDashed", "passive: false",
-                'data-node="skills"', 'id="ignitionBanner"', 'id="archLaunchBtn"', 'id="langToggleBtn"', "toggleCockpitLang",
-                'onclick="openArchModal()"', "openDrawer('skills'", "/api/skills/probe", "/api/skills/save", "/api/architecture",
+                'id="skillsDrawerBody"', 'id="ignitionBanner"', 'id="archLaunchBtn"', 'id="langToggleBtn"', "toggleCockpitLang",
+                'onclick="openArchModal()"', "openDrawer('kit'", "/api/skills/probe", "/api/skills/save", "/api/architecture",
             ):
                 self.assertIn(marker, doc, f"{marker} missing in {label}")
             self.assertIn('<canvas id="coreCanvas"></canvas>', doc)
             self.assertIn('<canvas id="linkCanvas"></canvas>', doc)
             self.assertIn('class="core-hotspot"', doc)
             self.assertIn('<aside class="drawer" id="drawer"', doc)
-            for node in ("entries", "router", "cloud", "memory", "worker", "skills"):
+            for node in ("brain", "agenda", "links", "kit"):
                 self.assertIn(f'data-node="{node}"', doc)
             self.assertIn('<span class="brand-title" id="brandTitle">J.A.R.V.I.S.</span>', doc)
             self.assertNotIn('id="brandTitle" title=', doc)
@@ -308,7 +322,7 @@ class TestGeneratedHtml(_OfflineBase):
             self.assertIn("en" if label == "en" else "zh-CN", data["uiStrings"])
             self.assertEqual(data["uiStrings"]["en"]["skills"]["verify_btn"], "⚡ Verify & Unlock")
         self.assertIn("中枢配置舱", self.zh)
-        self.assertIn('<html lang="en">', self.en)
+        self.assertRegex(self.en, r'<html lang="en" data-theme="(?:standard|sovereign)">')
         self.assertIn("Config Center", self.en)
         self.assertIn("Architecture", self.en)
 
@@ -346,7 +360,7 @@ class TestGeneratedHtml(_OfflineBase):
                 self.assertEqual(out["skillCards"], 12)
                 self.assertEqual(out["langEn"], "en")
                 self.assertIn("layers", out["statsEn"])
-                self.assertIn("Lit", out["skillsNode"])
+                self.assertEqual(out["skillsNode"], f"{out['litSkills']}/12 on")
 
 
 class TestCockpitEndpoints(_OfflineBase):
@@ -356,13 +370,14 @@ class TestCockpitEndpoints(_OfflineBase):
             env_p = tdp / ".env"
             env_p.write_text("", encoding="utf-8")
             cfg_p = tdp / ".brain_config.json"
-            srv = CockpitHttpServer(
-                ("127.0.0.1", 0),
-                auth_manager=CockpitAuthManager(tdp / "auth.json"),
-                config_path=cfg_p,
-                env_path=env_p,
-                enable_auto_shutdown=False,
-            )
+            with mock.patch.object(cockpit_server, "maybe_trigger_background_radar_check"):
+                srv = CockpitHttpServer(
+                    ("127.0.0.1", 0),
+                    auth_manager=CockpitAuthManager(tdp / "auth.json"),
+                    config_path=cfg_p,
+                    env_path=env_p,
+                    enable_auto_shutdown=False,
+                )
             self.assertEqual(srv.effective_data_dir, tdp.resolve())
             port = srv.server_port
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -432,7 +447,7 @@ class TestCockpitEndpoints(_OfflineBase):
                 self.assertEqual(st, 200)
                 self.assertIn("中枢配置舱", page)
                 st, page_en = req("/?lang=en")
-                self.assertIn('<html lang="en">', page_en)
+                self.assertRegex(page_en, r'<html lang="en" data-theme="(?:standard|sovereign)">')
                 self.assertEqual(req("/api/i18n/lang", "POST", {"lang": "zh-CN"})[1]["lang"], "zh-CN")
             finally:
                 srv.shutdown()

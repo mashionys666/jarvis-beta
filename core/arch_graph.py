@@ -611,7 +611,11 @@ def _build_layers(
         badge="中文" if lang == "zh-CN" else "EN", expanded=True, children=shell_bus_card_children,
     )
     cards["ring0_evolve"] = _card("ring0_evolve", lang, status="ok" if evolve else "warn", badge=str(len(evolve)), expanded=False, children=evolve)
-    cards["cloud_relay"] = _card("cloud_relay", lang, status="ok" if host else "dormant", badge=_L(lang, "已配置", "Configured") if host else _L(lang, "未配置", "Unset"), expanded=False, children=relay_children)
+    cards["cloud_relay"] = _card(
+        "cloud_relay", lang, status="ok" if relay_configured else "dormant",
+        badge=_L(lang, "已配置", "Configured") if relay_configured else _L(lang, "未配置", "Unset"),
+        expanded=False, children=relay_children,
+    )
     cards["worker_studio"] = _card("worker_studio", lang, status="ok" if worker_ok else "dormant", badge=str(len(worker_children)), expanded=True, children=worker_children)
 
     layout = {
