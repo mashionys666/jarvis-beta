@@ -729,7 +729,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="core.brain", tier=0,
         title=("大脑点火", "Brain Ignition"),
-        summary=("登录 CLI 订阅或填入任一 API Key，让 Jarvis 拥有思考能力。", "Sign in to a CLI subscription or paste any API key so Jarvis can think."),
+        summary=("登录 CLI 订阅或填入任一 API Key，启用智能对话。", "Sign in to a CLI subscription or paste any API key to enable chat."),
         guide=(
             ("在终端运行 agy 或 codex 完成订阅登录（二选一即可）。", "也可在下方粘贴 DeepSeek / OpenAI / Gemini 任一 API Key。", "点击「探测」确认通道就绪。"),
             ("Sign in with agy or codex in a terminal (either one works).", "Or paste any DeepSeek / OpenAI / Gemini API key below.", "Press Probe to confirm the channel is ready."),
@@ -873,7 +873,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="wechat.duplex", tier=2, depends_on=("cloud.relay",),
         title=("微信双工", "WeChat Duplex"),
-        summary=("在微信里双向对话：你发消息，Jarvis 云端接力回复。", "Two-way WeChat chat relayed through your cloud."),
+        summary=("在微信里双向对话：你发消息，管家通过云端回复。", "Two-way WeChat chat relayed through your cloud."),
         guide=(
             ("先点亮「云端中继」。", "在企业微信应用后台设置回调 Token 与 EncodingAESKey（43 位）。", "填入 CorpID / Secret 后点击「探测」。"),
             ("Light up Cloud Relay first.", "Set the callback token and 43-char EncodingAESKey in the WeCom app console.", "Enter CorpID / Secret, then press Probe."),
@@ -906,7 +906,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="mobile.gateway", tier=2,
         title=("手机网关", "Mobile Gateway"),
-        summary=("让手机通过令牌安全访问 Jarvis。", "Let your phone reach Jarvis securely with a token."),
+        summary=("让手机通过令牌安全访问管家。", "Let your phone reach your butler securely with a token."),
         guide=(
             ("生成一串至少 16 位的随机令牌。", "填入 JARVIS_MOBILE_TOKEN（可选 ngrok 域名）。", "点击「探测」检查令牌与网关端口。"),
             ("Generate a random token of at least 16 characters.", "Enter JARVIS_MOBILE_TOKEN (optionally an ngrok domain).", "Press Probe to check the token and gateway port."),

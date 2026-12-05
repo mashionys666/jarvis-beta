@@ -74,12 +74,12 @@ def _mic_error(exc: Exception) -> VoiceError:
     return VoiceError("permission" if denied else "device", message)
 
 
-def load_corrections(data_dir: Path, persona_name: str = "Jarvis") -> dict[str, str]:
+def load_corrections(data_dir: Path, persona_name: str | None = None) -> dict[str, str]:
     from core.file_store import file_lock, read_json, write_json
-    from core.identity import list_peer_agent_names
+    from core.identity import get_agent_display_name, list_peer_agent_names
     from core.paths import require_plain_path
 
-    name = persona_name.strip() or "Jarvis"
+    name = (persona_name or "").strip() or get_agent_display_name(data_dir)
     try:
         names = [name, *list_peer_agent_names(data_dir)]
     except (OSError, ValueError, AttributeError):
@@ -507,7 +507,7 @@ class LocalSTTProvider:
     """A single recognizer per HUD. Native dependencies load on first voice use."""
 
     def __init__(
-        self, data_dir=None, persona_name="Jarvis", *, stream_factory=None, recognizer_factory=None,
+        self, data_dir=None, persona_name=None, *, stream_factory=None, recognizer_factory=None,
         idle_timeout=IDLE_TIMEOUT_SECONDS,
     ):
         self.data_dir = data_dir

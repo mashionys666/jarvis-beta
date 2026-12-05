@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import gc
 import json
+import os
 import sys
 import tempfile
 import tkinter as tk
@@ -297,6 +298,8 @@ class HudFileDropTests(unittest.TestCase):
 
 class WeChatVoiceBurstTests(unittest.TestCase):
     def setUp(self):
+        data_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": data_dir}))
         cloud_node._reset_wecom_stage_for_test()
         self.addCleanup(cloud_node._reset_wecom_stage_for_test)
 
@@ -319,6 +322,7 @@ class WeChatVoiceBurstTests(unittest.TestCase):
             mock.patch.object(cloud_node, "_wecom_fetch_media", side_effect=content.__getitem__),
             mock.patch.object(cloud_node, "_amr_to_wav_if_possible", return_value=(b"audio", ".wav")),
             mock.patch.object(cloud_node, "_answer_with_staged_attachments", return_value="Processed") as answer,
+            mock.patch.object(cloud_node, "get_agent_display_name", return_value="Nova"),
             mock.patch.object(cloud_node, "send_wechat") as send,
         ):
             for message in messages:
@@ -333,7 +337,7 @@ class WeChatVoiceBurstTests(unittest.TestCase):
         self.assertEqual(token, "dummy-token")
         self.assertCountEqual((item["raw_bytes"] for item in attachments), [content["img"], content["doc"], b"audio"])
         self.assertTrue(all(timer.cancel.called for timer in previous_timers))
-        send.assert_called_once_with("J.A.R.V.I.S.", "Processed")
+        send.assert_called_once_with("Nova", "Processed")
 
     def test_video_and_shortvideo_receive_a_reply(self):
         for message_type in ("video", "shortvideo"):

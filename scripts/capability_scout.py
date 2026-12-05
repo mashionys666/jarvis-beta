@@ -29,6 +29,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
+from core.addressing import strip_address_prefix
 from app.game_guard import hidden_startupinfo, run_agy_sync  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import _refresh_vault_index, atomic_write_text  # noqa: E402
@@ -47,8 +49,8 @@ BG_WIN_FLAGS = 0x08000000 | 0x00000200 | 0x00004000  # CREATE_NO_WINDOW | CREATE
 
 
 def _task_id(task: str) -> str:
-    norm = re.sub(r"[\s，,。！!？?、]+", "", task.lower())
-    norm = re.sub(r"^(贾维斯|jarvis|帮我|给我|请|麻烦)+", "", norm)
+    norm = re.sub(r"[\s，,。！!？?、]+", "", strip_address_prefix(task.strip()).lower())
+    norm = re.sub(r"^(帮我|给我|请|麻烦)+", "", norm)
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:6]
 
 
@@ -96,9 +98,9 @@ def _upsert(task_id: str, task: str, status: str, detail: str) -> None:
 
 def _research_prompt(task: str, gap: str) -> str:
     return (
-        "你是 Jarvis 的能力缺口调研员，只做调研评估，严禁修改任何文件、严禁执行下单/支付/对外发送等真实动作。\n"
+        f"你是 {get_agent_display_name()} 的能力缺口调研员，只做调研评估，严禁修改任何文件、严禁执行下单/支付/对外发送等真实动作。\n"
         f"老板的需求：「{task}」\n"
-        f"Jarvis 当前缺的能力：{gap or '尚无对应工具'}\n"
+        f"{get_agent_display_name()} 当前缺的能力：{gap or '尚无对应工具'}\n"
         "用户偏好：注重工程效率与强实用主义，零额外冗余成本优先，高度重视账号合规风控与资金数据安全。\n"
         "请联网核实当前（以最新公开资料为准）的官方接口、个人开发者可用性、合规与风控，给出专业判断。\n"
         "严格只输出以下四行（每行不超过 120 字，不要任何多余内容）：\n"
@@ -173,7 +175,7 @@ def run_research(task_id: str, task: str, gap: str) -> int:
     except Exception as exc:
         _upsert(task_id, task, "调研失败", f"{type(exc).__name__}: {str(exc)[:80]}（可让我稍后重试）")
         append_blackbox("能力缺口调研失败", f"- task: {task}\n- error: {exc}")
-        send_wechat("J.A.R.V.I.S.", f"Sir，「{task}」的可行性调研这次没跑通（{type(exc).__name__}），我会在您下次提起时重试。")
+        send_wechat(get_agent_display_name(), f"{get_owner_title()}，「{task}」的可行性调研这次没跑通（{type(exc).__name__}），我会在您下次提起时重试。")
         return 1
 
     r = _parse(report)
@@ -185,7 +187,7 @@ def run_research(task_id: str, task: str, gap: str) -> int:
     _upsert(task_id, task, r["VERDICT"], detail)
     append_blackbox("能力缺口调研完成", f"- task: {task}\n- verdict: {r['VERDICT']}\n- report: {rpt_file.relative_to(ROOT_DIR).as_posix()}")
 
-    lines = [f"Sir，「{task}」的可行性调研有结论了：**{r['VERDICT']}**。"]
+    lines = [f"{get_owner_title()}，「{task}」的可行性调研有结论了：**{r['VERDICT']}**。"]
     if r["ONE_LINE"]:
         lines.append(r["ONE_LINE"])
     if r["VERDICT"] in ("可实现", "部分可实现") and r["PLAN"]:
@@ -193,7 +195,7 @@ def run_research(task_id: str, task: str, gap: str) -> int:
         lines.append("要我动手搭，回一句「做」即可。")
     elif r["WHY_NOT"]:
         lines.append(f"卡点：{r['WHY_NOT']}")
-    send_wechat("J.A.R.V.I.S.", "\n".join(lines))
+    send_wechat(get_agent_display_name(), "\n".join(lines))
     return 0
 
 

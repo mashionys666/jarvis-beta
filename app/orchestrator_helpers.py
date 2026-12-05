@@ -16,6 +16,7 @@ from app.policy import ButlerPolicy
 from app.router import RouteDecision
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner
 from core import lineage
+from core.addressing import strip_address_prefix
 from core.contracts import ContextFirewall
 from core.i18n import get_lang, normalize_lang
 from core.isolation_guard import Ring0IntegrityGuard
@@ -124,8 +125,7 @@ _DRAWER_TOPIC_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 _DRAWER_PURE_WRITE_RE = re.compile(
-    r"^(?:sir[,，\s]*|boss[,，\s]*|贾维斯[,，\s]*|jarvis[,，\s]*)?"
-    r"(?:请|麻烦|帮我|先)?(?:记一?笔账?|记个?(?:账|开销|花费|备忘|随手备忘|灵感|点子)|记下|记录一?下|写一?条备忘|添一?笔"
+    r"^(?:请|麻烦|帮我|先)?(?:记一?笔账?|记个?(?:账|开销|花费|备忘|随手备忘|灵感|点子)|记下|记录一?下|写一?条备忘|添一?笔"
     r"|(?:please\s+)?(?:log|record|note\s+down|jot\s+down|add)\s+(?:an?\s+)?(?:expense|spend|note|memo|idea))",
     re.IGNORECASE,
 )
@@ -146,7 +146,7 @@ def _prefetch_memory_drawer_context(
     clean = (utterance or "").strip()
     if not clean or not _DRAWER_TOPIC_QUERY_RE.search(clean):
         return ""
-    if _DRAWER_PURE_WRITE_RE.match(clean) and not _DRAWER_QUESTION_HINT_RE.search(clean):
+    if _DRAWER_PURE_WRITE_RE.match(strip_address_prefix(clean)) and not _DRAWER_QUESTION_HINT_RE.search(clean):
         return ""
 
     start_iso, _, _, _ = memory_tree.resolve_date_range(clean, reference_date=reference_date)

@@ -32,6 +32,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
 from app.config import ATTACH_DIR, load_dotenv  # noqa: E402
 from core.paths import get_memory_dir  # noqa: E402
 from core.settings import (  # noqa: E402
@@ -231,7 +232,7 @@ def take_screenshot(*, send_to_wechat: bool = False) -> dict[str, Any]:
         old.unlink(missing_ok=True)
     res: dict[str, Any] = {"ok": True, "path": str(target)}
     if send_to_wechat:
-        ok, detail = send_wechat("J.A.R.V.I.S.", "Sir，这是本机当前屏幕实况。", image_path=target)
+        ok, detail = send_wechat(get_agent_display_name(), f"{get_owner_title()}，这是本机当前屏幕实况。", image_path=target)
         res["wechat_sent"] = ok
         res["wechat_detail"] = detail
     return res
@@ -500,7 +501,7 @@ def prepare_high_risk(
         append_blackbox("高危本机操作待二次确认", f"- code: `{code}` | action: `{act}` | target: `{safe_target}` | delay: `{safe_delay}s`")
     if notify:
         try:
-            send_wechat("J.A.R.V.I.S.", f"⚠️ **高危本机操作待您拍板**\n动作：{desc_map[act]}\n5 分钟内回复 `确认 {code}` 立即执行，回复其他取消。")
+            send_wechat(get_agent_display_name(), f"⚠️ **高危本机操作待您拍板**\n动作：{desc_map[act]}\n5 分钟内回复 `确认 {code}` 立即执行，回复其他取消。")
         except Exception:
             pass
     return {"ok": True, "pending": True, "summary": desc_map[act], **record}
@@ -538,11 +539,11 @@ def confirm_high_risk(
     result: dict[str, Any] = {"ok": True, "executed": act, "code": expected, "dry_run": dry_run}
     if not dry_run:
         if act == "shutdown":
-            r = _run_hidden(["shutdown", "/s", "/t", str(delay), "/c", f"Jarvis confirmed shutdown ({delay}s)"], timeout=6.0)
+            r = _run_hidden(["shutdown", "/s", "/t", str(delay), "/c", f"{get_agent_display_name()} confirmed shutdown ({delay}s)"], timeout=6.0)
             result["ok"] = r.returncode == 0
             result["detail"] = (r.stdout or r.stderr).strip()
         elif act == "reboot":
-            r = _run_hidden(["shutdown", "/r", "/t", str(delay), "/c", f"Jarvis confirmed reboot ({delay}s)"], timeout=6.0)
+            r = _run_hidden(["shutdown", "/r", "/t", str(delay), "/c", f"{get_agent_display_name()} confirmed reboot ({delay}s)"], timeout=6.0)
             result["ok"] = r.returncode == 0
             result["detail"] = (r.stdout or r.stderr).strip()
         elif act == "sleep":

@@ -95,8 +95,10 @@ from app.router import (  # noqa: E402
 )
 from app.semantic_router import classify_turn_intent, select_authorized_session_control  # noqa: E402
 from app.tools import build_unlit_skill_hint  # noqa: E402
+from app.transcript import format_turn  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
+from core.identity import get_agent_display_name  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
@@ -321,7 +323,8 @@ class SessionOrchestrator(_OrchestratorExecution):
     def _summarize_for_working_memory_sync(self, prev_summary: str, turns: list[dict]) -> str:
         blocks = []
         for t in turns:
-            blocks.append(f"[{t.get('channel')}/{t.get('model')}] 老板：{t.get('user_text')}\n贾维斯：{t.get('assistant_text')}")
+            turn = format_turn(t.get("user_text") or "", t.get("assistant_text") or "")
+            blocks.append(f"[{t.get('channel')}/{t.get('model')}] {turn}")
         transcript = "\n\n".join(blocks)
         if len(transcript) > 24000:
             transcript = transcript[-24000:]
@@ -359,7 +362,8 @@ class SessionOrchestrator(_OrchestratorExecution):
         tail = turns[-6:]
         lines = [prev_summary.strip()] if prev_summary.strip() else []
         for t in tail:
-            lines.append(f"- 老板：{str(t.get('user_text') or '')[:140]} -> 贾维斯：{str(t.get('assistant_text') or '')[:180]}")
+            turn = format_turn(str(t.get("user_text") or "")[:140], str(t.get("assistant_text") or "")[:180], separator=" -> ")
+            lines.append(f"- {turn}")
         return "\n".join(lines[-10:]).strip()
 
     async def _run_background_compaction(self, channel: str, family: str) -> bool:
@@ -945,7 +949,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                         if lineage_trigger == "":
                             st_lin = lineage.get_lineage_status(seal_path=self._lineage_seal_path)
                             if st_lin.get("totp_bound"):
-                                deny_msg = "身份校验需凭动态码而非口头声明。请附上验证器上的 6 位动态码（例如：Jarvis，是我 123456）。"
+                                deny_msg = f"身份校验需凭动态码而非口头声明。请附上验证器上的 6 位动态码（例如：{get_agent_display_name()}，是我 123456）。"
                             else:
                                 deny_msg = "当前尚未绑定动态口令验证器，请先在本机完成 2FA 验证器扫码绑定后再校验。"
                             append_blackbox(

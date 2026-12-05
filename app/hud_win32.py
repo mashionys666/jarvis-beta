@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.config import IPC_HOST, IPC_PORT
-from app.hud_widgets import build_tray_menu_items
+from app.hud_widgets import build_tray_menu_items, hud_text
 from core.i18n import get_lang
 
 
@@ -238,7 +238,7 @@ def create_taskbar_proxy(root, icon_path: Path | None, on_close) -> tuple[tk.Top
     try:
         proxy.withdraw()
         proxy.overrideredirect(True)
-        proxy.title("Jarvis")
+        proxy.title(root.title())
         if icon_path is not None and icon_path.exists():
             try:
                 proxy.iconbitmap(str(icon_path))
@@ -462,7 +462,7 @@ class _Win32TrayIcon:
         *,
         ico_path: Path | None,
         image=None,
-        tooltip: str = "Jarvis OS · 在线",
+        tooltip: str | None = None,
         on_toggle=None,
         on_cockpit=None,
         on_blackbox=None,
@@ -472,7 +472,7 @@ class _Win32TrayIcon:
     ) -> None:
         self._ico_path = ico_path
         self._image = image
-        self._tooltip = tooltip[:120]
+        self._tooltip = (hud_text("tray_tooltip") if tooltip is None else tooltip)[:120]
         self._callbacks = {
             1001: on_toggle,
             1002: on_cockpit,

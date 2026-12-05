@@ -88,21 +88,33 @@ def _walk(data: dict[str, Any], parts: list[str]) -> Any:
     return node
 
 
-def t(key: str, lang: str | None = None, **kwargs: Any) -> str:
+def format_text(value: str, fields: dict[str, Any], data_dir: Path | None = None) -> str:
+    if "{agent_name}" in value and "agent_name" not in fields:
+        from core.identity import get_agent_display_name
+
+        fields = {**fields, "agent_name": get_agent_display_name(data_dir)}
+    if "{owner_title}" in value and "owner_title" not in fields:
+        from core.identity import get_owner_title
+
+        fields = {**fields, "owner_title": get_owner_title(data_dir)}
+    if fields:
+        try:
+            return value.format(**fields)
+        except (KeyError, IndexError, ValueError):
+            pass
+    return value
+
+
+def t(key: str, lang: str | None = None, *, data_dir: Path | None = None, **kwargs: Any) -> str:
     """查找 UI 文案（点号路径）；缺失时回退 zh-CN，仍缺失则返回 key 本身."""
-    eff = normalize_lang(lang) if lang else get_lang()
+    eff = normalize_lang(lang) if lang else get_lang(data_dir)
     parts = key.split(".")
     val = _walk(_load(eff, "ui.toml"), parts)
     if not isinstance(val, str):
         val = _walk(_load("zh-CN", "ui.toml"), parts)
     if not isinstance(val, str):
         return key
-    if kwargs:
-        try:
-            return val.format(**kwargs)
-        except (KeyError, IndexError, ValueError):
-            return val
-    return val
+    return format_text(val, kwargs, data_dir)
 
 
 def get_persona_prompt(kind: str, lang: str | None = None, *, data_dir: Path | None = None,
@@ -128,11 +140,7 @@ def get_persona_prompt(kind: str, lang: str | None = None, *, data_dir: Path | N
         val = _lookup("zh-CN")
     if val is None:
         return ""
-    if kwargs:
-        try:
-            val = val.format(**kwargs)
-        except (KeyError, IndexError, ValueError):
-            pass
+    val = format_text(val, kwargs, data_dir)
     if include_identity:
         from core.identity import get_persona_override
 

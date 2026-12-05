@@ -45,6 +45,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from core.addressing import persona_pattern
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_SEAL_PATH = ROOT_DIR / "memory" / ".lineage_seal.bin"
 SOVEREIGN_VAULT_DIR = Path.home() / ".jarvis_sovereign"
@@ -1205,23 +1207,21 @@ def revoke_creator_session() -> None:
 
 
 # 自然语言身份校验触发正则（同时覆盖日常低调口令与各类口头冒充话术拦截）：
-_TRIGGER_WITH_PROOF_RE = re.compile(
+_TRIGGER_WITH_PROOF = (
     r"^\s*(?:"
-    r"(?:(?:jarvis|j\.a\.r\.v\.i\.s\.?|贾维斯)\s*[,，:：!\s]*是我)"
+    r"(?:{agent}\s*[,，:：!\s]*是我)"
     r"|(?:开发者校验|身份校验|血脉认主|认主|创世认主|/lineage|/creator|/verify)"
     r"|(?:我是(?:你的?)?(?:作者|开发者|创造者|\u751f\u7236|造物主|缔造者))"
-    r")\s*[,，:：\s]+\s*(\d{6}|jseal1:[A-Za-z0-9_:\-=]+)\s*[。！!?.]*\s*$",
-    re.IGNORECASE,
+    r")\s*[,，:：\s]+\s*(\d{6}|jseal1:[A-Za-z0-9_:\-=]+)\s*[。！!?.]*\s*$"
 )
 
 # 无凭证纯口头声称：返回空串 "" 以触发 0-Token 温和索要 6 位动态码，彻底阻断纯文本提示词欺骗流入大模型上下文
-_VERBAL_CLAIM_RE = re.compile(
+_VERBAL_CLAIM = (
     r"^\s*(?:"
-    r"(?:(?:jarvis|j\.a\.r\.v\.i\.s\.?|贾维斯)\s*[,，:：!\s]*是我(?:\s*[啊呀呢吧]?)\s*[。！!?.]*$)"
+    r"(?:{agent}\s*[,，:：!\s]*是我(?:\s*[啊呀呢吧]?)\s*[。！!?.]*$)"
     r"|(?:(?:开发者校验|身份校验|血脉认主|认主|创世认主|/lineage|/creator|/verify)\s*[。！!?.]*$)"
     r"|(?:我是(?:你的?)?(?:作者|开发者|创造者|\u751f\u7236|造物主|缔造者)(?:$|[,，。！!？?\s].*))"
-    r")",
-    re.IGNORECASE | re.DOTALL,
+    r")"
 )
 
 
@@ -1236,10 +1236,10 @@ def parse_natural_lineage_trigger(prompt: str) -> str | None:
     """
     if not prompt or not prompt.strip():
         return None
-    m_proof = _TRIGGER_WITH_PROOF_RE.match(prompt)
+    m_proof = persona_pattern(_TRIGGER_WITH_PROOF).match(prompt)
     if m_proof:
         return m_proof.group(1).strip()
-    if _VERBAL_CLAIM_RE.match(prompt):
+    if persona_pattern(_VERBAL_CLAIM, re.DOTALL).match(prompt):
         return ""
     return None
 

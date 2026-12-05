@@ -27,6 +27,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
 from app.config import build_cold_start_prompt, format_wechat_body, load_dotenv  # noqa: E402
 from app.doc_extract import (  # noqa: E402
     extract_attachment_text_bytes,
@@ -42,6 +43,7 @@ from app.router import (  # noqa: E402
     parse_new_topic_intent,
     parse_standalone_mode_switch,
 )
+from core.addressing import persona_pattern  # noqa: E402
 from core.settings import LEGACY_PROXY_NAME  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -65,7 +67,7 @@ _VIDEO_TYPES = frozenset({"video", "shortvideo"})
 _WECOM_MESSAGE_TYPES = frozenset({"text", "image", "voice", "file"}) | _VIDEO_TYPES
 _VIDEO_UNAVAILABLE_REPLY = "当前暂未开启视频解析能力，您可以截图或发文件给我处理。"
 _RAW_MEDIA_OFFLINE_REPLY = (
-    "收到，Sir。图片与原声语音条需要您的电脑在线才能调用多模态主脑处理"
+    "收到。图片与原声语音条需要您的电脑在线才能调用多模态主脑处理"
     "（或您可直接用微信语音转文字发我，关机也能回）。"
 )
 OFFLINE_FILE_MAX_CHARS = 12000
@@ -219,20 +221,22 @@ class _StageBasket:
 _STAGE_LOCK = threading.Lock()
 _WECOM_STAGE: dict[str, _StageBasket] = {}
 
-_WAKE_FULL_RE = re.compile(
+_WAKE_FULL = (
     r"^\s*(?:"
     r"/wake(?:\s+full)?"
     r"|(?:请|麻烦|帮我|先)*(?:拉起|唤醒|启动|打开|切(?:回|成|到)?)\s*(?:(?:电脑端?|本机|我家的?|家的?)\s*)?"
     rf"(?:(?:代理|{LEGACY_PROXY_NAME})\s*(?:和|与|及|并|跟|\+|&)\s*)?"
-    r"(?:满血版?\s*(?:jarvis|贾维斯|hud)?|(?:jarvis|贾维斯|hud)\s*满血版?|jarvis|贾维斯|hud|电脑端?)"
-    r")\s*[吧呀呢啦哈。！!~～]*\s*$",
-    re.IGNORECASE,
+    r"(?:满血版?\s*(?:{agent}|hud)?|(?:{agent}|hud)\s*满血版?|{agent}|hud|电脑端?)"
+    r")\s*[吧呀呢啦哈。！!~～]*\s*$"
 )
-_AUTO_WAKE_HINT_RE = re.compile(
-    rf"(?:(?:打开|启动|拉起|唤醒|挂上|连接|关闭|重启).*(?:{LEGACY_PROXY_NAME}|代理|软件|电脑|桌面|hud|程序|应用|jarvis|贾维斯|满血))"
-    r"|(?:关机|休眠|锁屏|截屏|截图|看下?电脑|查下?本机|查本地|看本地|长篇报告|研究论文|改论文|跑脚本|跑测试|写代码|查进程|pc_ctl)",
-    re.IGNORECASE,
+_AUTO_WAKE_HINT = (
+    rf"(?:(?:打开|启动|拉起|唤醒|挂上|连接|关闭|重启).*(?:{LEGACY_PROXY_NAME}|代理|软件|电脑|桌面|hud|程序|应用|{{agent}}|满血))"
+    r"|(?:关机|休眠|锁屏|截屏|截图|看下?电脑|查下?本机|查本地|看本地|长篇报告|研究论文|改论文|跑脚本|跑测试|写代码|查进程|pc_ctl)"
 )
+
+
+def _is_full_wake_command(text: str) -> bool:
+    return bool(persona_pattern(_WAKE_FULL).fullmatch(text))
 
 
 _SENTINEL = _SentinelHub()
@@ -260,7 +264,7 @@ def _should_auto_wake_desktop(
         return True
     if extract_explicit_mode(q) in _HIGH_DESKTOP_MODES:
         return True
-    return bool(q and _AUTO_WAKE_HINT_RE.search(q))
+    return bool(q and persona_pattern(_AUTO_WAKE_HINT).search(q))
 
 
 def _reset_wecom_stage_for_test() -> None:
@@ -310,10 +314,10 @@ def _cloud_standby_standalone_switch_reply(target_mode: str, staged_count: int =
     tail = f"\n（当前已暂存的 {staged_count} 个附件仍为您保留。）" if staged_count > 0 else ""
     if target_mode in _HIGH_DESKTOP_MODES:
         return (
-            "Sir，您的电脑当前未启动，云端顶班节点仅挂载了轻量 DeepSeek（无 Claude / GPT / Gemini 账号通道）。"
-            f"需要调用高阶模型时请先唤醒电脑端 Jarvis；若直接用云端 DeepSeek 应急，直接发任务即可。{tail}"
+            f"{get_owner_title()}，您的电脑当前未启动，云端顶班节点仅挂载了轻量 DeepSeek（无 Claude / GPT / Gemini 账号通道）。"
+            f"需要调用高阶模型时请先唤醒电脑端 {get_agent_display_name()}；若直接用云端 DeepSeek 应急，直接发任务即可。{tail}"
         )
-    return f"Sir，您的电脑当前未启动，云端节点当前正由轻量 DeepSeek 顶班待命，您直接发任务即可。{tail}"
+    return f"{get_owner_title()}，您的电脑当前未启动，云端节点当前正由轻量 DeepSeek 顶班待命，您直接发任务即可。{tail}"
 
 
 def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None) -> str:
@@ -328,7 +332,7 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
         if raw_reset:
             reset_remainder = raw_remainder
         if not reset_remainder:
-            return "已开启全新云端会话窗口（长期记忆档案仍保留），Sir，请讲新话题。"
+            return f"已开启全新云端会话窗口（长期记忆档案仍保留），{get_owner_title()}，请讲新话题。"
         user_text = reset_remainder + user_text[len(raw_query):] if user_text.startswith(raw_query) else reset_remainder
 
     standalone_switch = parse_standalone_mode_switch(probe_text)
@@ -355,20 +359,20 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
 
     api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
     if not api_key:
-        return "抱歉，Sir，您的电脑当前未开机，且云端未配置备用推理密钥。"
+        return f"抱歉，{get_owner_title()}，您的电脑当前未开机，且云端未配置备用推理密钥。"
     base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
 
     sys_prompt = build_cold_start_prompt("", vault_cards=[], guard_alerts=[], include_agents=False)
     sentinel_online = _SENTINEL.is_online()
     if sentinel_online:
         standby_rule = (
-            "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，本机代理客户端与 Jarvis HUD 尚未启动，你暂时在云端用 DeepSeek 顶班。"
-            "自然衔接对话，省略【J.A.R.V.I.S.】前缀，按电脑已开机的状态回答。如需本机能力，可提示老板发送“启动满血jarvis”或“拉起满血”。）"
+            "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，本机代理客户端与 HUD 尚未启动，你暂时在云端用 DeepSeek 顶班。"
+            f"自然衔接对话，省略【{get_agent_display_name()}】前缀，按电脑已开机的状态回答。如需本机能力，可提示老板发送“启动满血{get_agent_display_name()}”或“拉起满血”。）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
     else:
         standby_rule = (
-            "\n（当前老板电脑未开机，你正在云端顶班节点使用 DeepSeek 顶班：日常对话直接自然衔接，禁挂【J.A.R.V.I.S.】前缀；"
+            f"\n（当前老板电脑未开机，你正在云端顶班节点使用 DeepSeek 顶班：日常对话直接自然衔接，禁挂【{get_agent_display_name()}】前缀；"
             "若涉及改本地文件可告知开机后自动同步或调用 heartbeat.py 处理）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
@@ -441,7 +445,7 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": "严禁输出 [ESCALATE:...] 内部标记，请立刻用自然中文直接回答上述问题。"},
             ]
-            reply = esc_inline_re.sub("", _call_ds(retry_msgs)).strip() or "收到，Sir，请发具体文件或补充要求，我直接为您处理。"
+            reply = esc_inline_re.sub("", _call_ds(retry_msgs)).strip() or f"收到，{get_owner_title()}，请发具体文件或补充要求，我直接为您处理。"
     if requested_high_mode:
         reply = f"（注：电脑未启动，云端无法调用 {requested_label}，以下由云端 DeepSeek 先行应急处理：）\n{reply}"
     clamped = f"{format_wechat_body(reply, max_lines=4)}\n——DeepSeek"
@@ -476,7 +480,7 @@ def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]
             return _RAW_MEDIA_OFFLINE_REPLY
         names_str = "、".join(f"《{n}》" for n, _ in unparsed_items[:5])
         return (
-            f"收到，Sir。您的电脑当前未启动，云端轻量节点无法离线解析图片或复杂二进制附件（{names_str}）；"
+            f"收到，{get_owner_title()}。您的电脑当前未启动，云端轻量节点无法离线解析图片或复杂二进制附件（{names_str}）；"
             "纯文本、代码、BibTeX 与 Word(.docx) 可关机直析，其余附件请待电脑唤醒后处理。"
         )
 
@@ -540,7 +544,7 @@ def _try_forward_to_desktop(raw_body: bytes, token: str, timeout_sec: int = 65, 
                 return {
                     "ok": True,
                     "async_handoff": True,
-                    "reply": "" if is_wechat else "连接闪断，本机算完后将直接发到您微信，Sir。",
+                    "reply": "" if is_wechat else f"连接闪断，本机算完后将直接发到您微信，{get_owner_title()}。",
                 }
         finally:
             try:
@@ -718,10 +722,10 @@ def _answer_with_staged_attachments(
         payload = {"text": prompt_txt + "回复中请勿提及音频文件。", "display_label": display, "voice_without_transcript": True}
     else:
         if len(staged_items) == 1:
-            prompt_txt = "Sir 从微信发来一张图片，请直接结合上下文分析回答。"
+            prompt_txt = f"{get_owner_title()} 从微信发来一张图片，请直接结合上下文分析回答。"
             disp = "[微信图片]"
         else:
-            prompt_txt = f"Sir 从微信连发了 {len(staged_items)} 张图片，请一并结合上下文综合分析回答。"
+            prompt_txt = f"{get_owner_title()} 从微信连发了 {len(staged_items)} 张图片，请一并结合上下文综合分析回答。"
             disp = f"[微信图片×{len(staged_items)}]"
         payload = {"text": prompt_txt, "display_label": disp}
 
@@ -783,7 +787,7 @@ def _schedule_stage_ack_locked(user_key: str, basket: _StageBasket) -> None:
                 msg = f"📎 已暂存《{first_name}》等 {len(recent)} 个附件（当前共 {count} 个待处理附件）。请继续发其他文件，或直接打字告诉我怎么处理。"
         if msg:
             try:
-                send_wechat("J.A.R.V.I.S.", msg)
+                send_wechat(get_agent_display_name(), msg)
             except Exception:
                 pass
 
@@ -815,9 +819,9 @@ def _schedule_image_burst_locked(user_key: str, basket: _StageBasket, secret_tok
         try:
             ans = _answer_with_staged_attachments("", burst, secret_token)
             if ans:
-                send_wechat("J.A.R.V.I.S.", ans)
+                send_wechat(get_agent_display_name(), ans)
         except Exception as exc:
-            send_wechat("J.A.R.V.I.S.", f"抱歉，Sir，处理刚才的图片时遇到异常：{exc}")
+            send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的图片时遇到异常：{exc}")
 
     t = threading.Timer(IMAGE_BURST_DEBOUNCE_SEC, _fire_burst)
     t.daemon = True
@@ -831,7 +835,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
     if msg_type not in _WECOM_MESSAGE_TYPES:
         return
     if msg_type in _VIDEO_TYPES:
-        send_wechat("J.A.R.V.I.S.", _VIDEO_UNAVAILABLE_REPLY)
+        send_wechat(get_agent_display_name(), _VIDEO_UNAVAILABLE_REPLY)
         return
     user_key = (info.get("FromUserName") or "default").strip() or "default"
 
@@ -865,7 +869,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                 basket.updated_at = now
                 _schedule_stage_ack_locked(user_key, basket)
         if limit_msg:
-            send_wechat("J.A.R.V.I.S.", limit_msg)
+            send_wechat(get_agent_display_name(), limit_msg)
         return
 
     if msg_type == "image":
@@ -907,7 +911,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                     basket.updated_at = now
                     _schedule_image_burst_locked(user_key, basket, secret_token)
         if limit_msg:
-            send_wechat("J.A.R.V.I.S.", limit_msg)
+            send_wechat(get_agent_display_name(), limit_msg)
         return
 
     if msg_type == "text":
@@ -915,24 +919,24 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         if not user_q:
             return
         control_text = extract_trusted_header(user_q)
-        if _WAKE_FULL_RE.match(control_text):
+        if _is_full_wake_command(control_text):
             if _is_desktop_tunnel_alive():
-                send_wechat("J.A.R.V.I.S.", "⚡ 电脑端 Jarvis HUD 已在线，当前可直接走满血主脑，Sir。")
+                send_wechat(get_agent_display_name(), f"⚡ 电脑端 HUD 已在线，当前可直接走满血主脑，{get_owner_title()}。")
                 return
             if not _SENTINEL.is_online():
                 send_wechat(
-                    "J.A.R.V.I.S.",
+                    get_agent_display_name(),
                     "⚠ 本机 Wake Sentinel 离线。请用 UU 远程解锁桌面并保持 Sentinel 运行。",
                 )
                 return
-            send_wechat("J.A.R.V.I.S.", "⚡ 正在启动本机代理客户端与 Jarvis HUD。")
+            send_wechat(get_agent_display_name(), "⚡ 正在启动本机代理客户端与 HUD。")
             res = _wake_desktop_via_sentinel(timeout_sec=35.0, tunnel_wait_sec=10.0)
             if res.get("ok") and res.get("tunnel_ready"):
-                send_wechat("J.A.R.V.I.S.", "✅ 本机 Jarvis 隧道已就绪，可以使用高阶模型与本机控制。")
+                send_wechat(get_agent_display_name(), "✅ 本机隧道已就绪，可以使用高阶模型与本机控制。")
             elif res.get("ok"):
-                send_wechat("J.A.R.V.I.S.", "✅ 本机 Jarvis HUD 已启动，正在建立 SSH 隧道。")
+                send_wechat(get_agent_display_name(), "✅ 本机 HUD 已启动，正在建立 SSH 隧道。")
             else:
-                send_wechat("J.A.R.V.I.S.", f"❌ 远程拉起失败：{res.get('error', 'unknown_error')}")
+                send_wechat(get_agent_display_name(), f"❌ 远程拉起失败：{res.get('error', 'unknown_error')}")
             return
         if _STAGE_HOLD_RE.match(control_text):
             with _STAGE_LOCK:
@@ -948,7 +952,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                 basket.hold_mode = True
                 basket.updated_at = now
             send_wechat(
-                "J.A.R.V.I.S.",
+                get_agent_display_name(),
                 "👌 已开启多文件暂存（10分钟内有效），您尽管把文件和图片一个个发过来，发完后直接打字告诉我怎么处理就行（发「清空」可取消）。",
             )
             return
@@ -958,7 +962,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                 basket = _WECOM_STAGE.get(user_key)
                 if basket is not None:
                     basket.clear_all()
-            send_wechat("J.A.R.V.I.S.", "🗑 已清空暂存的附件。")
+            send_wechat(get_agent_display_name(), "🗑 已清空暂存的附件。")
             return
     else:  # voice
         user_q = (info.get("Recognition") or "").strip()
@@ -980,7 +984,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                         if staged and basket is not None and basket is claimed_basket and basket.generation == generation and not basket.updated_at:
                             basket.items.extend(staged)
                             basket.updated_at = time.monotonic()
-                    send_wechat("J.A.R.V.I.S.", "暂时未能读取这条语音，Sir。请重发语音或发文字指令。")
+                    send_wechat(get_agent_display_name(), f"暂时未能读取这条语音，{get_owner_title()}。请重发语音或发文字指令。")
                     return
         if staged:
             ans = _answer_with_staged_attachments(user_q, staged, secret_token, is_voice_recog=bool(user_q))
@@ -989,7 +993,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             payload["display_label"] = f"🎙 {user_q}"
             ans = _answer_payload_unified(payload, user_q, secret_token)
         if ans:
-            send_wechat("J.A.R.V.I.S.", ans)
+            send_wechat(get_agent_display_name(), ans)
         return
 
     # 纯模型切换口令：不消耗暂存篮里的附件，允许老板“先传文件 -> 切模型 -> 发分析指令”
@@ -1007,7 +1011,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         if ans and staged_cnt > 0 and "暂存" not in ans:
             ans = f"{ans}\n（当前暂存的 {staged_cnt} 个附件继续保留，请直接发送处理指令。）"
         if ans:
-            send_wechat("J.A.R.V.I.S.", ans)
+            send_wechat(get_agent_display_name(), ans)
         return
 
     staged, _, _ = _take_staged_attachments(user_key)
@@ -1017,7 +1021,7 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         ans = _answer_payload_unified(_attach_pending_mail_hint(user_q), user_q, secret_token)
 
     if ans:
-        send_wechat("J.A.R.V.I.S.", ans)
+        send_wechat(get_agent_display_name(), ans)
 
 
 def _attach_pending_mail_hint(user_text: str) -> dict:
@@ -1179,7 +1183,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                 try:
                     _process_wecom_message(info, secret_token)
                 except Exception as exc:
-                    send_wechat("J.A.R.V.I.S.", f"抱歉，Sir，处理刚才的消息时遇到异常：{exc}")
+                    send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的消息时遇到异常：{exc}")
 
             threading.Thread(target=_bg_reply, daemon=True).start()
 
@@ -1574,7 +1578,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                     offline_items.append({"name": nm, "ext": Path(nm).suffix.lower(), "raw_bytes": raw_b})
 
                 if not text and not offline_items:
-                    self._send_json(400, {"ok": False, "reply": "未收到有效文字或附件内容，Sir。"})
+                    self._send_json(400, {"ok": False, "reply": f"未收到有效文字或附件内容，{get_owner_title()}。"})
                     return
                 if offline_items:
                     reply = _cloud_offline_attachments_fallback(text, offline_items)

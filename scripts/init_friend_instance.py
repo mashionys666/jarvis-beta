@@ -24,11 +24,11 @@ def init_clean_instance(owner_name: str, force: bool = False) -> None:
     today = date.today().isoformat()
     atomic_write_text(
         ROOT_DIR / "dashboard" / "TODAY.md",
-        f"# TODAY — Jarvis 总控面板\n\n> 最后同步：{today} | 硬上限：120 行\n\n## 置顶死线（未来 30 天）\n- （暂无）\n\n## 近期待办\n1. [ ] 与 Jarvis 完成首次日常工作流磨合\n\n## 邮箱盯盘词（到期自动停盯）\n- [ ] [mail:账单,续费,扣款 | ttl:perm] 核心订阅与账单变动\n",
+        f"# TODAY — Jarvis 总控面板\n\n> 最后同步：{today} | 硬上限：120 行\n\n## 置顶死线（未来 30 天）\n- （暂无）\n\n## 近期待办\n1. [ ] 与管家完成首次日常工作流磨合\n\n## 邮箱盯盘词（到期自动停盯）\n- [ ] [mail:账单,续费,扣款 | ttl:perm] 核心订阅与账单变动\n",
     )
     atomic_write_text(
         ROOT_DIR / "memory" / "profile.md",
-        f"# Profile — 核心身份档案（L2a，硬上限 60 行）\n\n- **主人称呼**：{owner_name}（默认亦可用 Sir / Boss）\n- **主力系统**：Windows 11\n- **核心主线**：（首次对话时告知 Jarvis 自动录入）\n",
+        f"# Profile — 核心身份档案（L2a，硬上限 60 行）\n\n- **主人称呼**：{owner_name}（默认亦可用 Sir / Boss）\n- **主力系统**：Windows 11\n- **核心主线**：（首次对话时告知管家自动录入）\n",
     )
     atomic_write_text(
         ROOT_DIR / "memory" / "persona_model.md",

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from app import brain_config, config, router
 from app.session_ctl import _is_test_runtime
+from core.addressing import strip_address_prefix
 from core.triage_guard import TriageEnvelope, prepare_triage_envelope, redact_secrets
 
 
@@ -40,7 +41,7 @@ _NOD_RE = re.compile(
 )
 _LIGHTWEIGHT_RE = re.compile(r"轻量|极速|低档|低配|\b(?:lightweight|fast|low)\b", re.IGNORECASE)
 _EXPLICIT_AUTO_RE = re.compile(
-    r"^(?:(?:jarvis|sir|boss|贾维斯)[,\s]*)?(?:请|麻烦|帮我|先|please\s+)*"
+    r"^(?:请|麻烦|帮我|先|please\s+)*"
     r"(?:(?:切换?(?:到|成|回)?|换(?:到|成|回)?|改(?:回|用|成)|恢复|设为|开启|用|保持|就用)\s*"
     r"(?:轻量|极速|低档|低配|自动调度|默认路由)(?:模式|模型|档位?|通道)?|"
     r"(?:switch\s+(?:back\s+)?to|use|enable|keep)\s+(?:the\s+)?"
@@ -56,7 +57,7 @@ _NEGATED_SWITCH_RE = re.compile(
 )
 _SYSTEM = """Classify the latest utterance. Return only JSON like
 {"action":"route","slot":"fast","target_mode":null,"effort":null,"persistent_lock":false}.
-continue_prev: ANY follow-up, answer to Jarvis's question, game/chat continuation, approval, nudge or refinement within the SAME ongoing topic MUST be continue_prev so the model never jumps mid-topic.
+continue_prev: ANY follow-up, answer to the assistant's question, game/chat continuation, approval, nudge or refinement within the SAME ongoing topic MUST be continue_prev so the model never jumps mid-topic.
 query_status: current model/power. Questions about switches, timeouts or bugs are route/fast.
 switch_model: explicit imperative only, target gpt/gemini/claude/sonnet/domestic/orchestra/custom:<id>; Lock only for an ongoing channel change.
 restore_auto: return to default/auto or lightweight chat mode (set effort="low" when user asks for lightweight/fast/low model).
@@ -74,7 +75,7 @@ def _mode_cue(header: str) -> tuple[str | None, bool, str | None]:
         return target, True, effort
     target, persistent, wants_high = router.extract_switch_intent(header)
     effort = router.extract_explicit_effort(header)
-    if target == "auto" or (target is None and _EXPLICIT_AUTO_RE.search(header)):
+    if target == "auto" or (target is None and _EXPLICIT_AUTO_RE.search(strip_address_prefix(header))):
         return "auto", True, "low" if _LIGHTWEIGHT_RE.search(header) else None
     return target, persistent, effort or ("high" if wants_high else None)
 

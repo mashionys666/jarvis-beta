@@ -47,6 +47,21 @@ class _Sandbox(unittest.TestCase):
 
 
 class IdentityTests(_Sandbox):
+    def test_bilingual_labels_follow_the_selected_instance(self):
+        from core.i18n import get_persona_prompt, t
+
+        update_agent_profile(agent_name="Nova{text}", owner_title="Captain", data_dir=self.b)
+        for lang in ("en", "zh-CN"):
+            with self.subTest(lang=lang):
+                message = t("cockpit.radar.impact", lang, data_dir=self.b, text="42")
+                self.assertIn("Nova{text}", message)
+                self.assertIn("42", message)
+                prompt = get_persona_prompt("continuation_reminder", lang, data_dir=self.b, include_identity=False)
+                self.assertIn("Nova{text}", prompt)
+                self.assertIn("Captain", prompt)
+                self.assertNotIn("J.A.R.V.I.S.", prompt)
+                self.assertIn("J.A.R.V.I.S.", t("cockpit.topbar.title", lang, data_dir=self.a))
+
     def test_id_checksum_rename_capabilities_and_ambiguous_names(self):
         identity = ensure_agent_identity(self.a)
         pub = bytes.fromhex(identity["pubkey_hex"])
@@ -85,6 +100,13 @@ class IdentityTests(_Sandbox):
         with mock.patch("core.identity.time.time", return_value=time.time() - 123):
             old = sign_peer_http_request("POST", path, body, data_dir=self.a)
         self.assertFalse(verify_peer_http_request(old, "POST", path, body, pub, replay))
+
+    def test_model_signature_preserves_persona_fallback(self):
+        from app.config import format_model_signature
+
+        update_agent_profile(agent_name="DeepSeek's Butler", data_dir=self.a)
+        self.assertEqual(format_model_signature(None), "——DeepSeek's Butler")
+        self.assertEqual(format_model_signature("deepseek-chat"), "——DeepSeek")
 
     def test_hud_and_live_cockpit_brand_and_system_prompt(self):
         from app import config, jarvis_hud

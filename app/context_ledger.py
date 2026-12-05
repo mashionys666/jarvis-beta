@@ -25,6 +25,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from app.transcript import format_turn  # noqa: E402
 from core.paths import get_data_dir, get_memory_dir  # noqa: E402
 
 DEFAULT_LEDGER_PATH = get_memory_dir(get_data_dir(auto_bootstrap=False)) / "context_ledger.db"
@@ -66,7 +67,7 @@ def _format_turn_block(turn: dict) -> str:
     src_note = "云端 DeepSeek" if origin == "ecs" else f"{engine} ({model})"
     u_txt = str(turn.get("user_text") or "").strip()
     a_txt = str(turn.get("assistant_text") or "").strip()
-    return f"[{tstr} | {ch_label} | 由 {src_note} 回复]\n老板：{u_txt}\n贾维斯：{a_txt}"
+    return f"[{tstr} | {ch_label} | 由 {src_note} 回复]\n{format_turn(u_txt, a_txt)}"
 
 
 class ContextLedger:

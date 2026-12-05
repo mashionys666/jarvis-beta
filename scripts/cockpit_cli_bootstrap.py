@@ -135,13 +135,13 @@ def install_agy(
 
     if _open_download_page("https://antigravity.google/download"):
         progress(
-            "已打开 Google Antigravity 官方下载页；安装完成后无需手动配置，Jarvis 将自动检测并拉起 Google 登录…"
+            "已打开 Google Antigravity 官方下载页；安装完成后无需手动配置，系统将自动检测并拉起 Google 登录…"
             "请在页面的 Antigravity CLI 区域选择 Windows 安装方式。"
         )
     else:
         progress(
             "请访问 antigravity.google/download，在 Antigravity CLI 区域选择 Windows 安装方式。"
-            "Jarvis 将自动检测并拉起 Google 登录…"
+            "系统将自动检测并拉起 Google 登录…"
         )
     deadline = time.monotonic() + 300.0
     while (remaining := deadline - time.monotonic()) > 0:

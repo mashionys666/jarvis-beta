@@ -39,6 +39,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
 from app.config import ENV_FILE, load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 
@@ -245,7 +246,7 @@ def resolve_receiver(token: str) -> tuple[str, str]:
         return "chat_id", chat_id
 
     raise RuntimeError(
-        "飞书单聊需最后一步定位你的 ID（二选一）：① 点开 https://open.feishu.cn/app/cli_ab8f92fdea7cdbf6/auth?q=contact:user.id:readonly 勾选开通并发布版本；② 或直接在飞书建一个只有你和 J.A.R.V.I.S. 的小群。"
+        f"飞书单聊需最后一步定位你的 ID（二选一）：① 点开 https://open.feishu.cn/app/cli_ab8f92fdea7cdbf6/auth?q=contact:user.id:readonly 勾选开通并发布版本；② 或直接在飞书建一个只有你和 {get_agent_display_name()} 的小群。"
     )
 
 
@@ -591,7 +592,7 @@ def main() -> int:
     if args.cmd == "setup-check":
         tok = get_tenant_token(force_refresh=True)
         rtype, rid = resolve_receiver(tok)
-        send_feishu_text("下午好，Sir。Jarvis 飞书全套中枢已握手就绪（云文档读写、云盘归档与原图/文件直传均已接通）。")
+        send_feishu_text(f"下午好，{get_owner_title()}。{get_agent_display_name()} 飞书全套中枢已握手就绪（云文档读写、云盘归档与原图/文件直传均已接通）。")
         print(f"FEISHU_OK receiver={rtype}:{rid}")
         return 0
 

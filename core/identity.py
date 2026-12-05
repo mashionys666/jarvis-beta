@@ -14,11 +14,12 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core.paths import get_data_dir, require_plain_path
 
@@ -146,6 +147,8 @@ def _dpapi(data: bytes, *, unprotect: bool = False) -> bytes:
 
 
 def _public_hex(key: Ed25519PrivateKey) -> str:
+    from cryptography.hazmat.primitives import serialization
+
     return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
 
 
@@ -154,6 +157,8 @@ def _needs_dpapi() -> bool:
 
 
 def _seed_fields(key: Ed25519PrivateKey) -> dict:
+    from cryptography.hazmat.primitives import serialization
+
     seed = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
     sealed = _needs_dpapi()
     return {"key_protection": "dpapi" if sealed else "portable",
@@ -161,6 +166,8 @@ def _seed_fields(key: Ed25519PrivateKey) -> dict:
 
 
 def _load_key(record: dict) -> Ed25519PrivateKey:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     protection = record.get("key_protection")
     if protection not in {"dpapi", "portable"}:
         raise ValueError("Invalid identity key protection")
@@ -190,6 +197,8 @@ def _read_identity(path: Path) -> dict | None:
 def _record_and_key(path: Path) -> tuple[dict, Ed25519PrivateKey]:
     record = _read_identity(path)
     if record is None:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
         key = Ed25519PrivateKey.generate()
         pubkey_hex = _public_hex(key)
         record = dict(version=1, instance_id=derive_instance_id(bytes.fromhex(pubkey_hex)), pubkey_hex=pubkey_hex,
@@ -223,12 +232,31 @@ def get_agent_profile(data_dir=None) -> dict:
     return {"agent_name": DEFAULT_AGENT_NAME, "owner_title": DEFAULT_OWNER_TITLE} if record is None else _public_identity(record)
 
 
+@lru_cache(maxsize=64)
+def _read_display_fields(path: Path, version: tuple[int, int, int]) -> tuple[str, str, str]:
+    # The version is a cache key. Only public display fields survive the read.
+    profile = get_agent_profile(path.parent.parent)
+    return (validate_display_text(profile["agent_name"], 24),
+            validate_display_text(profile["owner_title"], 16), profile.get("instance_id", ""))
+
+
+def _display_fields(data_dir=None) -> tuple[str, str, str]:
+    try:
+        path = _identity_path(data_dir)
+        stamp = path.stat()
+        return _read_display_fields(path, (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size))
+    except FileNotFoundError:
+        return DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE, ""
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        return "Assistant", DEFAULT_OWNER_TITLE, ""
+
+
 def get_agent_display_name(data_dir=None) -> str:
-    return get_agent_profile(data_dir)["agent_name"]
+    return _display_fields(data_dir)[0]
 
 
 def get_owner_title(data_dir=None) -> str:
-    return get_agent_profile(data_dir)["owner_title"]
+    return _display_fields(data_dir)[1]
 
 
 def update_agent_profile(*, agent_name: str | None = None, owner_title: str | None = None,
@@ -249,12 +277,11 @@ def update_agent_profile(*, agent_name: str | None = None, owner_title: str | No
 
 
 def get_persona_override(data_dir=None) -> str:
-    profile = get_agent_profile(data_dir)
-    name, title = profile["agent_name"], profile["owner_title"]
-    if (name, title) == (DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE):
+    name, title, instance_id = _display_fields(data_dir)
+    if not instance_id or (name, title) == (DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE):
         return ""
-    aliases = " 或 ".join(alias for alias in (DEFAULT_AGENT_NAME, "贾维斯") if alias != name)
-    return (f"【本实例专属身份】你的唯一专属名字是「{name}」（身份证号 {profile['instance_id']}），主人称呼为「{title}」；"
+    aliases = " 或 ".join(alias for alias in (DEFAULT_AGENT_NAME, "Jarvis", "贾维斯") if alias.casefold() != name.casefold())
+    return (f"【本实例专属身份】你的唯一专属名字是「{name}」（身份证号 {instance_id}），主人称呼为「{title}」；"
             f"在一切回复、自称与落款中必须始终以「{name}」自称，严禁自称 {aliases}。")
 
 
@@ -266,6 +293,9 @@ def sign_identity_payload(payload, *, data_dir=None) -> str:
 
 
 def verify_identity_payload(payload, signature: str, pubkey_hex: str) -> bool:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex)).verify(bytes.fromhex(signature), canonical_json(payload))
         return True
@@ -287,6 +317,9 @@ def sign_peer_http_request(method: str, path: str, body_bytes: bytes, *, data_di
 
 def verify_peer_http_request(headers: Mapping, method: str, path: str, body_bytes: bytes, pubkey_hex: str,
                              nonce_cache: MutableMapping) -> bool:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     normalized = {key.lower(): value for key, value in headers.items()}
     now = time.time()
     try:

@@ -21,7 +21,7 @@ class PeerHud:
         self.root.title(self.agent_name)
 
     def _peer_tooltip(self) -> str:
-        return hud_text("tray_tooltip", self._ui_lang).replace("Jarvis OS", self.agent_name)
+        return hud_text("tray_tooltip", self._ui_lang, agent_name=self.agent_name)
 
     def _refresh_peer_profile(self) -> None:
         profile = get_agent_profile()
@@ -33,6 +33,8 @@ class PeerHud:
             self._taskbar_win.title(self.agent_name)
         if getattr(self, "_tray", None) is not None:
             self._tray.set_tooltip(self._peer_tooltip())
+        if getattr(self, "_tip_quit", None) is not None:
+            self._tip_quit._text = hud_text("tip_quit", self._ui_lang, agent_name=self.agent_name)
         if self._placeholder_active:
             self._set_placeholder()
         self._draw_status_badge()

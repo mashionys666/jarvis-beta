@@ -29,7 +29,10 @@ function tx(key, vars) {
   const v = d[key] !== undefined ? d[key] : (X_I18N['zh-CN'][key] !== undefined ? X_I18N['zh-CN'][key] : key);
   return vars ? fmtX(v, vars) : v;
 }
-function uiT(path) {
+function cockpitAgentName() {
+  return document.getElementById('brandTitle')?.textContent || document.title;
+}
+function uiT(path, values = {}) {
   const walk = (root) => {
     let cur = root;
     for (const p of String(path).split('.')) {
@@ -39,7 +42,9 @@ function uiT(path) {
     return typeof cur === 'string' ? cur : '';
   };
   const ui = DATA.uiStrings || {};
-  return walk(ui[CUR_LANG]) || walk(ui['zh-CN']) || '';
+  const label = walk(ui[CUR_LANG]) || walk(ui['zh-CN']) || '';
+  return label.replace(/\{(\w+)\}/g, (token, key) =>
+    key === 'agent_name' ? cockpitAgentName() : (values[key] ?? token));
 }
 function isLive() { return Boolean(DATA.liveServer) && location.protocol.startsWith('http'); }
 

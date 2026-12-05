@@ -27,7 +27,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from core.identity import get_agent_display_name, get_owner_title
 from app.config import format_model_signature
+from app.transcript import format_turn
 from app.context_ledger import ContextLedger
 from app.model_sync import get_model_tiers
 from app.router import parse_new_topic_intent
@@ -237,7 +239,7 @@ class WorkerDaemon(getattr(_opt_business(), 'ChatServices', object)):
         lines: list[str] = []
         for turn in list(self._wechat_history)[-6:]:
             if (now - float(turn.get("ts") or 0)) <= max_age_sec:
-                lines.append(f"老板：{turn['boss']}\n贾维斯：{turn['worker']}")
+                lines.append(format_turn(turn["boss"], turn["worker"]))
         return "\n".join(lines)
 
     def _load_worker_strategy_memory(self) -> str:
@@ -769,7 +771,7 @@ class WorkerDaemon(getattr(_opt_business(), 'ChatServices', object)):
                 pass
             self._wechat_history.clear()
             if not follow_up_text:
-                reply = f"好的，Sir。商业分身这边已清空旧上下文，开启新话题——我们接下来盘哪块？\n{format_model_signature('Jarvis')}"
+                reply = f"好的，{get_owner_title()}。商业分身这边已清空旧上下文，开启新话题——我们接下来盘哪块？\n{format_model_signature(None)}"
                 notify_boss("", reply, interactive=True, db=self.db, base_url=self.tunnel_base_url)
                 return reply
             text = follow_up_text
@@ -788,7 +790,7 @@ class WorkerDaemon(getattr(_opt_business(), 'ChatServices', object)):
     def _handle_spoken_wechat_intent(self, text: str) -> tuple[str, Path | None]:
         """带多轮上下文记忆与真实动作执行器的企微自然语言路由（杜绝空口答应不给码）."""
         self._last_chat_engine = "worker"
-        self._last_chat_model = "Jarvis"
+        self._last_chat_model = get_agent_display_name()
         s = text.strip()
         hist_txt = self._recent_wechat_history_text()
 
@@ -820,11 +822,11 @@ class WorkerDaemon(getattr(_opt_business(), 'ChatServices', object)):
 
         def _build_alter_ego_system(active_model: str) -> str:
             return (
-                "你是 J.A.R.V.I.S. 的独立工作与副业分身（Jarvis Worker）——运行于受限沙箱与独立预算水闸内，协助 Boss 自动化执行自定义工作流、数据处理与独立业务管线。\n"
+                f"你是 {get_agent_display_name()} 的独立工作与副业分身（Jarvis Worker）——运行于受限沙箱与独立预算水闸内，协助 {get_owner_title()} 自动化执行自定义工作流、数据处理与独立业务管线。\n"
                 f"{business.get_business_persona_addon() if business else ''}\n"
-                f"• 模型透明铁律：你当前实际运行的底层模型是 `{active_model}`。如果 Sir 问你当前是什么模型，必须直接如实回答 `{active_model}`，严禁编造『具体型号不对外报』或打官腔。\n"
+                f"• 模型透明铁律：你当前实际运行的底层模型是 `{active_model}`。如果主人问你当前是什么模型，必须直接如实回答 `{active_model}`，严禁编造『具体型号不对外报』或打官腔。\n"
                 "• 思维深度：结论先行、指出任务约束与待验证假设、给出 1～2 步可立即验证的具体动作；手机阅读友好（约 5～10 行结构化干货，禁止灌水）。\n"
-                "• 真实记忆落盘协议：严禁空口说『我已经记下了』却不落盘！只有当 Sir 明确敲定了新的工作原则、任务约束或偏好或明确要求『记住这个』时，在回复最末尾单独一行输出 `[[SAVE_RULE: 一句话精炼原则]]`（系统会自动写入 PLAYBOOK.md 并向 Sir 确认）；普通讨论不要输出该标记。\n"
+                "• 真实记忆落盘协议：严禁空口说『我已经记下了』却不落盘！只有当主人明确敲定了新的工作原则、任务约束或偏好或明确要求『记住这个』时，在回复最末尾单独一行输出 `[[SAVE_RULE: 一句话精炼原则]]`（系统会自动写入 PLAYBOOK.md 并向主人确认）；普通讨论不要输出该标记。\n"
                 "• 不要在正文末尾自己手写模型署名（系统会自动统一追加 `——模型名`）。"
             )
 
@@ -836,7 +838,7 @@ class WorkerDaemon(getattr(_opt_business(), 'ChatServices', object)):
             if strategy_mem:
                 parts.append(strategy_mem)
             parts.append(f"【持久化多轮对话上下文】\n{hist_txt or '（新话题首轮，无前序对话）'}")
-            parts.append(f"【Sir 最新消息】\n{s}")
+            parts.append(f"【{get_owner_title()} 最新消息】\n{s}")
             return "\n\n".join(parts)
 
         raw_reply = ""
@@ -920,10 +922,10 @@ class WorkerDaemon(getattr(_opt_business(), 'ChatServices', object)):
             return f"{cleaned_reply}\n{sig}", None
 
         self._last_chat_engine = "worker"
-        self._last_chat_model = "Jarvis"
+        self._last_chat_model = get_agent_display_name()
         return (
-            f"Sir，刚才两个推理通道都临时抖动了一下（{ctx}）。\n"
-            f"可通过「状态」查看队列，稍后再试。\n{format_model_signature('Jarvis')}",
+            f"{get_owner_title()}，刚才两个推理通道都临时抖动了一下（{ctx}）。\n"
+            f"可通过「状态」查看队列，稍后再试。\n{format_model_signature(None)}",
             None,
         )
 

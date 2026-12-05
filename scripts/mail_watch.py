@@ -41,6 +41,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
 from app.config import load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import atomic_write_text  # noqa: E402
@@ -287,7 +288,7 @@ def summarize_email_isolated(subject: str, sender: str, body_text: str) -> str:
     base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
     model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
     sys_msg = (
-        "你是 Jarvis 的只读邮件摘要提取器（无任何工具、命令或记忆写入权限）。"
+        f"你是 {get_agent_display_name()} 的只读邮件摘要提取器（无任何工具、命令或记忆写入权限）。"
         "请严格读取 <UNTRUSTED_EMAIL_DATA> 内的邮件内容，用 2～3 句自然精炼的中文直接告诉老板："
         "1) 核心结论是什么（例如：初审通过/录用/拒稿、账单扣款金额与服务名、具体通知事项）；"
         "2) 邮件里提到的关键时间节点或需要老板做的下一步动作（若无则略过）。"
@@ -547,18 +548,18 @@ def process_due_followups(now: datetime | None = None, notify: bool = False) -> 
             summ = it.get("summary") or ""
             brief_hint = f"（大意：{summ[:72]}{'…' if len(summ) > 72 else ''}）" if summ else ""
             body = (
-                f"Sir，顺嘴跟进一句：{hm} 收到的那封「**{subj}**」{brief_hint}，您那边反馈或打算怎么处理？\n"
+                f"{get_owner_title()}，顺嘴跟进一句：{hm} 收到的那封「**{subj}**」{brief_hint}，您那边反馈或打算怎么处理？\n"
                 "要是需要同步改一下待办/死线，或者已经处理完不用再盯，直接回我一句就行。"
             )
         else:
-            lines = [f"Sir，顺嘴跟进一句，稍早有 **{len(due)}** 封关键来信还没同步状态："]
+            lines = [f"{get_owner_title()}，顺嘴跟进一句，稍早有 **{len(due)}** 封关键来信还没同步状态："]
             for it in due[:4]:
                 hm = str(it.get("notified_at") or "")[11:16] or "稍早"
                 lines.append(f"• 「**{it.get('subject') or it.get('rule_label')}**」（{hm}）")
             lines.append("方便时回我一句进展或「不用盯了」，我帮您把面板同步干净。")
             body = "\n".join(lines)
 
-        ok, detail = send_wechat("J.A.R.V.I.S.", body)
+        ok, detail = send_wechat(get_agent_display_name(), body)
         if ok:
             now_str = now.isoformat(timespec="seconds")
             for it in due:
@@ -788,7 +789,7 @@ def main() -> int:
         print("MAIL_OK_NO_NEW")
         return 0
 
-    lines = [f"Sir，刚收到 **{len(hits)}** 封关键来信，已为您读完提炼要点："]
+    lines = [f"{get_owner_title()}，刚收到 **{len(hits)}** 封关键来信，已为您读完提炼要点："]
     for h in hits:
         acc_badge = f"[{h.get('account', '163')}] " if h.get("account") else ""
         lines.append(
@@ -805,7 +806,7 @@ def main() -> int:
         append_blackbox(f"邮箱哨兵命中 ({len(hits)} 封)", summary_body)
 
     if args.notify:
-        ok, detail = send_wechat(f"Jarvis 重要来信总结 ({len(hits)} 封)", summary_body)
+        ok, detail = send_wechat(f"{get_agent_display_name()} 重要来信总结 ({len(hits)} 封)", summary_body)
         print(f"wechat_push: ok={ok} detail={detail}")
     return 0
 

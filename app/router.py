@@ -28,6 +28,7 @@ from app.brain_config import (
 from app import model_sync
 from app.model_sync import get_model_tiers
 from core import agy_quota
+from core.addressing import strip_address_prefix
 from core.i18n import get_lang, normalize_lang
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -188,8 +189,7 @@ _AUTO_RESTORE_NOUN_BODY = (
 )
 
 _STANDALONE_SWITCH_RE = re.compile(
-    r"^(?:sir[,，\s]*|boss[,，\s]*|贾维斯[,，\s]*|jarvis[,，\s]*)?"
-    r"(?:请|麻烦|帮我|先)?(?:把(?:当前|现在)?(?:的)?(?:模型|通道|模式|路由)|模型|通道)?\s*"
+    r"^(?:请|麻烦|帮我|先)?(?:把(?:当前|现在)?(?:的)?(?:模型|通道|模式|路由)|模型|通道)?\s*"
     r"(?:切换(?:到|成|为|回)?|切(?:到|成|为|回)?|换(?:成|到|为|回|用)?|改(?:用|成|为|回)?|"
     r"恢复(?:到|为|成|默认)?|还原(?:到|为|成)?|退回(?:到)?|回到|调(?:成|回)|使?用|设为|"
     r"锁定(?:到|成|为)?|锁(?:成|定|为)?)\s*"
@@ -210,8 +210,7 @@ _STANDALONE_SWITCH_RE = re.compile(
 )
 
 _STANDALONE_UNLOCK_AUTO_RE = re.compile(
-    r"^(?:sir[,，\s]*|boss[,，\s]*|贾维斯[,，\s]*|jarvis[,，\s]*)?"
-    r"(?:请|麻烦|帮我|先)?(?:解除|取消|关掉|退出)(?:当前)?(?:模型|通道|模式)?(?:锁定|固定)"
+    r"^(?:请|麻烦|帮我|先)?(?:解除|取消|关掉|退出)(?:当前)?(?:模型|通道|模式)?(?:锁定|固定)"
     r"[吧呀呢啦哈噢。！!~～？?]*$",
     re.IGNORECASE,
 )
@@ -245,7 +244,7 @@ _COMPOUND_LOW_RE = re.compile(
 )
 
 
-_EN_LEAD = r"^(?:(?:jarvis|sir|boss)[,\s]+)*(?:please\s+)?"
+_EN_LEAD = r"^(?:please\s+)?"
 _EN_TAIL = r"(?:[,\s]+please)?[\s.!]*$"
 _EN_MODEL_BODY = (
     r"claude\s*sonnet(?:\s*\d+(?:\.\d+)*)?|sonnet(?:\s*\d+(?:\.\d+)*)?|"
@@ -350,8 +349,7 @@ def _normalize_switch_token(raw_tok: str) -> str:
 
 
 _CUSTOM_STANDALONE_SWITCH_RE = re.compile(
-    r"^(?:sir[,，\s]*|boss[,，\s]*|贾维斯[,，\s]*|jarvis[,，\s]*)?"
-    r"(?:请|麻烦|帮我|先)?(?:把(?:当前)?模型|把通道|把渠道|模型|渠道)?\s*"
+    r"^(?:请|麻烦|帮我|先)?(?:把(?:当前)?模型|把通道|把渠道|模型|渠道)?\s*"
     r"(?:切换(?:到|成|为|回)?|切(?:到|成|为|回)?|换(?:成|到|为|回|用)?|改(?:用|成|为|回)?|恢复(?:到|为|成)?|使?用|设为|调(?:成|回))\s*"
     r"([^\n，,。！!？?~～]{2,28}?)"
     r"\s*(?:模型|模式|通道|渠道|档)?[吧呀呢啦哈噢。！!~～？?]*$",
@@ -366,7 +364,7 @@ def parse_standalone_switch(prompt: str) -> tuple[str | None, str | None]:
     以及口语化恢复默认（如 `改回日常聊天模型`、`换回日常模型`、`恢复默认模型`、`切回日常档`、`改回自动`）。
     若包含具体任务正文（如 `用 Claude 帮我润色这段话`），返回 `(None, None)`。
     """
-    clean = _strip_system_wrapper(prompt)
+    clean = strip_address_prefix(_strip_system_wrapper(prompt))
     if not clean or "\n" in clean or is_routing_meta_question(clean):
         return None, None
     low = clean.lower().rstrip("。！!~～ ")
@@ -475,15 +473,14 @@ _PERSISTENT_MODEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _MODEL_STATUS_SLASH = {"/status", "/model", "/whoami", "/brain"}
 _MODEL_STATUS_QUERY_RE = re.compile(
-    r"^(?:sir[,，\s]*|boss[,，\s]*|贾维斯[,，\s]*|jarvis[,，\s]*)?"
-    r"(?:请问|问一下|查一下|看看|告诉我)?(?:你)?(?:现在|当前|目前|此刻)?"
+    r"^(?:请问|问一下|查一下|看看|告诉我)?(?:你)?(?:现在|当前|目前|此刻)?"
     r"(?:走的是|走的|用的是|用的|在用|是|跑的是|挂的是)?"
     r"(?:哪个|什么|哪款|啥|哪种)?(?:大脑|模型|引擎|通道|路由|模式)"
     r"(?:状态|情况|啊|呢|呀|吗|嘛)?[？?。！!~～]*$",
     re.IGNORECASE,
 )
 _EN_MODEL_STATUS_RE = re.compile(
-    r"^(?:(?:jarvis|sir|boss)[,\s]+)*(?:please\s+)?(?:tell\s+me\s+)?(?:"
+    r"^(?:please\s+)?(?:tell\s+me\s+)?(?:"
     r"(?:what|which)\s+(?:model|brain|engine|llm)\s+(?:are\s+you\s+(?:using|on|running(?:\s+on)?)"
     r"|is\s+(?:currently\s+|now\s+)?(?:running|active|in\s+use|being\s+used)|am\s+i\s+(?:using|on|talking\s+to))"
     r"(?:\s+(?:right\s+now|currently|now|at\s+the\s+moment))?"
@@ -540,7 +537,7 @@ _DEEP_RE = re.compile(r"(?:深度|全面|彻底|系统性|精修|架构设计|�
 
 def is_model_status_query(prompt: str) -> bool:
     """识别纯查询当前运行大脑/模型状态的短问（0 Token 由代码直接据实作答）。"""
-    clean = _strip_system_wrapper(prompt)
+    clean = strip_address_prefix(_strip_system_wrapper(prompt))
     if not clean or "\n" in clean or len(clean) > 45:
         return False
     low = clean.lower().rstrip("。！!？?~～ ")
@@ -1305,14 +1302,13 @@ _NEW_TOPIC_REF_RE = re.compile(
 )
 _NEW_TOPIC_SLASH_RE = re.compile(r"^/(?:new|reset|clear|fresh)(?:[\s:：,，]+(.*))?$", re.IGNORECASE | re.DOTALL)
 _NEW_TOPIC_EN_RE = re.compile(
-    r"^(?:(?:jarvis|sir|boss)[,\s]+)*(?:(?:please|let'?s|let\s+us|can\s+we|could\s+we)\s+)*"
+    r"^(?:(?:please|let'?s|let\s+us|can\s+we|could\s+we)\s+)*"
     r"(?:" + _EN_NEW_TOPIC_BODY + r")"
     r"(?:\s*(?:$|[:：,，.。!?！？\s]\s*(.*)))?$",
     re.IGNORECASE | re.DOTALL,
 )
 _NEW_TOPIC_ZH_RE = re.compile(
-    r"^(?:(?:sir|boss|贾维斯)[,，\s]*)?"
-    r"(?:(?:咱|咱们|我们)\s*)?(?:先|来|再|帮我|请|麻烦|给我|直接|\s)*"
+    r"^(?:(?:咱|咱们|我们)\s*)?(?:先|来|再|帮我|请|麻烦|给我|直接|\s)*"
     r"(?:"
     r"(?:新开|新建|另开|另起|重开|重启|开|换|切|转)(?:一个|个|一轮|一?下)?(?:全新的?|新的?|全新)?(?:话题|窗口|对话|会话|聊天|页|频道)"
     r"|(?:换个|换一?下|换|切个|切|来个|聊个|说个|谈个|问个|开启?个?)(?:新)?(?:话题|别的|其他的)"
@@ -1336,7 +1332,7 @@ def parse_new_topic_intent(prompt: str) -> tuple[bool, str]:
     - 如 ``翻篇，帮我查下明早天气`` 返回 ``(True, "帮我查下明早天气")``
     - 否定句或 meta 提问返回 ``(False, "")``
     """
-    clean = _strip_system_wrapper(prompt)
+    clean = strip_address_prefix(_strip_system_wrapper(prompt))
     if not clean:
         return False, ""
     if (

@@ -511,14 +511,15 @@ def build_cockpit_html(
 ) -> str:
     """扫描当前仓库真实生效配置、通道状态、记忆文件与工坊数值统计，生成 3D 星核架构总览 HTML。"""
     eff_lang = normalize_lang(lang) if lang else get_lang(data_dir)
-    brand_name = html.escape(cockpit_brand_name(live_server=live_server, data_dir=data_dir))
+    agent_name = cockpit_brand_name(live_server=live_server, data_dir=data_dir)
+    brand_name = html.escape(agent_name)
     theme = resolve_theme() if live_server else "standard"
     ui_strings = _load_ui_strings()
     ui_cur = ui_strings.get(eff_lang, {})
 
     def U(path: str, **values: Any) -> str:
         label = _ui_text(ui_cur, path) or _ui_text(ui_strings.get("zh-CN", {}), path)
-        return html.escape(label.format(**values) if values else label)
+        return html.escape(label.format(agent_name=agent_name, **values))
 
     is_en = eff_lang == "en"
     env_map = load_dotenv() if env_path is None else load_dotenv(env_path)

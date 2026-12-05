@@ -36,6 +36,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.i18n import get_lang  # noqa: E402
+from core.identity import get_agent_display_name  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_ssh_key_path  # noqa: E402
 from core.peer_settings import get_relay_settings  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
@@ -499,7 +500,7 @@ class MobileGatewayServer:
                             pass
                     try:
                         # 直接发送纯净正文（不挂生硬标题头，不复述内部提示词）
-                        send_wechat("J.A.R.V.I.S.", reply_text)
+                        send_wechat(get_agent_display_name(), reply_text)
                     except Exception:
                         pass
 
@@ -585,7 +586,7 @@ class MobileGatewayServer:
                     pushed_ok = False
                     push_detail = "skipped"
                     try:
-                        pushed_ok, push_detail = send_wechat("J.A.R.V.I.S.", reply_str)
+                        pushed_ok, push_detail = send_wechat(get_agent_display_name(), reply_str)
                     except Exception as push_exc:
                         push_detail = f"{type(push_exc).__name__}: {push_exc}"
                     reason_tag = f"{type(send_exc).__name__}: {send_exc}" if send_exc is not None else "SSH_CHANNEL_EOF/peer_half_closed"

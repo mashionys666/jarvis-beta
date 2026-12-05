@@ -8,6 +8,7 @@ from pathlib import Path
 from app.orchestrator_helpers import _ChannelState
 from app.router import OrchestraBranch, RouteDecision
 from app.self_evolve_bridge import EvolutionBridge
+from app.transcript import format_turn
 from core.agy_quota import mark_agy_bucket_exhausted_429
 from core.orchestra import AgentTask
 
@@ -295,7 +296,7 @@ class _OrchestratorExecution:
         handoff_ctx = recent_handoff
         if ch.orchestra_handoff:
             orch_Digest = "\n".join(
-                f"老板：{u[:120]}\n贾维斯（双脑收敛）：{a[:220]}"
+                format_turn(u[:120], a[:220], assistant_note="（双脑收敛）")
                 for u, a in ch.orchestra_handoff[-2:]
             )
             handoff_ctx = (

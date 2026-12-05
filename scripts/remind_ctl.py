@@ -32,6 +32,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
 from scripts.memory_guard import atomic_write_text  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
@@ -280,8 +281,8 @@ def tick_due_reminders(
                     repeat_note = ""
             try:
                 send_wechat(
-                    "J.A.R.V.I.S.",
-                    f"⏰ **定点提醒**\nSir，到点提醒您：{it['text']}{repeat_note}",
+                    get_agent_display_name(),
+                    f"⏰ **定点提醒**\n{get_owner_title()}，到点提醒您：{it['text']}{repeat_note}",
                 )
             except Exception:
                 pass

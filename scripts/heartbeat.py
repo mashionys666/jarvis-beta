@@ -27,6 +27,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name, get_owner_title
 from app.config import load_dotenv  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
 from core.settings import get_ssh_key_path  # noqa: E402
@@ -164,15 +165,15 @@ def evaluate_cadence(delta: int, tier: str) -> tuple[bool, bool, str, str]:
             tag = f"D-{delta}"
         note = ""
         if key == "hard" and delta <= 1:
-            note = "Sir，硬节点迫在眉睫；办妥或已知晓直接告诉我停盯。"
+            note = f"{get_owner_title()}，硬节点迫在眉睫；办妥或已知晓直接告诉我停盯。"
         elif key == "soft" and delta <= 3:
-            note = "Sir，这项计划快到预定期限了——打算按期收尾、顺延，还是先不用盯了？"
+            note = f"{get_owner_title()}，这项计划快到预定期限了——打算按期收尾、顺延，还是先不用盯了？"
         return True, intraday, tag, note
 
     # 逾期防骚扰：前 3 天每日复核，之后按 overdue_gap 降频
     overdue = -delta
     if overdue <= 3 or overdue % overdue_gap == 0:
-        return True, False, f"逾期{overdue}天", "Sir，该项已过原定节点，要归档、顺延到新日期，还是直接停盯？"
+        return True, False, f"逾期{overdue}天", f"{get_owner_title()}，该项已过原定节点，要归档、顺延到新日期，还是直接停盯？"
     return False, False, "", ""
 
 
@@ -304,13 +305,13 @@ def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = Fa
     todos = _extract_recent_todos(today)
     due_hits = scan_smart_deadlines(today=today, urgent_only=False)
 
-    lines = [f"早上好，Sir。今日（**{today.strftime('%Y-%m-%d')}**）为您整理了近期待办："]
+    lines = [f"早上好，{get_owner_title()}。今日（**{today.strftime('%Y-%m-%d')}**）为您整理了近期待办："]
 
     if todos:
         lines.append("\n📝 近期待办")
         lines.extend(f"• **{t}**" for t in todos)
     else:
-        lines.append("\n📝 近期待办\n• 目前清单清零，节奏宽松，Sir。")
+        lines.append(f"\n📝 近期待办\n• 目前清单清零，节奏宽松，{get_owner_title()}。")
 
     if due_hits:
         lines.append("\n⏰ 智能临期提醒")
@@ -468,7 +469,7 @@ def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_g
 
     body = "\n".join(
         [
-            "Sir，您的==待办 / 记忆已更新==：",
+            f"{get_owner_title()}，您的==待办 / 记忆已更新==：",
             "\n🔔 变动详情",
             f"• **操作类型**：=={action}==",
             f"• **具体内容**：**{detail}**",
@@ -476,7 +477,7 @@ def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_g
             "\n（云端侦察兵已按最新清单接管盯盘，无需您额外操作）",
         ]
     )
-    ok, wechat_detail = send_wechat(f"Jarvis 提醒：{action}", body)
+    ok, wechat_detail = send_wechat(f"{get_agent_display_name()} 提醒：{action}", body)
     return ok, f"git={git_note} | wechat={wechat_detail}"
 
 
@@ -659,7 +660,7 @@ def main() -> int:
         body = build_morning_brief(mark_mail_reminded=bool(args.notify))
         print(body)
         if args.notify:
-            ok, detail = send_wechat("Jarvis 每日晨报", body)
+            ok, detail = send_wechat(f"{get_agent_display_name()} 每日晨报", body)
             print(f"wechat_push: ok={ok} detail={detail}")
         return 0
 
@@ -671,7 +672,8 @@ def main() -> int:
     body = "\n".join(f"• {item}" for item in findings)
     print("JARVIS_HEARTBEAT_ALERT:\n" + body)
     if args.notify:
-        title = "Jarvis 紧急死线加密提醒" if args.urgent_only else "Jarvis 智能临期提醒"
+        notice = "紧急死线加密提醒" if args.urgent_only else "智能临期提醒"
+        title = f"{get_agent_display_name()} {notice}"
         ok, detail = send_wechat(title, body)
         print(f"wechat_push: ok={ok} detail={detail}")
     return 0

@@ -1,6 +1,6 @@
 # Jarvis OS 界面文案（zh-CN）
 [cockpit.topbar]
-title = "J.A.R.V.I.S. 全息总览舱"
+title = "{agent_name} 全息总览舱"
 subtitle = "个人管家中枢"
 refresh = "刷新"
 rebuild = "重建"
@@ -19,7 +19,7 @@ kpi_spend = "按量月度开销"
 
 [cockpit.accounts]
 tab = "账号与 API 渠道"
-subscription_hint = "有 ChatGPT Plus/Pro 或 Google AI 订阅？选择下方对应账号，Jarvis 会自动打开登录。"
+subscription_hint = "有 ChatGPT Plus/Pro 或 Google AI 订阅？选择下方对应账号，{agent_name} 会自动打开登录。"
 network_prerequisite = "连接 OpenAI / Google 官方订阅需本机具备可正常访问对应官方服务的网络环境（未安装对应官方 CLI 时可一键自动引导安装并登录）；国内直连网络环境可直接填入 DeepSeek 等合规 API Key。"
 connect_title = "添加 / 连接模型账号"
 codex_install = "一键安装 Codex CLI 并登录 ChatGPT"
@@ -157,7 +157,7 @@ builtin = "内置"
 tab = "身份与互联"
 
 [hud]
-placeholder = "请讲，Sir…（支持粘贴或拖入文件）"
+placeholder = "请讲，{owner_title}…（支持粘贴或拖入文件）"
 starter_priorities = "帮我规划今天重点"
 starter_expense = "记一笔开销或备忘"
 starter_habits = "认识一下我的工作习惯"
@@ -176,11 +176,11 @@ status_ready = "待命"
 status_busy = "处理中"
 
 [tray]
-wake_hud = "唤醒悬浮窗"
+wake_hud = "唤醒 {agent_name}"
 open_cockpit = "打开全息总览"
 new_topic = "新话题"
 switch_lang = "切换语言"
-quit = "退出"
+quit = "退出 {agent_name}"
 
 [ignition]
 probing_oauth = "正在探测本机订阅登录态…"
@@ -190,7 +190,7 @@ domestic_fallback = "已切换国内兜底通道"
 offline_notice = "当前离线，部分能力暂不可用"
 
 [cockpit.arch]
-title = "J.A.R.V.I.S. 实时系统架构蓝图"
+title = "{agent_name} 实时系统架构蓝图"
 subtitle = "纯矢量只读拓扑 · 点击卡片 +/- 展开或收起底层真实组件 · 架构变更自动同步"
 expand_all = "展开全部"
 collapse_all = "收起全部"
@@ -228,7 +228,7 @@ upstream = "官方大脑升级"
 github = "GitHub 高契合黑马"
 github_link = "打开 GitHub 仓库"
 source_excerpt = "查看来源原文"
-impact = "对 Jarvis 的影响 · {text}"
+impact = "对 {agent_name} 的影响 · {text}"
 snoozed_until = "将在 {time} 重新提醒"
 state_unread = "待拍板"
 state_snoozed = "稍后再看"

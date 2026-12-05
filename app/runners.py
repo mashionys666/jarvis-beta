@@ -19,6 +19,7 @@ from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy
 from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy
 from app.router import RouteDecision
+from app.transcript import format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import Ring0IntegrityGuard
@@ -436,7 +437,7 @@ class CodexRunner:
         effort_cfg = f'model_reasoning_effort="{route.effort}"'
         recent_block = ""
         if not recent_handoff and self._recent_turns:
-            snippets = [f"老板：{u[:160]}\n贾维斯：{a[:200]}" for u, a in self._recent_turns[-3:]]
+            snippets = [format_turn(u[:160], a[:200]) for u, a in self._recent_turns[-3:]]
             recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
 
         payload = _b.build_cold_start_prompt(
@@ -720,7 +721,7 @@ class OpenAIWatergateRunner:
 
         recent_block = ""
         if not recent_handoff and self._recent_turns:
-            snippets = [f"老板：{u[:160]}\n贾维斯：{a[:200]}" for u, a in self._recent_turns[-3:]]
+            snippets = [format_turn(u[:160], a[:200]) for u, a in self._recent_turns[-3:]]
             recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
 
         sys_prompt, user_turn_msg = _b.build_cold_start_prompt(

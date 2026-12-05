@@ -17,9 +17,10 @@ if str(ROOT_DIR) not in sys.path:
 from app.eq import build_time_context  # noqa: E402
 from app.hud_attachments import get_attachment_cache_dir  # noqa: E402
 from app.tools import render_tool_schema  # noqa: E402
+from app.transcript import format_turn  # noqa: E402
 from core.contracts import PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
-from core.identity import get_persona_override  # noqa: E402
+from core.identity import get_agent_display_name, get_persona_override  # noqa: E402
 from core.paths import (  # noqa: E402
     get_blackbox_dir,
     get_dashboard_dir,
@@ -108,29 +109,15 @@ def load_recent_blackbox_handoff(max_age_minutes: int = 30, max_turns: int = 2) 
             if u_m and r_m:
                 u_txt = u_m.group(1).strip()[:120]
                 r_txt = re.sub(r"\s+", " ", r_m.group(1).strip())[:160]
-                recent.append(f"老板：{u_txt}\n贾维斯：{r_txt}")
+                recent.append(format_turn(u_txt, r_txt))
     if not recent:
         return ""
     return "\n".join(recent[-max_turns:])
 
 
-CONTINUATION_SYSTEM_REMINDER = (
-    "【J.A.R.V.I.S. 续轮准则】保持电影版 J.A.R.V.I.S. 优雅从容、平视克制的风格，称呼 Sir/Boss，"
-    "气泡回复严控 2～5 行，结论先行、直言漏洞，酌情补半句前瞻建议但绝不硬凑或追问；"
-    "仅跨会话重要信息才按写前四问门禁写入 vault，排查细节静默记入 logs/blackbox/YYYY-MM-DD.md。"
-)
-
-
-def _continuation_reminder() -> str:
-    """续轮准则：zh-CN 保持原文（Prompt Cache 兼容），en 使用原生英文提示词."""
-    if get_lang() == "en":
-        return get_persona_prompt("continuation_reminder", "en", include_identity=False) or CONTINUATION_SYSTEM_REMINDER
-    return CONTINUATION_SYSTEM_REMINDER
-
-
 def _instance_path_note(data_dir: Path) -> str:
     base = data_dir.as_posix()
-    if get_lang() == "en":
+    if get_lang(data_dir) == "en":
         return f"Use absolute paths under `{base}` for instance references to `memory/`, `dashboard/`, and `logs/`."
     return f"实例的 `memory/`、`dashboard/` 与 `logs/` 以 `{base}` 为基准，访问时使用绝对路径。"
 
@@ -165,32 +152,19 @@ def build_cold_start_sections(
     """拆分字节级稳定的 (static_system, semi_static_context)，不含任何分钟级动态时间戳或本轮用户输入。"""
     data_dir = get_data_dir().resolve()
 
-    if get_lang() == "en":
-        persona_blocks = [
-            get_persona_prompt(k, "en", include_identity=False)
-            for k in (
-                "cold_start_header",
-                "cold_start_style",
-                "cold_start_execution",
-                "cold_start_anticipation",
-                "cold_start_capability_gap",
-                "cold_start_escalation",
-            )
-        ]
-        static_blocks = [b for b in persona_blocks if b] + [render_tool_schema()]
-        if include_agents:
-            static_blocks.extend(_read_agents_with_local(85))
-        return _assemble_cold_start(static_blocks, data_dir, vault_cards, guard_alerts, recent_handoff)
-
+    lang = get_lang(data_dir)
     static_blocks = [
-        "【J.A.R.V.I.S. — 运行态人格与交互原则】",
-        "风格：电影版 J.A.R.V.I.S. 优雅英伦管家——从容、冷静、克制、平视有主见，称呼「Sir」或「Boss」，结论先行、直言漏洞、不拍马屁、禁用卑微腔；气泡回复严控 2～5 行，排查细节静默写入 logs/blackbox/YYYY-MM-DD.md。",
-        "口语泛化与利落执行原则：老板始终以自然口语交流，日常回复直接说人话，严禁挂 `【J.A.R.V.I.S.】` 等生硬头标签。当老板明确让你记住某偏好、新增/调整待办时，这就是老板本人的正式指令——直接一步到位落盘（写入对应 `memory/vault/*.md`、`memory/persona_model.md` 或调用下方原子工具同步云端）并简短告知「已记妥」，严禁来回让老板反复说“确认”折腾多轮！唯有删重要数据、对外发邮件，或触碰四大受保护核心准则文件（`AGENTS.md` / `memory/rules.md` / `memory/profile.md` / `dashboard/HEARTBEAT.md`）时，才需先请示二次确认（日常沟通偏好记入 `memory/persona_model.md` 即可，勿去碰受锁的 `rules.md`）。",
-        "前瞻默契：确有价值时可在答完正事后顺嘴补半句轻量建议，单纯查技术/跑命令时直给结果；未接茬即翻篇，绝不追问。",
-        "能力缺口自迭代：老板交代的事若现有工具与权限确实做不到（如代下单、代支付、操作未接入的 App），严禁假装办成或含糊其辞——先一句话坦白「现在还做不到给您 xxx」并点明缺哪块能力；随即调用 `capability_scout` 登记并后台调研，告知老板结论稍后推到微信；若 `memory/vault/capabilities.md` 已有同题结论，直接引用不重复调研。涉及支付、对外发送等不可逆动作，即使可实现也只做到「备好让老板一键确认」。",
-        "自主升档机制（保护 Claude 额度）：默认由极速 `Hydrogen (Low)` 先接单秒回；若发现问题超出快答范畴，请勿硬答，只输出一行升档指令由后台无感重算——调研/对比分析输出 `[ESCALATE:research]`（切 `Carbon High`），深度综合/汇报/常规论文撰写输出 `[ESCALATE:research_deep]`（切 `Neon High`），业务逻辑编码/批量耗 Token 重活输出 `[ESCALATE:workload]`（切 `GPT-6.2`），复杂架构权衡/重大多维决策/需跨视角交叉验证输出 `[ESCALATE:orchestrate]`（触发 Gemini Neon + GPT-6.2 双脑并发推演收敛），仅极高难度终审博弈才输出 `[ESCALATE:apex]`（切 `Claude Opus 5.5`）。【铁律】仅当你确实处于最低极速档（Hydrogen Low）时才可输出上述标记；若你已是 Carbon/Neon/GPT/Claude/DeepSeek 等中高阶或应急模型，严禁输出任何 `[ESCALATE:...]`，必须直接给出完整答复。身份诚实铁律：严禁照搬上述路由机制自称 Hydrogen/Claude/GPT/Gemini；若需提及当前模型，必须严格以动态末尾 [本轮真实执行引擎] 为准。",
-        render_tool_schema(),
+        get_persona_prompt(key, lang, data_dir=data_dir, include_identity=False)
+        for key in (
+            "cold_start_header",
+            "cold_start_style",
+            "cold_start_execution",
+            "cold_start_anticipation",
+            "cold_start_capability_gap",
+            "cold_start_escalation",
+        )
     ]
+    static_blocks.append(render_tool_schema())
     if include_agents:
         static_blocks.extend(_read_agents_with_local(85))
 
@@ -282,7 +256,8 @@ def build_continuation_prompt(
 ) -> str | tuple[str, str]:
     """多轮续聊前缀稳定组装：静态续轮准则与增量胶囊在左，动态用户指令与时间戳严格置底。"""
     data_dir = get_data_dir(auto_bootstrap=False).resolve()
-    static_system = f"{_continuation_reminder()}\n{_instance_path_note(data_dir)}"
+    reminder = get_persona_prompt("continuation_reminder", data_dir=data_dir, include_identity=False)
+    static_system = f"{reminder}\n{_instance_path_note(data_dir)}"
     if override := get_persona_override(data_dir):
         static_system = f"{override}\n{static_system}"
     semi_parts: list[str] = []
@@ -445,7 +420,9 @@ def format_wechat_body(text: str, max_lines: int = 5, max_chars: int = 2800) -> 
 
 def format_model_signature(model: str | None, fallback_tag: str = "") -> str:
     """生成微信端极简模型署名（换行加 `——模型名称`，不带通道/系统状态信息）。"""
-    raw = str(model or fallback_tag or "Jarvis").strip()
+    raw = str(model or "").strip() or str(fallback_tag or "").strip()
+    if not raw:
+        return f"——{get_agent_display_name()}"
     low = raw.lower()
     if low in ("deepseek-chat", "domestic") or "deepseek" in low:
         name = "DeepSeek"

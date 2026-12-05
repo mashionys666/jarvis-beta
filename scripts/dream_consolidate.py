@@ -27,6 +27,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app import game_guard  # noqa: E402
+from core.identity import get_agent_display_name
 from core.paths import get_blackbox_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -199,7 +200,7 @@ def _call_friction_auditor(signals: list[str]) -> list[dict]:
     fast_model = get_model_tiers(force_refresh=False).get("fast", "Gemini 4 Hydrogen (Low)")
     joined = "\n".join(signals)[:4000]
     prompt = (
-        "你是 Jarvis 的夜间日志自省审计员。下方是从运行黑匣子中按规则筛出的【用户纠偏 / 执行异常 / 重复追问】硬信号。\n"
+        f"你是 {get_agent_display_name()} 的夜间日志自省审计员。下方是从运行黑匣子中按规则筛出的【用户纠偏 / 执行异常 / 重复追问】硬信号。\n"
         "请只针对真实暴露的问题，提出最多 3 条克制、可落地的改进建议（kind 取值 fix=代码故障, habit=交互习惯, skill=可沉淀新技能）。\n"
         "若信号属于误报或无需改动，返回：{\"proposals\": []}\n"
         "仅输出合法 JSON（无代码块、无多余解释）：\n"
@@ -271,7 +272,7 @@ def _call_flash_extractor(user_utterances: list[str], today_str: str) -> list[di
     joined = "\n".join(user_utterances)[:5000]
 
     prompt = (
-        "你是 Jarvis 的夜间记忆提纯器（Dream Consolidator）。请极其克制地审阅近期未归档的【用户原话】（含跨夜关机回补与今日新增，每条带归属日期），"
+        f"你是 {get_agent_display_name()} 的夜间记忆提纯器（Dream Consolidator）。请极其克制地审阅近期未归档的【用户原话】（含跨夜关机回补与今日新增，每条带归属日期），"
         "对照现有 Vault 胶囊，**只提取**满足“跨会话长期/中期反复有用”的新事实、明确决策、个人偏好、账单信息、人脉或明确生活行程。\n"
         "严格排除：临时技术排错、单次问答、闲聊、已经记录过的重复信息。\n"
         "如果没有值得记住的新信息，必须返回：{\"candidates\": []}\n"

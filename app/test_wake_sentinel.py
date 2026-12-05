@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.settings import LEGACY_PROXY_NAME  # noqa: E402
+from core.identity import update_agent_profile  # noqa: E402
 from scripts import cloud_node  # noqa: E402
 from scripts import wake_sentinel  # noqa: E402
 
@@ -54,6 +56,8 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertEqual(cloud_node._SENTINEL.status_dict().get("host"), "TEST-PC")
 
     def test_wake_full_regex_and_auto_wake_rules(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": directory, "JARVIS_TEST_MODE": "1"}))
         for txt in (
             "拉起满血",
             "/wake",
@@ -70,10 +74,10 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
             "启动代理和Jarvis",
             f"启动{LEGACY_PROXY_NAME.upper()}和Jarvis",
         ):
-            self.assertIsNotNone(cloud_node._WAKE_FULL_RE.match(txt), f"should match: {txt}")
+            self.assertTrue(cloud_node._is_full_wake_command(txt), f"should match: {txt}")
 
         for txt in ("拉起满血顺便看股票", "今天天气", "你现在走的是哪个大脑", "帮我启动满血jarvis然后看下今天日程"):
-            self.assertIsNone(cloud_node._WAKE_FULL_RE.match(txt), f"should not match: {txt}")
+            self.assertFalse(cloud_node._is_full_wake_command(txt), f"should not match: {txt}")
 
         self.assertTrue(cloud_node._should_auto_wake_desktop("切claude"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("/gpt 帮我重构这段代码"))
@@ -84,6 +88,9 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertTrue(cloud_node._should_auto_wake_desktop("帮我关机"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("看下这张截图", require_desktop=True))
         self.assertFalse(cloud_node._should_auto_wake_desktop("你现在走的是哪个大脑"))
+        update_agent_profile(agent_name="星期五")
+        self.assertTrue(cloud_node._is_full_wake_command("请启动星期五"))
+        self.assertFalse(cloud_node._is_full_wake_command("请启动贾维斯"))
         self.assertFalse(cloud_node._should_auto_wake_desktop("帮我翻译这句英文：hello world"))
 
     def test_sentinel_mark_disconnected_clears_online_when_idle(self) -> None:

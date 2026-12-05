@@ -10,7 +10,7 @@ const TOUR_I18N = {
     done:'✓ 完成认识 · 写入记忆', skip:'跳过，日常聊着再慢慢熟悉',
     third:'第 3 步 · 技能点按需解锁，随时开聊',
     skills:'基础大脑已就绪！企业微信、邮箱盯盘、飞书与独立副业分身都已封装成可选技能卡——现在不用全配，以后用到哪项再来点亮即可。',
-    chat:'🚀 唤起桌面 Jarvis 助手开聊', stay:'留在总览舱',
+    chat:'🚀 打开桌面窗口，与 {agent_name} 开聊', stay:'留在总览舱',
     protect:'您的所有记忆档案、API Key 与模型配置均独立存储于保护区，升级绝不覆盖。',
     backup:'本地代码将自动备份至 build/backup_* 后升级。', apply:'立即无损更新',
     current:'已是最新版本', applied:'更新已完成', offline:'请通过桌面总览入口打开实时配置舱。', owner:'当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。'
@@ -25,7 +25,7 @@ const TOUR_I18N = {
     done:'✓ Save to memory',skip:'Skip and get acquainted later',
     third:'Step 3 of 3 · Unlock skills as you go',
     skills:'Your brain is ready. WeCom, email monitoring, Feishu and independent workers are optional skills. Activate each one when you need it.',
-    chat:'🚀 Open desktop Jarvis and chat',stay:'Stay in overview',
+    chat:'🚀 Chat with {agent_name} on desktop',stay:'Stay in overview',
     protect:'Your memory, API keys and model settings are protected during updates.',
     backup:'Local code changes will be backed up to build/backup_* before updating.',apply:'Apply update',
     current:'Already up to date', applied:'Update complete', offline:'Open the live cockpit from the desktop launcher.', owner:'Private author repository. Use the development and public export workflow.'
@@ -98,7 +98,7 @@ function tourNameInput(parent,title,value,onChange){
   const label=tourElement('label',parent,title,'cfg-lbl');
   const field=tourElement('input',label,'','cfg-inp');
   field.maxLength=24;field.dataset.field='agent_name';field.value=value;
-  field.placeholder='J.A.R.V.I.S.';field.oninput=()=>onChange(field.value);
+  field.placeholder=cockpitAgentName();field.oninput=()=>onChange(field.value);
 }
 function startTour(){
   tourStarted=true;const t=tourCopy();
@@ -164,7 +164,7 @@ function translateTour(){
 }
 function tourFinish(){
   const t=tourCopy();
-  spotlight('[data-node="kit"]',t.third,t.skills,[[t.chat,()=>tourPost('/api/hud/wake',{},dismissTour)],[t.stay,dismissTour]]);
+  spotlight('[data-node="kit"]',t.third,t.skills,[[fmtX(t.chat,{agent_name:cockpitAgentName()}),()=>tourPost('/api/hud/wake',{},dismissTour)],[t.stay,dismissTour]]);
 }
 async function showUpdate(){
   const t=tourCopy(), dialog=document.getElementById('releaseDialog');

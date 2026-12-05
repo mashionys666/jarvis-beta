@@ -20,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.i18n import get_lang, normalize_lang  # noqa: E402
+from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir  # noqa: E402
 
 STATE_FILE = Path(__file__).resolve().parent / ".eq_state.json"
@@ -125,6 +126,7 @@ def build_eq_greeting(now: datetime | None = None, dry_run: bool = False, lang: 
     now = now or datetime.now()
     hm = now.strftime("%H:%M")
     en = _lang(lang) == "en"
+    owner = get_owner_title()
     state = _load_state()
     now_ts = time.time()
 
@@ -140,31 +142,31 @@ def build_eq_greeting(now: datetime | None = None, dry_run: bool = False, lang: 
                 if en:
                     when_en = "that is today" if delta == 0 else ("that is tomorrow" if delta == 1 else f"in {delta} days")
                     return (
-                        f"By the way, Sir: {summary} ({when_en}). Happy to prepare ahead if you wish.",
+                        f"By the way, {owner}: {summary} ({when_en}). Happy to prepare ahead if you wish.",
                         f"{hm} · Heads-up",
                     )
                 when = "就是今天" if delta == 0 else ("就在明天" if delta == 1 else f"还有 {delta} 天")
                 return (
-                    f"顺带一提，Sir：{summary}（{when}）。如需提前为您梳理或做些准备，随时吩咐。",
+                    f"顺带一提，{owner}：{summary}（{when}）。如需提前为您梳理或做些准备，随时吩咐。",
                     f"{hm} · 日程留心",
                 )
 
     h = now.hour
+    tag = f"{hm} · {get_agent_display_name()}"
     if en:
-        tag = f"{hm} · J.A.R.V.I.S."
         if h < 6:
-            return "It's rather late, Sir. Anything non-urgent can wait until morning — I'd suggest some rest.", tag
+            return f"It's rather late, {owner}. Anything non-urgent can wait until morning — I'd suggest some rest.", tag
         if h < 12:
-            return "Good morning, Sir. All systems nominal — at your disposal.", tag
+            return f"Good morning, {owner}. All systems nominal — at your disposal.", tag
         if h < 18:
-            return "Good afternoon, Sir. All services online — how may I help?", tag
-        return "Good evening, Sir. I'm listening — go ahead.", tag
+            return f"Good afternoon, {owner}. All services online — how may I help?", tag
+        return f"Good evening, {owner}. I'm listening — go ahead.", tag
     if h < 6:
-        return "夜深了，Sir。不急的事务不如交给我留到明早，建议先休息。", f"{hm} · J.A.R.V.I.S."
+        return f"夜深了，{owner}。不急的事务不如交给我留到明早，建议先休息。", tag
     if h < 11:
-        return "早上好，Sir。系统运行平稳，随时听候调遣。", f"{hm} · J.A.R.V.I.S."
+        return f"早上好，{owner}。系统运行平稳，随时听候调遣。", tag
     if h < 14:
-        return "中午好，Boss。各项服务在线，请讲。", f"{hm} · J.A.R.V.I.S."
+        return f"中午好，{owner}。各项服务在线，请讲。", tag
     if h < 19:
-        return "下午好，Sir。随时为您效劳，请示下。", f"{hm} · J.A.R.V.I.S."
-    return "晚上好，Sir。我在听，请讲。", f"{hm} · J.A.R.V.I.S."
+        return f"下午好，{owner}。随时为您效劳，请示下。", tag
+    return f"晚上好，{owner}。我在听，请讲。", tag

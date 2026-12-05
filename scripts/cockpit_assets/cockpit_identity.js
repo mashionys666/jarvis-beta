@@ -17,8 +17,10 @@ const IDENTITY_COPY = {
 
 function applyIdentityBrand(name) {
   const brand = document.getElementById('brandTitle');
+  if (brand?.textContent === name && document.title === name) return;
   if (brand) brand.textContent = name;
   document.title = name;
+  applyLang();
 }
 
 function drawTrustedPeers(peers, copy, section) {

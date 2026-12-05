@@ -85,7 +85,7 @@
       card.append(cockpitTextElement('p', '', item.summary_zh));
     }
     if (typeof item.impact_zh === 'string' && item.impact_zh) {
-      card.append(cockpitTextElement('p', 'radar-detail', fmtX(t('impact'), { text: item.impact_zh })));
+      card.append(cockpitTextElement('p', 'radar-detail', uiT('radar.impact', { text: item.impact_zh })));
     }
     if (typeof item.raw_ref === 'string' && item.raw_ref) {
       const excerpt = cockpitTextElement('details', 'radar-excerpt');

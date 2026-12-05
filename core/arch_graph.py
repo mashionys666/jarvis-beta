@@ -841,7 +841,7 @@ _SKILL_DEFS: list[dict[str, Any]] = [
     {
         "id": "wechat.duplex", "tier": 2, "depends_on": ["cloud.relay"],
         "title": ("企业微信双工", "WeCom Duplex"),
-        "subtitle": ("手机端与管家双向对话", "Two-way chat between your phone and Jarvis"),
+        "subtitle": ("手机端与管家双向对话", "Two-way chat between your phone and your butler"),
         "fields": [
             _f("WECOM_CORP_ID", "企业 ID", "Corp ID"),
             _f("WECOM_AGENT_ID", "应用 ID", "Agent ID"),
@@ -867,7 +867,7 @@ _SKILL_DEFS: list[dict[str, Any]] = [
     {
         "id": "mobile.gateway", "tier": 2, "depends_on": ["cloud.relay"],
         "title": ("手机网关", "Mobile Gateway"),
-        "subtitle": ("手机浏览器安全直连管家", "Secure phone access to Jarvis"),
+        "subtitle": ("手机浏览器安全直连管家", "Secure phone access to your butler"),
         "fields": [_f("JARVIS_MOBILE_TOKEN", "访问令牌", "Access token", secret=True)],
         "probe_relay": True,
         "guide": (

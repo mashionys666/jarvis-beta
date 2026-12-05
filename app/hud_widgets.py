@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.config import preview_reply, reply_blocks
-from core.i18n import get_lang, normalize_lang, t as _i18n_t
+from core.i18n import format_text, get_lang, normalize_lang, t as _i18n_t
 
 
 HUD_TEXTS: dict[str, dict[str, str]] = {
@@ -15,7 +15,7 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "send": "发送 ↵",
         "act_new": "新话题",
         "act_deck": "总览",
-        "welcome": "欢迎，Sir。我还没有连接 AI 服务。\n打开总览舱，接好大脑，我们就能开始对话了。",
+        "welcome": "欢迎，{owner_title}。我还没有连接 AI 服务。\n打开总览舱，接好大脑，我们就能开始对话了。",
         "connect_brain": "⚡ 打开总览舱 · 1 分钟点亮大脑",
         "act_bb": "黑匣子",
         "act_hide": "后台挂起",
@@ -24,15 +24,15 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "busy_hint": "稍等，正在核对细节",
         "reset_bubble": "好，翻篇了。",
         "new_session": "新会话",
-        "tray_tooltip": "Jarvis OS · 在线",
-        "tray_wake": "显示 / 隐藏 Jarvis",
+        "tray_tooltip": "{agent_name} · 在线",
+        "tray_wake": "显示 / 隐藏 {agent_name}",
         "tray_cockpit": "打开总览舱",
         "tray_blackbox": "打开今日黑匣子",
         "tray_new_topic": "新话题（重置会话）",
         "tray_switch_lang": "切换语言",
-        "tray_quit": "退出 Jarvis",
+        "tray_quit": "退出 {agent_name}",
         "lang_switch_target": "English",
-        "reply_error": "抱歉，Sir，刚才遇到一点小状况：{err}",
+        "reply_error": "抱歉，{owner_title}，刚才遇到一点小状况：{err}",
         "logged": "已留底",
         "copy_reply": "复制",
         "reply_copied": "已复制 ✓",
@@ -43,7 +43,7 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "tip_deck": "实时重扫并打开全息架构与能力驾驶舱（Ctrl+D）",
         "tip_bb": "查看今日黑匣子日志（Ctrl+L）",
         "tip_hide": "挂起隐藏窗口（保持后台驻留与手机直连隧道 · Esc）",
-        "tip_quit": "彻底退出本机 Jarvis 并断开手机隧道，切回云端顶班（Ctrl+Q）",
+        "tip_quit": "彻底退出本机 {agent_name} 并断开手机隧道，切回云端顶班（Ctrl+Q）",
         "tip_send": "发送（Enter）· 换行（Shift+Enter）",
         "tip_voice": "点击麦克风开始或结束录音，或按住 F9 说话",
         "voice_title": "本地语音输入",
@@ -70,7 +70,7 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "send": "Send ↵",
         "act_new": "New Topic",
         "act_deck": "Cockpit",
-        "welcome": "Welcome, Sir. I haven’t connected to an AI provider yet.\nOpen the Cockpit to connect one, and we can begin.",
+        "welcome": "Welcome, {owner_title}. I haven’t connected to an AI provider yet.\nOpen the Cockpit to connect one, and we can begin.",
         "connect_brain": "⚡ Open Cockpit · Connect your AI in 1 minute",
         "act_bb": "Blackbox",
         "act_hide": "Hide",
@@ -79,15 +79,15 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "busy_hint": "One moment, checking the details",
         "reset_bubble": "Consider it wiped.",
         "new_session": "New session",
-        "tray_tooltip": "Jarvis OS · Online",
-        "tray_wake": "Show / Hide Jarvis",
+        "tray_tooltip": "{agent_name} · Online",
+        "tray_wake": "Show / Hide {agent_name}",
         "tray_cockpit": "Open Cockpit",
         "tray_blackbox": "Open today's Blackbox",
         "tray_new_topic": "New topic (reset session)",
         "tray_switch_lang": "Switch language",
-        "tray_quit": "Quit Jarvis",
+        "tray_quit": "Quit {agent_name}",
         "lang_switch_target": "中文",
-        "reply_error": "Apologies, Sir — a small hiccup just now: {err}",
+        "reply_error": "Apologies, {owner_title} — a small hiccup just now: {err}",
         "logged": "Logged",
         "copy_reply": "Copy",
         "reply_copied": "Copied ✓",
@@ -98,7 +98,7 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "tip_deck": "Rescan and open the holographic architecture and skill cockpit (Ctrl+D)",
         "tip_bb": "View today's blackbox log (Ctrl+L)",
         "tip_hide": "Hide the window (stays resident with the phone tunnel · Esc)",
-        "tip_quit": "Fully quit Jarvis and drop the phone tunnel; the cloud takes over (Ctrl+Q)",
+        "tip_quit": "Fully quit {agent_name} and drop the phone tunnel; the cloud takes over (Ctrl+Q)",
         "tip_send": "Send (Enter) · newline (Shift+Enter)",
         "tip_voice": "Click the microphone to start or stop, or hold F9 to talk",
         "voice_title": "Local voice input",
@@ -130,15 +130,9 @@ def hud_text(key: str, lang: str | None = None, **kwargs) -> str:
     val = HUD_TEXTS.get(eff, {}).get(key, HUD_TEXTS["zh-CN"].get(key))
     if val is None:
         locale_key = f"hud.{key}"
-        val = _i18n_t(locale_key, eff)
-        if val == locale_key:
-            val = key
-    if kwargs:
-        try:
-            return val.format(**kwargs)
-        except (KeyError, IndexError, ValueError):
-            return val
-    return val
+        val = _i18n_t(locale_key, eff, **kwargs)
+        return key if val == locale_key else val
+    return format_text(val, kwargs)
 
 
 def _tray_label(ui_key: str, hud_key: str, lang: str) -> str:

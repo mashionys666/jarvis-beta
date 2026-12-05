@@ -9,8 +9,9 @@ import time
 import uuid
 from pathlib import Path
 
+from core.addressing import persona_aliases
 from core.identity import (
-    DEFAULT_AGENT_NAME, ensure_agent_identity, identity_matches_key, sign_identity_payload, validate_display_text,
+    ensure_agent_identity, identity_matches_key, sign_identity_payload, validate_display_text,
     validate_instance_id, verify_identity_payload,
 )
 
@@ -150,6 +151,4 @@ def parse_diplomatic_reply(header: str) -> tuple[str | None, str] | None:
 
 def matches_diplomatic_target(target: str, *names: str) -> bool:
     target = target.casefold()
-    return any(name.casefold() == target for name in names) or (
-        target in {"贾维斯", "jarvis"} and DEFAULT_AGENT_NAME in names
-    )
+    return any(target == alias.casefold() for name in names for alias in persona_aliases(name))

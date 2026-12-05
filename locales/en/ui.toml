@@ -1,6 +1,6 @@
 # Jarvis OS UI strings (en)
 [cockpit.topbar]
-title = "J.A.R.V.I.S. Holographic Cockpit"
+title = "{agent_name} Holographic Cockpit"
 subtitle = "Personal butler core"
 refresh = "Refresh"
 rebuild = "Rebuild"
@@ -19,7 +19,7 @@ kpi_spend = "API Spend"
 
 [cockpit.accounts]
 tab = "Accounts & API Channels"
-subscription_hint = "Have ChatGPT Plus/Pro or Google AI? Choose your account below and Jarvis will open sign-in automatically."
+subscription_hint = "Have ChatGPT Plus/Pro or Google AI? Choose your account below and {agent_name} will open sign-in automatically."
 network_prerequisite = "OpenAI / Google subscriptions require network access to their official services (missing official CLIs can be installed with one click here); otherwise paste a direct API key such as DeepSeek."
 connect_title = "Connect an Account"
 codex_install = "Install Codex CLI and sign in to ChatGPT"
@@ -157,7 +157,7 @@ builtin = "Built-in"
 tab = "Identity & Peers"
 
 [hud]
-placeholder = "How may I help, Sir… (paste or drop files)"
+placeholder = "How may I help, {owner_title}… (paste or drop files)"
 starter_priorities = "Plan my priorities today"
 starter_expense = "Log an expense or note"
 starter_habits = "Learn my work habits"
@@ -176,11 +176,11 @@ status_ready = "Ready"
 status_busy = "Working"
 
 [tray]
-wake_hud = "Wake HUD"
+wake_hud = "Wake {agent_name}"
 open_cockpit = "Open cockpit"
 new_topic = "New topic"
 switch_lang = "Switch language"
-quit = "Quit"
+quit = "Quit {agent_name}"
 
 [ignition]
 probing_oauth = "Probing local subscription sign-in..."
@@ -190,7 +190,7 @@ domestic_fallback = "Domestic fallback channel engaged"
 offline_notice = "Currently offline; some capabilities are unavailable"
 
 [cockpit.arch]
-title = "J.A.R.V.I.S. Live Architecture Blueprint"
+title = "{agent_name} Live Architecture Blueprint"
 subtitle = "Read-only vector topology · Click +/- on cards to expand/collapse live modules · Auto-synced"
 expand_all = "Expand All"
 collapse_all = "Collapse All"
@@ -228,7 +228,7 @@ upstream = "Official model or CLI update"
 github = "GitHub project · strong fit"
 github_link = "Open GitHub repository"
 source_excerpt = "View source excerpt"
-impact = "Impact on Jarvis · {text}"
+impact = "Impact on {agent_name} · {text}"
 snoozed_until = "Remind again on {time}"
 state_unread = "Needs decision"
 state_snoozed = "Snoozed"

@@ -29,6 +29,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.addressing import persona_aliases
+from core.identity import get_agent_display_name
 WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
 
 def _strip_rich_tags(body: str) -> str:
@@ -149,8 +151,8 @@ def send_wecom_app(
         token = tok_resp["access_token"]
 
         clean_body = _strip_rich_tags(body).strip()
-        # 独立对话窗日常回复（title 为空或 Jarvis 本名）直接发纯净正文，绝不硬挂生硬的【J.A.R.V.I.S.】头标签
-        if not title or title.strip().upper() in ("J.A.R.V.I.S.", "JARVIS"):
+        # 独立对话中的助手回复直接发送正文。
+        if not title or any(title.strip().casefold() == alias.casefold() for alias in persona_aliases(get_agent_display_name())):
             content = clean_body
         else:
             content = f"【{title.strip()}】\n{clean_body}".strip()

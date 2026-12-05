@@ -1069,7 +1069,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def pick_files(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self.root,
-            title="选择图片或文件发送给 Jarvis",
+            title=f"选择图片或文件发送给 {self.agent_name}",
             filetypes=[
                 ("所有文件", "*.*"),
                 ("图片", "*.png *.jpg *.jpeg *.webp *.gif *.bmp"),
@@ -1217,7 +1217,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._placeholder_active = True
             self.input_text.delete("1.0", "end")
             self.input_text.configure(fg=self.MUTED, wrap="none", height=1)
-            self.input_text.insert("1.0", hud_text("placeholder", self._ui_lang).replace("Sir", self.owner_title))
+            self.input_text.insert("1.0", hud_text("placeholder", self._ui_lang, owner_title=self.owner_title))
             self._sync_input_height()
 
     def _clear_placeholder(self) -> None:

@@ -346,7 +346,7 @@ def _run_oauth_worker(target: str, cmd: list[str] | None) -> None:
                 cmd = [install_agy(child_env, _find_agy_exe, install_progress)]
                 _set_oauth_flow(
                     "agy", "running", "Antigravity CLI 安装完成，正在等待完成 Google 账号登录授权…"
-                    "授权完成后关闭登录窗口，Jarvis 将自动同步模型。",
+                    "授权完成后关闭登录窗口，系统将自动同步模型。",
                 )
             _run_agy_login(cmd, child_env, just_installed=just_installed)
     except CliBootstrapError as exc:

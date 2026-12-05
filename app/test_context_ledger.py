@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from http.server import ThreadingHTTPServer
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from app import backends  # noqa: E402
 from app.config import HudSettings  # noqa: E402
 from app.context_ledger import ContextLedger  # noqa: E402
 from app.router import parse_new_topic_intent  # noqa: E402
+from core.identity import update_agent_profile  # noqa: E402
 from scripts import cloud_node  # noqa: E402
 
 
@@ -77,6 +79,21 @@ class TestColloquialNewTopicIntent(unittest.TestCase):
 
 
 class TestContextLedgerCore(unittest.TestCase):
+    def test_seed_and_delta_use_current_speaker_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": td, "JARVIS_TEST_MODE": "1"}):
+            ledger = ContextLedger(Path(td) / "turns.db")
+            try:
+                ledger.append_turn(origin="local", channel="desktop", engine="unit", model="unit",
+                                   user_text="question", assistant_text="answer")
+                for name, owner in (("星期五", "Boss"), ("Nova", "Captain")):
+                    update_agent_profile(agent_name=name, owner_title=owner, data_dir=td)
+                    seed, _ = ledger.build_seed_context("desktop")
+                    delta, _ = ledger.build_delta_context("mobile", "unit")
+                    for transcript in (seed, delta):
+                        self.assertIn(f"{owner}：question\n{name}：answer", transcript)
+            finally:
+                ledger.close()
+
     def test_persistence_across_reopen_and_cross_engine_delta(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "ledger.db"

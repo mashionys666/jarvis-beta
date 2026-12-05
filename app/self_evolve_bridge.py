@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core import self_evolve
+from core.addressing import persona_pattern, strip_address_prefix
 from core.isolation_guard import Ring0IntegrityGuard
 from core.triage_guard import extract_trusted_header
 
@@ -16,26 +17,24 @@ if TYPE_CHECKING:
     from app.orchestrator_helpers import _ChannelState
 
 
-_ROLLBACK = re.compile(
+_ROLLBACK = (
     r"/evolve\s+rollback|revert last evolution|"
     r"(?:请|帮我)?(?:回退|回滚|撤销)(?:刚才|上一版|上一次)(?:的)?"
-    r"(?:(?:对\s*jarvis\s*的)?(?:自迭代|改动|修改))",
-    re.IGNORECASE,
+    r"(?:(?:对\s*{agent}\s*的)?(?:自迭代|改动|修改))"
 )
 _CHARTER_LITERALS = frozenset(path.casefold() for path in self_evolve.CRITICAL_CHARTER_PATHS)
 _RULE_NAMES = "|".join(re.escape(path) for path in sorted(_CHARTER_LITERALS))
 _CHARTER_WISH = re.compile(_RULE_NAMES, re.IGNORECASE)
-_EDIT_WISH = re.compile(
-    r"^(?:jarvis[，, ]+)?(?:请|帮我|请你|能否|能不能|给我)?\s*(?:"
-    r"(?:给|为)(?:你自己|自身|jarvis)\s*(?:加|新增|增加|做|实现|升级)|"
-    r"(?:把|将)\s*(?:jarvis\s*的|你自己(?:的)?|你(?:的)?|自身的)"
+_EDIT_WISH = (
+    r"^(?:请|帮我|请你|能否|能不能|给我)?\s*(?:"
+    r"(?:给|为)\s*(?:你自己|自身|{agent})\s*(?:加|新增|增加|做|实现|升级)|"
+    r"(?:把|将)\s*(?:{agent}\s*的|你自己(?:的)?|你(?:的)?|自身的)"
     r".{1,55}(?:改|升级|重做|优化|新增|调整|添加)|"
     r"(?:改|修改|升级|优化|重做|扩展|新增|调整|加|更新)"
-    r"\s*(?:jarvis\s*的?|你自己的|你自身的|你的|自身的|自迭代)|"
+    r"\s*(?:{agent}\s*的?|你自己的|你自身的|你的|自身的|自迭代)|"
     rf"(?:改|修改|重写|更新|调整|编辑|追加|在|把)\s*[`'\"“‘「『]?(?:{_RULE_NAMES})(?![\w.-])"
     r")|^(?:please\s+)?(?:update|modify|change|edit|upgrade|add\s+.{1,50}\s+to)\s+"
-    rf"(?:jarvis(?:'s)?\b|your own\b|[`'\"“‘「『]?(?:{_RULE_NAMES}))",
-    re.IGNORECASE,
+    rf"(?:{{agent}}(?:'s)?(?![a-z0-9_])|your own\b|[`'\"“‘「『]?(?:{_RULE_NAMES}))"
 )
 
 _CONFIRM = {"确认合入", "确认修改", "同意执行", "yes, apply"}
@@ -54,7 +53,7 @@ def _read_intent(prompt: str) -> tuple[str, str]:
     header = extract_trusted_header(prompt, allowed_quoted_literals=_CHARTER_LITERALS)
     header = re.sub(r"^/(?:gpt|codex|agy|gemini|auto|claude|opus|sonnet)\s+", "", header, flags=re.IGNORECASE)
     command = header.rstrip("。！？!? .").casefold()
-    if _ROLLBACK.fullmatch(command):
+    if persona_pattern(_ROLLBACK).fullmatch(command):
         return "rollback", ""
     if command in _CONFIRM:
         return "confirm", ""
@@ -62,7 +61,7 @@ def _read_intent(prompt: str) -> tuple[str, str]:
         return "cancel", ""
     if slash := re.match(r"^/evolve(?:\s+|$)", header, re.IGNORECASE):
         return "wish", header[slash.end():].strip()
-    if _EDIT_WISH.search(header.replace("\\", "/")):
+    if persona_pattern(_EDIT_WISH).search(strip_address_prefix(header).replace("\\", "/")):
         return "wish", header
     return "", ""
 

@@ -21,9 +21,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.identity import get_agent_display_name  # noqa: E402
+
 DEFAULT_COCKPIT_HOST = "127.0.0.1"
 DEFAULT_COCKPIT_PORT = 47295
-DEFAULT_WINDOW_TITLE = "J.A.R.V.I.S. · 总览"
 DEFAULT_WINDOW_WIDTH = 1320
 DEFAULT_WINDOW_HEIGHT = 860
 ICON_PATH = ROOT_DIR / "app" / "jarvis.ico"
@@ -142,7 +143,7 @@ def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 3.
 def _run_pywebview_blocking(
     url: str,
     *,
-    title: str = DEFAULT_WINDOW_TITLE,
+    title: str | None = None,
     width: int = DEFAULT_WINDOW_WIDTH,
     height: int = DEFAULT_WINDOW_HEIGHT,
 ) -> None:
@@ -150,7 +151,7 @@ def _run_pywebview_blocking(
     import webview  # type: ignore[import-not-found]
 
     win = webview.create_window(
-        title,
+        title if title is not None else f"{get_agent_display_name()} · 总览",
         url,
         width=int(width),
         height=int(height),
@@ -175,7 +176,7 @@ def open_cockpit(
     port: int = DEFAULT_COCKPIT_PORT,
     *,
     url: str | None = None,
-    title: str = DEFAULT_WINDOW_TITLE,
+    title: str | None = None,
     width: int = DEFAULT_WINDOW_WIDTH,
     height: int = DEFAULT_WINDOW_HEIGHT,
     ensure_server: bool = True,
@@ -194,6 +195,8 @@ def open_cockpit(
     target_url = (url or f"http://{DEFAULT_COCKPIT_HOST}:{int(port)}").strip()
 
     if prefer_webview and has_pywebview():
+        if title is None:
+            title = f"{get_agent_display_name()} · 总览"
         if block_webview:
             _run_pywebview_blocking(target_url, title=title, width=width, height=height)
             return {
@@ -269,10 +272,10 @@ def open_cockpit(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="打开 J.A.R.V.I.S. 桌面总览窗口")
+    parser = argparse.ArgumentParser(description="打开管家桌面总览窗口")
     parser.add_argument("--port", type=int, default=DEFAULT_COCKPIT_PORT, help="本机总览服务端口（默认 47295）")
     parser.add_argument("--url", type=str, default="", help="指定打开的目标 URL")
-    parser.add_argument("--title", type=str, default=DEFAULT_WINDOW_TITLE, help="窗口标题")
+    parser.add_argument("--title", type=str, help="窗口标题")
     parser.add_argument("--width", type=int, default=DEFAULT_WINDOW_WIDTH, help="窗口宽度")
     parser.add_argument("--height", type=int, default=DEFAULT_WINDOW_HEIGHT, help="窗口高度")
     parser.add_argument("--webview-runner", action="store_true", help="内部参数：以阻塞主线程模式承载 pywebview")

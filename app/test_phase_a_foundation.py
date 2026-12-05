@@ -385,7 +385,7 @@ class I18nTests(EnvIsolatedCase):
     def test_english_persona_is_idiomatic_british_butler(self) -> None:
         en = _flatten(self._load("en", "prompts.toml"))
         style = str(en["cold_start_style"])
-        self.assertIn("Sir", style)
+        self.assertIn("{owner_title}", style)
         self.assertIn("British", style)
         self.assertIn("Never use American", style, "the ban on customer-service filler must be explicit")
         banned = ("awesome!", "i'd be happy to help", "sure thing", "great question", "absolutely!",
