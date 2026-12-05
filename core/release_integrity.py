@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,8 +73,22 @@ def _inventory(root):
     return {rel: compute_canonical_sha256(path) for rel, path in iter_managed_engine_files(root)}
 
 
-def sign_release_manifest(root_dir: Path, *, version: str = "0.2.0-beta",
+_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$")
+
+
+def normalize_release_version(version: str | None) -> str:
+    """Accept 'v0.5.1-beta' / '0.5.1-beta'; reject empty or malformed values (no silent default)."""
+    v = str(version or "").strip()
+    if v[:1] in ("v", "V"):
+        v = v[1:]
+    if not _VERSION_RE.match(v):
+        raise ValueError(f"invalid release version: {version!r} (expected e.g. 0.5.1-beta)")
+    return v
+
+
+def sign_release_manifest(root_dir: Path, *, version: str,
                           private_key_bytes: bytes | None = None, root_key_dpapi_path: Path | None = None) -> dict:
+    version = normalize_release_version(version)
     if private_key_bytes is None:
         key = lineage._unseal_matching_root(root_key_dpapi_path or lineage.DEFAULT_SOVEREIGN_ROOT_DPAPI)
     else:

@@ -67,6 +67,7 @@ class CliBootstrapTests(unittest.TestCase):
     def test_codex_launch_returns_immediately_and_chains_login(self):
         self.which.side_effect = lambda name, **_: "npm.cmd" if name == "npm.cmd" else None
         handler = SimpleNamespace(
+            command="POST",
             path="/api/config/oauth/launch",
             server=SimpleNamespace(inbox_api=mock.Mock(**{"handle.return_value": False}), touch_activity=mock.Mock()),
             _read_json_body=mock.Mock(return_value={"target": "codex"}),

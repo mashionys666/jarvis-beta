@@ -129,6 +129,7 @@ class ExportTests(IsolatedRuleTests):
             _w(src, "AGENTS.local.md", "local")
             _w(src, "dashboard/TODAY.md", "private")
             _w(src, "app/.brain_config.json", "{}")
+            _w(src, "app/voice_aliases_private.py", "BRAND_ALIASES = {}\n")
             _w(src, "app/x.log", "log")
             _w(src, "instance/a.md", "i")
             rep = exp.export_public_repo(dst, source_dir=src)
@@ -136,7 +137,7 @@ class ExportTests(IsolatedRuleTests):
             for rel in ("core/m.py", ".env.example", "AGENTS.md", "README.md"):
                 self.assertTrue((dst / rel).is_file(), rel)
             for rel in ("memory", ".env", "AGENTS.local.md", "dashboard", "instance",
-                        "app/.brain_config.json", "app/x.log", "core/__pycache__"):
+                        "app/.brain_config.json", "app/voice_aliases_private.py", "app/x.log", "core/__pycache__"):
                 self.assertFalse((dst / rel).exists(), rel)
             readme = (dst / "README.md").read_text(encoding="utf-8")
             self.assertIn("English", readme)

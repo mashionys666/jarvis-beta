@@ -69,9 +69,32 @@ def _toolchain_lock(root: Path):
 def record_managed_tool(name: str, path: Path | str, installer: str,
                         data_dir: Path | str | None = None) -> dict:
     """Record a command in the atomic, instance-local toolchain manifest."""
+    with managed_tool_update(data_dir) as inventory:
+        return inventory.record(name, Path(path), installer)
+
+
+class _ManagedToolInventory:
+    def __init__(self, root: Path):
+        self.root = root
+
+    def record(self, name: str, path: Path, installer: str) -> dict:
+        return _record_managed_tool(self.root, name, path, installer)
+
+    def forget(self, *names: str) -> None:
+        path = require_plain_path(self.root / "manifest.json")
+        if path.exists():
+            manifest = read_json(path, {"version": 1, "tools": {}})
+            for name in names:
+                manifest["tools"].pop(name, None)
+            write_json(path, manifest)
+
+
+@contextmanager
+def managed_tool_update(data_dir: Path | str | None = None):
+    """Serialize changes to managed files and inventory with other installers and purge."""
     root = _plain_toolchain_dir(data_dir)
     with _toolchain_lock(root):
-        return _record_managed_tool(_plain_toolchain_dir(root.parent), name, Path(path), installer)
+        yield _ManagedToolInventory(_plain_toolchain_dir(root.parent))
 
 
 def _record_managed_tool(root: Path, name: str, path: Path, installer: str) -> dict:

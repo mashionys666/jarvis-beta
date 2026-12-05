@@ -411,7 +411,8 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
                 # Rogue subprocess tampered during execution -> restored to Boss's custom charter!
                 self.assertEqual(agents_file.read_text(encoding="utf-8"), boss_custom_charter)
                 self.assertIn("AGENTS.md", reply)
-                self.assertIn("先行拦截并还原", reply)
+                self.assertIn("已恢复", reply)
+                self.assertIn("/evolve", reply)
                 # Subprocess env must have all .env secrets stripped!
                 self.assertEqual(len(seen_child_envs), 1)
                 for secret_key in ("DOMESTIC_API_KEY", "WECOM_SECRET", "COCKPIT_MASTER_KEY", "OPENAI_API_KEY"):

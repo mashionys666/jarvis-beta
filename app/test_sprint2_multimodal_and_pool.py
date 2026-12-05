@@ -246,9 +246,12 @@ class HudFileDropTests(unittest.TestCase):
 
     def test_directory_manifest_and_bilingual_video_rejection(self):
         from app import jarvis_hud
+        from core import paths
 
-        with tempfile.TemporaryDirectory() as tmp:
+        # Windows' default temporary directory is under protected AppData.
+        with tempfile.TemporaryDirectory(dir=paths.ROOT_DIR) as tmp:
             top = Path(tmp)
+            self.enterContext(mock.patch.object(paths, "ROOT_DIR", top / "engine"))
             folder = top / "design"
             folder.mkdir()
             stage = top / "stage"

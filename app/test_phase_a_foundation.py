@@ -679,13 +679,13 @@ class LaunchScriptTests(unittest.TestCase):
             ROOT_DIR / "app" / "start_sentinel.vbs",
             ROOT_DIR / "app" / "wake_jarvis.vbs",
             ROOT_DIR / "worker" / "start_worker.vbs",
-        ] + sorted(ROOT_DIR.glob("*.vbs"))
+            ROOT_DIR / "启动Jarvis助手.vbs",
+            ROOT_DIR / "打开全息总览.vbs",
+        ]
         return found
 
-    def test_six_scripts_exist(self) -> None:
-        scripts = self._scripts()
-        self.assertEqual(len(scripts), 6)
-        for p in scripts:
+    def test_launch_scripts_exist(self) -> None:
+        for p in self._scripts():
             self.assertTrue(p.is_file(), p)
 
     def test_pure_ascii_and_no_hardcoded_drive(self) -> None:

@@ -22,11 +22,17 @@ class BatchTwoTests(unittest.TestCase):
                                         serialization.NoEncryption())
         self.public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
 
+    def test_release_version_is_explicit(self):
+        self.assertEqual(release.normalize_release_version("v0.5.2-beta"), "0.5.2-beta")
+        for bad in (None, "", "beta", "0.5"):
+            with self.assertRaises(ValueError):
+                release.normalize_release_version(bad)
+
     def tree(self, name, content):
         root = self.temp / name
         (root / "app").mkdir(parents=True)
         (root / "app/main.py").write_bytes(content)
-        release.sign_release_manifest(root, private_key_bytes=self.secret)
+        release.sign_release_manifest(root, version="0.0.1-test", private_key_bytes=self.secret)
         return root
 
     def test_onboarding(self):
@@ -100,8 +106,9 @@ class BatchTwoTests(unittest.TestCase):
         data = self.temp / "instance"
         data.mkdir()
         auth = cockpit.CockpitAuthManager(auth_file=data / "auth.json")
-        server = cockpit.CockpitHttpServer(("127.0.0.1", 0), auth_manager=auth,
-            data_dir=data, env_path=data / ".env", config_path=data / "brain.json", enable_auto_shutdown=False)
+        with patch.object(cockpit, "maybe_trigger_background_radar_check"):
+            server = cockpit.CockpitHttpServer(("127.0.0.1", 0), auth_manager=auth,
+                data_dir=data, env_path=data / ".env", config_path=data / "brain.json", enable_auto_shutdown=False)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)

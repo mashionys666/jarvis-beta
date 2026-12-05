@@ -358,13 +358,19 @@ class ExportTests(_Sandbox):
         with mock.patch.object(release_integrity.lineage, "_unseal_matching_root", return_value=key), mock.patch.object(
             privacy_scan, "load_local_rules", return_value={}
         ):
-            result = export_public_repo.export_public_repo(target, source_dir=ROOT, strict_scan=True, sign=True)
+            unversioned = export_public_repo.export_public_repo(target, source_dir=ROOT, strict_scan=True, sign=True)
+            self.assertFalse(unversioned["ok"])
+            self.assertIn("--version", unversioned["error"])
+            result = export_public_repo.export_public_repo(
+                target, source_dir=ROOT, strict_scan=True, sign=True, release_version="v9.8.7-beta")
         findings = [(finding["file"], finding["line"], finding["rule"]) for finding in result["privacy_scan"]["blocking_findings"]]
         self.assertEqual(findings, [])
         self.assertTrue(result["ok"])
         guide = "docs/PEER_FEDERATION_GUIDE.md"
         self.assertTrue((target / guide).is_file())
-        self.assertIn(guide, json.loads((target / release_integrity.MANIFEST_FILENAME).read_text(encoding="utf-8"))["files"])
+        manifest = json.loads((target / release_integrity.MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        self.assertIn(guide, manifest["files"])
+        self.assertEqual(manifest["version"], "9.8.7-beta")
         verified = release_integrity.verify_release_manifest(target, pubkey_hex=key.public_key().public_bytes_raw().hex())
         self.assertTrue(verified["intact"], verified)
         self.assertEqual((target / "README.md").read_text(encoding="utf-8").count("\n---\n"), 1)

@@ -16,7 +16,7 @@ HUD_THEMES = {
         "DOCK": "#0A1524", "INPUT": "#0F1E32", "BTN": "#13263E",
         "FG": "#F0F7FF", "FG_SOFT": "#BED8F0", "MUTED": "#7697B8", "SELECT": "#214970",
         "send_bg": "#38BDF8", "send_text": "#04121F", "send_hover": "#7DD3FC",
-        "voice": "#5EEAD4", "voice_disabled": "#3E4C63",
+        "voice": "#5EEAD4",
         "danger": "#FB7185", "danger_bg": "#2A1320", "danger_hover": "#FDA4AF",
         "tooltip_bg": "#0B1626", "tooltip_border": "#2A527A", "tooltip_fg": "#D8EEFF",
         "scroll_thumb": "#2E6FA3",
@@ -38,7 +38,7 @@ HUD_THEMES = {
         "DOCK": "#140E06", "INPUT": "#1E1509", "BTN": "#2A1C0B",
         "FG": "#FFF8EC", "FG_SOFT": "#F0D9B5", "MUTED": "#B8956A", "SELECT": "#6B4413",
         "send_bg": "#F59E0B", "send_text": "#1A0F02", "send_hover": "#FCD34D",
-        "voice": "#FDE68A", "voice_disabled": "#6C5339",
+        "voice": "#FDE68A",
         "danger": "#FB7185", "danger_bg": "#2A1320", "danger_hover": "#FDA4AF",
         "tooltip_bg": "#1A1208", "tooltip_border": "#7A4E14", "tooltip_fg": "#FEF3C7",
         "scroll_thumb": "#F59E0B",
@@ -128,9 +128,7 @@ class _HudTheme:
         for button in (self.btn_snap, self.btn_attach):
             style(button, self.BTN_BG, self.MUTED, t["pill_active"], t["primary"],
                   pressed=t["pill_hover"], pressed_fg=t["bright"])
-        disabled = t["voice_disabled"]
-        self.btn_voice.configure(bg=self.BTN_BG, fg=disabled, disabledforeground=disabled,
-                                 activebackground=self.BTN_BG, activeforeground=disabled)
+        self._voice_ui.refresh()
         style(self.btn_send, t["send_bg"], t["send_text"], t["send_hover"], t["send_text"])
         for button in (self.btn_new, self.btn_bb, self.btn_hide, self.btn_deck):
             fg = t["primary"] if button is self.btn_deck else self.MUTED

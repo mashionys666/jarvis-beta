@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
+from collections.abc import Mapping
+from typing import Any
 
 from app.peer_bridge import PeerRelayClient, PeerRelayError
 from core.identity import (
@@ -94,3 +97,74 @@ def handle_identity_api(request, path: str) -> bool:
     except (ValueError, OSError) as exc:
         request._send_json(400, {"ok": False, "error": str(exc)})
     return True
+
+
+def to_plain_dict(obj: Any) -> dict[str, Any]:
+    """将 dict / dataclass / NamedTuple / 自定义对象安全转换为普通字典。"""
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        res = obj.to_dict()
+        if isinstance(res, Mapping):
+            return dict(res)
+    if hasattr(obj, "_asdict") and callable(obj._asdict):
+        res = obj._asdict()
+        if isinstance(res, Mapping):
+            return dict(res)
+    return {}
+
+
+def lineage_status_payload(lineage, mem_overview) -> tuple[int, dict[str, Any]]:
+    if lineage is None:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "available": False,
+            "enrolled": False,
+            "verified": False,
+            "status_label": "未绑定动态口令验证器",
+        }
+        if mem_overview is not None:
+            payload["memory_tree"] = mem_overview
+        return 200, payload
+
+    try:
+        raw = lineage.get_lineage_status()
+        data = to_plain_dict(raw)
+        intact = bool(data.get("genesis_intact", True))
+        enrolled = bool(
+            data.get(
+                "totp_bound",
+                data.get(
+                    "enrolled",
+                    data.get("totp_enrolled", data.get("bound", data.get("is_enrolled", False))),
+                ),
+            )
+        )
+        verified = bool(data.get("creator_verified", data.get("verified", False)))
+        if not intact:
+            default_lbl = str(data.get("lineage_label") or "独立衍生分支（非原始签名）")
+        elif verified:
+            default_lbl = "已绑定动态口令验证器 · 当前会话已校验"
+        elif enrolled:
+            default_lbl = "已绑定动态口令验证器"
+        else:
+            default_lbl = "未绑定动态口令验证器"
+        out: dict[str, Any] = {
+            **data,
+            "ok": bool(data.get("ok", True)),
+            "available": True,
+            "genesis_intact": intact,
+            "enrolled": enrolled,
+            "verified": verified,
+            "requires_root_seal": not enrolled,
+            "status_label": str(data.get("status_label") or default_lbl),
+        }
+        if not enrolled and hasattr(lineage, "issue_enrollment_challenge"):
+            out["enroll_challenge"] = lineage.issue_enrollment_challenge()
+        if mem_overview is not None:
+            out["memory_tree"] = mem_overview
+        return 200, out
+    except Exception as exc:
+        return 500, {"ok": False, "error": f"读取身份校验状态异常：{exc}"}

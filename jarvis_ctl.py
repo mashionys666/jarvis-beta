@@ -759,6 +759,24 @@ def _cmd_janitor(args: argparse.Namespace) -> int:
     return int(bool(result["ledger"].get("error") or result["attachments"].get("errors")))
 
 
+def _cmd_voice(args: argparse.Namespace) -> int:
+    from core import voice_assets
+
+    try:
+        if args.action == "install":
+            result = voice_assets.install()
+        elif args.action == "uninstall":
+            voice_assets.uninstall()
+            result = voice_assets.status()
+        else:
+            result = voice_assets.status()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jarvis_ctl",
@@ -768,6 +786,9 @@ def build_parser() -> argparse.ArgumentParser:
     from scripts.peer_cli import register_peer_commands
 
     register_peer_commands(sub)
+
+    voice = sub.add_parser("voice", help="Manage local speech input")
+    voice.add_argument("action", choices=("status", "install", "uninstall"))
 
     update = sub.add_parser("update", help="Check or apply a public update")
     mode = update.add_mutually_exclusive_group()
@@ -911,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("radar --decide 的操作必须是 accept、snooze 或 ignore")
 
     dispatch = {
+        "voice": _cmd_voice,
         "update": _cmd_update,
         "janitor": _cmd_janitor,
         "install": _cmd_install,

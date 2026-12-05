@@ -23,10 +23,11 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app import cockpit_window  # noqa: E402
-from app.brain_config import get_brain_config, read_dotenv_map, resolve_effective_slots_summary  # noqa: E402
+from app.brain_config import resolve_effective_slots_summary  # noqa: E402
 from core import lineage  # noqa: E402
+from core.cockpit_overview import public_slots_overview  # noqa: E402
 from scripts import cockpit_server  # noqa: E402
-from scripts.build_cockpit import OUT_HTML, build_cockpit, build_cockpit_html  # noqa: E402
+from scripts.build_cockpit import build_cockpit, build_cockpit_html  # noqa: E402
 from scripts.cockpit_server import COOKIE_NAME, CockpitAuthManager, CockpitHttpServer  # noqa: E402
 
 BANNED_BUZZWORDS: tuple[str, ...] = (
@@ -88,26 +89,40 @@ class _MockApiHandler(BaseHTTPRequestHandler):
 
 class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
     def test_3d_star_core_real_slots_no_buzzwords_and_hidden_7click_2fa(self) -> None:
-        out_path = build_cockpit()
-        self.assertEqual(out_path, OUT_HTML)
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config_path, env_path = data / "routing.json", data / "connections.txt"
+        model = "Claude Sonnet 5.5 (High)"
+        config_path.write_text(json.dumps({
+            "active_preset": "custom",
+            "routing_slots": {"fast": {"primary": {"provider_id": "agy", "model": model, "effort": "low"}}},
+        }), encoding="utf-8")
+        secret = "test-cockpit-secret-998877"
+        env_path.write_text(f"DOMESTIC_API_KEY={secret}\n", encoding="utf-8")
+        rendering = dict(data_dir=data, config_path=config_path, env_path=env_path)
+        self.enterContext(mock.patch("scripts.build_cockpit.OUT_HTML", data / "cockpit.html"))
+        with mock.patch("scripts.build_cockpit.build_cockpit_html",
+                        side_effect=lambda **kw: build_cockpit_html(**kw, **rendering)):
+            out_path = build_cockpit()
+        self.assertEqual(out_path, data / "cockpit.html")
         self.assertTrue(out_path.is_file())
 
         disk_html = out_path.read_text(encoding="utf-8")
-        live_html = build_cockpit_html(live_server=True)
-        expected_overview = resolve_effective_slots_summary()
+        live_html = build_cockpit_html(live_server=True, **rendering)
+        expected_overview = public_slots_overview(resolve_effective_slots_summary(
+            config_path=config_path, env_path=env_path))
 
         for label, doc in (("disk_static", disk_html), ("live_server", live_html)):
             # 1. Zero boastful buzzwords and zero chuunibyou terms anywhere in HTML
             for term in (*BANNED_BUZZWORDS, *BANNED_CHUUNI_TERMS):
                 self.assertNotIn(term, doc, f"Banned term {term!r} found in {label} HTML!")
 
-            # 2. Verify restored 3D particle star-core, pulse link canvas, 5 ring nodes & slide-out drawer
+            # 2. Verify the core, link canvas and the four interactive drawers
             self.assertIn('<canvas id="coreCanvas"></canvas>', doc)
             self.assertIn('<canvas id="linkCanvas"></canvas>', doc)
             self.assertIn('<aside class="drawer" id="drawer"', doc)
             self.assertIn('class="core-hotspot"', doc)
-            for node_id in ("entries", "router", "cloud", "memory", "worker"):
-                self.assertIn(f'data-node="{node_id}"', doc)
+            for node_id in ("brain", "agenda", "links", "kit"):
+                self.assertIn(f'data-node="{node_id}" onclick="openDrawer(\'{node_id}\', this)"', doc)
 
             # 3. Verify invisible 7-click easter egg on top-left J.A.R.V.I.S. & zero visible 2FA card on main stage
             self.assertIn('<span class="brand-title" id="brandTitle">J.A.R.V.I.S.</span>', doc)
@@ -120,7 +135,7 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
             self.assertNotIn("2FA", markup_before_script)
             self.assertNotIn("动态口令验证器", markup_before_script)
 
-            # 4. Extract baked DATA JSON and verify 100% match with real app/.brain_config.json effective slots
+            # 4. Both renderings must reflect the public projection of the configured routes.
             m_data = re.search(r"const DATA = (\{.*?\});\s*\n", doc)
             self.assertIsNotNone(m_data, f"DATA payload missing in {label} HTML")
             assert m_data is not None
@@ -129,18 +144,10 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
             self.assertEqual(len(baked_slots), 6)
             self.assertEqual(baked_slots, expected_overview["slots"])
 
-            # If app/.brain_config.json has custom routing_slots on disk, verify exact primary models match
-            disk_bcfg = get_brain_config()
-            if disk_bcfg.get("routing_slots"):
-                baked_by_key = {s["slot"]: s for s in baked_slots}
-                for sk, scfg in disk_bcfg["routing_slots"].items():
-                    expected_model = scfg["primary"]["model"]
-                    self.assertEqual(baked_by_key[sk]["primary"]["model"], expected_model)
-                    # Verify zero fake effort mismatch on agy models
-                    if scfg["primary"]["provider_id"] == "agy":
-                        m_eff = re.search(r"\(\s*(xhigh|high|medium|low)\s*\)\s*$", expected_model, re.I)
-                        if m_eff:
-                            self.assertEqual(baked_by_key[sk]["primary"]["effort"], m_eff.group(1).lower())
+            primary = next(s["primary"] for s in baked_slots if s["slot"] == "fast")
+            self.assertEqual(primary["model"], model)
+            self.assertEqual(primary["short_tag"], "Sonnet·H")
+            self.assertNotIn("effort", primary)
 
             # 5. Check JS syntax validity via node --check
             m_js = re.search(r"<script>(.*)</script>", doc, re.DOTALL)
@@ -154,10 +161,7 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
                     proc = subprocess.run([node_exe, "--check", str(js_p)], capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
 
-            # 6. Ensure zero plaintext secrets from .env leaked into HTML
-            for k, v in read_dotenv_map().items():
-                if any(t in k.upper() for t in ("KEY", "SECRET", "TOKEN", "PASSWORD", "AUTH")) and len(v) >= 6:
-                    self.assertNotIn(v, doc, f"Secret {k} leaked into {label} HTML!")
+            self.assertNotIn(secret, doc, f"Provider secret leaked into {label} HTML")
 
     def test_cockpit_server_overview_2fa_and_model_routing_end_to_end(self) -> None:
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), _MockApiHandler)
@@ -422,13 +426,15 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
                     self.assertEqual(st_rt, 200)
                     assert isinstance(res_rt, dict)
                     self.assertTrue(res_rt["ok"])
-                    # Verify baked effort was automatically normalized to "high" and reflected in /api/overview!
+                    # The authenticated state carries the normalized effort, the public overview its label.
+                    saved_primary = res_rt["state"]["routing_slots"]["fast"]["primary"]
+                    self.assertEqual(saved_primary["effort"], "high")
                     st_ov1, ov1, _ = _req("/api/overview")
                     self.assertEqual(st_ov1, 200)
                     assert isinstance(ov1, dict)
                     fast_slot = next(s for s in ov1["overview"]["slots"] if s["slot"] == "fast")
                     self.assertEqual(fast_slot["primary"]["model"], "Claude Sonnet 5.5 (High)")
-                    self.assertEqual(fast_slot["primary"]["effort"], "high")
+                    self.assertNotIn("effort", fast_slot["primary"])
                     self.assertEqual(fast_slot["primary"]["short_tag"], "Sonnet·H")
                 finally:
                     lineage.revoke_creator_session()

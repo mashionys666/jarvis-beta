@@ -879,9 +879,10 @@ class BackendsBilingualTests(IsolatedCase):
 
 
 class HudBilingualTests(IsolatedCase):
-    @staticmethod
-    def _stub_hud() -> jarvis_hud.JarvisHUD:
+    def _stub_hud(self) -> jarvis_hud.JarvisHUD:
         hud = object.__new__(jarvis_hud.JarvisHUD)
+        hud._agent_profile = {"agent_name": "Atlas", "owner_title": "Boss"}
+        self.enterContext(mock.patch("app.peer_hud.get_agent_profile", return_value=hud._agent_profile))
         hud._busy = True
         hud._busy_since_mono = time.monotonic() - 9.0
         hud._slow_hint_shown = False
@@ -963,11 +964,11 @@ class HudBilingualTests(IsolatedCase):
         hud.btn_bb.configure.assert_called_with(text="Blackbox")
         hud.btn_hide.configure.assert_called_with(text="Hide")
         hud.btn_quit.configure.assert_called_with(text="Quit ×")
-        hud._tray.set_tooltip.assert_called_with("Jarvis OS · Online")
+        hud._tray.set_tooltip.assert_called_with("Atlas · Online")
         self.assertEqual(hud._status_text, "AUTO · Online")
         hud.apply_language("zh-CN")
         hud.btn_send.configure.assert_called_with(text="发送 ↵")
-        hud._tray.set_tooltip.assert_called_with("Jarvis OS · 在线")
+        hud._tray.set_tooltip.assert_called_with("Atlas · 在线")
         self.assertEqual(hud._status_text, "AUTO · 在线")
         self.assertEqual(jarvis_hud.hud_text("placeholder", "en"), "How may I help, Sir… (paste or drop files)")
         self.assertEqual(jarvis_hud.hud_text("placeholder", "zh-CN"), "请讲，Sir…（支持粘贴或拖入文件）")
@@ -1045,11 +1046,12 @@ class PrivacyAndPurityTests(unittest.TestCase):
 
     def test_no_private_literals_in_touched_files(self) -> None:
         offenders: list[str] = []
+        author_ips, path_tokens, _ = privacy_scan._compile_rule_pack(None)
         for rel in self.FILES:
             text = (ROOT_DIR / rel).read_text(encoding="utf-8")
             for no, line in enumerate(text.splitlines(), 1):
-                for kind, token in privacy_scan._scan_line(line):
-                    offenders.append(f"{rel}:{no}:{kind}:{token}")
+                for kind, _ in privacy_scan._scan_line(line, author_ips, path_tokens):
+                    offenders.append(f"{rel}:{no}:{kind}")
         self.assertEqual(offenders, [])
 
     def test_core_modules_never_import_app_or_worker(self) -> None:

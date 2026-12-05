@@ -45,7 +45,25 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "tip_hide": "挂起隐藏窗口（保持后台驻留与手机直连隧道 · Esc）",
         "tip_quit": "彻底退出本机 Jarvis 并断开手机隧道，切回云端顶班（Ctrl+Q）",
         "tip_send": "发送（Enter）· 换行（Shift+Enter）",
-        "tip_voice": "桌面语音暂未启用（规划预留）",
+        "tip_voice": "点击麦克风开始或结束录音，或按住 F9 说话",
+        "voice_title": "本地语音输入",
+        "voice_enable": "启用本地语音输入？需一次性下载约 230 MB（离线识别，音频不出本机）",
+        "voice_progress": "正在安装语音输入 {percent}% · 点击麦克风取消",
+        "voice_cancelling": "正在取消安装…",
+        "voice_cancelled": "已取消",
+        "voice_ready": "语音输入已就绪，按住 F9 说话",
+        "voice_opening": "正在打开麦克风…",
+        "voice_preparing": "正在准备识别…",
+        "voice_recording": "聆听中",
+        "voice_speak": "请开始说话",
+        "voice_decoding": "识别中…",
+        "voice_empty": "没听清",
+        "voice_permission": "麦克风访问被拒绝。请在「设置 > 隐私和安全性 > 麦克风」中允许桌面应用访问。",
+        "voice_device": "无法使用麦克风。请检查默认输入设备。",
+        "voice_model": "本地识别失败",
+        "voice_install_error": "语音组件安装失败",
+        "voice_fallback": "使用系统语音输入 (Win+H)？",
+        "voice_system_error": "系统语音输入启动失败，请按 Win+H。",
         "tip_toggle": "点击展开/收起控制条（新话题 · 总览 · 黑匣子 · 挂起 · 退出）",
     },
     "en": {
@@ -82,7 +100,25 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "tip_hide": "Hide the window (stays resident with the phone tunnel · Esc)",
         "tip_quit": "Fully quit Jarvis and drop the phone tunnel; the cloud takes over (Ctrl+Q)",
         "tip_send": "Send (Enter) · newline (Shift+Enter)",
-        "tip_voice": "Desktop voice disabled (planned)",
+        "tip_voice": "Click the microphone to start or stop, or hold F9 to talk",
+        "voice_title": "Local voice input",
+        "voice_enable": "Enable local voice input? A one-time download of about 230 MB is required. Recognition runs offline and audio stays on this device.",
+        "voice_progress": "Installing voice input {percent}% · Click the mic to cancel",
+        "voice_cancelling": "Cancelling installation…",
+        "voice_cancelled": "Cancelled",
+        "voice_ready": "Voice input is ready. Hold F9 to talk.",
+        "voice_opening": "Opening mic…",
+        "voice_preparing": "Preparing…",
+        "voice_recording": "Listening",
+        "voice_speak": "Start speaking",
+        "voice_decoding": "Transcribing…",
+        "voice_empty": "Didn't catch that",
+        "voice_permission": "Microphone access was denied. Allow desktop apps under Settings > Privacy & security > Microphone.",
+        "voice_device": "Microphone unavailable. Check your default input device.",
+        "voice_model": "Local recognition failed",
+        "voice_install_error": "Voice installation failed",
+        "voice_fallback": "Use Windows voice typing (Win+H)?",
+        "voice_system_error": "Couldn't start Windows voice typing. Press Win+H.",
         "tip_toggle": "Toggle the control bar (New Topic · Cockpit · Blackbox · Hide · Quit)",
     },
 }
@@ -204,6 +240,11 @@ class _Tooltip:
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
         widget.bind("<Destroy>", self._hide, add="+")
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        if self._label is not None:
+            self._label.configure(text=text)
 
     def _schedule(self, _e: tk.Event | None = None) -> None:
         self._cancel()

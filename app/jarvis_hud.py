@@ -43,6 +43,7 @@ from app.hud_orb import (  # noqa: E402
     dx_dy_kern as dx_dy_kern,
 )
 from app.hud_theme import _HudTheme  # noqa: E402
+from app.hud_voice import HudVoice  # noqa: E402
 from app.hud_widgets import (  # noqa: E402
     HUD_TEXTS,
     ChatBubble,
@@ -214,7 +215,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 on_drag_move=self._on_drag_move,
                 on_drag_end=self._on_drag_end,
                 on_right_click=self._toggle_ctrl_bar,
-                on_escape=self.withdraw_hud,
+                on_escape=self._on_escape,
                 on_double_click=self._collapse_on_double_click,
                 theme=self.THEME,
             )
@@ -381,7 +382,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 pass
         self._poll_language_change()
         if not self._quitting:
-            self._ui_pump_job = self.root.after(80, self._drain_ui_queue)
+            final_pending = getattr(self, "_voice_ui", None) and self._voice_ui.pending
+            self._ui_pump_job = self.root.after(12 if final_pending else 80, self._drain_ui_queue)
 
     def _poll_language_change(self) -> None:
         """约每 1 秒轻量检测 .jarvis_lang / config.toml 语言变化（驾驶舱 Web 端切换后 HUD 免重启即时跟随）。"""
@@ -441,11 +443,12 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             ("_tip_quit", "tip_quit"),
             ("_tip_send", "tip_send"),
             ("_tip_toggle", "tip_toggle"),
-            ("_tip_voice", "tip_voice"),
         ):
             tip = getattr(self, attr, None)
             if tip is not None:
                 tip._text = hud_text(key, eff)
+        if hasattr(self, "_voice_ui"):
+            self._voice_ui.refresh()
         known_status = {hud_text(k, lg) for lg in HUD_TEXTS for k in ("status_default", "busy_hint")}
         if self._status_text in known_status:
             self._status_text = hud_text("busy_hint", eff) if self._slow_hint_shown and self._busy else hud_text("status_default", eff)
@@ -672,26 +675,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.btn_attach.pack(side="left", padx=(0, 5))
         tooltip(self.btn_attach, "选择图片或文件（支持 Ctrl+V 直接粘图）")
 
-        self.btn_voice = tk.Button(
-            btn_group,
-            text="🎙",
-            command=self.trigger_voice,
-            bg=self.BTN_BG,
-            fg=t["voice_disabled"],
-            disabledforeground=t["voice_disabled"],
-            activebackground=self.BTN_BG,
-            activeforeground=t["voice_disabled"],
-            state="disabled",
-            relief="flat",
-            bd=0,
-            cursor="arrow",
-            takefocus=0,
-            font=("Segoe UI Emoji", 9),
-            padx=8,
-            pady=4,
-        )
-        self.btn_voice.pack(side="left", padx=(0, 6))
-        self._tip_voice = tooltip(self.btn_voice, hud_text("tip_voice", self._ui_lang))
+        self._voice_ui = HudVoice(self, btn_group)
 
         self.btn_send = tk.Button(
             btn_group,
@@ -917,7 +901,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         title = c.create_text(27, 17, text=self._badge_agent_name(c, name_font), fill=t["primary"], font=name_font, anchor="w")
         separator = c.bbox(title)[2] + 4
         font = ("Microsoft YaHei UI", 7)
-        status = self._status_text
+        status = getattr(getattr(self, "_voice_ui", None), "status", "") or self._status_text
         available = 207 - separator
         if c.tk.call("font", "measure", font, status) > available:
             while status and c.tk.call("font", "measure", font, status + "…") > available:
@@ -1227,6 +1211,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._draw_status_badge()
 
     def _set_placeholder(self) -> None:
+        if hasattr(self, "_voice_ui") and self._voice_ui.preview.active:
+            return
         if self._placeholder_active or not self.input_text.get("1.0", "end-1c").strip():
             self._placeholder_active = True
             self.input_text.delete("1.0", "end")
@@ -1258,8 +1244,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def _on_shift_return(self, _e: tk.Event) -> None:
         self._clear_placeholder()
 
-    def trigger_voice(self) -> bool:
-        return False
+    def trigger_voice(self) -> None:
+        self._voice_ui.toggle()
 
     def _handle_ipc_command(self, cmd: str) -> None:
         if cmd == "WAKE":
@@ -1330,8 +1316,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._visible and not self._minimizing and not self._quitting:
             self.withdraw_hud()
 
-    def _on_escape(self, _event: tk.Event) -> str:
-        self.withdraw_hud()
+    def _on_escape(self, _event: tk.Event | None = None) -> str:
+        if not self._voice_ui.cancel():
+            self.withdraw_hud()
         return "break"
 
     def _set_status(self, text: str) -> None:
@@ -1422,6 +1409,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def withdraw_hud(self) -> None:
         if not self._visible or self._minimizing or self._quitting:
             return
+        self._voice_ui.finish_on_hide()
         self._minimizing = True
         self._drag_origin = None
         self._surface_click.reset()
@@ -1469,6 +1457,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self.show_window()
 
     def _submit_from_input(self) -> None:
+        if self._voice_ui.preview.active:
+            return
         prompt = "" if self._placeholder_active else self.input_text.get("1.0", "end-1c").strip()
         attachments = list(self._attachments)
         if not prompt and not attachments:
@@ -1502,7 +1492,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
         self._add_bubble("jarvis", text, f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}")
-        self.voice.speak_if_enabled(text)
 
     def _on_reply_error(self, err: str) -> None:
         self._busy_since_mono = 0.0
@@ -1555,6 +1544,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._quitting:
             return
         self._quitting = True
+        self._voice_ui.close()
         if getattr(self, "_ui_pump_job", None) is not None:
             try:
                 self.root.after_cancel(self._ui_pump_job)

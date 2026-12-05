@@ -25,6 +25,7 @@
 
 ### 核心能力与日常维护
 
+- **桌面语音输入**。点击麦克风或按住 F9 可听写中文、英文或中英混合内容，Esc 取消。首次启用需下载约 230 MB。音频在本机识别，文字插入光标处，由你确认发送。运行 `py -3 jarvis_ctl.py voice uninstall` 可移除语音组件。
 - **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)。
 - **轻量化分层记忆**：冷启动仅按需挂载核心摘要，历史细节归入本地检索库。
 - **多模型自动路由**：按任务难度自动调度快答与深度推理模型，支持额度预警与失败自动切换。
@@ -59,6 +60,7 @@ Clone https://github.com/mashionys666/jarvis-beta.git to a local folder and run 
 
 ### Key Capabilities & Updates
 
+- **Desktop dictation**. Click the mic or hold F9 to dictate in English, Chinese, or both. Esc cancels. After a one-time download of about 230 MB, recognition runs locally and inserts text at the cursor for you to review and send. Remove the voice components with `py -3 jarvis_ctl.py voice uninstall`.
 - **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md).
 - **Four-tier lazy memory**: minimal cold-start context with local on-demand recall.
 - **Multi-brain routing**: dispatches chat vs. deep tasks across your connected models with quota-aware fallback.

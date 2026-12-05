@@ -316,6 +316,16 @@ def list_peers(data_dir=None) -> list[dict]:
     return list(read_private_json(_peers_path(data_dir), {}).values())
 
 
+def list_peer_agent_names(data_dir=None) -> list[str]:
+    """Expose only paired agents' display names to dictation."""
+    names = []
+    for peer in list_peers(data_dir):
+        name = peer.get("agent_name") if isinstance(peer, dict) else None
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return names
+
+
 def upsert_peer(instance_id: str, pubkey_hex: str, agent_name: str, owner_alias: str = "", *, data_dir=None) -> dict:
     if not identity_matches_key(instance_id, pubkey_hex):
         raise ValueError("Peer identity does not match its public key")

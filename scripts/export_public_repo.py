@@ -108,6 +108,7 @@ def render_readme() -> str:
 
 ### 核心能力与日常维护
 
+- **桌面语音输入**。点击麦克风或按住 F9 可听写中文、英文或中英混合内容，Esc 取消。首次启用需下载约 230 MB。音频在本机识别，文字插入光标处，由你确认发送。运行 `py -3 jarvis_ctl.py voice uninstall` 可移除语音组件。
 - **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)。
 - **轻量化分层记忆**：冷启动仅按需挂载核心摘要，历史细节归入本地检索库。
 - **多模型自动路由**：按任务难度自动调度快答与深度推理模型，支持额度预警与失败自动切换。
@@ -142,6 +143,7 @@ Clone https://github.com/mashionys666/jarvis-beta.git to a local folder and run 
 
 ### Key Capabilities & Updates
 
+- **Desktop dictation**. Click the mic or hold F9 to dictate in English, Chinese, or both. Esc cancels. After a one-time download of about 230 MB, recognition runs locally and inserts text at the cursor for you to review and send. Remove the voice components with `py -3 jarvis_ctl.py voice uninstall`.
 - **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md).
 - **Four-tier lazy memory**: minimal cold-start context with local on-demand recall.
 - **Multi-brain routing**: dispatches chat vs. deep tasks across your connected models with quota-aware fallback.
@@ -154,7 +156,14 @@ Copyright 2026 mashionys. Licensed under [Apache-2.0](LICENSE).
 
 
 def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwrite: bool = False,
-                       init_git: bool = False, strict_scan: bool = False, sign: bool = False) -> dict[str, Any]:
+                       init_git: bool = False, strict_scan: bool = False, sign: bool = False,
+                       release_version: str | None = None) -> dict[str, Any]:
+    if sign:
+        from core.release_integrity import normalize_release_version
+        try:
+            release_version = normalize_release_version(release_version)
+        except ValueError as exc:
+            return {"ok": False, "error": f"--sign requires --version: {exc}"}
     target = Path(target_dir).expanduser().resolve()
     source = Path(source_dir).resolve()
     if target == source or target in source.parents:
@@ -198,7 +207,7 @@ def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwri
 
     if sign:
         from core.release_integrity import sign_release_manifest
-        sign_release_manifest(target)
+        sign_release_manifest(target, version=release_version)
         copied.extend(["RELEASE_MANIFEST.json", "RELEASE_MANIFEST.sig"])
 
     scan = run_privacy_scan(target, strict=strict_scan)
@@ -210,12 +219,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Export clean public Jarvis OS repo")
     ap.add_argument("--target", required=True)
     ap.add_argument("--sign", action="store_true")
+    ap.add_argument("--version", dest="release_version", default=None,
+                    help="release version written to RELEASE_MANIFEST.json (required with --sign), e.g. v0.5.2-beta")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--init-git", action="store_true")
     ap.add_argument("--strict-scan", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    rep = export_public_repo(Path(a.target), overwrite=a.force, init_git=a.init_git, strict_scan=a.strict_scan, sign=a.sign)
+    rep = export_public_repo(Path(a.target), overwrite=a.force, init_git=a.init_git, strict_scan=a.strict_scan, sign=a.sign,
+                             release_version=a.release_version)
     if a.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:

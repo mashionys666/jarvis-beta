@@ -82,3 +82,4 @@ AGENTS.local.md
 .skills_state.json
 instance/
 toolchain/
+/voice_corrections.json

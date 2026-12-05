@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import base64
 from collections.abc import Mapping
-import dataclasses
 import hashlib
 import hmac
 import http.cookies
@@ -74,7 +73,7 @@ from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resol
 from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.cockpit_cli_bootstrap import CliBootstrapError, install_agy, install_codex  # noqa: E402
-from scripts.cockpit_identity_api import handle_identity_api, notify_hud_identity_changed
+from scripts.cockpit_identity_api import handle_identity_api, lineage_status_payload, notify_hud_identity_changed, to_plain_dict
 from scripts.cockpit_inbox_api import (
     CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
 )
@@ -96,23 +95,6 @@ CREATE_NEW_CONSOLE = 0x00000010
 
 _OAUTH_LOCK = threading.RLock()
 _OAUTH_FLOWS: dict[str, dict[str, Any]] = {}
-
-
-def _to_plain_dict(obj: Any) -> dict[str, Any]:
-    """将 dict / dataclass / NamedTuple / 自定义对象安全转换为普通字典。"""
-    if isinstance(obj, Mapping):
-        return dict(obj)
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
-    if hasattr(obj, "to_dict") and callable(obj.to_dict):
-        res = obj.to_dict()
-        if isinstance(res, Mapping):
-            return dict(res)
-    if hasattr(obj, "_asdict") and callable(obj._asdict):
-        res = obj._asdict()
-        if isinstance(res, Mapping):
-            return dict(res)
-    return {}
 
 
 class CockpitAuthManager:
@@ -546,59 +528,7 @@ def _load_lineage_module() -> Any | None:
 
 
 def handle_lineage_status() -> tuple[int, dict[str, Any]]:
-    lineage = _load_lineage_module()
-    mem_overview = read_memory_tree_overview()
-    if lineage is None:
-        payload: dict[str, Any] = {
-            "ok": True,
-            "available": False,
-            "enrolled": False,
-            "verified": False,
-            "status_label": "未绑定动态口令验证器",
-        }
-        if mem_overview is not None:
-            payload["memory_tree"] = mem_overview
-        return 200, payload
-
-    try:
-        raw = lineage.get_lineage_status()
-        data = _to_plain_dict(raw)
-        intact = bool(data.get("genesis_intact", True))
-        enrolled = bool(
-            data.get(
-                "totp_bound",
-                data.get(
-                    "enrolled",
-                    data.get("totp_enrolled", data.get("bound", data.get("is_enrolled", False))),
-                ),
-            )
-        )
-        verified = bool(data.get("creator_verified", data.get("verified", False)))
-        if not intact:
-            default_lbl = str(data.get("lineage_label") or "独立衍生分支（非原始签名）")
-        elif verified:
-            default_lbl = "已绑定动态口令验证器 · 当前会话已校验"
-        elif enrolled:
-            default_lbl = "已绑定动态口令验证器"
-        else:
-            default_lbl = "未绑定动态口令验证器"
-        out: dict[str, Any] = {
-            **data,
-            "ok": bool(data.get("ok", True)),
-            "available": True,
-            "genesis_intact": intact,
-            "enrolled": enrolled,
-            "verified": verified,
-            "requires_root_seal": not enrolled,
-            "status_label": str(data.get("status_label") or default_lbl),
-        }
-        if not enrolled and hasattr(lineage, "issue_enrollment_challenge"):
-            out["enroll_challenge"] = lineage.issue_enrollment_challenge()
-        if mem_overview is not None:
-            out["memory_tree"] = mem_overview
-        return 200, out
-    except Exception as exc:
-        return 500, {"ok": False, "error": f"读取身份校验状态异常：{exc}"}
+    return lineage_status_payload(_load_lineage_module(), read_memory_tree_overview())
 
 
 def handle_lineage_challenge() -> tuple[int, dict[str, Any]]:
@@ -634,7 +564,7 @@ def handle_lineage_enroll(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             "secret_b32": str(raw[1] or ""),
         }
 
-    data = _to_plain_dict(raw)
+    data = to_plain_dict(raw)
     if data.get("ok") is False:
         return 400, {
             **data,
@@ -681,7 +611,7 @@ def handle_lineage_confirm(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             return 200, {"ok": True, "enrolled": True, "verified": True, "message": msg}
         return 400, {"ok": False, "error": msg}
 
-    data = _to_plain_dict(raw)
+    data = to_plain_dict(raw)
     ok_flag = bool(data.get("ok", data.get("enrolled", data.get("verified", True))))
     if ok_flag:
         append_blackbox("完成 2FA 动态口令验证器绑定", "- status: `enrolled`")
@@ -727,7 +657,7 @@ def handle_lineage_verify(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             return 200, {"ok": True, "verified": True, "message": msg}
         return 400, {"ok": False, "verified": False, "error": msg}
 
-    data = _to_plain_dict(raw)
+    data = to_plain_dict(raw)
     ok_flag = bool(data.get("ok", data.get("verified", False)))
     if ok_flag:
         return 200, {

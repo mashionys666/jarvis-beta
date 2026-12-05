@@ -243,14 +243,15 @@ class TestMemoryTreeCore(unittest.TestCase):
 
 class TestGuardAndIndexIntegration(unittest.TestCase):
     def test_real_workspace_capabilities_and_budget_compliance(self) -> None:
-        """核验正式仓库 capabilities.md 远期事项已落盘，且冷启动总行数 ≤ 245、INDEX.md ≤ 25。"""
+        """Verify capsule format and the four cold-start files' line budgets."""
         cap_file = ROOT / "memory" / "vault" / "capabilities.md"
         idx_file = ROOT / "memory" / "vault" / "INDEX.md"
         cap_text = cap_file.read_text(encoding="utf-8")
-        self.assertIn("[2026-12-02 | ttl:perm]", cap_text)
-        self.assertIn("暂缓挂 GitHub", cap_text)
-        self.assertIn("新手引导", cap_text)
-        self.assertIn("Prompt", cap_text)
+        entries = [line for line in cap_text.splitlines() if line.startswith("- ")]
+        self.assertTrue(entries, "Capabilities capsule has no entries")
+        self.assertLessEqual(len(cap_text.splitlines()), 60)
+        for line in entries:
+            self.assertRegex(line[:40], r"^- \[\d{4}-\d{2}-\d{2} \| ttl:(?:perm|\d{4}-\d{2}-\d{2})\]")
 
         idx_lines = idx_file.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(idx_lines), 25, f"INDEX.md exceeded 25 lines: {len(idx_lines)}")
@@ -259,8 +260,9 @@ class TestGuardAndIndexIntegration(unittest.TestCase):
         core_n = len((ROOT / "memory" / "profile.md").read_text(encoding="utf-8").splitlines()) + len(
             (ROOT / "memory" / "rules.md").read_text(encoding="utf-8").splitlines()
         )
-        persona_n = len((ROOT / "memory" / "persona_model.md").read_text(encoding="utf-8").splitlines())
-        cold_total = today_n + core_n + persona_n + len(idx_lines)
+        self.assertLessEqual(today_n, 100)
+        self.assertLessEqual(core_n, 120)
+        cold_total = today_n + core_n + len(idx_lines)
         self.assertLessEqual(cold_total, 245, f"Cold start exceeded 245 lines: {cold_total}")
 
     def test_sandbox_memory_guard_and_memory_index_recall_integration(self) -> None:
