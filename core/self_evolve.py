@@ -24,7 +24,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -45,6 +44,7 @@ from core.isolation_guard import (
 from core.lineage import verify_creator_code
 from core.paths import require_plain_path
 from core.release_integrity import ENGINE_DIRS, ENGINE_FILES, excluded
+from core.toolchain import ensure_portable_git, find_git_exe
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -55,6 +55,7 @@ HARD_BLOCKED_RING0_PATHS: frozenset[str] = frozenset(
         "core/isolation_guard.py",
         "core/self_evolve.py",
         "core/ipc_bus.py",
+        "core/toolchain.py",
         "app/self_evolve_bridge.py",
         ".env",
         ".privacy_rules.local.json",
@@ -145,15 +146,22 @@ def _run_git(
     check: bool = True,
     index_file: Path | None = None,
     input_text: str | None = None,
+    git_dir: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    executable = find_git_exe()
+    if executable is None:
+        raise RuntimeError("当前没有可用的 Git 命令。")
     creationflags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
     env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
     if index_file is not None:
         env["GIT_INDEX_FILE"] = str(index_file)
     env.setdefault("LC_ALL", "C.UTF-8")
+    command = [executable, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "--literal-pathspecs"]
+    if git_dir is not None:
+        command.extend([f"--git-dir={git_dir}", f"--work-tree={cwd}"])
     res = subprocess.run(
-        ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "--literal-pathspecs", *args],
+        [*command, *args],
         cwd=str(cwd),
         input=input_text,
         capture_output=True,
@@ -190,14 +198,16 @@ def _critical_path(rel: str) -> bool:
     )
 
 
-def _write_commit(repo: Path, tree: str, message: str, *, parent: str | None = None) -> str:
+def _write_commit(
+    repo: Path, tree: str, message: str, *, parent: str | None = None, git_dir: Path | None = None,
+) -> str:
     args = [
         "-c", f"user.name={_LOCAL_GIT_NAME}", "-c", f"user.email={_LOCAL_GIT_EMAIL}",
         "-c", "commit.gpgSign=false", "commit-tree", tree,
     ]
     if parent is not None:
         args.extend(["-p", parent])
-    return _run_git([*args, "-m", message], cwd=repo).stdout.strip()
+    return _run_git([*args, "-m", message], cwd=repo, git_dir=git_dir).stdout.strip()
 
 
 def _plain_file(path: Path) -> bool:
@@ -210,11 +220,13 @@ def _plain_file(path: Path) -> bool:
     return True
 
 
-def _stage_paths(repo: Path, paths: list[str], *, index_file: Path | None = None) -> None:
+def _stage_paths(
+    repo: Path, paths: list[str], *, index_file: Path | None = None, git_dir: Path | None = None,
+) -> None:
     if paths:
         _run_git(
             ["add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            cwd=repo, index_file=index_file, input_text="\0".join(paths) + "\0",
+            cwd=repo, index_file=index_file, input_text="\0".join(paths) + "\0", git_dir=git_dir,
         )
 
 
@@ -223,16 +235,31 @@ def ensure_local_git_baseline(repo_root: Path | str = ROOT_DIR) -> bool:
     repo = Path(repo_root).resolve()
     if os.environ.get("JARVIS_TEST_MODE") == "1" and repo == ROOT_DIR:
         return False
-    if (repo / ".git").exists() or not shutil.which("git"):
+    repo_git = repo / ".git"
+    if repo_git.exists() or repo_git.is_symlink() or not ensure_portable_git():
         return False
 
-    _run_git(["init", "-b", "main", "--template="], cwd=repo)
-    _run_git(["config", "--local", "user.name", _LOCAL_GIT_NAME], cwd=repo)
-    _run_git(["config", "--local", "user.email", _LOCAL_GIT_EMAIL], cwd=repo)
+    lock = require_plain_path(repo / "workspace" / ".git-baseline.lock")
+    with file_lock(lock):
+        if repo_git.exists() or repo_git.is_symlink():
+            return False
+        with tempfile.TemporaryDirectory(prefix=".git-baseline-", dir=lock.parent) as staging:
+            git_dir = Path(staging) / ".git"
+            _prepare_local_baseline(repo, git_dir)
+            git_dir.rename(repo_git)
+    return True
+
+
+def _prepare_local_baseline(repo: Path, git_dir: Path) -> None:
+    _run_git(["init", "-b", "main", "--template="], cwd=repo, git_dir=git_dir)
+    _run_git(["config", "--local", "user.name", _LOCAL_GIT_NAME], cwd=repo, git_dir=git_dir)
+    _run_git(["config", "--local", "user.email", _LOCAL_GIT_EMAIL], cwd=repo, git_dir=git_dir)
     engine_dirs = {*ENGINE_DIRS, ".agents", ".github", "tests"}
     engine_files = {*ENGINE_FILES, ".gitignore", ".gitattributes", ".public-export-excludes", "LICENSE", "README.md"}
     charter_files = {"memory/rules.md", "memory/profile.md", "dashboard/heartbeat.md"}
-    candidates = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo).stdout.split("\0")
+    candidates = _run_git(
+        ["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo, git_dir=git_dir,
+    ).stdout.split("\0")
     paths = []
     for rel in filter(None, candidates):
         parts = rel.split("/")
@@ -246,14 +273,14 @@ def ensure_local_git_baseline(repo_root: Path | str = ROOT_DIR) -> bool:
                 paths.append(rel)
         except ValueError:
             continue
-    _stage_paths(repo, paths)
-    tree = _run_git(["write-tree"], cwd=repo).stdout.strip()
-    baseline = _write_commit(repo, tree, "chore: initialize local Jarvis baseline")
+    _stage_paths(repo, paths, git_dir=git_dir)
+    tree = _run_git(["write-tree"], cwd=repo, git_dir=git_dir).stdout.strip()
+    baseline = _write_commit(repo, tree, "chore: initialize local Jarvis baseline", git_dir=git_dir)
     _run_git(
-        ["update-ref", "--stdin", "-z"], cwd=repo,
+        ["update-ref", "--stdin", "-z"], cwd=repo, git_dir=git_dir,
         input_text=f"create refs/heads/main\0{baseline}\0create refs/tags/jarvis-golden-init\0{baseline}\0",
     )
-    return True
+    _run_git(["config", "--local", "--unset", "core.worktree"], cwd=repo, git_dir=git_dir)
 
 
 def _resolve_paths(
@@ -290,7 +317,10 @@ def create_evolution_session(
 ) -> AttrDict:
     """基于 `git worktree` 在 `workspace/evolve_wt/<session_id>` 创建独立演进沙箱分支。"""
     repo, wt_base = _resolve_paths(repo_root, worktree_base)
-    ensure_local_git_baseline(repo)
+    if (repo / ".git").exists():
+        ensure_portable_git()
+    else:
+        ensure_local_git_baseline(repo)
     sid = session_id or f"ev-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
     meta_path = _session_meta_file(wt_base, sid)
     wt_path = require_plain_path(wt_base / sid)

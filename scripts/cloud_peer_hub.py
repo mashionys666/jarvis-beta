@@ -23,16 +23,17 @@ from core.identity import (
     verify_peer_http_request, write_private_json,
 )
 from core.paths import require_plain_path
+from core.peer_crypto import load_relay_box_key, open_from_primary, tenant_credentials_aad
 from core.peer_protocol import (
     ATTACHMENT_LIMIT, ENVELOPE_TTL, TEXT_LIMIT, diplomatic_badge, matches_diplomatic_target, parse_diplomatic_reply,
-    valid_message_id, validate_envelope, verify_envelope_signature, verify_peer_card,
+    tenant_slot_for_instance, valid_message_id, valid_tenant_slot, validate_envelope, verify_envelope_signature, verify_peer_card,
 )
 from core.triage_guard import extract_trusted_header
 from scripts.cloud_peer_wecom import (
-    OWNER_TYPES, OwnerQueue, TenantWeCom, decode_callback, isolated_offline, owner_binding, push_owner,
+    OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
+    probe_tenant_wecom_app, push_owner, tenant_public_metadata,
 )
 
-_SLOT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 _OWNER = re.compile(r"[^\s|,;\x00-\x1f\x7f]{1,128}")
 _AGENT = re.compile(r"[1-9][0-9]{0,10}")
 _PAIR_TTL = 300
@@ -42,6 +43,7 @@ _SEND_LIMIT = 4 * ((ATTACHMENT_LIMIT + 2) // 3) + 128 * 1024
 _DIPLOMAT = "/api/diplomat/"
 _TENANT = "/api/tenant/"
 _WECOM = "/wecom/tenant/"
+_TENANT_MANAGEMENT = {"tenant/info", "tenant/upsert", "tenant/test-push"}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, card TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS primary_binding (singleton INTEGER PRIMARY KEY CHECK (singleton=1), id TEXT NOT NULL);
@@ -84,7 +86,7 @@ def _normalize_tenant(tenant: dict, *, default_corp: str = "") -> dict:
     if any(not isinstance(record[key], str) or not record[key] or record[key] != record[key].strip()
            or len(record[key]) > 512 or not record[key].isprintable() for key in text_fields):
         raise ValueError("Incomplete or invalid tenant credentials")
-    if (not _SLOT.fullmatch(record["slot"]) or not _single_owner(record["owner_userid"])
+    if (not valid_tenant_slot(record["slot"]) or not _single_owner(record["owner_userid"])
             or not _AGENT.fullmatch(record["wecom_agent_id"])
             or not identity_matches_key(record["instance_id"], record["pubkey_hex"]) or not re.fullmatch(
                 r"[a-zA-Z0-9+/]{43}", record["wecom_aes_key"]
@@ -110,7 +112,7 @@ def list_tenants(data_dir=None) -> list[dict]:
     return tenants
 
 
-def upsert_tenant(tenant, *, data_dir=None) -> dict:
+def upsert_tenant(tenant, *, data_dir=None, preserve_slot_owner=False) -> dict:
     root = _storage(data_dir)
     path = root / "memory" / "cloud_tenants.json"
     record = _normalize_tenant(tenant, default_corp=os.environ.get("WECOM_CORP_ID", "").strip())
@@ -119,6 +121,8 @@ def upsert_tenant(tenant, *, data_dir=None) -> dict:
         previous = next((item for item in existing if item["slot"].casefold() == record["slot"].casefold()), None)
         if previous and previous["slot"] != record["slot"]:
             raise ValueError("Slot already registered with another spelling")
+        if previous and preserve_slot_owner and previous["instance_id"] != record["instance_id"]:
+            raise WeComSetupError("回调路径已被另一位管家使用，无法绑定这个实例。")
         if previous and tenant.get("created_at") is None:
             record["created_at"] = previous["created_at"]
         remaining = [item for item in existing if item["slot"] != record["slot"]]
@@ -131,7 +135,7 @@ def upsert_tenant(tenant, *, data_dir=None) -> dict:
 
 
 def remove_tenant(slot, *, data_dir=None) -> bool:
-    if not isinstance(slot, str) or not _SLOT.fullmatch(slot):
+    if not valid_tenant_slot(slot):
         raise ValueError("Invalid tenant slot")
     root = _storage(data_dir)
     path = root / "memory" / "cloud_tenants.json"
@@ -211,6 +215,7 @@ class PeerHub:
             os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
             if os.name != "nt":
                 path.chmod(0o600)
+            self._box_private, self._box_public = load_relay_box_key(self.data_dir)
             with self._db() as conn:
                 conn.executescript(_SCHEMA)
             with self._changed:
@@ -286,7 +291,9 @@ class PeerHub:
 
     def _authenticate(self, handler, method, route, data, raw) -> tuple[str, str, dict | None]:
         instance_id = handler.headers.get("X-Jarvis-Id", "")
-        if not validate_instance_id(instance_id) or data.get("instance_id", instance_id) != instance_id:
+        if not validate_instance_id(instance_id) or (
+            route not in _TENANT_MANAGEMENT and data.get("instance_id", instance_id) != instance_id
+        ):
             raise _Rejected(403, "forbidden")
         card = data.get("card") if route in {"register-self", "pair/create", "pair/claim", "pair/status"} else None
         if card is not None and (not verify_peer_card(card) or card["instance_id"] != instance_id):
@@ -318,7 +325,63 @@ class PeerHub:
             elif not tenant and not paired:
                 raise _Rejected(403, "primary_registration_denied")
             self._save_card(conn, card)
-        return {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
+        result = {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
+        if bind:
+            result["relay_box_pubkey_hex"] = self._box_public
+        return result
+
+    def _manage_tenant(self, operation: str, primary: str, data: dict) -> dict:
+        if primary != self._primary():
+            raise _Rejected(403, "只有已绑定的主实例可以管理家庭管家的企业微信通道。")
+        tenants = self._secondaries()
+        default_corp = self.env.get("WECOM_CORP_ID", "").strip()
+        if operation == "tenant/info":
+            return {"relay_box_pubkey_hex": self._box_public, "default_corp_id": bool(default_corp),
+                    "tenants": list(map(tenant_public_metadata, tenants))}
+        instance_id, slot = data.get("instance_id"), data.get("slot")
+        if operation == "tenant/test-push":
+            tenant = next((item for item in tenants if (instance_id or slot)
+                           and (not instance_id or item["instance_id"] == instance_id)
+                           and (not slot or item["slot"] == slot)), None)
+            if tenant is None:
+                raise _Rejected(404, "请先将这个管家的配置同步到云端。")
+            pushed = push_owner(self.wecom, tenant, f"你好，我是{tenant['agent_name']}，独立企业微信通道已连接就绪！")
+            return {"pushed": pushed, **({} if pushed else {
+                "hint": "企业微信发送失败。请核对应用可见范围、接收人的 UserID 和云服务器的企业可信 IP。"
+            })}
+        key = data.get("pubkey_hex")
+        if instance_id == primary or not identity_matches_key(instance_id, key):
+            raise _Rejected(400, "请为已配对的家庭管家选择有效的实例身份。")
+        expected_slot = tenant_slot_for_instance(instance_id, tenants)
+        if slot is not None and slot != expected_slot:
+            raise _Rejected(409, "回调路径已变更，请重新选择管家并复制更新后的 URL。")
+        try:
+            credentials = open_from_primary(self._box_private, data.get("sealed_credentials"),
+                                            aad=tenant_credentials_aad(primary, instance_id, key))
+        except ValueError as exc:
+            raise _Rejected(400, str(exc)) from None
+        owner = credentials.get("owner_userid", "")
+        if not isinstance(owner, str):
+            raise _Rejected(400, "请填写有效的 UserID。")
+        try:
+            tenant = _normalize_tenant({**credentials, "slot": expected_slot, "instance_id": instance_id,
+                                        "pubkey_hex": key, "agent_name": data.get("agent_name"),
+                                        "created_at": None, "owner_userid": owner or "pending"}, default_corp=default_corp)
+        except ValueError:
+            raise _Rejected(400, "请核对 CorpID、AgentID、Secret、Token、EncodingAESKey 和 UserID。") from None
+        if (tenant["wecom_corp_id"], tenant["wecom_agent_id"]) == (default_corp, self.env.get("WECOM_AGENT_ID", "").strip()):
+            raise _Rejected(409, "这个 AgentID 已用于主实例，请给家庭管家创建独立的企业微信应用。")
+        tenant["owner_userid"] = probe_tenant_wecom_app(tenant, owner)
+        if not _single_owner(tenant["owner_userid"]):
+            raise _Rejected(400, "企业微信返回的成员 UserID 无效。请在向导中手动填写接收人的 UserID。")
+        try:
+            saved = upsert_tenant({**tenant, "created_at": None}, data_dir=self.data_dir, preserve_slot_owner=True)
+        except WeComSetupError:
+            raise
+        except ValueError:
+            raise _Rejected(409, "该应用或实例已经绑定，请核对 AgentID 和已有回调路径。") from None
+        public = tenant_public_metadata(saved)
+        return {key: public[key] for key in ("slot", "callback_path", "owner_userid", "agent_name")}
 
     def _pair(self, handler, route: str, instance_id: str, card: dict | None, data: dict) -> dict:
         now = time.time()
@@ -522,7 +585,7 @@ class PeerHub:
     def _callback(self, handler, method: str, path: str) -> None:
         slot = path.removeprefix(_WECOM)
         try:
-            tenant = next((record for record in self._secondaries() if _SLOT.fullmatch(slot)
+            tenant = next((record for record in self._secondaries() if valid_tenant_slot(slot)
                            and record["slot"] == slot), None)
             if not tenant or method not in {"GET", "POST"}:
                 raise ValueError("Unknown tenant slot")
@@ -559,7 +622,7 @@ class PeerHub:
             return True
         routes = {_TENANT + "poll", _TENANT + "reply", _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
                   _DIPLOMAT + "register-self", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
-        if route not in routes:
+        if route not in routes and route not in {_DIPLOMAT + operation for operation in _TENANT_MANAGEMENT}:
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
         try:
@@ -583,11 +646,15 @@ class PeerHub:
                 result = self._send(instance_id, key, data)
             elif operation == "register-self":
                 result = self._register(handler, instance_id, card)
+            elif operation in _TENANT_MANAGEMENT:
+                result = self._manage_tenant(operation, instance_id, data)
             else:
                 result = self._pair(handler, operation, instance_id, card, data)
             handler._send_json(200, {"ok": True, **result})
         except _Rejected as exc:
             handler._send_json(exc.status, {"ok": False, "error": exc.error})
+        except WeComSetupError as exc:
+            handler._send_json(400, {"ok": False, "error": str(exc)})
         except (ValueError, TypeError, RecursionError):
             handler._send_json(400, {"ok": False, "error": "invalid_request"})
         except (OSError, sqlite3.Error):

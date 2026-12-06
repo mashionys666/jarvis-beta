@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+from importlib import reload
+from pathlib import Path
+
 from app.hud_widgets import _bind_hover
 from core.theme import resolve_theme
 
@@ -85,6 +89,17 @@ class _HudTheme:
             resolved = resolve_theme()
             if resolved != self._theme_name:
                 self._retheme(resolved)
+
+    def _reload_theme_sources(self, force: bool) -> None:
+        from core import theme
+
+        self._reload_hud_config(force)
+        for module in (theme, sys.modules[__name__]):
+            # A palette edit can retain both its size and its bytecode cache timestamp.
+            if cached := getattr(module, "__cached__", None):
+                Path(cached).unlink(missing_ok=True)
+            reload(module)
+        self._retheme(theme.resolve_theme())
 
     def _retheme(self, theme: str) -> None:
         from app.hud_orb import _build_orb_glow_photo

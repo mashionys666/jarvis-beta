@@ -419,7 +419,7 @@ def run_dream(target_date: str | None = None, dry_run: bool = False, lookback_da
     return {"status": "OK", "staged": staged, "days": scanned_days or audit_days}
 
 
-def process_inbox(action: str) -> int:
+def process_inbox(action: str, *, maintain: bool = True) -> int:
     """消费 memory/inbox.md 中的 Dream 待审候选：approve 自动归入对应 vault/*.md，clear 直接清空待审项。"""
     if not _inbox_file().exists():
         return 0
@@ -457,8 +457,9 @@ def process_inbox(action: str) -> int:
 
     if handled:
         atomic_write_text(_inbox_file(), "\n".join(kept_lines).rstrip() + "\n")
-        run_memory_guard(sweep_done_today=False)
-        sync_index(force=False)
+        if maintain:
+            run_memory_guard(sweep_done_today=False)
+            sync_index(force=False)
         append_blackbox(f"Dream 待审池处理 ({action})", f"- count: {handled}")
     return handled
 
@@ -470,14 +471,18 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="仅预览提纯结果，不写盘")
     parser.add_argument("--approve-inbox", action="store_true", help="一键采纳 inbox.md 中所有 Dream 待审记忆归入对应胶囊")
     parser.add_argument("--clear-inbox", action="store_true", help="一键清空 inbox.md 中的 Dream 待审候选")
+    parser.add_argument("--inbox-only", action="store_true", help="只处理待审池，不清扫其他记忆")
     args = parser.parse_args()
 
+    if args.inbox_only and not (args.approve_inbox or args.clear_inbox):
+        parser.error("--inbox-only 需要配合待审池动作使用")
+
     if args.approve_inbox:
-        n = process_inbox("approve")
+        n = process_inbox("approve", maintain=not args.inbox_only)
         print(f"inbox_approved={n}")
         return 0
     if args.clear_inbox:
-        n = process_inbox("clear")
+        n = process_inbox("clear", maintain=not args.inbox_only)
         print(f"inbox_cleared={n}")
         return 0
 

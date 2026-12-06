@@ -68,6 +68,8 @@ _STATUS_EN_PAIRS: tuple[tuple[str, str], ...] = (
     ("本机断梯兜底", "Local offline fallback"),
     ("执行异常", "Execution error"),
     ("大脑未点火", "brain not ignited"),
+    ("正在调用工具…", "Running a tool…"),
+    ("正在整理答复…", "Preparing a reply…"),
 )
 
 
@@ -311,6 +313,7 @@ class _ChannelState:
         self.last_actual_model: str = ""
         self.last_actual_reason: str = ""
         self.last_route: RouteDecision | None = None
+        self.last_turn_interrupted = False
         self.last_slot = "fast"
         self.recent_dialogue: list[tuple[str, str]] = []
         self.active_project_dirs: list[str] = []
@@ -352,3 +355,43 @@ class _ChannelState:
 
     def any_alive(self) -> bool:
         return any(r.is_alive for r in self.runners.values())
+
+
+def resolve_cloud_sync_endpoint() -> tuple[str, str]:
+    from app.config import load_dotenv
+
+    load_dotenv()
+    tok = (os.environ.get("JARVIS_MOBILE_TOKEN") or "").strip()
+    explicit = (os.environ.get("JARVIS_CLOUD_BASE_URL") or "").strip().rstrip("/")
+    if explicit:
+        return explicit, tok
+    proxy_url = (os.environ.get("WECOM_PROXY_URL") or "").strip()
+    if proxy_url:
+        import urllib.parse
+
+        parts = urllib.parse.urlsplit(proxy_url)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}", tok
+    return "", tok
+
+
+def restore_checkpoint_into_turn(ch: _ChannelState, checkpoint: dict, attachments: list[Path]) -> tuple[str, str]:
+    from contextlib import suppress
+    from core import ContextFirewall
+    from core.paths import require_plain_path, safe_project_workspace_dirs
+
+    scope_prompt = checkpoint["prompt"]
+    text = f"请检查已经完成的工作，再接着处理这个任务。\n\n{scope_prompt}"
+    if isinstance(last_step := checkpoint.get("last_step"), str) and last_step:
+        text += "\n\n" + ContextFirewall.wrap_untrusted("中断前的任务进度", last_step, max_chars=160)
+    saved_dirs = checkpoint.get("project_dirs")
+    ch.active_project_dirs = safe_project_workspace_dirs(
+        path for path in saved_dirs if isinstance(path, str)
+    ) if isinstance(saved_dirs, list) else []
+    for stored in (checkpoint.get("attachments") or ()) if isinstance(checkpoint.get("attachments"), list) else ():
+        if isinstance(stored, str) and Path(stored).is_absolute():
+            with suppress(OSError, ValueError):
+                path = require_plain_path(Path(stored))
+                if path.is_file():
+                    attachments.append(path)
+    return scope_prompt, text

@@ -354,6 +354,41 @@ function setOverviewText(id, value) {
   if (el) el.textContent = value;
 }
 
+function renderToolActivity() {
+  const entries = DATA.recentToolCalls || [];
+  const latest = entries.at(-1);
+  const summary = document.getElementById('toolActivitySummary');
+  if (summary) {
+    summary.hidden = !latest;
+    if (latest) {
+      const status = overviewText(latest.ok ? 'tool_activity_ok' : 'tool_activity_error');
+      summary.textContent = latest.tool + ' · ' + latest.duration_ms + ' ms';
+      summary.title = overviewText('tool_activity') + ' · ' + summary.textContent + ' · ' + status;
+      summary.setAttribute('aria-label', summary.title);
+      summary.classList.toggle('incomplete', !latest.ok);
+    }
+  }
+  const panel = document.getElementById('toolActivityPanel');
+  if (!panel) return;
+  panel.hidden = !entries.length;
+  const list = panel.querySelector('ol');
+  if (!list) return;
+  list.replaceChildren(...entries.slice().reverse().map(entry => {
+    const row = cockpitTextElement('li', 'd-row tool-activity-row');
+    const name = cockpitTextElement('span', 'mono tool-activity-name', entry.tool);
+    const tier = overviewText('tool_tier_' + entry.tier);
+    const status = overviewText(entry.ok ? 'tool_activity_ok' : 'tool_activity_error');
+    row.append(name, cockpitTextElement('span', 'tool-activity-meta', tier + ' · ' + entry.duration_ms + ' ms · ' + status));
+    return row;
+  }));
+}
+
+function setToolActivity(entries) {
+  if (!Array.isArray(entries) || JSON.stringify(entries) === JSON.stringify(DATA.recentToolCalls)) return;
+  DATA.recentToolCalls = entries;
+  renderToolActivity();
+}
+
 function pendingTaskCount() {
   return (DATA.today?.todos || []).filter(task => !task.done).length;
 }
@@ -379,6 +414,7 @@ function refreshStageOverview() {
   setOverviewText('nodeLinksMetric', overviewText('online', { on: DATA.onlineChannels, total: DATA.totalChannels }));
   setOverviewText('nodeLinksSub', `${overviewText(DATA.cloud?.online ? 'cloud_on' : 'cloud_off')} · ${overviewText(workerKey, { count: worker.queued })}`);
   setOverviewText('nodeKitSub', overviewText('tool_count', { count: (DATA.tools || []).length }));
+  renderToolActivity();
 }
 
 function getSlotMap() {
@@ -616,7 +652,9 @@ function buildDrawerSection(section) {
     case 'skills':
       return drawerHeading('skills') + '<div id="skillsDrawerBody"></div>';
     case 'capabilities':
-      return '<section id="capDrawerBody">' +
+      return '<section id="toolActivityPanel" hidden>' + drawerHeading('tool_activity') +
+        '<ol class="d-card tool-activity-list" tabindex="0" aria-label="' + esc(overviewText('tool_activity')) +
+        '"></ol></section><section id="capDrawerBody">' +
         '<input class="sim-input" placeholder="' + esc(overviewText('catalog_search')) + '" value="' + esc(capFilter) +
         '" oninput="capFilter=this.value;renderCapList()"/><div class="sub-tabs">' +
         ['tools', 'skills', 'modules'].map(key =>
@@ -656,7 +694,10 @@ function openDrawer(kind, cardEl) {
     renderSkillsDrawer();
     void refreshSkills();
   }
-  if (inDrawer('capabilities')) renderCapList();
+  if (inDrawer('capabilities')) {
+    renderToolActivity();
+    renderCapList();
+  }
 }
 
 function closeDrawer() {

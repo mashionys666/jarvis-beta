@@ -431,11 +431,16 @@ class WarmAgyPoolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_process_cold_then_continuation(self):
         thinking = {"event": "step_update", "step_update": {"step_type": "thinking", "text_delta": "private"}}
+        tool = {"event": "step_update", "step_update": {"step_type": "tool_call", "text_delta": "private tool args"}}
         output = {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "首轮"}}
-        process = _FakeAgyProcess("one", [[thinking, output, _agy_result("one")], [_agy_result("one", "续轮")]])
+        process = _FakeAgyProcess("one", [[thinking, tool, output, _agy_result("one")], [_agy_result("one", "续轮")]])
         self.proc.return_value = process
 
-        self.assertEqual(await self._ask("第一问"), "首轮")
+        progress = []
+        self.assertEqual(await self.runner.ask(
+            "第一问", self.route, [("fixture.md", "seed")], [], on_progress=progress.append,
+        ), "首轮")
+        self.assertEqual(progress, ["正在调用工具…"])
         self.assertEqual(await self._ask("第二问"), "续轮")
         self.assertEqual(self.runner.warm_conversation_id(self.route), "one")
         self.proc.assert_awaited_once()

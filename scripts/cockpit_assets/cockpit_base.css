@@ -167,14 +167,21 @@
   .pos-kit { right: 6%; bottom: 12%; }
 
   .stage-foot {
-    position: absolute; left: 24px; bottom: 14px; z-index: 6;
+    position: absolute; inset-inline: 24px; bottom: 14px; z-index: 6;
+    pointer-events: none;
     display: flex; align-items: center; gap: 8px;
     font-size: 11px; color: var(--mut); opacity: .55;
   }
   .stage-foot:hover, .stage-foot:focus-within { opacity: 1; }
-  .stage-foot button { all: unset; cursor: pointer; }
+  .stage-foot button { all: unset; cursor: pointer; pointer-events: auto; }
   .stage-foot button[hidden] { display: none; }
   .stage-foot button:hover, .stage-foot button:focus-visible { color: var(--pri); }
+  .stage-foot #toolActivitySummary {
+    margin-inline-start: auto; max-width: 40%; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  #toolActivitySummary::before { content: '•'; color: var(--ok); margin-inline-end: 6px; }
+  #toolActivitySummary.incomplete::before { color: var(--warn); }
   .ignition-banner[hidden] { display: none; }
 
   /* === 右侧毛玻璃架构详情抽屉 === */
@@ -230,6 +237,11 @@
   .d-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .d-name { font-size: 13px; font-weight: 600; color: var(--fg); }
   .d-desc { font-size: 12px; color: var(--mut); margin-top: 4px; line-height: 1.5; }
+  .tool-activity-list { list-style: none; max-height: 180px; overflow-y: auto; }
+  .tool-activity-row { gap: 6px 12px; flex-wrap: wrap; padding: 5px 0; font-size: 11px; }
+  .tool-activity-row + .tool-activity-row { border-top: 1px solid var(--bd); }
+  .tool-activity-name { overflow-wrap: anywhere; }
+  .tool-activity-meta { color: var(--mut); }
   .todo-list { list-style: none; }
   .todo-row {
     display: flex; justify-content: space-between; align-items: flex-start;

@@ -1,0 +1,226 @@
+"""Bounded function calling for OpenAI-compatible and Anthropic HTTP channels."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from urllib.error import HTTPError
+
+from app.tool_budget import budget_tool_output, micro_compact_messages, strip_leaked_tool_markup
+from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
+from core.i18n import get_lang
+
+MAX_ROUNDS = 8
+_TOOL_CACHE_TTL = 30 * 60
+_tools_unavailable_until: dict[tuple[str, str], float] = {}
+_COMPLETION_CLAIM = re.compile(
+    r"已(?:经)?\s*(?:(?:为|帮)(?:你|您))?\s*(?:成功\s*)?"
+    r"(?:添加|加入|记入|记录|设好|设置|创建|定好|登记|写入|保存|取消|完成|删除)"
+    r"(?:好|了)?\s*(?:这[条个项笔])?\s*(?:待办|提醒|闹钟|账目|账单|支出|收入|备忘)"
+    r"|(?:待办|提醒|闹钟|账目|账单|备忘)(?:已经?|已成功)\s*(?:添加|记录|设好|设置|创建|保存|取消)"
+    r"|\b(?:I've|I have|I)\s+(?:added|created|set|saved|recorded|cancelled|canceled)"
+    r"\s+(?:your |an? |the )?(?:to-do|todo|reminder|alarm|expense|note)\b",
+    re.IGNORECASE,
+)
+_CORRECTION = "系统核对：你刚才尚未调用任何工具，请实际调用对应工具完成落盘后再回复；若无法调用则如实说明。"
+_UNVERIFIED = "这项操作还没有完成。"
+_NO_REPLY = "这轮没有收到有效回复，请再试一次。"
+
+
+def plain_api_reply(text: str) -> str:
+    clean = strip_leaked_tool_markup(text)
+    if _COMPLETION_CLAIM.search(clean):
+        return _UNVERIFIED
+    return clean or _NO_REPLY
+
+
+def _tools_rejected(exc: Exception) -> bool:
+    message = str(exc)
+    status = None
+    if isinstance(exc, HTTPError):
+        status = exc.code
+        try:
+            message += " " + exc.read(4096).decode("utf-8", errors="replace")
+        except (OSError, AttributeError, ValueError):
+            pass
+    else:
+        match = re.match(r"HTTP\s+(\d{3})\b", message)
+        if match:
+            status = int(match[1])
+    return status in (400, 422, 501) and bool(
+        re.search(r"\b(?:tools|tool_choice)\b", message, re.IGNORECASE)
+    )
+
+
+def _assistant(response: Mapping | str, protocol: str) -> tuple[dict, list[dict], str]:
+    if isinstance(response, str):
+        return {"role": "assistant", "content": response}, [], response
+    error = response.get("error")
+    if error:
+        raise RuntimeError("推理服务返回错误。")
+    if protocol == "anthropic":
+        blocks = response.get("content") or []
+        calls = [block for block in blocks if block.get("type") == "tool_use"]
+        reply = "".join(block.get("text") or "" for block in blocks if block.get("type") == "text")
+        return {"role": "assistant", "content": blocks}, calls, reply
+
+    choices = response.get("choices") or []
+    message = ((choices[0].get("message") or {}) if choices else {})
+    assistant = {
+        key: message[key] for key in ("content", "reasoning_content", "tool_calls") if key in message
+    }
+    assistant["role"] = "assistant"
+    reply = message.get("content") or response.get("output_text") or ""
+    if isinstance(reply, list):
+        reply = "".join(block.get("text") or "" for block in reply if isinstance(block, dict))
+    return assistant, message.get("tool_calls") or [], str(reply)
+
+
+def _call_details(call: dict, protocol: str) -> tuple[str, str, dict | None]:
+    ident = str(call.get("id") or "")
+    if protocol == "anthropic":
+        name, args = call.get("name"), call.get("input")
+    else:
+        fn = call.get("function") or {}
+        name, args = fn.get("name"), fn.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = None
+    return ident, str(name or ""), args if isinstance(args, dict) else None
+
+
+def _with_tool_results(messages: list[dict], results: list[tuple[str, dict]], protocol: str) -> None:
+    if protocol == "anthropic":
+        messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": ident, "is_error": not result.get("ok"),
+             "content": json.dumps(result, ensure_ascii=False)}
+            for ident, result in results
+        ]})
+    else:
+        messages.extend(
+            {"role": "tool", "tool_call_id": ident, "content": json.dumps(result, ensure_ascii=False)}
+            for ident, result in results
+        )
+
+
+async def run_api_tool_loop(
+    send: Callable[[dict], Mapping | str],
+    payload: dict,
+    *,
+    endpoint: str,
+    protocol: str = "openai",
+    user_text: str = "",
+    tainted: bool = False,
+    data_dir: Path | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> str:
+    """Send one HTTP request at a time, then execute only advertised structured calls."""
+    lang = get_lang(data_dir)
+    key = (protocol, endpoint)
+    expiry = _tools_unavailable_until.get(key, 0)
+    if expiry <= time.monotonic():
+        _tools_unavailable_until.pop(key, None)
+        schemas = get_api_tool_schemas(lang, format=protocol, data_dir=data_dir)
+    else:
+        schemas = []
+    allowed = {
+        schema["name"] if protocol == "anthropic" else schema["function"]["name"] for schema in schemas
+    }
+    messages = list(payload["messages"])
+    corrected = False
+    executed = {}
+    confirmed_write = False
+    latest_confirmation = ""
+    last_status_at = float("-inf")
+    for round_index in range(MAX_ROUNDS):
+        request = {**payload, "messages": micro_compact_messages(messages)}
+        if schemas:
+            request["tools"] = schemas
+        try:
+            try:
+                response = await asyncio.to_thread(send, request)
+            except Exception as exc:
+                if round_index or not schemas or not _tools_rejected(exc):
+                    raise
+                _tools_unavailable_until[key] = time.monotonic() + _TOOL_CACHE_TTL
+                schemas = []
+                allowed.clear()
+                fallback_request = {key: value for key, value in request.items() if key != "tools"}
+                response = await asyncio.to_thread(send, fallback_request)
+            assistant, calls, reply = _assistant(response, protocol)
+        except Exception:
+            if not executed:
+                raise
+            break
+        clean = strip_leaked_tool_markup(reply)
+        if not calls or not schemas:
+            if latest_confirmation:
+                return strip_leaked_tool_markup(latest_confirmation) or _UNVERIFIED
+            if not confirmed_write and (_COMPLETION_CLAIM.search(clean) or (reply.strip() and not clean)):
+                if not schemas or corrected or round_index:
+                    return latest_confirmation or _UNVERIFIED
+                messages.extend((assistant, {"role": "user", "content": _CORRECTION}))
+                corrected = True
+                continue
+            return clean or latest_confirmation or _NO_REPLY
+
+        details = [_call_details(call, protocol) for call in calls]
+        ids = [ident for ident, _, _ in details]
+        if len(ids) > 16 or any(not ident for ident in ids) or len(set(ids)) != len(ids):
+            break
+        messages.append(assistant)
+        results = []
+        fresh = False
+        for ident, name, args in details:
+            fingerprint = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+            if fingerprint in executed:
+                result = executed[fingerprint]
+            else:
+                fresh = True
+                if name not in allowed or args is None:
+                    result = {"ok": False, "message": "这项操作当前不可用，或缺少有效信息。"}
+                else:
+                    now = time.monotonic()
+                    if on_status and now - last_status_at >= 1.2:
+                        try:
+                            on_status(f"正在执行 · {get_tool_display_name(name, lang)}")
+                        except Exception:
+                            pass
+                        last_status_at = now
+                    try:
+                        result = await asyncio.to_thread(
+                            execute_structured_tool, name, args, user_text=user_text,
+                            tainted=tainted, data_dir=data_dir,
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        result = {"ok": False, "message": "这项操作遇到本地执行错误。"}
+                    output = result.get("output")
+                    if isinstance(output, str):
+                        result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
+                    if result.get("status") == "confirmation_required":
+                        latest_confirmation = str(result.get("message") or result.get("output") or "")
+                    elif result.get("ok") and (
+                        (name == "todo_manage" and args.get("action") != "list")
+                        or (name == "memory_drawer" and args.get("action") == "record")
+                        or (name == "timer_remind" and args.get("action") in {"add", "cancel"})
+                    ):
+                        confirmed_write = True
+                    if result.get("tainted") or (name == "pc_control" and args.get("action") in {"clipboard-get", "clipboard_get"}):
+                        tainted = True
+                executed[fingerprint] = result
+            results.append((ident, result))
+        if not fresh:
+            break
+        _with_tool_results(messages, results, protocol)
+
+    if latest_confirmation:
+        return strip_leaked_tool_markup(latest_confirmation) or _UNVERIFIED
+    if confirmed_write:
+        return "已执行相应操作，但这轮未能生成完整回复。"
+    return "这项操作未能核实完成。"

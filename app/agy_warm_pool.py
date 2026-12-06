@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Collection
 from contextlib import suppress
-from typing import Never
+from typing import NoReturn
 
 from app import game_guard
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
@@ -21,6 +21,18 @@ AgySessionKey = tuple[str, tuple[str, ...], str, str]  # model, extra directorie
 PayloadBuilder = Callable[[str | None, set[str]], tuple[str, Collection[str]]]
 _LIVE_IDS: set[str] = set()
 _LIVE_IDS_LOCK = threading.Lock()
+_PROGRESS_INTERVAL = 1.2
+
+
+def _progress_hint(frame: dict) -> str:
+    step_type = frame.get("step_type")
+    if not isinstance(step_type, str):
+        return ""
+    if step_type in ("agent_response", "assistant", "assistant_response"):
+        return "正在整理答复…"
+    if "tool" in step_type or "function" in step_type:
+        return "正在调用工具…"
+    return ""
 
 
 def live_agy_conversation_ids() -> set[str]:
@@ -145,8 +157,7 @@ class AgyWarmSession:
         assert self._proc is not None and self._proc.stdout is not None
         while not self._closed and not self._auth_seen:
             try:
-                async with asyncio.timeout(idle_timeout):
-                    line = await self._proc.stdout.readline()
+                line = await asyncio.wait_for(self._proc.stdout.readline(), idle_timeout)
             except asyncio.TimeoutError as exc:
                 raise asyncio.TimeoutError("CLI idle timeout") from exc
             except (OSError, ValueError) as exc:
@@ -223,7 +234,9 @@ class AgyWarmSession:
                     raise _AuthenticationError
                 raise _TransportError("Antigravity 尚未完成流式会话初始化。")
 
-    async def _send(self, payload: str, idle_timeout: float) -> str:
+    async def _send(
+        self, payload: str, idle_timeout: float, on_progress: Callable[[str], None] | None = None,
+    ) -> str:
         assert self._proc is not None and self._proc.stdin is not None
         chunk = json.dumps(
             {"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": payload}]}},
@@ -231,8 +244,7 @@ class AgyWarmSession:
         ).encode("utf-8") + b"\n"
         try:
             self._proc.stdin.write(chunk)
-            async with asyncio.timeout(idle_timeout):
-                await self._proc.stdin.drain()
+            await asyncio.wait_for(self._proc.stdin.drain(), idle_timeout)
         except asyncio.TimeoutError as exc:
             raise asyncio.TimeoutError("CLI idle timeout") from exc
         except OSError as exc:
@@ -241,6 +253,7 @@ class AgyWarmSession:
             raise _TransportError("无法向 Antigravity 写入消息。") from exc
 
         deltas: list[str] = []
+        last_progress_at = float("-inf")
         while True:
             kind, frame = await self._read_frame(idle_timeout)
             if kind == "step_update":
@@ -248,6 +261,12 @@ class AgyWarmSession:
                 delta = frame.get("text_delta")
                 if frame.get("step_type") == "agent_response" and isinstance(delta, str):
                     deltas.append(delta)
+                if on_progress is not None and (hint := _progress_hint(frame)):
+                    now = time.monotonic()
+                    if now - last_progress_at >= _PROGRESS_INTERVAL:
+                        last_progress_at = now
+                        with suppress(Exception):
+                            on_progress(hint)
             elif kind == "result":
                 status = frame.get("status")
                 if status != "SUCCESS":
@@ -264,7 +283,7 @@ class AgyWarmSession:
                 answer = response.strip() if isinstance(response, str) else ""
                 return answer or "".join(deltas).strip()
 
-    def _raise_auth_failure(self) -> Never:
+    def _raise_auth_failure(self) -> NoReturn:
         self._discard(self)
         if self._enforce_guards:
             offline, reason = game_guard._should_treat_auth_fail_as_offline(
@@ -278,19 +297,24 @@ class AgyWarmSession:
     async def ask(
         self, exe: str, env: dict[str, str], build_payload: PayloadBuilder, *,
         wall_timeout: float, idle_timeout: float, enforce_guards: bool,
+        on_progress: Callable[[str], None] | None = None,
     ) -> tuple[str, str]:
         started = time.monotonic()
         self._busy = True
         self._quota_exhausted = False
         self._work_seen = False
         sent = False
+
+        async def exchange():
+            nonlocal sent
+            if self._proc is None:
+                await self._start(exe, env, enforce_guards=enforce_guards, idle_timeout=idle_timeout)
+            payload, new_cards = build_payload(self.conversation_id if self.turn_count else None, self.loaded_cards)
+            sent = True
+            return await self._send(payload, idle_timeout, on_progress), new_cards
+
         try:
-            async with asyncio.timeout(wall_timeout):
-                if self._proc is None:
-                    await self._start(exe, env, enforce_guards=enforce_guards, idle_timeout=idle_timeout)
-                payload, new_cards = build_payload(self.conversation_id if self.turn_count else None, self.loaded_cards)
-                sent = True
-                reply = await self._send(payload, idle_timeout)
+            reply, new_cards = await asyncio.wait_for(exchange(), wall_timeout)
         except _AuthenticationError:
             self._raise_auth_failure()
         except asyncio.TimeoutError as exc:
@@ -359,6 +383,7 @@ class AgyWarmPool:
     async def ask(
         self, key: AgySessionKey, *, exe: str, env: dict[str, str], build_payload: PayloadBuilder,
         wall_timeout: float, idle_timeout: float, enforce_guards: bool,
+        on_progress: Callable[[str], None] | None = None,
     ) -> tuple[str, str]:
         epoch = self._reset_epoch
         async with self._lock:
@@ -387,7 +412,7 @@ class AgyWarmPool:
             try:
                 reply = await session.ask(
                     exe, env, build_payload, wall_timeout=wall_timeout, idle_timeout=idle_timeout,
-                    enforce_guards=enforce_guards,
+                    enforce_guards=enforce_guards, on_progress=on_progress,
                 )
             except BaseException:
                 self._discard(session)

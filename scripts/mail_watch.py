@@ -42,6 +42,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.identity import get_agent_display_name, get_owner_title
+from core.paths import get_data_dir
 from app.config import load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import atomic_write_text  # noqa: E402
@@ -50,6 +51,15 @@ from scripts.notify_wechat import send_wechat  # noqa: E402
 STATE_FILE = ROOT_DIR / "scripts" / ".mail_state.json"
 TODAY_FILE = ROOT_DIR / "dashboard" / "TODAY.md"
 VAULT_DIR = ROOT_DIR / "memory" / "vault"
+_INIT_STATE_FILE = STATE_FILE
+_INIT_TODAY_FILE = TODAY_FILE
+_INIT_VAULT_DIR = VAULT_DIR
+
+
+def _mail_path(path: Path, original: Path) -> Path:
+    if path != original:
+        return path
+    return get_data_dir(auto_bootstrap=False) / original.relative_to(ROOT_DIR)
 
 # 163 IMAP 扩展注册 RFC 2971 ID 命令
 imaplib.Commands["ID"] = ("NONAUTH", "AUTH", "SELECTED")
@@ -128,11 +138,12 @@ def _sanitize_meta(text: str, max_len: int = 80) -> str:
 def load_active_rules(today: datetime | None = None) -> list[tuple[tuple[str, ...], str]]:
     """从 dashboard/TODAY.md 读取活跃的 ([关键词元组], 规则说明)。"""
     cur_date = (today or datetime.now()).date()
-    if not TODAY_FILE.exists():
+    today_file = _mail_path(TODAY_FILE, _INIT_TODAY_FILE)
+    if not today_file.exists():
         return [(FALLBACK_KEYWORDS, "账单与扣款变动")]
 
     rules: list[tuple[tuple[str, ...], str]] = []
-    for raw in TODAY_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in today_file.read_text(encoding="utf-8", errors="replace").splitlines():
         s = raw.strip()
         if not s or SILENT_TAG_RE.search(s):
             continue
@@ -181,9 +192,10 @@ def compute_topic_fingerprint(keywords: list[str] | tuple[str, ...]) -> str:
     if not kws:
         return "empty"
     matched_lines: list[str] = []
-    scan_paths: list[Path] = [TODAY_FILE]
-    if VAULT_DIR.exists():
-        scan_paths.extend(sorted(p for p in VAULT_DIR.glob("*.md") if p.name.upper() != "INDEX.MD"))
+    scan_paths: list[Path] = [_mail_path(TODAY_FILE, _INIT_TODAY_FILE)]
+    vault = _mail_path(VAULT_DIR, _INIT_VAULT_DIR)
+    if vault.exists():
+        scan_paths.extend(sorted(p for p in vault.glob("*.md") if p.name.upper() != "INDEX.MD"))
 
     for path in scan_paths:
         if not path.exists():
@@ -332,10 +344,11 @@ def summarize_email_isolated(subject: str, sender: str, body_text: str) -> str:
 
 def _load_state() -> dict:
     default = {"seen_ids": [], "pending_followups": []}
-    if not STATE_FILE.exists():
+    state_file = _mail_path(STATE_FILE, _INIT_STATE_FILE)
+    if not state_file.exists():
         return default
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(state_file.read_text(encoding="utf-8"))
         seen_raw = data.get("seen_ids") or data.get("seen_uids") or []
         pending_raw = data.get("pending_followups") or []
         return {
@@ -359,7 +372,7 @@ def _parse_local_iso(raw: object) -> datetime | None:
         return None
 
 
-def _save_state(state: dict) -> None:
+def _save_state(state: dict, *, strict: bool = False) -> None:
     try:
         seen_trimmed = sorted(set(str(x) for x in state.get("seen_ids", [])))[-600:]
         now = datetime.now()
@@ -375,9 +388,10 @@ def _save_state(state: dict) -> None:
                 if ts is not None and (now - ts).total_seconds() <= 3 * 86400:
                     kept_pending.append(item)
         payload = {"seen_ids": seen_trimmed, "pending_followups": kept_pending[-25:]}
-        atomic_write_text(STATE_FILE, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        atomic_write_text(_mail_path(STATE_FILE, _INIT_STATE_FILE), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     except OSError:
-        pass
+        if strict:
+            raise
 
 
 def _refresh_pending_items(items: list[dict], now: datetime | None = None) -> tuple[list[dict], bool]:
@@ -442,7 +456,7 @@ def register_hits_for_followup(hits: list[dict], now: datetime | None = None) ->
     _save_state(state)
 
 
-def resolve_pending_followups(keyword: str = "all", reason: str = "user_ack") -> list[str]:
+def resolve_pending_followups(keyword: str = "all", reason: str = "user_ack", *, strict: bool = False) -> list[str]:
     """按关键词（或 all）手动标记待确认邮件已闭环。"""
     kw = (keyword or "all").strip().lower()
     state = _load_state()
@@ -468,7 +482,7 @@ def resolve_pending_followups(keyword: str = "all", reason: str = "user_ack") ->
             resolved_titles.append(str(item.get("subject") or item.get("rule_label") or "邮件"))
 
     state["pending_followups"] = pending
-    _save_state(state)
+    _save_state(state, strict=strict)
     return resolved_titles
 
 

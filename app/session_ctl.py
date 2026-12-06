@@ -20,7 +20,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.paths import get_data_dir, get_memory_dir  # noqa: E402
+
 DEFAULT_PENDING_CTL_PATH = ROOT_DIR / "memory" / ".session_ctl_pending.json"
+_INIT_PENDING_CTL_PATH = DEFAULT_PENDING_CTL_PATH
 
 ALLOWED_MODES: frozenset[str] = frozenset(
     {
@@ -67,7 +70,9 @@ def _resolve_pending_path(state_path: Path | str | None = None) -> Path:
                 _TEST_TMP_DIR = Path(tempfile.mkdtemp(prefix="jarvis_test_sctl_"))
                 atexit.register(shutil.rmtree, _TEST_TMP_DIR, True)
             return (_TEST_TMP_DIR / "session_ctl_pending.json").resolve()
-    return DEFAULT_PENDING_CTL_PATH.resolve()
+    if DEFAULT_PENDING_CTL_PATH != _INIT_PENDING_CTL_PATH:
+        return DEFAULT_PENDING_CTL_PATH.resolve()
+    return get_memory_dir(get_data_dir(auto_bootstrap=False)) / ".session_ctl_pending.json"
 
 
 def normalize_ctl_spec(raw_spec: str) -> dict[str, str | None] | None:

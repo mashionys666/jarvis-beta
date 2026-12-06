@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Callable
 
@@ -99,9 +100,11 @@ from app.transcript import format_turn  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.identity import get_agent_display_name  # noqa: E402
+from core.paths import require_plain_path, safe_project_workspace_dirs  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
+from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
-from core.triage_guard import extract_trusted_header  # noqa: E402
+from core.triage_guard import extract_trusted_header, extract_unpasted_text  # noqa: E402
 from app.diplomat_orchestrator import GenerationPlan, finish_generation, handle_diplomatic_turn  # noqa: E402
 from core.isolation_guard import (  # noqa: E402
     DEFAULT_RING0_MANIFEST_PATH,
@@ -113,31 +116,12 @@ from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import atomic_write_text, run_memory_guard  # noqa: E402
 from app.orchestrator_execution import _OrchestratorExecution  # noqa: E402
 from app.orchestrator_helpers import (  # noqa: E402
-    AUDIO_EXTS,
-    ESCALATE_INLINE_RE,
-    ESCALATE_RE,
-    IMAGE_EXTS,
-    PROTECTED_CORE_FILES,
-    TEXT_EXTS,
-    BrainNotReadyError,
-    _ChannelState,
-    _DRAWER_PURE_WRITE_RE,
-    _DRAWER_QUESTION_HINT_RE,
-    _DRAWER_TOPIC_QUERY_RE,
-    _STATUS_EN_PAIRS,
-    _active_creator_prompt_block,
-    _detect_and_revert_core_changes,
-    _format_attachment_prompt,
-    _is_boss_creator,
-    _l,
-    _localize_status,
-    _prefetch_memory_drawer_context,
-    _resolve_active_ring0_guard,
-    _runtime_identity_note,
-    _snapshot_core_files,
-    _strip_escalate_tags,
-    brain_not_ready_message,
-    extract_project_dirs_from_prompt,
+    AUDIO_EXTS, ESCALATE_INLINE_RE, ESCALATE_RE, IMAGE_EXTS, PROTECTED_CORE_FILES, TEXT_EXTS, BrainNotReadyError,
+    _ChannelState, _DRAWER_PURE_WRITE_RE, _DRAWER_QUESTION_HINT_RE, _DRAWER_TOPIC_QUERY_RE, _STATUS_EN_PAIRS,
+    _active_creator_prompt_block, _detect_and_revert_core_changes, _format_attachment_prompt, _is_boss_creator, _l,
+    _localize_status, _prefetch_memory_drawer_context, _resolve_active_ring0_guard, _runtime_identity_note,
+    _snapshot_core_files, _strip_escalate_tags, brain_not_ready_message, extract_project_dirs_from_prompt,
+    resolve_cloud_sync_endpoint, restore_checkpoint_into_turn,
 )
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner  # noqa: E402
 
@@ -168,6 +152,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         on_mode_change: Callable[[str], None] | None = None,
         on_busy_change: Callable[[bool], None] | None = None,
         *,
+        on_progress: Callable[[str], None] | None = None,
         policy: ButlerPolicy | None = None,
         orchestra: OrchestraEngine | None = None,
         deferred_maint_file: Path | None = None,
@@ -183,6 +168,7 @@ class SessionOrchestrator(_OrchestratorExecution):
     ) -> None:
         self.settings = settings
         self._on_status = on_status
+        self._on_progress = on_progress
         self._on_mode_change = on_mode_change
         self._on_busy_change = on_busy_change
         self.policy = policy if policy is not None else ButlerPolicy()
@@ -260,19 +246,7 @@ class SessionOrchestrator(_OrchestratorExecution):
 
     @staticmethod
     def _resolve_cloud_sync_endpoint() -> tuple[str, str]:
-        load_dotenv()
-        tok = (os.environ.get("JARVIS_MOBILE_TOKEN") or "").strip()
-        explicit = (os.environ.get("JARVIS_CLOUD_BASE_URL") or "").strip().rstrip("/")
-        if explicit:
-            return explicit, tok
-        proxy_url = (os.environ.get("WECOM_PROXY_URL") or "").strip()
-        if proxy_url:
-            import urllib.parse
-
-            parts = urllib.parse.urlsplit(proxy_url)
-            if parts.scheme and parts.netloc:
-                return f"{parts.scheme}://{parts.netloc}", tok
-        return "", tok
+        return resolve_cloud_sync_endpoint()
 
     def _sync_cloud_context_blocking(self, *, timeout: float = 3.0) -> int:
         if not self._enable_cloud_sync:
@@ -492,6 +466,13 @@ class SessionOrchestrator(_OrchestratorExecution):
                 self._on_mode_change(mode)
             except Exception:
                 pass
+
+    def _emit_progress(self, text: str) -> None:
+        if self._on_progress is not None:
+            with suppress(Exception):
+                self._on_progress(_localize_status(text))
+        else:
+            self._emit_status(text)
 
     def _emit_busy(self, busy: bool) -> None:
         if self._on_busy_change:
@@ -867,6 +848,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 assert ch.lock is not None
                 async with ch.lock:
                     await self._destroy_channel(ch, reason, sweep_done=True)
+                    if ch.name == "desktop":
+                        with suppress(OSError, ValueError):
+                            clear_task_checkpoint(data_dir=self._journal_data_dir())
                     ch.last_active = time.monotonic()
             self._emit_status(f"新会话 · {self._mode.upper()}")
             if on_done:
@@ -928,8 +912,10 @@ class SessionOrchestrator(_OrchestratorExecution):
             try:
                 user_utterance = _strip_system_wrapper(text)
                 scope_prompt = user_utterance if scope_prompt is None else scope_prompt
+                original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 wrapper_prefix = text[: len(text) - len(user_utterance)] if (user_utterance and text.endswith(user_utterance)) else ""
+                tainted_turn = bool(wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != original_user_text.strip()
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
                 diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments)
                 if isinstance(diplomatic, str):
@@ -991,6 +977,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                         ch.last_active = time.monotonic()
                         on_done(evolution_reply)
                         return
+                checkpoint = game_state = None
+                if (
+                    ch.name == "desktop" and not attachments and not project_dirs and not tainted_turn
+                    and re.fullmatch(r"(?:继续|接着做|continue|resume)[。！.!]?", user_utterance, re.IGNORECASE)
+                ):
+                    game_state = is_fullscreen_or_game_active()
+                    if not game_state[0]:
+                        checkpoint = load_task_checkpoint(data_dir=self._journal_data_dir())
                 standalone_target, standalone_eff = (
                     parse_standalone_switch(control_text) if not attachments else (None, None)
                 )
@@ -1017,7 +1011,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     and not has_control_cue
                 )
                 untranscribed_audio = has_audio_early and (voice_without_transcript or not user_utterance or not raw_text.strip())
-                if (standalone_target is None and not deterministic_slash and not untranscribed_audio
+                if (checkpoint is None and standalone_target is None and not deterministic_slash and not untranscribed_audio
                         and (has_audio_early or not skip_semantic_for_lock)):
                     previous = ch.last_route
                     intent = await asyncio.to_thread(
@@ -1038,6 +1032,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     if raw_reset:
                         reset_remainder = raw_remainder
                     await self._destroy_channel(ch, "用户指令：新话题/重开窗口", sweep_done=True)
+                    if ch.name == "desktop":
+                        with suppress(OSError, ValueError):
+                            clear_task_checkpoint(data_dir=self._journal_data_dir())
                     ch.last_active = time.monotonic()
                     if not reset_remainder and not attachments:
                         cur_lbl = get_mode_label(ch.sticky_mode or self._mode)
@@ -1233,7 +1230,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                         ch.active_project_dirs = requested_dirs
 
                 # 3. 零 Token 自动记忆自检 + 微信醒来前云端账本增量拉取（全屏游戏期间零文件扫描、零子进程）
-                game_active, game_reason = is_fullscreen_or_game_active()
+                game_active, game_reason = game_state if game_state is not None else is_fullscreen_or_game_active()
+                if checkpoint is not None:
+                    scope_prompt, text = restore_checkpoint_into_turn(ch, checkpoint, attachments)
+                    user_utterance = scope_prompt
                 if not game_active:
                     self._flush_pending_ledger_reset(ch)
                 guard_alerts: list[str] = []
@@ -1277,8 +1277,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                     and effective_effort not in ("low", "medium")
                 )
                 reuse_previous = (
-                    intent is not None and intent.action == "continue_prev"
-                    and ch.last_route is not None and not has_audio
+                    ch.last_route is not None and not has_audio and (
+                        ch.last_turn_interrupted if checkpoint is not None
+                        else intent is not None and intent.action == "continue_prev"
+                    )
                 )
                 eff_pre_slot = (
                     "fast"
@@ -1313,11 +1315,15 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 t0 = time.monotonic()
                 initial_tag = ""
+                ch.last_turn_interrupted = False
                 execution_options = {
                     "scope_prompt": scope_prompt,
                     "drawer_context": drawer_prefetch_ctx,
                     "game_active": game_active,
                     "game_reason": game_reason,
+                    "user_text": original_user_text,
+                    "tainted": tainted_turn or checkpoint is not None or isinstance(diplomatic, GenerationPlan),
+                    "checkpoint_allowed": not isinstance(diplomatic, GenerationPlan),
                 }
                 try:
                     full_reply, actual_route = await self._execute_with_fallback(
@@ -1385,7 +1391,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                             full_reply = _strip_escalate_tags(full_reply)
                             if not full_reply:
                                 full_reply = "收到，Sir，请发具体文件或补充要求，我直接为您处理。"
-                except Exception:
+                except (Exception, asyncio.CancelledError):
                     if self._ring0_guard is not None:
                         try:
                             self._ring0_guard.verify_and_restore(restore=True)
@@ -1528,6 +1534,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 )
                 mode_tag = f"AUTO→{route_badge}" if effective_mode == "auto" else route_badge
                 self._emit_status(f"{ch_prefix}在线 · {mode_tag} ({elapsed:.1f}s)", channel=ch.name)
+                if checkpoint is not None and not ch.last_turn_interrupted and not touched_core:
+                    with suppress(OSError, ValueError):
+                        clear_task_checkpoint(checkpoint, data_dir=self._journal_data_dir())
                 if isinstance(diplomatic, GenerationPlan):
                     on_done(finish_generation(ch, diplomatic, full_reply))
                 elif disclosure_line:

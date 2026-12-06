@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from app import config
+from app.api_tool_loop import plain_api_reply, run_api_tool_loop
 from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
 from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy
@@ -195,6 +196,7 @@ class AgyRunner:
         attachments: list[Path] | None = None,
         recent_handoff: str = "",
         *,
+        on_progress: Callable[[str], None] | None = None,
         warm_handoff: Callable[[str | None], str] | None = None,
         scope_prompt: str | None = None,
         project_dirs: Sequence[str | Path] = (),
@@ -255,6 +257,7 @@ class AgyRunner:
                         key, exe=exe, env=child_env, build_payload=build_payload,
                         wall_timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
                         enforce_guards=not _b._is_test_runtime(),
+                        on_progress=on_progress,
                     )
                 except AgyWarmError as exc:
                     if exc.invalid_model and not _b._is_test_runtime():
@@ -394,6 +397,35 @@ class AgyRunner:
             if not _b._is_test_runtime():
                 _schedule_agy_brain_sweep()
             _b.append_blackbox("AGY 会话销毁", f"- reason: {reason}\n- old_conversation_id: `{old_id}`")
+
+
+    async def ask_in_evolution_worktree(self, prompt: str, route: RouteDecision, worktree: Path) -> str:
+        """Start a fresh sandboxed turn scoped to the evolution worktree."""
+        import app.backends as _b
+
+        exe = _b._find_agy_exe()
+        if not exe:
+            raise RuntimeError("未找到本机 Antigravity CLI。")
+        cmd = [
+            exe, "--sandbox", "--mode", "accept-edits", "--disable-slash-commands",
+            "--output-format", "stream-json", "--print-timeout", "0",
+        ]
+        if route.model:
+            cmd.extend(["--model", route.model])
+        env = _b.build_sanitized_agent_env(base_env=os.environ)
+        rc, output, diagnostic = await _b.run_agy_async(
+            cmd, prompt.encode("utf-8"), cwd=worktree, env=env,
+            timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
+            on_conversation=lambda conv_id: register_jarvis_agy_session(conv_id, active=False),
+        )
+        result = _b.CliResult("agy")
+        result.feed(output.encode("utf-8"))
+        answer = result.finish()
+        if rc != 0 or result.failed:
+            if is_agy_quota_429(diagnostic) or is_agy_quota_429(result.error):
+                raise AgyQuotaExhaustedError()
+            raise RuntimeError(f"Antigravity 自迭代执行失败（exit={rc}）。")
+        return answer
 
 
 class CodexRunner:
@@ -608,8 +640,13 @@ class DomesticOpenAIRunner:
     def is_alive(self) -> bool:
         return bool(self._recent_turns)
 
-    def _call_sync(self, url: str, api_key: str, model: str, messages: list[dict]) -> str:
-        body = json.dumps({"model": model, "messages": messages, "temperature": 0.4}, ensure_ascii=False).encode("utf-8")
+    def _call_sync(
+        self, url: str, api_key: str, model: str, messages: list[dict], *, tools: list[dict] | None = None,
+    ) -> dict:
+        payload = {"model": model, "messages": messages, "temperature": 0.4}
+        if tools:
+            payload["tools"] = tools
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=body,
@@ -621,7 +658,7 @@ class DomesticOpenAIRunner:
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return str(data["choices"][0]["message"]["content"]).strip()
+        return data
 
     async def ask(
         self,
@@ -631,6 +668,10 @@ class DomesticOpenAIRunner:
         guard_alerts: list[str],
         attachments: list[Path] | None = None,
         recent_handoff: str = "",
+        *,
+        on_progress: Callable[[str], None] | None = None,
+        user_text: str | None = None,
+        tainted: bool = False,
     ) -> str:
         import app.backends as _b
 
@@ -639,7 +680,9 @@ class DomesticOpenAIRunner:
             raise RuntimeError("未配置国内备用 DOMESTIC_API_KEY。")
         base = get_setting(("DOMESTIC_BASE_URL", "DOMESTIC_API_BASE"), default="https://api.deepseek.com/v1").rstrip("/")
         model = route.model or get_setting("DOMESTIC_MODEL", default="deepseek-chat")
-        url = f"{base}/chat/completions"
+        from app.http_providers import _normalize_openai_chat_url
+
+        url = _normalize_openai_chat_url(base)
 
         # 为纯文本兜底模型内联读取文本/代码/Word(.docx)/可读PDF附件，图片则明确告知
         att_notes: list[str] = []
@@ -661,6 +704,7 @@ class DomesticOpenAIRunner:
             include_agents=False,
             recent_handoff=recent_handoff,
             split_layout=True,
+            api_mode=True,
         )
         messages: list[dict] = [{"role": "system", "content": sys_prompt}]
         if not recent_handoff:
@@ -669,7 +713,15 @@ class DomesticOpenAIRunner:
                 messages.append({"role": "assistant", "content": a})
         messages.append({"role": "user", "content": user_turn_msg})
 
-        reply = await asyncio.to_thread(self._call_sync, url, api_key, model, messages)
+        def send(request: dict) -> dict:
+            kwargs = {"tools": request["tools"]} if "tools" in request else {}
+            return self._call_sync(url, api_key, model, request["messages"], **kwargs)
+
+        reply = await run_api_tool_loop(
+            send, {"messages": messages}, endpoint=url,
+            user_text=prompt if user_text is None else user_text,
+            tainted=tainted or bool(attachments), on_status=on_progress,
+        )
         self._recent_turns.append((prompt, reply))
         if len(self._recent_turns) > 3:
             self._recent_turns = self._recent_turns[-3:]
@@ -731,6 +783,7 @@ class OpenAIWatergateRunner:
             include_agents=False,
             recent_handoff=recent_handoff,
             split_layout=True,
+            api_mode=True,
         )
         req_model = (route.model or "").strip()
         is_deep = ("astra" in req_model.lower()) or (route.effort in ("high", "xhigh"))
@@ -746,7 +799,7 @@ class OpenAIWatergateRunner:
             is_deep=is_deep,
             is_fast=(route.effort == "low"),
         )
-        reply = (wg_resp.text or "").strip()
+        reply = plain_api_reply(wg_resp.text)
         self._recent_turns.append((prompt, reply))
         if len(self._recent_turns) > 3:
             self._recent_turns = self._recent_turns[-3:]

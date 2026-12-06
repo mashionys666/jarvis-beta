@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import tempfile
@@ -40,6 +41,14 @@ def file_lock(path: Path, *, timeout: float = 5):
                     raise FileLockBusy(path.name) from None
                 time.sleep(0.025)
         yield
+
+
+def sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(128 * 1024), b""):
+            digest.update(block)
+    return digest.digest()
 
 
 def read_json(path: Path, default: dict | list) -> dict | list:

@@ -25,10 +25,27 @@ ATTACHMENT_TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
+_TENANT_SLOT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 _CARD_FIELDS = {"instance_id", "pubkey_hex", "agent_name", "owner_alias", "sig"}
 _ENVELOPE_FIELDS = {"msg_id", "from_id", "from_name", "to_id", "kind", "reply_to", "hop", "text", "attachment", "ts", "sig"}
 _RESERVED_FILE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])", re.I)
 _REPLY = re.compile(r"(?:回[他她它]|(?:回复|转告)\s*(?P<target>[^：:\n]{1,32}))\s*[：:]\s*(?P<text>[\s\S]+)")
+
+
+def valid_tenant_slot(value: str) -> bool:
+    return isinstance(value, str) and _TENANT_SLOT.fullmatch(value) is not None
+
+
+def tenant_slot_for_instance(instance_id: str, tenants: list[dict]) -> str:
+    if not validate_instance_id(instance_id):
+        raise ValueError("Invalid tenant instance ID")
+    for tenant in tenants:
+        if isinstance(tenant, dict) and tenant.get("instance_id") == instance_id:
+            slot = tenant.get("slot")
+            if not valid_tenant_slot(slot):
+                raise ValueError("中继返回的家庭管家回调路径无效。")
+            return slot
+    return "t-" + re.sub(r"[^a-z0-9]", "", instance_id.lower())[2:12]
 
 
 def _unsigned(signed: dict) -> dict:

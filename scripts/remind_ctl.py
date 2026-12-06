@@ -33,11 +33,19 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.identity import get_agent_display_name, get_owner_title
+from core.paths import get_data_dir, get_memory_dir
 from scripts.memory_guard import atomic_write_text  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 REMINDERS_FILE = ROOT_DIR / "memory" / "reminders.json"
+_INIT_REMINDERS_FILE = REMINDERS_FILE
 _LOCK = threading.Lock()
+
+
+def _reminders_file() -> Path:
+    if REMINDERS_FILE != _INIT_REMINDERS_FILE:
+        return REMINDERS_FILE
+    return get_memory_dir(get_data_dir(auto_bootstrap=False)) / "reminders.json"
 
 _WEEKDAY_MAP: dict[str, int] = {
     "mon": 0, "monday": 0, "周一": 0,
@@ -176,7 +184,7 @@ def add_reminder(
         "created_at": cur.isoformat(timespec="seconds"),
         "fired_at": "",
     }
-    target = reminders_path or REMINDERS_FILE
+    target = reminders_path or _reminders_file()
     with _LOCK:
         items = _load_items(target)
         items.append(item)
@@ -188,7 +196,7 @@ def list_reminders(
     include_done: bool = False,
     reminders_path: Path | None = None,
 ) -> list[dict]:
-    target = reminders_path or REMINDERS_FILE
+    target = reminders_path or _reminders_file()
     with _LOCK:
         items = _load_items(target)
     if not include_done:
@@ -201,7 +209,7 @@ def cancel_reminder(target_key: str, reminders_path: Path | None = None) -> int:
     key = (target_key or "").strip().lower()
     if not key:
         return 0
-    target = reminders_path or REMINDERS_FILE
+    target = reminders_path or _reminders_file()
     removed = 0
     with _LOCK:
         items = _load_items(target)
@@ -225,7 +233,7 @@ def tick_due_reminders(
 ) -> list[dict]:
     """扫描并触发到点提醒；先原子落盘推进状态再发微信，杜绝重复推送。"""
     cur = (now or datetime.now()).replace(microsecond=0)
-    target = reminders_path or REMINDERS_FILE
+    target = reminders_path or _reminders_file()
     due_items: list[dict] = []
     cutoff_done = cur - timedelta(days=7)
 

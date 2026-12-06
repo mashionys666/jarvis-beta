@@ -38,7 +38,11 @@ if (DATA.liveServer && location.protocol.startsWith('http')) {
   });
   hydrateLiveOverview();
   setInterval(() => {
-    if (inDrawer('router') && !document.hidden) void hydrateLiveOverview(true);
+    if (document.hidden) return;
+    if (inDrawer('router')) void hydrateLiveOverview(true);
+    void apiCall('/api/overview?activity=1').then(({ ok, data }) => {
+      if (ok) setToolActivity(data.overview?.recent_tool_calls);
+    }).catch(() => {});
   }, 15000);
 }
 
@@ -79,6 +83,7 @@ function applyOverviewSnapshot(ov) {
   }
   if (typeof ov.scanned_at === 'string') DATA.scannedAt = ov.scanned_at;
   if (typeof ov.next_reminder === 'string') DATA.nextReminder = ov.next_reminder;
+  if (Array.isArray(ov.recent_tool_calls)) setToolActivity(ov.recent_tool_calls);
   refreshStageOverview();
   window.syncStageAnimation?.();
   updateIgnition();
@@ -134,7 +139,7 @@ async function apiCall(path, method = 'GET', bodyObj = null) {
     await ensureUnlockedThen(async () => { await refreshSkills(); });
     throw new Error(data.error || '会话已锁定，请重新验证管理密码');
   }
-  if (resp.status === 401 && ['/api/config/', '/api/lineage/', '/api/identity/'].some(prefix => path.startsWith(prefix))) {
+  if (resp.status === 401 && path !== '/api/config/net-probe' && ['/api/config/', '/api/lineage/', '/api/identity/'].some(prefix => path.startsWith(prefix))) {
     cfgMask.classList.remove('open');
     devVerifyMask.classList.remove('open');
     await ensureUnlockedThen(path.startsWith('/api/lineage/') ? openDevVerifyModal : loadConfigStateAndOpen);
@@ -463,6 +468,56 @@ function switchCfgTab(tab) {
   else renderSecurityTab();
 }
 
+function renderNetProbeResults(container, checks) {
+  const labels = { ok: "通过", fail: "未通过", warn: "需检查", skipped: "已跳过" };
+  container.innerHTML = checks.map(check => {
+    const status = Object.hasOwn(labels, check.status) ? check.status : "warn";
+    const tools = check.supports_tools === true ? "已声明支持"
+      : check.supports_tools === false ? "已声明不支持" : "未确认";
+    return `<article class="cfg-net-check cfg-net-${status}">
+      <div class="cfg-net-check-title"><strong>${esc(check.label)}</strong><span>${labels[status]}</span></div>
+      <p>${esc(check.message)}</p>
+      ${Object.hasOwn(check, "supports_tools") && status !== "skipped" ? `<p>工具调用 · ${tools}</p>` : ""}
+      ${check.steps?.length ? `<ul>${check.steps.map(step => `<li>${esc(step)}</li>`).join("")}</ul>` : ""}
+    </article>`;
+  }).join("");
+}
+
+function mountNetProbe(container, target = "all", label = "运行自检") {
+  if (typeof container === "string") container = document.getElementById(container);
+  if (!container) return;
+  container.innerHTML = `<div class="cfg-net-actions">
+    <button type="button" class="cbtn"></button>
+    <p role="status"></p>
+  </div><div class="cfg-net-results"></div>`;
+  const button = container.querySelector("button");
+  const status = container.querySelector("[role=status]");
+  const results = container.querySelector(".cfg-net-results");
+  button.textContent = label;
+  async function runProbe(canUnlock) {
+    button.disabled = true;
+    status.textContent = "正在检查，请稍候…";
+    results.replaceChildren();
+    try {
+      const { ok, status: code, data } = await apiCall("/api/config/net-probe", "POST", { target });
+      if (code === 401 && canUnlock) {
+        status.textContent = "";
+        await ensureUnlockedThen(() => runProbe(false));
+        return;
+      }
+      if (!ok || !Array.isArray(data.checks)) throw new Error("诊断结果不可用");
+      renderNetProbeResults(results, data.checks);
+      status.textContent = "自检完成";
+    } catch (_) {
+      status.textContent = "未能完成自检，请重试。";
+    } finally {
+      button.textContent = "重新检测";
+      button.disabled = false;
+    }
+  }
+  button.addEventListener("click", () => void runProbe(true));
+}
+
 function renderResultBox(id, res) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -599,7 +654,7 @@ function renderAccountConnections() {
     const action = CFG_STATE.cli_installed?.[target] ? 'login' : 'install';
     const label = `accounts.${target}_${action}`;
     return `<div class="cfg-account-choice">
-      <button type="button" class="cbtn pri" data-ui="${label}" onclick="triggerOauthAction('${target}', this)"
+      <button type="button" class="cbtn pri" data-ui="${label}" data-oauth-target="${target}" onclick="triggerOauthAction('${target}', this)"
         ${flows[target]?.status === 'running' ? 'disabled' : ''}>${esc(uiT(label))}</button>
       ${statusView(target)}
     </div>`;
@@ -753,6 +808,10 @@ function renderProvidersTab() {
       <p data-ui="accounts.subscription_hint">${esc(uiT('accounts.subscription_hint'))}</p>
       <p data-ui="accounts.network_prerequisite">${esc(uiT('accounts.network_prerequisite'))}</p>
     </div>
+    <details class="cfg-card cfg-net-panel">
+      <summary><b>一键环境与网络体检</b></summary>
+      <div id="cfgNetProbe"></div>
+    </details>
     <section aria-labelledby="cfgConnectAccountTitle">
       <h3 class="sec-title" id="cfgConnectAccountTitle" data-ui="accounts.connect_title">${esc(uiT('accounts.connect_title'))}</h3>
       <div id="cfgAccountConnections"></div>
@@ -849,6 +908,7 @@ function renderProvidersTab() {
     </details>
   `;
   renderAccountConnections();
+  mountNetProbe("cfgNetProbe");
 }
 
 function testBuiltinDom(btn) {

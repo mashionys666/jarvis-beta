@@ -30,9 +30,9 @@ BUSINESS_EXCLUSIONS = frozenset(
 
 EXCLUDE_DIR_NAMES = frozenset({".git", ".tls", "instance", "memory", "logs", "workspace", "build",
                                "dist", ".venv", "venv", "__pycache__", ".attachments", ".outbox", "orders", "toolchain",
-                               "cloud_peer", "peer_relay", "tenants", "inbox"})
+                               "cloud_peer", "peer_relay", "tenants", "inbox", "bg", "task_journal", "tool_results"})
 EXCLUDE_REL_FILES = frozenset({
-    "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html",
+    "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html", "dashboard/todos.md",
     "dashboard/jarvis_cockpit.html", "app/.brain_config.json", "app/.model_catalog.json",
     "app/.eq_state.json", "app/.cockpit_auth.json", "AGENTS.local.md",
 })
@@ -50,7 +50,8 @@ def _skip(rel: str) -> bool:
     if rel in EXCLUDE_REL_FILES:
         return True
     name = parts[-1]
-    if (name.casefold() in PRIVATE_PEER_FILES or name.casefold().startswith("cloud_peer.sqlite3")
+    if (name.casefold() in PRIVATE_PEER_FILES or name.casefold().startswith(("cloud_peer.sqlite3", "relay_box_key.json"))
+            or name.casefold() == "tool_audit.jsonl"
             or name in {"AGENTS.local.md", ".privacy_rules.local.json", ".jarvis_lang", ".skills_state.json", ".mail_state.json", ".feishu_token_cache.json"}):
         return True
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):

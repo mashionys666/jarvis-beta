@@ -135,12 +135,21 @@ def get_persona_prompt(kind: str, lang: str | None = None, *, data_dir: Path | N
                 return node["text"]
         return None
 
-    val = _lookup(eff)
+    prompt_lang = eff
+    val = _lookup(prompt_lang)
     if val is None:
-        val = _lookup("zh-CN")
+        prompt_lang = "zh-CN"
+        val = _lookup(prompt_lang)
     if val is None:
         return ""
     val = format_text(val, kwargs, data_dir)
+    if kind in {"cold_start_style", "continuation_reminder"}:
+        if prompt_lang == "en":
+            val += ("\nSpeak in everyday language. Keep developer terms, internal file and script paths, "
+                    "CSS variables, and tool-call markup out of user-facing replies.")
+        else:
+            val += ("\n对用户说日常话。回复正文严禁出现内部开发术语，如「原子工具」、"
+                    "capability_scout.py、dashboard/、CSS 变量、<tool_call>，以及内部文件或脚本路径。")
     if include_identity:
         from core.identity import get_persona_override
 

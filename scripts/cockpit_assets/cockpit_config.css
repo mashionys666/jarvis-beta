@@ -111,6 +111,9 @@
   .cfg-sel option { background: var(--bg-deep); color: var(--fg); }
   .cfg-inp:focus, .cfg-sel:focus { border-color: var(--acc); }
   .peer-list { display: grid; gap: 8px; }
+  [data-wecom-wizard] summary { cursor: pointer; }
+  [data-wecom-wizard] .cfg-row > .cfg-lbl { flex: 1; min-width: 0; }
+  [data-wecom-wizard] [role="status"]:empty { display: none; }
   .peer-code { color: var(--pri); font-size: 16px; font-weight: 700; letter-spacing: .08em; }
 
   .cbtn {
@@ -161,3 +164,18 @@
     display: flex; align-items: center; justify-content: center;
   }
   .qr-frame svg { width: 100%; height: 100%; display: block; }
+
+  .cfg-net-panel { margin: 0 0 12px; }
+  .cfg-net-panel > summary { cursor: pointer; }
+  .cfg-net-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .cfg-net-actions p { margin: 0; color: var(--mut); font-size: 12px; }
+  .cfg-net-results { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 8px; }
+  .cfg-net-results:not(:empty) { margin-top: 8px; }
+  .cfg-net-check { min-width: 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--bd); background: var(--glass); font-size: 12px; }
+  .cfg-net-check-title { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .cfg-net-check-title span { color: var(--mut); white-space: nowrap; font-size: 11px; }
+  .cfg-net-ok .cfg-net-check-title span { color: var(--ok); }
+  .cfg-net-warn .cfg-net-check-title span { color: var(--warn); }
+  .cfg-net-fail .cfg-net-check-title span { color: var(--err); }
+  .cfg-net-check p, .cfg-net-check ul { margin: 5px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
+  .cfg-net-check ul { padding-inline-start: 16px; color: var(--mut); }

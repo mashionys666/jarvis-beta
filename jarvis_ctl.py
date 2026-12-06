@@ -306,7 +306,7 @@ def _replace_running_hud() -> bool:
 
 def spawn_detached_hud(
     *, hidden: bool = False, mode: str | None = None, hotkey: str | None = None,
-    idle_minutes: float | None = None, force_hud: bool = False,
+    idle_minutes: float | None = None, force_hud: bool = False, onboarding_greeting: bool = False,
 ) -> int:
     """在独立无黑框后台进程中拉起桌面悬浮窗。"""
     from core.settings import environment_for_jarvis_child
@@ -324,10 +324,13 @@ def spawn_detached_hud(
     if idle_minutes is not None:
         cmd.extend(["--idle-minutes", str(idle_minutes)])
     flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
+    env = environment_for_jarvis_child()
+    if onboarding_greeting:
+        env["JARVIS_ONBOARDING_GREETING"] = "1"
     proc = subprocess.Popen(
         cmd,
         cwd=str(ROOT_DIR),
-        env=environment_for_jarvis_child(),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -488,10 +491,12 @@ def _cmd_cockpit(args: argparse.Namespace) -> int:
 
     from app.cockpit_window import open_cockpit
 
-    info = open_cockpit(port=args.port)
+    info = open_cockpit(port=args.port, prefer_webview=False)
     if args.json:
         print(json.dumps(info, ensure_ascii=False))
-    return 0
+    elif not info["ok"]:
+        print(info["error"], file=sys.stderr)
+    return 0 if info["ok"] else 1
 
 
 def _cmd_sentinel(args: argparse.Namespace) -> int:

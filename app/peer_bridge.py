@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from app.peer_inbox import accept_envelope
 from core.identity import canonical_json, get_identity_data_dir, sign_peer_http_request, upsert_peer
 from core.peer_protocol import make_peer_card, valid_message_id, verify_peer_card
-from core.peer_settings import get_relay_settings, normalize_relay_url
+from core.peer_settings import get_relay_settings, normalize_relay_url, pin_relay_box_key
 
 _RESPONSE_LIMIT = 72 * 1024 * 1024
 _CONNECT_HINT = "无法连接中继服务器，请检查地址端口（如 :18443）与网络连通性。"
@@ -81,7 +81,16 @@ class PeerRelayClient:
             raise PeerRelayError(0, "中继返回无效响应。") from exc
 
     def register_self(self) -> dict:
-        return self.post("/api/diplomat/register-self", {"card": make_peer_card(data_dir=self.data_dir)}, timeout=10)
+        result = self.post("/api/diplomat/register-self", {"card": make_peer_card(data_dir=self.data_dir)}, timeout=10)
+        if "relay_box_pubkey_hex" in result:
+            self.pin_box_key(result["relay_box_pubkey_hex"])
+        return result
+
+    def pin_box_key(self, pubkey_hex: str) -> str:
+        try:
+            return pin_relay_box_key(self.url, pubkey_hex, data_dir=self.data_dir)
+        except ValueError as exc:
+            raise PeerRelayError(0, str(exc)) from exc
 
     def pair_create(self, owner_alias: str = "") -> dict:
         return self.post("/api/diplomat/pair/create", {"card": make_peer_card(data_dir=self.data_dir, owner_alias=owner_alias)}, timeout=10)

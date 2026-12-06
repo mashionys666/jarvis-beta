@@ -12,20 +12,23 @@ from typing import TYPE_CHECKING, Any
 
 from app.brain_config import resolve_brain_config_path, resolve_effective_slots_summary
 from app.config import ENV_FILE
+from app.tools import ATOMIC_TOOLS
 from core import self_evolve, upstream_radar
 from core.agy_quota import build_agy_quota_overview, get_cached_agy_quota
 from core.bootstrap import _instance_flags
 from core.cockpit_overview import cockpit_brand_name, public_slots_overview
 from core.isolation_guard import Ring0IntegrityGuard
-from core.paths import get_memory_dir
+from core.paths import get_data_dir, get_memory_dir
 from core.release_integrity import verify_release_manifest
 from core.skill_governance import SkillProposalConflictError, decide_skill_proposal, list_skill_proposals
 from core.theme import resolve_theme
+from core.tool_audit import recent_tool_calls
 
 if TYPE_CHECKING:
     from scripts.cockpit_server import _CockpitRequestHandler
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+_PUBLIC_TOOL_NAMES = frozenset(tool.name for tool in ATOMIC_TOOLS)
 
 
 def read_memory_tree_overview() -> dict[str, Any] | None:
@@ -105,8 +108,11 @@ def build_public_overview_payload(
     config_path: Path | None = None,
     env_path: Path = ENV_FILE,
     quota_only: bool = False,
+    activity_only: bool = False,
 ) -> dict[str, Any]:
     """构造免密只读概览快照，供前端对齐六档模型和剩余额度。"""
+    if activity_only:
+        return {"recent_tool_calls": recent_tool_calls(data_dir or get_data_dir(auto_bootstrap=False), _PUBLIC_TOOL_NAMES)}
     quota = build_agy_quota_overview(get_cached_agy_quota())
     if quota_only:
         return {"agy_quota": quota}
@@ -119,6 +125,7 @@ def build_public_overview_payload(
         "release_integrity": verify_release_manifest(ROOT_DIR),
         **ov,
         "next_reminder": next_reminder_time(data_dir),
+        "recent_tool_calls": recent_tool_calls(data_dir or get_data_dir(auto_bootstrap=False), _PUBLIC_TOOL_NAMES),
         "agy_quota": quota,
         "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }

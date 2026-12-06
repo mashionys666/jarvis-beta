@@ -20,14 +20,15 @@ def register_peer_commands(sub) -> None:
     identity.set_defaults(peer_handler=_identity)
 
     peers = sub.add_parser("peer", help="Pair and manage trusted butlers").add_subparsers(dest="peer_action", required=True)
-    for action in ("list", "pair-create", "pair-claim", "remove"):
+    for action in ("list", "pair-create", "pair-claim", "remove", "reset-relay-key"):
         parser = peers.add_parser(action)
         _data_argument(parser)
         parser.set_defaults(peer_handler=_peer)
         if action == "remove":
             parser.add_argument("instance_id")
+        if action == "reset-relay-key" or action.startswith("pair-"):
+            parser.add_argument("--relay-url", required=action == "reset-relay-key")
         if action.startswith("pair-"):
-            parser.add_argument("--relay-url")
             parser.add_argument("--owner-alias", default="")
         if action == "pair-claim":
             parser.add_argument("code")
@@ -76,6 +77,10 @@ def _peer(args) -> int:
         return _print(list_peers(args.data_dir))
     if args.peer_action == "remove":
         return _print({"removed": remove_peer(args.instance_id, data_dir=args.data_dir)})
+    if args.peer_action == "reset-relay-key":
+        from core.peer_settings import reset_relay_box_pin
+
+        return _print({"reset": reset_relay_box_pin(args.relay_url, data_dir=args.data_dir)})
     client = PeerRelayClient(args.relay_url, data_dir=args.data_dir)
     if args.peer_action == "pair-create":
         return _print(client.pair_create(args.owner_alias))

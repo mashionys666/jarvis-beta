@@ -68,6 +68,10 @@ def _today_file() -> Path:
     return _eff(TODAY_FILE, _INIT_TODAY_FILE, lambda: get_dashboard_dir(_dd()) / "TODAY.md")
 
 
+def _local_todo_file() -> Path:
+    return get_dashboard_dir(_dd()) / "todos.md"
+
+
 def _life_vault() -> Path:
     return _eff(LIFE_VAULT, _INIT_LIFE_VAULT, lambda: get_vault_dir(_dd()) / "life.md")
 
@@ -79,7 +83,7 @@ def _finance_vault() -> Path:
 def _tracked_files() -> tuple[tuple[str, Path], ...]:
     if TRACKED_FILES != _INIT_TRACKED_FILES:
         return TRACKED_FILES
-    return (("死线", _today_file()), ("行程", _life_vault()), ("账单", _finance_vault()))
+    return (("死线", _today_file()), ("行程", _life_vault()), ("账单", _finance_vault()), ("死线", _local_todo_file()))
 
 DATE_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 META_TTL_RE = re.compile(r"\[20\d{2}-\d{2}-\d{2}\s*\|\s*ttl:[^\]]+\]", re.IGNORECASE)
@@ -282,21 +286,20 @@ def scan_smart_deadlines(today: date | None = None, urgent_only: bool = False) -
     return alerts
 
 
-def _extract_recent_todos(today: date) -> list[str]:
+def _extract_recent_todos(today: date, *, paths: tuple[Path, ...] | None = None) -> list[str]:
     """提取 TODAY.md 中当前未完成且未静默/未暂缓的待办条目。"""
     todos: list[str] = []
-    tf = _today_file()
-    if not tf.exists():
-        return todos
-    for raw in tf.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = raw.strip()
-        if "[ ]" not in s or MAIL_RULE_RE.search(s):
+    for tf in paths if paths is not None else (_today_file(), _local_todo_file()):
+        if not tf.exists():
             continue
-        if _is_muted_or_snoozed(s, today):
-            continue
-        text = _clean_summary(s)
-        if text:
-            todos.append(text)
+        for raw in tf.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if "[ ]" not in s or MAIL_RULE_RE.search(s):
+                continue
+            if _is_muted_or_snoozed(s, today):
+                continue
+            if text := _clean_summary(s):
+                todos.append(text)
     return todos[:8]
 
 
@@ -354,7 +357,7 @@ def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = Fa
     return "\n".join(lines)
 
 
-def _add_todo_item(text: str, due: str | None = None, tier: str | None = None) -> str:
+def _add_todo_item(text: str, due: str | None = None, tier: str | None = None, *, path: Path | None = None) -> str:
     """向 dashboard/TODAY.md 的「## 近期待办」区规范追加一条易读待办。"""
     clean_text = text.strip()
     if not clean_text:
@@ -369,7 +372,7 @@ def _add_todo_item(text: str, due: str | None = None, tier: str | None = None) -
         suffix_parts.append(f"[tier:{tier}]")
     suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
 
-    tf = _today_file()
+    tf = path if path is not None else _today_file()
     raw_lines = tf.read_text(encoding="utf-8", errors="replace").splitlines() if tf.exists() else []
     sec_idx = -1
     for i, ln in enumerate(raw_lines):
@@ -481,7 +484,7 @@ def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_g
     return ok, f"git={git_note} | wechat={wechat_detail}"
 
 
-def _update_item_tag(keyword: str, mode: str, target_date: str | None = None) -> list[str]:
+def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *, local_only: bool = False) -> list[str]:
     """灵活调控接口：对包含关键词的条目打标 [ack]/[mute]/[snooze:日期] 或顺延日期。"""
     kw = keyword.strip().lower()
     if not kw:
@@ -490,7 +493,7 @@ def _update_item_tag(keyword: str, mode: str, target_date: str | None = None) ->
         datetime.strptime(target_date, "%Y-%m-%d")  # 校验日期格式
 
     touched: list[str] = []
-    for _label, path in _tracked_files():
+    for _label, path in (("死线", _local_todo_file()),) if local_only else _tracked_files():
         if not path.exists():
             continue
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -583,14 +586,23 @@ def main() -> int:
     parser.add_argument("--add-todo", metavar="TEXT", help="向 TODAY.md 近期待办规范追加一条易读事项")
     parser.add_argument("--due", default=None, help="配合 --add-todo 使用的目标日期 YYYY-MM-DD")
     parser.add_argument("--tier", choices=("hard", "soft"), default=None, help="配合 --add-todo 使用的硬/软目标级别")
+    parser.add_argument("--local-todos", action="store_true", help="只读写本地待办列表，无同步或邮件操作")
+    parser.add_argument("--list-todos", action="store_true", help="查看当前本地待办")
     parser.add_argument("--sync-change", action="store_true", help="定向同步待办/记忆到 GitHub 并推微信变动提醒")
     parser.add_argument("--skip-git", action="store_true", help="配合 --sync-change 仅发微信回执（供云端工作流使用）")
     parser.add_argument("--action", default="待办变动", help="变动类型（如：新增待办 / 调整提醒 / 新增记忆）")
     parser.add_argument("--detail", default="", help="自然口语化的变动摘要")
     args = parser.parse_args()
 
+    if args.local_todos and (args.sync_change or args.brief or args.notify):
+        parser.error("--local-todos 只支持本地待办操作")
+    if args.list_todos:
+        paths = (_local_todo_file(),) if args.local_todos else None
+        print("\n".join(_extract_recent_todos(date.today(), paths=paths)) or "TODOS_EMPTY")
+        return 0
+
     if args.add_todo:
-        added = _add_todo_item(args.add_todo, due=args.due, tier=args.tier)
+        added = _add_todo_item(args.add_todo, due=args.due, tier=args.tier, path=_local_todo_file() if args.local_todos else None)
         print(f"todo_added={added}")
         if args.sync_change:
             ok, info = sync_memory_and_notify(args.action or "新增待办", args.detail or added, notify=True, skip_git=args.skip_git)
@@ -604,6 +616,12 @@ def main() -> int:
         return 0 if ok else 1
 
     if args.ack_mail:
+        if args.local_todos:
+            if args.ack_mail.strip().casefold() in ("", "all", "*", "全部", "邮件"):
+                parser.error("请填写具体邮件关键词")
+            local_done = resolve_pending_followups(args.ack_mail, reason="user_ack", strict=True)
+            print(f"ack_mail: local={len(local_done)}")
+            return 0
         local_done = resolve_pending_followups(args.ack_mail, reason="user_ack")
         cloud_cnt = 0
         try:
@@ -632,29 +650,32 @@ def main() -> int:
         return 0
 
     if args.ack:
-        res = _update_item_tag(args.ack, "ack")
+        res = _update_item_tag(args.ack, "ack", local_only=args.local_todos)
         print(f"ack_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
         if res and args.sync_change:
             sync_memory_and_notify("已确认停盯", args.detail or "; ".join(res), notify=True, skip_git=args.skip_git)
         return 0
     if args.mute:
-        res = _update_item_tag(args.mute, "mute")
+        res = _update_item_tag(args.mute, "mute", local_only=args.local_todos)
         print(f"mute_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
         if res and args.sync_change:
             sync_memory_and_notify("已取消盯盘", args.detail or "; ".join(res), notify=True, skip_git=args.skip_git)
         return 0
     if args.snooze:
-        res = _update_item_tag(args.snooze[0], "snooze", args.snooze[1])
+        res = _update_item_tag(args.snooze[0], "snooze", args.snooze[1], local_only=args.local_todos)
         print(f"snooze_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
         if res and args.sync_change:
             sync_memory_and_notify("已暂缓提醒", args.detail or f"{args.snooze[0]} 暂缓至 {args.snooze[1]}", notify=True, skip_git=args.skip_git)
         return 0
     if args.defer:
-        res = _update_item_tag(args.defer[0], "defer", args.defer[1])
+        res = _update_item_tag(args.defer[0], "defer", args.defer[1], local_only=args.local_todos)
         print(f"defer_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
         if res and args.sync_change:
             sync_memory_and_notify("已顺延期限", args.detail or f"{args.defer[0]} 顺延至 {args.defer[1]}", notify=True, skip_git=args.skip_git)
         return 0
+
+    if args.local_todos:
+        parser.error("--local-todos 需要指定待办动作")
 
     if args.brief:
         body = build_morning_brief(mark_mail_reminded=bool(args.notify))

@@ -88,12 +88,63 @@ def decode_callback(tenant: dict, method: str, query: str, body: bytes) -> str |
     return info
 
 
+class WeComSetupError(ValueError):
+    """A safe and actionable error that can be returned to the primary Cockpit."""
+
+
+def _wecom_token_response(tenant: dict) -> dict:
+    query = urllib.parse.urlencode({"corpid": tenant["wecom_corp_id"], "corpsecret": tenant["wecom_secret"]})
+    return _http_json(f"{WECOM_ORIGIN}/cgi-bin/gettoken?{query}", timeout=10)
+
+
+def _check_probe_response(result: dict, hint: str) -> None:
+    code = result.get("errcode") if isinstance(result, dict) else None
+    if code in (60020, "60020"):
+        raise WeComSetupError("企业微信拒绝了云服务器 IP（60020）。请在应用管理中将云服务器的公网出口 IP 加入「企业可信 IP」后重试。")
+    if code != 0:
+        raise WeComSetupError(hint)
+
+
+def probe_tenant_wecom_app(tenant: dict, owner_userid: str = "") -> str:
+    """Check the app credentials and resolve the visible user unless a UserID is supplied."""
+    token_hint = "企业微信无法获取应用访问令牌。请核对 CorpID 和应用 Secret。"
+    agent_hint = "企业微信无法读取该应用。请核对 AgentID 与 Secret 是否属于同一个自建应用。"
+    try:
+        token = _wecom_token_response(tenant)
+        _check_probe_response(token, token_hint)
+        access_token = token.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            raise WeComSetupError(token_hint)
+        query = urllib.parse.urlencode({"access_token": access_token, "agentid": tenant["wecom_agent_id"]})
+        result = _http_json(f"{WECOM_ORIGIN}/cgi-bin/agent/get?{query}", timeout=10)
+        _check_probe_response(result, agent_hint)
+    except WeComSetupError:
+        raise
+    except (OSError, ValueError):
+        raise WeComSetupError("云服务器暂时无法访问企业微信。请检查云端出网后重试。") from None
+    if "agentid" in result and str(result["agentid"]) != tenant["wecom_agent_id"]:
+        raise WeComSetupError(agent_hint)
+    if owner_userid:
+        return owner_userid
+    visible = result.get("allow_userinfos")
+    users = visible.get("user") if isinstance(visible, dict) else None
+    if isinstance(users, list) and len(users) == 1 and isinstance(users[0], dict):
+        userid = users[0].get("userid")
+        if isinstance(userid, str) and userid.strip():
+            return userid
+    raise WeComSetupError("无法识别唯一可见成员。请在企业微信应用的可见范围中直接选择一位成员，或在向导中填写对方的 UserID。")
+
+
+def tenant_public_metadata(tenant: dict) -> dict:
+    fields = ("slot", "instance_id", "agent_name", "owner_userid", "wecom_agent_id")
+    return {**{key: tenant[key] for key in fields}, "callback_path": f"/wecom/tenant/{tenant['slot']}"}
+
+
 class TenantWeCom:
     """Send and fetch using the selected app credentials without changing process configuration."""
 
     def _token(self, tenant: dict) -> str:
-        query = urllib.parse.urlencode({"corpid": tenant["wecom_corp_id"], "corpsecret": tenant["wecom_secret"]})
-        result = _http_json(f"{WECOM_ORIGIN}/cgi-bin/gettoken?{query}", timeout=10)
+        result = _wecom_token_response(tenant)
         if result.get("errcode") != 0 or not result.get("access_token"):
             raise RuntimeError("WeCom access token unavailable")
         return result["access_token"]

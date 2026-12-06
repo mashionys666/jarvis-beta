@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 from pathlib import Path
 
-from core.identity import update_agent_profile
+from core.identity import get_agent_profile, update_agent_profile, validate_display_text
 from core.paths import ROOT_DIR, get_data_dir
 
 _TEMPLATE_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -105,7 +105,10 @@ def _write_text(path, text):
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", newline="\n", encoding="utf-8") as tmp:
         tmp.write(text)
-    os.replace(tmp.name, path)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def skip_onboarding(*, data_dir: Path | None = None) -> dict:
@@ -118,45 +121,74 @@ def skip_onboarding(*, data_dir: Path | None = None) -> dict:
     return dict(ok=True)
 
 
+def _answer_text(value: Any, field: str, limit: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Expected text for " + field)
+    return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:limit]
+
+
+def _save_profile_fields(
+    path: Path, fields: tuple[tuple[str, str, str], ...], lang: str, *, section: tuple[str, str] | None = None,
+) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for value, zh, en in fields:
+        if not value:
+            continue
+        pattern = re.compile(r"^- (" + re.escape(zh) + "|" + re.escape(en) + r")\s*[：:]")
+        for i, line in enumerate(lines):
+            match = pattern.match(line)
+            if match:
+                label = match[1] + (": " if match[1] == en else "：")
+                lines[i] = f"- {label}{value}"
+                break
+        else:
+            row = (f"- {en}: " if lang == "en" else f"- {zh}：") + value
+            if section:
+                index = next((i for i, line in enumerate(lines) if line in section), None)
+                if index is not None:
+                    lines.insert(index + 1, row)
+                    continue
+                lines.extend(["", section[1 if lang == "en" else 0]])
+            lines.append(row)
+    _write_text(path, "\n".join(lines) + "\n")
+
+
 def save_icebreaker_answers(answers: Mapping[str, Any], *, data_dir: Path | None = None) -> dict:
     target = _writable_instance(data_dir)
-    for rel in ("memory/profile.md", "dashboard/TODAY.md", ".onboarded"):
+    for rel in ("memory/profile.md", "memory/rules.md", "dashboard/TODAY.md", ".jarvis_lang", ".onboarded"):
         if not (target / rel).resolve().is_relative_to(target):
             raise ValueError("Linked instance data")
-    lang_file = target / ".jarvis_lang"
-    lang = lang_file.read_text(encoding="utf-8").strip() if lang_file.is_file() else None
-    ensure_instance_initialized(target, lang)
-    profile = target / "memory/profile.md"
-    lines = profile.read_text(encoding="utf-8").splitlines()
-    def answer(field, limit):
-        value = answers.get(field, "")
-        if not isinstance(value, str):
-            raise ValueError("Expected text for " + field)
-        return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:limit]
 
-    for field, limit, zh, en in (("address", 24, "偏好称呼", "Preferred Address"),
-                                  ("role", 80, "角色 / 当前重心", "Role / Current Focus"),
-                                  ("style", 60, "工作风格", "Working Style")):
-        value = answer(field, limit)
-        if value:
-            pattern = re.compile(r"^- (" + re.escape(zh) + "|" + re.escape(en) + r")\s*([：:])\s*")
-            for i, line in enumerate(lines):
-                match = pattern.match(line)
-                if match:
-                    spacing = " " if match[2] == ":" else ""
-                    lines[i] = f"- {match[1]}{match[2]}{spacing}{value}"
-                    break
-            else:
-                lines.append((f"- {en}: " if lang == "en" else f"- {zh}：") + value)
-    todo = answer("priority_todo", 120)
-    name = answers.get("agent_name", "")
-    if not isinstance(name, str):
-        raise ValueError("Expected text for agent_name")
-    name = name.strip()
-    address = answer("address", 16)
-    if name or address:
-        identity = update_agent_profile(agent_name=name or None, owner_title=address or None, data_dir=target)
-    _write_text(profile, "\n".join(lines) + "\n")
+    title = _answer_text(answers.get("owner_title", answers.get("address", "")), "owner_title", 16)
+    name = validate_display_text(answers.get("agent_name", answers.get("butler_name", "")), 24, allow_empty=True)
+    focus_value = answers.get("focus_areas", answers.get("role", ""))
+    if isinstance(focus_value, (list, tuple)):
+        focus_value = " / ".join(filter(None, (_answer_text(item, "focus_areas", 80) for item in focus_value)))
+    focus = _answer_text(focus_value, "focus_areas", 80)
+    style = _answer_text(answers.get("style", ""), "style", 60)
+    todo = _answer_text(answers.get("priority_todo", ""), "priority_todo", 120)
+
+    lang_file = target / ".jarvis_lang"
+    lang = _norm_lang(lang_file.read_text(encoding="utf-8")) if lang_file.is_file() else None
+    ensure_instance_initialized(target, lang)
+    lang = _norm_lang(lang_file.read_text(encoding="utf-8"))
+    if name or title:
+        identity = update_agent_profile(agent_name=name or None, owner_title=title or None, data_dir=target)
+    else:
+        identity = get_agent_profile(target)
+
+    if title or name or focus or style:
+        _save_profile_fields(target / "memory/profile.md", (
+            (title, "偏好称呼", "Preferred Address"),
+            (name, "管家名字", "Butler Name"),
+            (focus, "角色 / 当前重心", "Role / Current Focus"),
+            (style, "工作风格", "Working Style"),
+        ), lang)
+    if style:
+        _save_profile_fields(
+            target / "memory/rules.md", ((style, "个人沟通偏好", "Personal Communication Preference"),), lang,
+            section=("## 回复纪律", "## Reply Discipline"),
+        )
     if todo:
         today = target / "dashboard/TODAY.md"
         lines = today.read_text(encoding="utf-8").splitlines()
@@ -168,7 +200,5 @@ def save_icebreaker_answers(answers: Mapping[str, Any], *, data_dir: Path | None
                 index = len(lines) - 1
             lines.insert(index + 1, "- [ ] " + todo)
             _write_text(today, "\n".join(lines) + "\n")
-    result = skip_onboarding(data_dir=target)
-    if name or address:
-        result["agent_name"] = identity["agent_name"]
-    return result
+    skip_onboarding(data_dir=target)
+    return dict(ok=True, agent_name=identity["agent_name"], owner_title=identity["owner_title"])

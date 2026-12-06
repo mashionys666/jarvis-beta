@@ -15,15 +15,25 @@ const IDENTITY_COPY = {
   },
 };
 
-function applyIdentityBrand(name) {
+function setCockpitBrand(name) {
   const brand = document.getElementById('brandTitle');
-  if (brand?.textContent === name && document.title === name) return;
+  const title = name + ' 全息总览舱';
+  if (brand?.textContent === name && document.title === title) return false;
   if (brand) brand.textContent = name;
-  document.title = name;
+  document.title = title;
+  return true;
+}
+
+let appliedCockpitBrand = document.getElementById('brandTitle')?.textContent;
+
+function applyIdentityBrand(name) {
+  setCockpitBrand(name);
+  if (appliedCockpitBrand === name) return;
+  appliedCockpitBrand = name;
   applyLang();
 }
 
-function drawTrustedPeers(peers, copy, section) {
+function drawTrustedPeers(peers, copy, section, updateIdentityPeers) {
   const list = section.querySelector('[data-peer-list]');
   list.replaceChildren();
   if (!peers.length) list.textContent = copy.empty;
@@ -38,7 +48,7 @@ function drawTrustedPeers(peers, copy, section) {
     remove.textContent = copy.remove;
     remove.onclick = () => identityAction(remove, async () => {
       const result = await identityRequest('peer/remove', { instance_id: peer.instance_id });
-      drawTrustedPeers(result.peers, copy, section);
+      updateIdentityPeers(result.peers);
     });
     row.append(label, remove);
     list.append(row);
@@ -61,6 +71,144 @@ async function identityAction(button, action) {
   } finally {
     button.disabled = false;
   }
+}
+
+function mountFamilyWeComWizard(details, peers) {
+  const t = key => esc(uiT(`family_wecom.${key}`));
+  const copyInput = (label, name) => `
+    <div class="cfg-row">
+      <label class="cfg-lbl">${label}<input name="${name}" class="cfg-inp mono" readonly></label>
+      <button type="button" class="cbtn" data-copy="${name}">${t('copy')}</button>
+    </div>`;
+  details.innerHTML = `
+    <summary class="d-name">${t('title')}</summary>
+    <label class="cfg-lbl">${t('peer')}<select class="cfg-sel" data-wecom-peer></select></label>
+    <p class="cfg-lbl" data-wecom-status role="status"></p>
+    <form hidden>
+      <label class="cfg-lbl">${t('instance')}<input class="cfg-inp mono" name="instance_id" readonly></label>
+      <label class="cfg-lbl">${t('public_key')}<input class="cfg-inp mono" name="pubkey_hex" readonly></label>
+      ${copyInput('Token', 'wecom_token')}
+      ${copyInput('EncodingAESKey', 'wecom_aes_key')}
+      ${copyInput(t('callback'), 'callback_url')}
+      <div class="cfg-grid-2">
+        <label class="cfg-lbl">AgentID<input class="cfg-inp" name="wecom_agent_id" inputmode="numeric" pattern="[1-9][0-9]{0,10}" required></label>
+        <label class="cfg-lbl">Secret<input class="cfg-inp" name="wecom_secret" type="password" maxlength="512" autocomplete="off" required></label>
+        <label class="cfg-lbl">${t('corp')}<input class="cfg-inp" name="wecom_corp_id" maxlength="512"></label>
+        <label class="cfg-lbl">${t('user')}<input class="cfg-inp" name="owner_userid" maxlength="128"></label>
+      </div>
+      <button type="submit" class="cbtn pri">${t('sync')}</button>
+      <p class="cfg-lbl" data-wecom-result role="status"></p>
+      <button type="button" class="cbtn" data-wecom-push disabled>${t('test')}</button>
+    </form>`;
+  const select = details.querySelector('[data-wecom-peer]');
+  const status = details.querySelector('[data-wecom-status]');
+  const form = details.querySelector('form');
+  const fields = form.elements;
+  const result = form.querySelector('[data-wecom-result]');
+  const sync = form.querySelector('[type=submit]');
+  const push = form.querySelector('[data-wecom-push]');
+  const label = key => uiT(`family_wecom.${key}`);
+  let prepared;
+  let revision = 0;
+  let busy = false;
+  let synced = false;
+
+  function setBusy(value) {
+    busy = value;
+    select.disabled = busy || !peers.length;
+    sync.disabled = busy;
+    push.disabled = busy || !synced;
+  }
+
+  async function prepare() {
+    const current = ++revision;
+    const peer = peers.find(item => item.instance_id === select.value);
+    prepared = undefined;
+    form.reset();
+    form.hidden = true;
+    synced = false;
+    push.disabled = true;
+    result.textContent = '';
+    status.textContent = peer ? label('loading') : '';
+    if (!peer) return;
+    try {
+      const data = await identityRequest('tenant/prepare', { instance_id: peer.instance_id });
+      if (current !== revision || !form.isConnected) return;
+      prepared = { instance_id: peer.instance_id, relay_url: data.relay_url, slot: data.slot };
+      fields.instance_id.value = peer.instance_id;
+      fields.pubkey_hex.value = peer.pubkey_hex;
+      for (const name of ['wecom_token', 'wecom_aes_key', 'callback_url']) fields[name].value = data[name];
+      fields.wecom_corp_id.required = !data.default_corp_id;
+      fields.wecom_corp_id.placeholder = label(data.default_corp_id ? 'corp_default' : 'corp_required');
+      status.textContent = '';
+      form.hidden = false;
+    } catch (error) {
+      if (current === revision) status.textContent = error.message;
+    }
+  }
+
+  select.onchange = prepare;
+  function refresh(nextPeers, relayChanged = false) {
+    const selected = select.value;
+    peers = nextPeers;
+    select.replaceChildren(new Option(label(peers.length ? 'choose' : 'empty'), ''));
+    for (const peer of peers) select.add(new Option(`${peer.agent_name} · ${peer.instance_id}`, peer.instance_id));
+    select.disabled = busy || peers.length === 0;
+    if (peers.some(peer => peer.instance_id === selected)) select.value = selected;
+    if (relayChanged || select.value !== selected) void prepare();
+  }
+  refresh(peers);
+
+  for (const copy of form.querySelectorAll('[data-copy]')) {
+    copy.onclick = () => identityAction(copy, async () => {
+      const input = fields[copy.dataset.copy];
+      try {
+        await navigator.clipboard.writeText(input.value);
+      } catch (_) {
+        input.focus();
+        input.select();
+        if (!document.execCommand('copy')) throw new Error(label('copy_failed'));
+      }
+      showCfgToast(label('copied'));
+    });
+  }
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!prepared || busy) return;
+    const current = revision;
+    synced = false;
+    setBusy(true);
+    result.textContent = label('syncing');
+    try {
+      const credentials = Object.fromEntries(['wecom_agent_id', 'wecom_secret', 'wecom_corp_id',
+        'owner_userid', 'wecom_token', 'wecom_aes_key'].map(name => [name, fields[name].value.trim()]));
+      const saved = await identityRequest('tenant/upsert', { ...prepared, ...credentials });
+      if (current !== revision) return;
+      fields.callback_url.value = saved.callback_url;
+      fields.wecom_secret.value = '';
+      fields.owner_userid.value = saved.owner_userid;
+      result.textContent = uiT('family_wecom.saved', { userid: saved.owner_userid });
+      synced = true;
+    } catch (error) {
+      if (current === revision) result.textContent = error.message;
+    } finally {
+      setBusy(false);
+    }
+  };
+  push.onclick = async () => {
+    if (!synced || busy) return;
+    const current = revision;
+    setBusy(true);
+    try {
+      const sent = await identityRequest('tenant/test-push', prepared);
+      if (current === revision) result.textContent = sent.pushed ? label('pushed') : (sent.hint || label('push_failed'));
+    } catch (error) {
+      if (current === revision) result.textContent = error.message;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return refresh;
 }
 
 async function renderIdentityTab() {
@@ -100,8 +248,15 @@ async function renderIdentityTab() {
           <button type="submit" class="cbtn pri">${copy.claim}</button>
         </form>
       </div>
-    </div>`;
-  drawTrustedPeers(state.peers, copy, section);
+    </div>
+    <details class="cfg-card" data-wecom-wizard></details>`;
+  const refreshWizard = mountFamilyWeComWizard(section.querySelector('[data-wecom-wizard]'), state.peers);
+  const updateIdentityPeers = peers => {
+    state.peers = peers;
+    drawTrustedPeers(peers, copy, section, updateIdentityPeers);
+    refreshWizard(peers);
+  };
+  updateIdentityPeers(state.peers);
   const profile = section.querySelector('form[data-peer-profile]');
   const saveProfile = async () => {
     if (!profile?.isConnected) return;
@@ -113,6 +268,9 @@ async function renderIdentityTab() {
       tenant_bridge_enabled: tenant_bridge_enabled.checked
     });
     if (relay_url.value === relayValue) relay_url.value = saved.state.relay_url;
+    const relayChanged = state.relay_url !== saved.state.relay_url;
+    state.relay_url = saved.state.relay_url;
+    refreshWizard(state.peers, relayChanged);
     applyIdentityBrand(saved.state.agent_name);
   };
   profile.onsubmit = event => {
@@ -139,9 +297,8 @@ async function renderIdentityTab() {
       }
       try {
         const result = await identityRequest('pair/status', {});
-        drawTrustedPeers(result.peers, copy, section);
+        updateIdentityPeers(result.peers);
         if (result.peers.some(peer => !initialPeers.has(peer.instance_id))) {
-          state.peers = result.peers;
           output.textContent = copy.paired;
           return;
         }
@@ -156,8 +313,7 @@ async function renderIdentityTab() {
     void identityAction(claim.querySelector('button'), async () => {
       await saveProfile();
       const result = await identityRequest('pair/claim', { code: claim.elements.code.value, owner_alias: alias() });
-      state.peers = result.peers;
-      drawTrustedPeers(result.peers, copy, section);
+      updateIdentityPeers(result.peers);
       claim.reset();
       showCfgToast(copy.paired);
     });

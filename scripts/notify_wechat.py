@@ -231,6 +231,8 @@ def send_wechat(
     body: str,
     image_path: Path | None = None,
     file_path: Path | None = None,
+    *,
+    single_recipient: bool = False,
 ) -> tuple[bool, str]:
     """优先尝试企业微信自建应用（原生独立对话栏 + 原生收图收文件）；未配置或 60020 时降级 PushPlus 加密直链。"""
     from app.config import load_dotenv
@@ -238,11 +240,13 @@ def send_wechat(
     load_dotenv()
     errors: list[str] = []
 
-    ok, msg = send_wecom_app(title, body, image_path=image_path, file_path=file_path)
-    if ok:
-        return True, msg
-    if msg != "SKIP_NO_WECOM_CONFIG":
-        errors.append(msg)
+    recipient = os.environ.get("WECOM_TO_USER", "").strip()
+    if not single_recipient or (recipient.casefold() != "@all" and re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", recipient)):
+        ok, msg = send_wecom_app(title, body, image_path=image_path, file_path=file_path)
+        if ok:
+            return True, msg
+        if msg != "SKIP_NO_WECOM_CONFIG":
+            errors.append(msg)
 
     ok2, msg2 = send_pushplus(title, body, image_path=image_path, file_path=file_path)
     if ok2:
@@ -262,11 +266,13 @@ def main() -> int:
     parser.add_argument("--body", required=True, help="消息正文")
     parser.add_argument("--image", default="", help="可选本地图片路径（原图发送/内嵌）")
     parser.add_argument("--file", default="", help="可选本地任意文件路径（附件发送/24h加密下载链）")
+    parser.add_argument("--single-recipient", action="store_true", help="仅投递给单个已配置收件人")
     args = parser.parse_args()
 
     img = Path(args.image) if args.image else None
     fl = Path(args.file) if args.file else None
-    ok, detail = send_wechat(args.title, args.body, image_path=img, file_path=fl)
+    recipient_options = {"single_recipient": True} if args.single_recipient else {}
+    ok, detail = send_wechat(args.title, args.body, image_path=img, file_path=fl, **recipient_options)
     print(f"notify_wechat: ok={ok} detail={detail}")
     return 0 if ok else 1
 

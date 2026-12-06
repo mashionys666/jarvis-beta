@@ -292,6 +292,38 @@ class LocalEvolutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "fixture wish")
         self_evolve.discard_evolution_session(draft.session_id, repo_root=self.repo)
 
+    async def test_evolution_uses_sandboxed_agy_when_codex_is_unavailable(self):
+        from app import orchestrator_execution as execution
+
+        self_evolve.ensure_local_git_baseline(self.repo)
+        draft = self_evolve.create_evolution_session(repo_root=self.repo)
+        worktree = Path(draft.worktree_path)
+        orchestrator = execution._OrchestratorExecution()
+        orchestrator._emit_status = mock.Mock()
+        route = backends.RouteDecision("agy", "fixture", "high", "Fixture", "Isolated edit")
+        try:
+            with (
+                mock.patch.object(execution, "inspect_codex_auth_status", return_value={"logged_in": False}),
+                mock.patch.object(execution, "inspect_agy_status", return_value={"logged_in": True}) as agy,
+                mock.patch.object(backends, "decide_route", return_value=route),
+                mock.patch.object(backends, "_find_agy_exe", return_value="agy.exe"),
+                mock.patch.object(backends, "build_sanitized_agent_env", return_value={}),
+                mock.patch.object(backends, "run_agy_async", return_value=(0, '{"response":"done"}', "")) as run,
+            ):
+                await orchestrator._edit_evolution_worktree("fixture wish", worktree)
+                cmd, prompt = run.await_args.args
+                self.assertIn("--sandbox", cmd)
+                self.assertFalse(_mounted(cmd))
+                self.assertNotIn("--dangerously-skip-permissions", cmd)
+                self.assertEqual(run.await_args.kwargs["cwd"], worktree)
+                self.assertIn(b"fixture wish", prompt)
+                agy.return_value = {"logged_in": False}
+                with self.assertRaises(execution.EvolutionCodingBackendMissingError):
+                    await orchestrator._edit_evolution_worktree("fixture wish", worktree)
+                run.assert_awaited_once()
+        finally:
+            self_evolve.discard_evolution_session(draft.session_id, repo_root=self.repo)
+
 
 class ToolchainIsolationTests(unittest.TestCase):
     def setUp(self) -> None:

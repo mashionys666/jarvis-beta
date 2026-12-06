@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import stat
 import tempfile
 import time
 from pathlib import Path
 
+from core.file_store import sha256_file
 from core.identity import (
     ensure_agent_identity, get_identity_data_dir, list_peers, private_json_lock, read_private_json, write_private_json,
 )
@@ -26,9 +26,8 @@ def _save_attachment(directory: Path, envelope: dict, raw: bytes) -> Path:
         if target.exists():
             info = target.stat()
             if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == len(raw):
-                with target.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() == attachment["sha256"]:
-                        return target
+                if sha256_file(target).hex() == attachment["sha256"]:
+                    return target
             continue
         fd, temp = tempfile.mkstemp(prefix=".incoming-", suffix=".tmp", dir=directory)
         try:

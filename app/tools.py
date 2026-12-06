@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import secrets
+import subprocess
 import sys
+import threading
+import time
+from copy import deepcopy
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core.i18n import get_lang, normalize_lang  # noqa: E402
+from core.paths import find_python_cli, get_data_dir, require_plain_path  # noqa: E402
+from core.settings import get_setting, load_config_toml  # noqa: E402
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
+from core.file_store import sha256_file  # noqa: E402
+from core.tool_audit import record_tool_call  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -167,14 +181,28 @@ def build_unlit_skill_hint(prompt: str, lang: str | None = None) -> str:
     return ""
 
 
-def render_tool_schema(lang: str | None = None) -> str:
+def render_tool_schema(
+    lang: str | None = None, *, api_mode: bool = False, mode: str | None = None, user_text: str = ""
+) -> str:
     """生成紧凑的原子工具表，供冷启动注入；外设工具仅在对应技能点亮时才出现，基础本地工具恒常在列。"""
     eff = _eff_lang(lang)
     en = eff == "en"
+    if api_mode or mode == "api":
+        lead = (
+            "[Use only the structured functions supplied by the API. Ask the user to confirm a pending operation with its code.]"
+            if en else "【使用 API 提供的结构化工具。遇到待确认操作，请向用户展示确认码并等待确认。】"
+        )
+        lines = [lead, *(f"- {name} · {get_tool_display_name(name, eff)}" for name in sorted(_api_tool_names()))]
+        if hint := build_unlit_skill_hint(user_text, eff):
+            lines.append(hint)
+        return "\n".join(lines)
     exposed = get_exposed_tool_names()
+    disabled = _disabled_tools()
     lines = ["[Available atomic tools (compose them yourself from the boss's intent)]" if en else "【可用原子工具（由你根据口语意图自主组合编排）】"]
     pruned = False
     for t in ATOMIC_TOOLS:
+        if t.name in disabled:
+            continue
         if t.name not in BASE_LOCAL_TOOLS and t.name not in exposed:
             pruned = True
             continue
@@ -201,3 +229,661 @@ def render_tool_schema(lang: str | None = None) -> str:
         else:
             lines.append("（运维纪律：若在远程对话中需重启云端 `jarvis-cloud.service`，必须使用 `systemd-run --on-active=6s systemctl restart jarvis-cloud.service` 延迟重启，严禁同步立即重启切断当前回调响应流）")
     return "\n".join(lines)
+
+@dataclass(frozen=True)
+class _ApiTool:
+    file: str
+    label: tuple[str, str]
+    description: tuple[str, str]
+    actions: dict[str, tuple[str, ...]]
+    fields: dict[str, dict]
+
+
+def _text(description: str, *, limit: int = 2000, pattern: str | None = None) -> dict:
+    spec = {"type": "string", "description": description, "minLength": 1, "maxLength": limit}
+    if pattern:
+        spec["pattern"] = pattern
+    return spec
+
+
+def _enum(description: str, *values: str) -> dict:
+    return {"type": "string", "description": description, "enum": list(values)}
+
+
+def _int(description: str, minimum: int, maximum: int) -> dict:
+    return {"type": "integer", "description": description, "minimum": minimum, "maximum": maximum}
+
+
+_DATE = _text("Calendar date YYYY-MM-DD.", pattern=r"^20[0-9]{2}-[0-9]{2}-[0-9]{2}$")
+_KEYWORD = _text("Exact item ID or a keyword identifying the item.", limit=200)
+_DRAWER = _text("Drawer name, such as ledger, notes or ideas.", limit=40, pattern=r"^[\w][\w -]{0,39}$")
+_ATTACHMENT = _text("Path to a regular file under the Jarvis workspace directory.", limit=500)
+_CODE = _text("The matching confirmation code from the current user message.", pattern=r"^(?:[0-9A-F]{4}|[0-9A-F]{12})$")
+_PC_APPS = ("uu", "gameviewer", "chrome", "edge", "wechat", "feishu", "vscode", "android-studio")
+_PC_DIRS = ("explorer", "desktop", "downloads", "thesis", "jarvis")
+_PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
+
+_API_TOOLS = {
+    "todo_manage": _ApiTool(
+        "scripts/heartbeat.py",
+        ("本地待办", "Local to-dos"),
+        ("新增、查询或调整本地待办及提醒规则，或确认指定邮件的本地跟进。",
+         "Manage local to-dos and reminder rules, or acknowledge a specific local mail follow-up."),
+        {"list": (), "add": ("content",), "ack": ("keyword",), "mute": ("keyword",),
+         "snooze": ("keyword", "date"), "defer": ("keyword", "date"), "ack-mail": ("keyword",)},
+        {"content": _text("Single-line task description."), "date": _DATE, "keyword": _KEYWORD,
+         "tier": _enum("Deadline urgency.", "soft", "hard")},
+    ),
+    "timer_remind": _ApiTool(
+        "scripts/remind_ctl.py",
+        ("定时提醒", "Timers"),
+        ("新增、查看或取消本机定时提醒。", "Add, list or cancel local timers."),
+        {"add": ("content", "at"), "list": (), "cancel": ("target",)},
+        {"content": _text("Reminder text."), "at": _text("Time schedule such as +25m, 21:30, 2026-12-12 14:00 or fri@17:30.", limit=64),
+         "target": _KEYWORD, "all": {"type": "boolean", "description": "Include completed timers when listing."}},
+    ),
+    "memory_drawer": _ApiTool(
+        "app/memory_tree.py",
+        ("记忆抽屉", "Memory drawers"),
+        ("记录收支、备注、灵感，或按日期和关键词查询。", "Record ledger entries, notes or ideas, or query by date and keyword."),
+        {"record": ("text",), "query": ("query",), "list": ()},
+        {"text": _text("Natural-language entry, optionally including a date and amount."),
+         "query": _text("Natural-language lookup, for example this month's expenses."),
+         "drawer": _DRAWER, "direction": _enum("Ledger direction.", "expense", "income", "note"),
+         "date": _DATE, "start": _DATE, "end": _DATE, "limit": _int("Maximum returned entries.", 1, 50)},
+    ),
+    "memory_recall": _ApiTool(
+        "scripts/memory_index.py",
+        ("历史回溯", "Memory recall"),
+        ("按用户指定的关键词检索既往记录。", "Find past records using the user's search terms."),
+        {"query": ("query",)},
+        {"query": _text("Keywords for a specific past record.", limit=500), "limit": _int("Maximum number of matches.", 1, 12)},
+    ),
+    "capability_scout": _ApiTool(
+        "scripts/capability_scout.py",
+        ("能力缺口", "Capability gaps"),
+        ("登记所缺能力或查看缺口台账。登记为本地记录。", "Record a missing capability locally or list known gaps."),
+        {"record": ("task", "gap"), "list": ()},
+        {"task": _text("User's original task in one line."), "gap": _text("The concrete missing capability in one line.", limit=500)},
+    ),
+    "pc_control": _ApiTool(
+        "scripts/pc_ctl.py",
+        ("电脑操控", "PC control"),
+        ("查询状态、执行白名单本机操作。关机、重启、睡眠和强杀先生成确认码，然后按用户本轮亲自提供的确认码执行。",
+         "Inspect PC status and perform allowlisted local operations. Power and force-stop actions prepare a code and require it in the current user message."),
+        {
+            "status": (), "top-procs": (), "clipboard-get": (), "clipboard-set": ("value",),
+            "screen": (), "proxy": ("value",), "uu": ("value",), "app-open": ("alias",), "app-close": ("alias",),
+            "media": ("value",), "lock": (), "cancel-shutdown": (), "cancel-pending": (),
+            "prepare": ("operation",), "shutdown": (), "reboot": (), "sleep": (), "kill-proc": ("target",),
+            "confirm": ("code",),
+        },
+        {
+            "value": _text("Text for clipboard_set, status/on/off for the two switches, or a media key such as mute, vol-down or play-pause."),
+            "limit": _int("Maximum process rows.", 1, 20),
+            "alias": _enum("An allowlisted app or folder alias.", *_PC_APPS, *_PC_DIRS),
+            "operation": _enum("Operation to prepare.", *sorted(_PC_HIGH_RISK)),
+            "delay": _int("Shutdown or restart delay in seconds.", 10, 3600),
+            "target": _text("Executable basename for kill-proc.", limit=64, pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]{1,63}$"),
+            "code": _CODE,
+        },
+    ),
+    "session_ctl": _ApiTool(
+        "app/session_ctl.py",
+        ("会话控制", "Session controls"),
+        ("设置会话模式或重置当前话题。", "Set the conversation mode or start a new topic."),
+        {"set-mode": ("mode",), "reset-topic": ()},
+        {"mode": _enum("Target model family or automatic routing.", "auto", "sonnet", "claude", "gpt", "gemini", "domestic", "orchestra"),
+         "effort": _enum("Reasoning effort.", "low", "medium", "high", "xhigh"),
+         "channel": _enum("Target channel.", "desktop", "mobile", "any")},
+    ),
+    "notify_wechat": _ApiTool(
+        "scripts/notify_wechat.py",
+        ("微信通知", "WeChat notification"),
+        ("向已配置的微信会话发送文本、图片或附件。发送前请求用户确认。", "Send text, an image or a file to configured WeChat after user confirmation."),
+        {"send": ("title", "body")},
+        {"title": _text("Message title.", limit=200), "body": _text("Message body.", limit=4000),
+         "image": _ATTACHMENT, "file": _ATTACHMENT, "confirmation_code": _CODE},
+    ),
+    "feishu_doc": _ApiTool(
+        "scripts/feishu_hub.py",
+        ("飞书文档", "Feishu documents"),
+        ("读取飞书文档。创建或追加内容需要用户确认。", "Read a Feishu document. Creating or appending content requires user confirmation."),
+        {"doc-read": ("doc",), "doc-create": ("title",), "doc-append": ("doc", "content")},
+        {"doc": _text("Feishu document ID or HTTPS document link.", limit=500), "title": _text("Document title.", limit=200),
+         "content": _text("Markdown document content.", limit=6000), "confirmation_code": _CODE},
+    ),
+    "feishu_send_or_drive": _ApiTool(
+        "scripts/feishu_hub.py",
+        ("飞书消息与云盘", "Feishu messages and Drive"),
+        ("向已配置的飞书发送消息或上传文件，须先取得用户确认。", "Send to configured Feishu or upload a file after user confirmation."),
+        {"send-text": ("text",), "send-image": ("path",), "send-file": ("path",), "drive-upload": ("path",)},
+        {"text": _text("Message text.", limit=4000), "path": _ATTACHMENT, "caption": _text("Caption.", limit=500),
+         "confirmation_code": _CODE},
+    ),
+    "memory_sync": _ApiTool(
+        "scripts/dream_consolidate.py",
+        ("待审记忆", "Pending memories"),
+        ("采纳或经确认清空本地待审记忆。", "Approve pending local memories or clear them after confirmation."),
+        {"approve-inbox": (), "clear-inbox": ()},
+        {"confirmation_code": _CODE},
+    ),
+    "worker_ctl": _ApiTool(
+        "scripts/worker_ctl.py",
+        ("分身控制", "Worker controls"),
+        ("查询分身的状态和计数。", "Read isolated Worker status and counters."),
+        {"status": ()},
+        {},
+    ),
+}
+
+_OPTIONAL_FIELDS = {
+    ("todo_manage", "add"): ("date", "tier"),
+    ("timer_remind", "list"): ("all",),
+    ("memory_drawer", "record"): ("drawer", "direction", "date"),
+    ("memory_drawer", "query"): ("drawer", "start", "end", "limit"),
+    ("memory_recall", "query"): ("limit",),
+    ("pc_control", "top-procs"): ("limit",),
+    ("pc_control", "prepare"): ("delay", "target"),
+    ("pc_control", "shutdown"): ("delay",),
+    ("pc_control", "reboot"): ("delay",),
+    ("session_ctl", "set-mode"): ("effort", "channel"),
+    ("session_ctl", "reset-topic"): ("channel",),
+    ("notify_wechat", "send"): ("image", "file", "confirmation_code"),
+    ("feishu_doc", "doc-create"): ("content", "confirmation_code"),
+    ("feishu_doc", "doc-append"): ("confirmation_code",),
+    ("feishu_send_or_drive", "send-text"): ("confirmation_code",),
+    ("feishu_send_or_drive", "send-image"): ("caption", "confirmation_code"),
+    ("feishu_send_or_drive", "send-file"): ("caption", "confirmation_code"),
+    ("feishu_send_or_drive", "drive-upload"): ("confirmation_code",),
+    ("memory_sync", "clear-inbox"): ("confirmation_code",),
+}
+
+_READ_ACTIONS = {
+    ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
+    ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
+    ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
+}
+
+_CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
+_TRUSTED_READ_ACTIONS = {("worker_ctl", "status")}
+_DEFAULT_ACTIONS = {"memory_recall": "query", "notify_wechat": "send"}
+_ACTION_ALIASES = {"drawers": "list", "recall": "query"}
+_FIELD_ALIASES = {
+    ("todo_manage", "add"): {"text": "content", "due": "date"},
+    ("timer_remind", "add"): {"text": "content"},
+    ("timer_remind", "cancel"): {"keyword": "target"},
+    ("memory_drawer", "record"): {"content": "text"},
+    ("memory_drawer", "query"): {"text": "query"},
+    ("pc_control", "clipboard-set"): {"text": "value"},
+    ("pc_control", "proxy"): {"setting": "value"},
+    ("pc_control", "uu"): {"setting": "value"},
+    ("pc_control", "media"): {"setting": "value"},
+    ("pc_control", "app-open"): {"value": "alias"},
+    ("pc_control", "app-close"): {"value": "alias"},
+}
+_OUTBOUND_TIMEOUT_SECONDS = 300
+_ATTACHMENT_MAX_BYTES = 30_000_000
+_OUTPUT_MAX_CHARS = 256_000
+_DISPATCH_LOCK = threading.RLock()
+_PENDING_APPROVALS: dict[str, tuple[float, bytes]] = {}
+_SYSTEM_ENV = frozenset({
+    "PATH", "PATHEXT", "OS", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+    "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+    "PROGRAMFILES(X86)", "PROGRAMW6432", "NUMBER_OF_PROCESSORS", "LANG", "LC_ALL", "TZ", "DISPLAY", "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "JARVIS_LANG", "JARVIS_TEST_MODE",
+})
+_SETTINGS_ENV = {"JARVIS_ENV_FILE", "JARVIS_CONFIG_TOML"}
+_NETWORK_ENV = {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"}
+_TOOL_ENV = {
+    "pc_control": _SETTINGS_ENV | {"JARVIS_PROXY_CLIENT_EXE", "JARVIS_PROXY_API_SECRET", "JARVIS_UU_EXE", "JARVIS_THESIS_DIR"},
+    "notify_wechat": _SETTINGS_ENV | _NETWORK_ENV | {
+        "WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USER", "WECOM_PROXY_URL", "PUSHPLUS_TOKEN",
+        "JARVIS_MOBILE_TOKEN", "JARVIS_CLOUD_HOST", "JARVIS_CLOUD_PORT", "JARVIS_CLOUD_BASE_URL", "JARVIS_CLOUD_SCHEME",
+    },
+    "feishu_doc": _SETTINGS_ENV | _NETWORK_ENV | {
+        "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_RECEIVE_ID", "FEISHU_RECEIVE_ID_TYPE", "FEISHU_USER_OPEN_ID",
+        "FEISHU_FOLDER_TOKEN", "MAIL_USER",
+    },
+    "worker_ctl": {"WORKER_CONTROL_TOKEN", "WORKER_CTL_PORT"},
+}
+_TOOL_ENV["feishu_send_or_drive"] = _TOOL_ENV["feishu_doc"]
+
+
+def get_tool_display_name(name: str, lang: str | None = None) -> str:
+    """Return a localized, human-readable name for runtime progress."""
+    en = _eff_lang(lang) == "en"
+    tool = _API_TOOLS.get(name)
+    return tool.label[int(en)] if tool else ("Tool" if en else "工具")
+
+
+def _disabled_tools(data_dir: Path | str | None = None) -> set[str]:
+    active = get_data_dir(auto_bootstrap=False)
+    instance = Path(data_dir).resolve() if data_dir is not None else active
+    isolated = instance != active
+    env_value = get_setting("JARVIS_DISABLED_TOOLS", env_file=instance / ".env" if isolated else None)
+    if env_value:
+        values = env_value.split(",")
+    else:
+        config = load_config_toml(instance / "config.toml" if isolated else None)
+        security = config.get("security")
+        values = security.get("disabled_tools", []) if isinstance(security, dict) else []
+        if isinstance(values, str):
+            values = values.split(",")
+    return {item.strip().casefold() for item in values if isinstance(item, str)} if isinstance(values, list) else set()
+
+
+def _api_tool_names(data_dir: Path | str | None = None) -> set[str]:
+    return (_API_TOOLS.keys() & (BASE_LOCAL_TOOLS | set(get_exposed_tool_names()))) - _disabled_tools(data_dir)
+
+
+def get_api_tool_schemas(
+    lang: str | None = None, *, format: str = "openai", data_dir: Path | str | None = None
+) -> list[dict]:
+    """Render deterministic function tool definitions for the selected API."""
+    if format not in {"openai", "anthropic", "gemini", "responses", "openai_responses"}:
+        raise ValueError("Unsupported tool schema format")
+    en = _eff_lang(lang) == "en"
+    schemas = []
+    for name in sorted(_api_tool_names(data_dir)):
+        tool = _API_TOOLS[name]
+        actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}
+        required_by_action = ", ".join(f"{action} ({', '.join(fields)})" for action, fields in actions.items() if fields)
+        action_desc = "Tool operation." if en else "工具动作。"
+        if required_by_action:
+            action_desc += (" Required fields by action: " if en else "各动作必填字段：") + required_by_action
+        params = {
+            "type": "object",
+            "properties": {"action": _enum(action_desc, *actions), **deepcopy(tool.fields)},
+            "required": [] if name in _DEFAULT_ACTIONS else ["action"],
+            "additionalProperties": False,
+        }
+        definition = {"name": name, "description": tool.description[int(en)], "parameters": params}
+        if format == "openai":
+            schemas.append({"type": "function", "function": definition})
+        elif format in {"responses", "openai_responses"}:
+            schemas.append({"type": "function", "strict": False, **definition})
+        elif format == "anthropic":
+            schemas.append({"name": name, "description": definition["description"], "input_schema": params})
+        else:
+            schemas.append(definition)
+    return schemas
+
+
+def _tool_result(status: str, message: str, *, output: str = "", **extra) -> dict:
+    return {"ok": status == "success", "status": status, "message": message, "output": output, **extra}
+
+
+def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments)
+    if not isinstance(arguments, dict):
+        raise ValueError("工具参数须为 JSON 对象。")
+    args = dict(arguments)
+    action = args.pop("action", _DEFAULT_ACTIONS.get(name))
+    if not isinstance(action, str):
+        raise ValueError("缺少有效的工具动作。")
+    action = action.replace("_", "-")
+    action = _ACTION_ALIASES.get(action, action)
+    tool = _API_TOOLS[name]
+    if action not in tool.actions:
+        raise ValueError("工具动作不在允许列表内。")
+    for alias, field in _FIELD_ALIASES.get((name, action), {}).items():
+        if alias in args and field not in args:
+            args[field] = args.pop(alias)
+
+    required = set(tool.actions[action])
+    if required - args.keys() or args.keys() - (required | set(_OPTIONAL_FIELDS.get((name, action), ()))):
+        raise ValueError("参数与所选动作不匹配。")
+    for key, value in args.items():
+        schema = tool.fields[key]
+        if schema["type"] == "integer":
+            if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
+                raise ValueError(f"{key} 超出允许的整数范围。")
+        elif schema["type"] == "boolean":
+            if type(value) is not bool:
+                raise ValueError(f"{key} 须为布尔值。")
+        elif (
+            not isinstance(value, str) or not value.strip() or any(ord(ch) < 32 and ch not in "\n\t\r" for ch in value)
+            or not schema.get("minLength", 1) <= len(value) <= schema.get("maxLength", 6000)
+            or ("enum" in schema and value not in schema["enum"])
+            or ("pattern" in schema and re.fullmatch(schema["pattern"], value) is None)
+        ):
+            raise ValueError(f"{key} 的值无效。")
+        elif key in {"date", "due", "start", "end"}:
+            date.fromisoformat(value)
+    return action, args
+
+
+def _data_path(base: Path, relative: str, *, check_children: bool = False) -> Path:
+    target = require_plain_path(base / relative)
+    if not target.is_relative_to(base):
+        raise ValueError("数据路径超出允许范围。")
+    paths = [target]
+    for item in paths:
+        plain = require_plain_path(item)
+        if plain.is_file() and plain.stat().st_nlink > 1:
+            raise ValueError("数据文件包含硬链接。")
+        if check_children and plain.is_dir():
+            paths.extend(plain.iterdir())
+    return target
+
+
+def _attachment_path(value: str, base: Path) -> Path:
+    raw = Path(value)
+    if raw.as_posix().startswith("//") or (raw.drive and not raw.is_absolute()) or ".." in raw.parts:
+        raise ValueError("附件须位于 Jarvis 工作目录。")
+    workspaces = tuple(dict.fromkeys((base / "workspace", _ROOT / "workspace")))
+    if raw.is_absolute():
+        candidates = (raw,)
+    else:
+        candidates = tuple(root / raw for root in workspaces)
+        if raw.parts and raw.parts[0] == "workspace":
+            candidates = (_ROOT / raw, base / raw, *candidates)
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved = require_plain_path(candidate)
+        for root in workspaces:
+            if not resolved.is_relative_to(root):
+                continue
+            rel = resolved.relative_to(root)
+            if any(part.startswith(".") or ":" in part for part in rel.parts) or resolved.suffix.lower() in {
+                ".key", ".pem", ".pfx", ".p12", ".kdbx", ".env", ".db", ".sqlite", ".sqlite3",
+            }:
+                raise ValueError("附件路径包含受保护的文件。")
+            info = resolved.stat()
+            if info.st_nlink != 1 or info.st_size > _ATTACHMENT_MAX_BYTES:
+                raise ValueError("附件超出允许范围。")
+            return resolved
+    raise ValueError("附件须为 Jarvis 工作目录中的现有文件。")
+
+
+def _doc_id(value: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]{8,128}", value):
+        return value
+    ref = urlsplit(value)
+    if ref.scheme != "https" or not ref.hostname or ref.username or ref.password or ref.port not in (None, 443):
+        raise ValueError("请输入有效的飞书文档链接或 ID。")
+    host = ref.hostname.lower()
+    if not any(host == domain or host.endswith("." + domain) for domain in ("feishu.cn", "larksuite.com")):
+        raise ValueError("请输入有效的飞书文档链接或 ID。")
+    match = re.fullmatch(r"/docx/([A-Za-z0-9_-]{8,128})/?", ref.path)
+    if not match:
+        raise ValueError("请输入有效的飞书文档链接或 ID。")
+    return match[1]
+
+
+def _options(args: dict, fields: tuple[str, ...]) -> list[str]:
+    return [f"--{key.replace('_', '-')}={args[key]}" for key in fields if key in args]
+
+
+def _single_line(*values: str) -> None:
+    if any(len(value.splitlines()) != 1 for value in values):
+        raise ValueError("该字段须为单行文本。")
+
+
+def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tuple[list[str], tuple[Path, ...]]:
+    if name == "todo_manage":
+        if action == "ack-mail":
+            if args["keyword"].strip().casefold() in {"all", "*", "全部", "邮件"}:
+                raise ValueError("请填写具体邮件关键词。")
+            _data_path(base, "scripts/.mail_state.json")
+            _data_path(base, "dashboard/TODAY.md")
+            _data_path(base, "memory/vault", check_children=True)
+            return ["--local-todos", f"--ack-mail={args['keyword']}"], ()
+        _data_path(base, "dashboard/todos.md")
+        if action == "list":
+            return ["--local-todos", "--list-todos"], ()
+        if action == "add":
+            _single_line(args["content"])
+            fields = {**args, **({"due": args["date"]} if "date" in args else {})}
+            return ["--local-todos", f"--add-todo={args['content']}", *_options(fields, ("due", "tier"))], ()
+        if action in {"snooze", "defer"}:
+            if args["keyword"].startswith("-"):
+                raise ValueError("待办关键词不能以连字符开头。")
+            return ["--local-todos", f"--{action}", args["keyword"], args["date"]], ()
+        return ["--local-todos", f"--{action}={args['keyword']}"], ()
+    if name == "timer_remind":
+        _data_path(base, "memory/reminders.json")
+        if action == "add":
+            return _options(args, ("at",)) + [f"--add={args['content']}"], ()
+        if action == "list":
+            return (["--list", "--all"] if args.get("all") else ["--list"]), ()
+        return [f"--cancel={args['target']}"], ()
+    if name == "memory_drawer":
+        _data_path(base, "memory/drawers", check_children=action == "record")
+        for leaf in ("memory_tree.db", "memory_tree.db-wal", "memory_tree.db-shm"):
+            _data_path(base, "memory/" + leaf)
+        if action == "list":
+            return ["drawers", "--json"], ()
+        if action == "record":
+            return [action, "--json", *_options(args, ("drawer", "direction", "date")), "--", args["text"]], ()
+        return [action, "--json", *_options(args, ("drawer", "start", "end", "limit")), "--", args["query"]], ()
+    if name == "memory_recall":
+        for folder in ("memory/vault", "memory/drawers", "logs/blackbox"):
+            _data_path(base, folder, check_children=True)
+        for leaf in ("memory/.memory_fts.db", "memory/.memory_fts.db-wal", "memory/.memory_fts.db-shm", "memory/memory_tree.db",
+                     "memory/memory_tree.db-wal", "memory/memory_tree.db-shm", "dashboard/TODAY.md", "logs"):
+            _data_path(base, leaf)
+        for archive in (base / "logs").glob("20*.md"):
+            _data_path(base, archive.relative_to(base).as_posix())
+        return [f"--recall={args['query']}", *_options(args, ("limit",))], ()
+    if name == "capability_scout":
+        for leaf in ("memory/vault/capabilities.md", "memory/vault/INDEX.md"):
+            _data_path(base, leaf)
+        if action == "list":
+            return ["--list"], ()
+        _single_line(args["task"], args["gap"])
+        return ["--record-only", *_options(args, ("task", "gap"))], ()
+    if name == "pc_control":
+        return _pc_argv(action, args, base), ()
+    if name == "session_ctl":
+        state = _data_path(base, "memory/.session_ctl_pending.json")
+        env["JARVIS_SESSION_CTL_FILE"] = str(state)
+        command = [action]
+        if action == "set-mode":
+            command.append(args["mode"])
+        return command + _options(args, ("channel", "effort")), ()
+    if name == "memory_sync":
+        _data_path(base, "memory/inbox.md")
+        if action == "approve-inbox":
+            for leaf in ("thesis", "work", "finance", "people", "life"):
+                _data_path(base, f"memory/vault/{leaf}.md")
+        return ["--inbox-only", f"--{action}"], ()
+    if name == "worker_ctl":
+        return [action], ()
+    if name == "notify_wechat":
+        files = {key: _attachment_path(args[key], base) for key in ("image", "file") if key in args}
+        return ["--single-recipient", *_options({**args, **files}, ("title", "body", "image", "file"))], tuple(files.values())
+    if name == "feishu_doc":
+        fields = {**args, **({"doc": _doc_id(args["doc"])} if "doc" in args else {})}
+        return [action, *_options(fields, ("doc", "title", "content"))], ()
+    if action == "send-text":
+        return [action, *_options(args, ("text",))], ()
+    file = _attachment_path(args["path"], base)
+    return [action, *_options({**args, "path": file}, ("path", "caption"))], (file,)
+
+
+def _pc_argv(action: str, args: dict, base: Path) -> list[str]:
+    if action in _PC_HIGH_RISK or action in {"prepare", "confirm", "cancel-pending"}:
+        _data_path(base, "memory/.pc_ctl_pending.json")
+    if action in _PC_HIGH_RISK or action == "prepare":
+        operation = args.get("operation", action)
+        if (operation == "kill-proc") != ("target" in args) or ("delay" in args and operation not in {"shutdown", "reboot"}):
+            raise ValueError("高危操作的进程名或延时参数无效。")
+        return ["prepare", operation, *_options(args, ("delay", "target"))]
+    if action == "confirm":
+        if len(args["code"]) != 4:
+            raise ValueError("电脑操作确认码格式无效。")
+        return [action, args["code"]]
+    if action in {"media", "proxy", "uu"}:
+        setting = args["value"]
+        if action != "media" and setting not in {"status", "on", "off"}:
+            raise ValueError("开关仅支持 status、on、off。")
+        if action == "media" and setting not in {"mute", "vol-down", "vol-up", "next", "prev", "play-pause"}:
+            raise ValueError("媒体操作无效。")
+        return [action, setting]
+    if action in {"app-open", "app-close"}:
+        if action == "app-close" and args["alias"] not in _PC_APPS:
+            raise ValueError("只支持关闭白名单中的应用。")
+        return [action, args["alias"]]
+    if action == "clipboard-set":
+        return [action, "--", args["value"]]
+    return [action, *_options(args, ("limit",))]
+
+
+def _user_confirmed(code: str, user_text: str) -> bool:
+    if not isinstance(user_text, str):
+        return False
+    return re.fullmatch(rf"(?:(?i:confirm|(?:请)?确认(?:码)?)\s*[:：]?\s*)?{re.escape(code)}[。.!！]?", user_text.strip()) is not None
+
+
+def _approval_preview(name: str, action: str, args: dict, files: tuple[Path, ...]) -> str:
+    from scripts.memory_index import redact_secrets
+
+    def clip(value: str, limit: int = 100) -> str:
+        text = " ".join(redact_secrets(value).split())
+        return text if len(text) <= limit else text[:limit] + "…"
+
+    attachments = "、".join(f"「{clip(file.name, 60)}」" for file in files)
+    if name == "notify_wechat":
+        summary = f"向已配置的微信收件人发送「{clip(args['title'], 60)}」，正文「{clip(args['body'])}」"
+        return summary + (f"，附件 {attachments}" if attachments else "")
+    if name == "feishu_doc" and action == "doc-create":
+        content = clip(args.get("content", ""))
+        return f"创建飞书文档「{clip(args['title'], 60)}」" + (f"，正文「{content}」" if content else "")
+    if name == "feishu_doc":
+        return f"向飞书文档「{_doc_id(args['doc'])}」追加「{clip(args['content'])}」"
+    if name == "memory_sync":
+        return "清空本地待审记忆"
+    if action == "send-text":
+        return f"向已配置的飞书会话发送「{clip(args['text'])}」"
+    if action == "drive-upload":
+        return f"上传 {attachments} 至已配置的飞书云盘"
+    caption = clip(args.get("caption", ""))
+    return f"向已配置的飞书会话发送 {attachments}" + (f"，说明「{caption}」" if caption else "")
+
+
+def _approval(
+    name: str, action: str, args: dict, base: Path, env: dict, argv: list[str], files: tuple[Path, ...], user_text: str
+) -> dict | None:
+    code = args.get("confirmation_code", "")
+    tool_environment = sorted((key, value) for key, value in env.items() if key.upper() in _TOOL_ENV.get(name, ()))
+    fingerprint = hashlib.sha256(json.dumps([name, str(base), argv, tool_environment], ensure_ascii=False).encode("utf-8"))
+    if (name, action) == ("memory_sync", "clear-inbox"):
+        inbox = _data_path(base, "memory/inbox.md")
+        files = (inbox,) if inbox.is_file() else ()
+    for file in files:
+        fingerprint.update(sha256_file(file))
+    digest = fingerprint.digest()
+    now = time.monotonic()
+    for token, (expires, _) in tuple(_PENDING_APPROVALS.items()):
+        if expires <= now:
+            del _PENDING_APPROVALS[token]
+    if code:
+        if _user_confirmed(code, user_text) and _PENDING_APPROVALS.get(code, (0.0, b""))[1] == digest:
+            del _PENDING_APPROVALS[code]
+            return None
+        return _tool_result("blocked", "请在当前消息中提供与待确认操作匹配的确认码。")
+    if len(_PENDING_APPROVALS) >= 64:
+        del _PENDING_APPROVALS[next(iter(_PENDING_APPROVALS))]
+    token = secrets.token_hex(6).upper()
+    _PENDING_APPROVALS[token] = (now + _OUTBOUND_TIMEOUT_SECONDS, digest)
+    message = f"请确认{_approval_preview(name, action, args, files)}。5 分钟内回复「确认 {token}」。"
+    return _tool_result("confirmation_required", message, confirmation_required=True, confirmation_code=token, pending=True)
+
+
+def _process_output(name: str, action: str, process: subprocess.CompletedProcess, read_only: bool) -> dict:
+    from scripts.memory_index import redact_secrets
+
+    source = process.stdout or process.stderr or ""
+    output = redact_secrets(source.strip())
+    if len(output) > _OUTPUT_MAX_CHARS:
+        output = output[:_OUTPUT_MAX_CHARS] + "\n[输出已截断]"
+    data = None
+    if name in {"pc_control", "session_ctl", "worker_ctl"}:
+        try:
+            value = json.loads(output)
+            if isinstance(value, dict):
+                data = value
+        except ValueError:
+            pass
+    if process.returncode != 0 or (data is not None and data.get("ok") is False):
+        if name == "pc_control" and action == "confirm":
+            output = ""
+        elif output.startswith("Traceback (most recent call last):"):
+            output = output.rsplit("\n", 1)[-1]
+        return _tool_result("error", "工具执行失败。", output=output, returncode=process.returncode, tainted=read_only)
+    if name == "pc_control" and action in _PC_HIGH_RISK | {"prepare"}:
+        code = data.get("code") if data else ""
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9A-F]{4}", code):
+            return _tool_result("error", "电脑操作没有返回有效的确认码。")
+        summary = str(data.get("summary") or "")
+        return _tool_result(
+            "confirmation_required", f"{summary}。5 分钟内回复「确认 {code}」。",
+            confirmation_required=True, confirmation_code=code, pending=True, summary=summary,
+        )
+    return _tool_result(
+        "success", "工具已执行。", output=output, returncode=process.returncode,
+        tainted=read_only and (name, action) not in _TRUSTED_READ_ACTIONS,
+    )
+
+
+def execute_structured_tool(
+    name: str, arguments: dict | str, *, user_text: str = "", tainted: bool = False, data_dir: Path | str | None = None
+) -> dict:
+    """Validate and run a registered tool with an argument vector and the API safety boundary."""
+    if not isinstance(name, str) or name not in _api_tool_names(data_dir):
+        return _tool_result("blocked", "此工具当前不可用。")
+    try:
+        action, args = _call_arguments(name, arguments)
+    except (TypeError, ValueError):
+        return _tool_result("error", "工具参数无效。")
+    read_only = (name, action) in _READ_ACTIONS or (
+        name == "pc_control" and action in {"proxy", "uu"} and args.get("value") == "status"
+    )
+    if tainted and (not read_only or name == "feishu_doc"):
+        return _tool_result("blocked", "当前上下文含不受信任的内容，请用新的用户消息发起操作。")
+    if name == "pc_control" and action == "confirm" and not _user_confirmed(args["code"], user_text):
+        return _tool_result("blocked", "请在当前消息中提供电脑操作的确认码。")
+
+    with _DISPATCH_LOCK:
+        started = None
+        try:
+            base = require_plain_path(Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False))
+            private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
+            if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
+                raise ValueError("数据目录超出允许范围。")
+            if not read_only and name in {"todo_manage", "pc_control", "memory_sync"}:
+                _data_path(base, "logs/blackbox", check_children=True)
+            allowed_env = _SYSTEM_ENV | _TOOL_ENV.get(name, set())
+            env = {
+                key: value for key, value in os.environ.items() if key.upper() in allowed_env
+            }
+            env.update(JARVIS_DATA_DIR=str(base), JARVIS_AUTO_BOOTSTRAP="0", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+            argv, files = _tool_argv(name, action, args, base, env)
+            if (name, action) in _CONFIRM_ACTIONS:
+                gate = _approval(name, action, args, base, env, argv, files, user_text)
+                if gate is not None:
+                    return gate
+            launcher = find_python_cli()
+            python_args = ["-3"] if Path(launcher).stem.lower() == "py" else []
+            executable = require_plain_path(_ROOT / _API_TOOLS[name].file)
+            started = time.monotonic()
+            process = subprocess.run(
+                [launcher, *python_args, str(executable), *argv], cwd=str(_ROOT), shell=False, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env,
+            )
+        except subprocess.TimeoutExpired:
+            result = _tool_result("error", "工具执行超时，请先核对操作状态。")
+        except (OSError, RuntimeError, ValueError):
+            result = _tool_result("error", "工具无法执行，请核对参数和运行环境。")
+        else:
+            result = _process_output(name, action, process, read_only)
+        if started is not None:
+            tier = "read" if read_only else "write"
+            if (name, action) in _CONFIRM_ACTIONS or (name == "pc_control" and action in _PC_HIGH_RISK | {"prepare", "confirm"}):
+                tier = "confirm"
+            record_tool_call(base, tool=name, tier=tier, duration_ms=round((time.monotonic() - started) * 1000), ok=result["ok"])
+        return result

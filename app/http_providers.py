@@ -14,10 +14,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from app.api_tool_loop import plain_api_reply, run_api_tool_loop
 from app.config import ENV_FILE
 
 
@@ -341,13 +342,14 @@ def execute_protocol_call_sync(
     temperature: float = 0.3,
     effort: str = "medium",
     timeout_sec: float = 90.0,
-) -> tuple[str, float]:
+    tool_request: tuple[str, dict, dict] | None = None,
+) -> tuple[str | Mapping, float]:
     """同步执行通用多协议 HTTP 调用，返回 `(reply_text, latency_ms)`。"""
     import app.brain_config as _bc
 
     if not api_key or not api_key.strip():
         raise RuntimeError("未配置 API Key。")
-    url, headers, payload = _bc.build_protocol_request(
+    url, headers, payload = tool_request or _bc.build_protocol_request(
         protocol=protocol,
         base_url=base_url,
         api_key=api_key,
@@ -375,11 +377,11 @@ def execute_protocol_call_sync(
             data = json.loads(raw_text)
             if not isinstance(data, Mapping):
                 raise RuntimeError("响应 JSON 非对象格式")
-            reply = _bc.parse_protocol_response(protocol, data)
+            reply = data if tool_request is not None else _bc.parse_protocol_response(protocol, data)
             return reply, elapsed_ms
         except urllib.error.HTTPError as he:
             try:
-                err_body = he.read().decode("utf-8", errors="replace")[:260]
+                err_body = he.read(4096).decode("utf-8", errors="replace")
             except Exception:
                 err_body = str(he)
             clean_err = _bc.scrub_secret(err_body, api_key)
@@ -510,6 +512,10 @@ class CustomApiRunner:
         guard_alerts: list[str],
         attachments: list[Path] | None = None,
         recent_handoff: str = "",
+        *,
+        on_progress: Callable[[str], None] | None = None,
+        user_text: str | None = None,
+        tainted: bool = False,
     ) -> str:
         import app.brain_config as _bc
 
@@ -544,10 +550,10 @@ class CustomApiRunner:
             include_agents=False,
             recent_handoff=recent_handoff,
             split_layout=True,
+            api_mode=True,
         )
         history = () if recent_handoff else tuple(self._recent_turns[-3:])
-        reply, _ms = await asyncio.to_thread(
-            _bc.execute_protocol_call_sync,
+        inference = dict(
             protocol=spec["protocol"],
             base_url=spec["base_url"],
             api_key=spec["api_key"],
@@ -562,7 +568,22 @@ class CustomApiRunner:
             effort=str(getattr(route, "effort", "medium") or "medium"),
             timeout_sec=110.0,
         )
-        clean_reply = reply.strip() or "已完成。"
+        if spec["protocol"] in {"openai", "anthropic"}:
+            request_fields = {key: value for key, value in inference.items()
+                              if key not in {"use_proxy", "timeout_sec"}}
+            url, headers, payload = _bc.build_protocol_request(**request_fields)
+
+            def send(request: dict) -> str | Mapping:
+                return _bc.execute_protocol_call_sync(**inference, tool_request=(url, headers, request))[0]
+
+            clean_reply = await run_api_tool_loop(
+                send, payload, endpoint=url, protocol=spec["protocol"],
+                user_text=prompt if user_text is None else user_text,
+                tainted=tainted or bool(attachments), on_status=on_progress,
+            )
+        else:
+            reply, _ms = await asyncio.to_thread(_bc.execute_protocol_call_sync, **inference)
+            clean_reply = plain_api_reply(str(reply))
         self._recent_turns.append((prompt, clean_reply))
         if len(self._recent_turns) > 3:
             self._recent_turns = self._recent_turns[-3:]

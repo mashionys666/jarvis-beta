@@ -1,15 +1,17 @@
 Option Explicit
-Dim sh, fso, rootDir, envPyw, venvPyw, pyw, rc, q, cmd
+Dim sh, fso, processEnv, rootDir, envPyw, venvPyw, pyw, rc, q, cmd
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 rootDir = fso.GetParentFolderName(WScript.ScriptFullName)
 q = Chr(34)
-envPyw = sh.Environment("PROCESS")("JARVIS_PYTHONW_EXE")
+Set processEnv = sh.Environment("PROCESS")
+envPyw = processEnv("JARVIS_PYTHONW_EXE")
 venvPyw = fso.BuildPath(rootDir, ".venv\Scripts\pythonw.exe")
-If envPyw <> "" And fso.FileExists(envPyw) Then
-    pyw = q & envPyw & q
-ElseIf fso.FileExists(venvPyw) Then
+If fso.FileExists(venvPyw) Then
     pyw = q & venvPyw & q
+    processEnv("JARVIS_PYTHONW_EXE") = venvPyw
+ElseIf envPyw <> "" And fso.FileExists(envPyw) Then
+    pyw = q & envPyw & q
 Else
     rc = sh.Run("where.exe pyw.exe", 0, True)
     If rc = 0 Then

@@ -718,7 +718,7 @@ class ColloquialUpgradeAndZeroLeakEscalateTests(unittest.TestCase):
         dom_runner = backends.DomesticOpenAIRunner()
         seen_msgs: list[list[dict]] = []
 
-        def _fake_dom_sync(_url, _key, _model, messages):
+        def _fake_dom_sync(_url, _key, _model, messages, *, tools=None):
             seen_msgs.append(messages)
             return "实测答复"
 

@@ -308,7 +308,7 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
 
             captured_messages: list[list[dict]] = []
 
-            def _fake_domestic_http(_url, _api_key, _model, messages):
+            def _fake_domestic_http(_url, _api_key, _model, messages, *, tools=None):
                 captured_messages.append(messages)
                 user_ctx = messages[-1]["content"]
                 if "2026-11-30" in user_ctx and "12.50" in user_ctx and "40.50" in user_ctx:

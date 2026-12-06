@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import os
+import secrets
+import string
 import sys
 from collections.abc import Mapping
 from typing import Any
@@ -12,21 +15,26 @@ from app.peer_bridge import PeerRelayClient, PeerRelayError
 from core.identity import (
     ensure_agent_identity, get_identity_data_dir, list_peers, remove_peer, update_agent_profile, validate_display_text,
 )
+from core.peer_crypto import seal_for_relay, tenant_credentials_aad
+from core.peer_protocol import tenant_slot_for_instance
 from core.peer_settings import get_relay_settings, normalize_relay_url, save_relay_settings
 
+_TENANT_ROUTES = {"/api/identity/tenant/" + action for action in ("prepare", "upsert", "test-push")}
 _ROUTES = {
+    *(("POST", path) for path in _TENANT_ROUTES),
     ("GET", "/api/identity/state"), ("POST", "/api/identity"), ("POST", "/api/identity/save"), ("POST", "/api/identity/peer/remove"),
     ("POST", "/api/identity/pair/create"), ("POST", "/api/identity/pair/claim"), ("POST", "/api/identity/pair/status"),
 }
 
 
-def notify_hud_identity_changed(data_dir=None, *, action: str = "RELOAD_IDENTITY") -> bool:
+def notify_hud_identity_changed(data_dir=None, *, action: str = "RELOAD_IDENTITY", reload_theme: bool = False) -> bool:
     if os.environ.get("JARVIS_TEST_MODE") == "1" or get_identity_data_dir(data_dir) != get_identity_data_dir():
         return False
     try:
         from core.ipc_bus import IpcBusClient
 
-        reply = IpcBusClient().call("hud.control", {"action": action}, timeout=0.4)
+        request = {"action": action, "reload_theme": True} if reload_theme else {"action": action}
+        reply = IpcBusClient().call("hud.control", request, timeout=0.4)
         return bool(reply and reply.get("ok"))
     except Exception:
         return False
@@ -71,6 +79,52 @@ def _save_identity(body: dict, data_dir, env_path) -> dict:
     return {"state": identity_state(data_dir, env_path=env_path), "hud_notified": notify(data_dir)}
 
 
+def generate_wecom_callback_credentials() -> dict[str, str]:
+    alphabet = string.ascii_letters + string.digits
+    return {"wecom_token": "".join(secrets.choice(alphabet) for _ in range(24)),
+            "wecom_aes_key": base64.b64encode(os.urandom(32)).decode("ascii").rstrip("=")}
+
+
+def _tenant_wizard(path: str, body: dict, data_dir, env_path) -> dict:
+    peer = next((item for item in list_peers(data_dir) if item["instance_id"] == body.get("instance_id")), None)
+    if peer is None:
+        raise ValueError("请先选择已配对的家庭管家。")
+    client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+    prepare = path.endswith("/prepare")
+    if prepare:
+        client.register_self()
+    elif body.get("relay_url") != client.url:
+        raise ValueError("中继地址已变更。请重新选择管家并复制新的回调 URL。")
+    info = client.post("/api/diplomat/tenant/info", {}, timeout=10)
+    relay_key = client.pin_box_key(info.get("relay_box_pubkey_hex"))
+    instance_id = peer["instance_id"]
+    if not isinstance(info.get("tenants"), list):
+        raise PeerRelayError(0, "中继返回的家庭管家列表无效。")
+    slot = tenant_slot_for_instance(instance_id, info["tenants"])
+    callback_url = f"{client.url}/wecom/tenant/{slot}"
+    if prepare:
+        return {"slot": slot, "relay_url": client.url, "callback_url": callback_url,
+                "default_corp_id": info.get("default_corp_id") is True, **generate_wecom_callback_credentials()}
+    if body.get("slot") != slot:
+        raise ValueError("回调路径已变更。请重新选择管家并复制更新后的 URL。")
+    if path.endswith("/test-push"):
+        return client.post("/api/diplomat/tenant/test-push", {"instance_id": instance_id, "slot": slot}, timeout=20)
+    fields = ("wecom_corp_id", "wecom_agent_id", "wecom_secret", "wecom_token", "wecom_aes_key", "owner_userid")
+    credentials = {field: body.get(field, "") for field in fields}
+    if any(not isinstance(value, str) or len(value) > 512 for value in credentials.values()):
+        raise ValueError("请核对企业微信配置字段。")
+    primary = ensure_agent_identity(data_dir)["instance_id"]
+    peer_key = peer["pubkey_hex"]
+    sealed = seal_for_relay(relay_key, credentials, aad=tenant_credentials_aad(primary, instance_id, peer_key))
+    saved = client.post("/api/diplomat/tenant/upsert",
+                        {"instance_id": instance_id, "pubkey_hex": peer_key, "agent_name": peer["agent_name"],
+                         "slot": slot, "sealed_credentials": sealed}, timeout=25)
+    if (saved.get("slot") != slot or not isinstance(saved.get("owner_userid"), str)
+            or saved.get("callback_path") != f"/wecom/tenant/{slot}"):
+        raise PeerRelayError(0, "中继返回的绑定结果无效。请核对回调路径后重试。")
+    return {**saved, "callback_url": callback_url}
+
+
 def handle_identity_api(request, path: str) -> bool:
     method = request.command
     if (method, path) not in _ROUTES:
@@ -91,6 +145,8 @@ def handle_identity_api(request, path: str) -> bool:
             if path == "/api/identity" and body.get("action") != "save_profile":
                 raise ValueError("Unknown identity action")
             result = _save_identity(body, data_dir, env_path)
+        elif path in _TENANT_ROUTES:
+            result = _tenant_wizard(path, body, data_dir, env_path)
         elif path.endswith("/remove"):
             instance_id = body.get("instance_id")
             if not isinstance(instance_id, str):

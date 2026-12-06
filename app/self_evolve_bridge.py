@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,29 @@ _EDIT_WISH = (
     r")|^(?:please\s+)?(?:update|modify|change|edit|upgrade|add\s+.{1,50}\s+to)\s+"
     rf"(?:{{agent}}(?:'s)?(?![a-z0-9_])|your own\b|[`'\"“‘「『]?(?:{_RULE_NAMES}))"
 )
+_THEME_SURFACE = r"(?:桌面(?:端)?|总览[舱仓]|悬浮窗|驾驶舱|界面|窗口|全局|聊天窗|HUD|Cockpit)"
+_THEME_SURFACES = rf"{_THEME_SURFACE}(?:\s*[、,，/+和及与跟]\s*{_THEME_SURFACE})*"
+_THEME_NAME = r"(?:主题(?:色|颜色)?|配色|颜色|皮肤|外观|样式)"
+_THEME_EDIT = r"(?:改|换|调|设|刷|切换|调整|设置)"
+_THEME_DESTINATION = r"\s*(?:成|为|到)\s*"
+_THEME_CHANGE = rf"\s*{_THEME_EDIT}{_THEME_DESTINATION}"
+_THEME_WISH = re.compile(
+    r"^(?:请(?:你)?|帮我|给我|能(?:否|不能))?\s*(?:(?:把|将)\s*)?(?:"
+    rf"(?:{_THEME_SURFACES}\s*的?\s*)?{_THEME_NAME}{_THEME_CHANGE}\S|"
+    rf"{_THEME_EDIT}\s*(?:{_THEME_SURFACES}\s*的?\s*)?{_THEME_NAME}{_THEME_DESTINATION}\S|"
+    rf"{_THEME_SURFACES}{_THEME_CHANGE}[^，,。！？!?\n]{{0,24}}(?:色|主题|配色|皮肤)|"
+    rf"{_THEME_EDIT}(?:成|为|个)?\s*[^，,。！？!?\n]{{1,16}}(?:色系|配色|主题|皮肤)"
+    r")|^(?:please\s+)?(?:change|set|switch|update)\s+(?:(?:the|your)\s+)?"
+    r"(?:(?:desktop|hud|cockpit)(?:\s+and\s+(?:desktop|hud|cockpit))?\s+)?"
+    r"(?:theme|colou?r scheme)\s+to\s+\S",
+    re.IGNORECASE,
+)
+_PRESENTATION_FILES = {
+    "app/cockpit_window.py", "app/jarvis_hud.py", "core/i18n.py", "core/theme.py",
+    "dashboard/jarvis_cockpit.html", "scripts/build_cockpit.py",
+}
+_PRESENTATION_PREFIXES = ("app/hud_", "locales/", "scripts/cockpit_")
+_HUD_THEME_SOURCES = {"app/hud_theme.py", "core/theme.py"}
 
 _CONFIRM = {"确认合入", "确认修改", "同意执行", "yes, apply"}
 _CANCEL = {"取消", "放弃修改", "算了", "cancel"}
@@ -47,6 +71,10 @@ _GATE_DETAILS = {
     "DIFF_CHANGED_DURING_TESTS": "回归测试期间草稿发生变化",
     "EMPTY_DIFF": "草稿没有文件变更",
 }
+
+
+class EvolutionCodingBackendMissingError(RuntimeError):
+    """No local coding backend is available for the evolution worktree."""
 
 
 def _read_intent(prompt: str) -> tuple[str, str]:
@@ -61,9 +89,23 @@ def _read_intent(prompt: str) -> tuple[str, str]:
         return "cancel", ""
     if slash := re.match(r"^/evolve(?:\s+|$)", header, re.IGNORECASE):
         return "wish", header[slash.end():].strip()
-    if persona_pattern(_EDIT_WISH).search(strip_address_prefix(header).replace("\\", "/")):
+    request = strip_address_prefix(header).replace("\\", "/")
+    if persona_pattern(_EDIT_WISH).search(request) or _THEME_WISH.search(request):
         return "wish", header
     return "", ""
+
+
+def _refresh_presentation(repo_root: Path | None, changed_files: list[str]) -> None:
+    if not any(path in _PRESENTATION_FILES or path.startswith(_PRESENTATION_PREFIXES) for path in changed_files):
+        return
+    with suppress(Exception):
+        from core.updater import _rebuild_cockpit
+
+        _rebuild_cockpit(repo_root or self_evolve.ROOT_DIR)
+    with suppress(Exception):
+        from scripts.cockpit_identity_api import notify_hud_identity_changed
+
+        notify_hud_identity_changed(action="RELOAD_CONFIG", reload_theme=bool(_HUD_THEME_SOURCES.intersection(changed_files)))
 
 
 class EvolutionBridge:
@@ -106,6 +148,8 @@ class EvolutionBridge:
             if not goal:
                 return "请在 /evolve 后写明希望调整的能力或文件。"
             return await self._draft(session, goal)
+        except EvolutionCodingBackendMissingError:
+            return "请先在「设置 → 账号与 API 渠道」登录 ChatGPT Codex 或 Google Antigravity。登录后，我就能替你调整自己的界面和功能。"
         except (OSError, RuntimeError, ValueError):
             return "自迭代操作遇到本地 Git 或执行错误。"
 
@@ -156,6 +200,7 @@ class EvolutionBridge:
                 await self.discard_pending(session)
             return result.error
         session.pending_evolution = None
+        await asyncio.to_thread(_refresh_presentation, self.repo_root, result.changed_files)
         files = "、".join(result.changed_files)
         lines = [f"已合入自迭代 {result.promoted_commit[:12]}。变更 {files}。"]
         if result.baseline_synced is False:
@@ -176,6 +221,7 @@ class EvolutionBridge:
         )
         if not result.ok:
             return result.error
+        await asyncio.to_thread(_refresh_presentation, self.repo_root, result.changed_files)
         files = "、".join(result.changed_files)
         tail = "\n完整性基准同步待完成。" if result.baseline_synced is False else ""
         return f"已回滚自迭代。当前提交 {result.rolled_back_to}。\n已恢复 {files}。{tail}"

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
+import threading
+from contextlib import suppress
 from pathlib import Path
 
+from app.brain_config import inspect_agy_status, inspect_codex_auth_status
 from app.orchestrator_helpers import _ChannelState
 from app.router import OrchestraBranch, RouteDecision
-from app.self_evolve_bridge import EvolutionBridge
+from app.self_evolve_bridge import EvolutionBridge, EvolutionCodingBackendMissingError
 from app.transcript import format_turn
 from core.agy_quota import mark_agy_bucket_exhausted_429
 from core.orchestra import AgentTask
+from core.task_journal import save_task_checkpoint
 
 
 class _OrchestratorExecution:
@@ -26,10 +32,17 @@ class _OrchestratorExecution:
     async def _edit_evolution_worktree(self, goal: str, worktree: Path) -> None:
         import app.backends as _b
 
+        if inspect_codex_auth_status().get("logged_in"):
+            provider, runner = "codex", _b.CodexRunner()
+        elif inspect_agy_status().get("logged_in"):
+            provider, runner = "agy", _b.AgyRunner()
+        else:
+            raise EvolutionCodingBackendMissingError()
         workload = _b.decide_route(goal, preclassified_slot="workload", allow_quota_shift=False)
-        route = next((node for node in (workload, *workload.fallbacks) if node.provider == "codex"), None)
+        route = next((node for node in (workload, *workload.fallbacks) if node.provider == provider), None)
         if route is None:
-            route = RouteDecision("codex", None, "high", "Codex · 工程档", "自迭代沙箱")
+            tag = "Codex" if provider == "codex" else "Antigravity"
+            route = RouteDecision(provider, None, "high", tag, "自迭代沙箱")
         self._emit_status("自迭代 · 隔离草稿", channel="desktop")
         prompt = (
             "Implement the owner's wish only in the current Jarvis Git worktree. "
@@ -37,7 +50,15 @@ class _OrchestratorExecution:
             "Make the edits and finish with a short summary.\n\n"
             f"Owner's wish\n{goal}"
         )
-        await _b.CodexRunner().ask_in_evolution_worktree(prompt, route, worktree)
+        await runner.ask_in_evolution_worktree(prompt, route, worktree)
+
+    def _journal_data_dir(self) -> Path | None:
+        import app.backends as _b
+
+        if _b._is_test_runtime() and not os.environ.get("JARVIS_DATA_DIR"):
+            if ledger_path := getattr(self, "_ledger_path", None):
+                return ledger_path.parent
+        return None
 
     async def _run_orchestra_turn(
         self,
@@ -279,6 +300,9 @@ class _OrchestratorExecution:
         drawer_context: str = "",
         game_active: bool = False,
         game_reason: str = "",
+        user_text: str | None = None,
+        tainted: bool = False,
+        checkpoint_allowed: bool = True,
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
@@ -306,6 +330,37 @@ class _OrchestratorExecution:
             )
 
         creator_extra_block = _b._active_creator_prompt_block(self._lineage_seal_path)
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        turn_started: float | None = None
+        active_attempt: int | None = None
+        last_progress_at = float("-inf")
+        last_step = ""
+
+        def publish(attempt: int, hint: str) -> None:
+            nonlocal last_progress_at, last_step
+            if active_attempt != attempt or not hint:
+                return
+            last_step = hint
+            now = _b.time.monotonic()
+            if now - last_progress_at >= 1.2:
+                last_progress_at = now
+                if ch.name == "desktop" and hasattr(self, "_emit_progress"):
+                    self._emit_progress(hint)
+
+        def save_progress() -> bool:
+            task_prompt = scope_prompt or prompt
+            if ch.name != "desktop" or game_active or not checkpoint_allowed or not task_prompt.strip():
+                return False
+            try:
+                save_task_checkpoint(
+                    task_prompt, last_step=last_step, attachments=attachments,
+                    project_dirs=getattr(ch, "active_project_dirs", ()), data_dir=self._journal_data_dir(),
+                )
+            except (OSError, ValueError) as exc:
+                _b.append_blackbox("中断检查点写入失败", f"- error: `{type(exc).__name__}`")
+                return False
+            return True
 
         for idx, route in enumerate(chain):
             if route.provider == "agy" and (agy_auth_expired or agy_offline_seen) and idx > 0:
@@ -324,6 +379,17 @@ class _OrchestratorExecution:
             ):
                 call_prompt = f"{call_prompt}\n\n{creator_extra_block}"
             attempt_started = _b.time.monotonic()
+            if turn_started is None:
+                turn_started = attempt_started
+            active_attempt = idx
+
+            def on_progress(hint: str, attempt: int = idx) -> None:
+                if threading.get_ident() == loop_thread:
+                    publish(attempt, hint)
+                else:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(publish, attempt, hint)
+
             try:
                 if route.provider == "orchestra":
                     route_handoff = handoff_ctx
@@ -354,6 +420,7 @@ class _OrchestratorExecution:
                         runner_kwargs["project_dirs"] = ch.active_project_dirs
                     if isinstance(runner, _b.AgyRunner):
                         runner_kwargs["scope_prompt"] = scope_prompt
+                        runner_kwargs["on_progress"] = on_progress
                         family = self._route_family(route)
                         if can_load_history:
                             try:
@@ -386,6 +453,16 @@ class _OrchestratorExecution:
                             route_handoff, _ = self._ensure_ledger().build_seed_context(ch.name, max_recent_tokens=4000)
                         except Exception:
                             route_handoff = ""
+                    if isinstance(runner, (_b.DomesticOpenAIRunner, _b.CustomApiRunner)):
+                        params = inspect.signature(runner.ask).parameters
+                        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                        for k, v in (
+                            ("on_progress", on_progress),
+                            ("user_text", scope_prompt if user_text is None else user_text),
+                            ("tainted", tainted or bool(attachments)),
+                        ):
+                            if accepts_var_kw or k in params:
+                                runner_kwargs[k] = v
                     reply = await runner.ask(
                         call_prompt,
                         route,
@@ -425,24 +502,33 @@ class _OrchestratorExecution:
                             self._last_auth_warn_ts = now_ts
                             reply = f"{reply}\n（顺带提醒，Sir：{_b.AGY_REAUTH_HINT}）"
                 return reply, route
+            except asyncio.CancelledError:
+                if _b.time.monotonic() - turn_started > _b.CLI_MIDTASK_THRESHOLD_SEC:
+                    save_progress()
+                raise
             except Exception as exc:
                 last_err = exc
                 if route.provider == "agy" and getattr(exc, "status_code", None) == 429:
                     quota_group = "3p" if "claude" in (route.model or "").lower() else "gemini"
                     mark_agy_bucket_exhausted_429(quota_group)
-                duration = _b.time.monotonic() - attempt_started
-                if route.provider in ("agy", "codex") and duration >= _b.CLI_MIDTASK_THRESHOLD_SEC:
-                    minutes = max(1, round(duration / 60))
+                now = _b.time.monotonic()
+                duration = now - attempt_started
+                turn_duration = now - turn_started
+                cli_interrupted = route.provider in ("agy", "codex") and duration >= _b.CLI_MIDTASK_THRESHOLD_SEC
+                desktop_interrupted = ch.name == "desktop" and not game_active and turn_duration > _b.CLI_MIDTASK_THRESHOLD_SEC
+                if cli_interrupted or desktop_interrupted:
+                    saved = save_progress()
+                    ch.last_turn_interrupted = True
+                    minutes = max(1, round(turn_duration / 60))
                     ch.last_route = route
                     _b.append_blackbox(
                         f"重度任务中断 [{ch.name}]",
                         f"- node: `{route.tag}` | elapsed: {duration:.1f}s | error: `{type(exc).__name__}`",
                     )
-                    return (
-                        f"当前重度任务在执行中途连接中断（已运行约 {minutes} 分钟），"
-                        "已生成的文件已保留在原目录；回我一句「继续」即可接着往下做。",
-                        route,
-                    )
+                    note = f"当前任务执行中断（已运行约 {minutes} 分钟），已生成的文件仍保留在原目录。"
+                    if saved or cli_interrupted:
+                        note += " 回我一句「继续」即可接着往下做。"
+                    return note, route
                 if isinstance(exc, _b.AgyOfflineError):
                     agy_offline_seen = True
                 elif (
@@ -455,6 +541,8 @@ class _OrchestratorExecution:
                     f"- node: `{route.tag}` ({route.reason})\n- err: `{exc}`",
                 )
                 continue
+            finally:
+                active_attempt = None
         if not _b.is_skill_lit("core.brain"):
             raise _b.BrainNotReadyError(_b.brain_not_ready_message())
         raise RuntimeError(f"所有候选模型均执行失败：{last_err}")

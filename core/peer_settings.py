@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from core.identity import get_identity_data_dir, private_json_lock, read_private_json, write_private_json
 from core.settings import get_cloud_host, get_cloud_port, get_setting
 
+_BOX_PINS = "relay_box_pubkeys"
+
 RELAY_URL = "JARVIS_PEER_RELAY_URL"
 TENANT_BRIDGE = "JARVIS_TENANT_BRIDGE"
 
@@ -82,4 +84,39 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
         raise ValueError("Tenant bridge setting must be a boolean")
     path = _settings_path(data_dir)
     with private_json_lock(path):
-        write_private_json(path, {RELAY_URL: relay_url, TENANT_BRIDGE: tenant_bridge_enabled})
+        saved = read_private_json(path, {})
+        saved.update({RELAY_URL: relay_url, TENANT_BRIDGE: tenant_bridge_enabled})
+        write_private_json(path, saved)
+
+
+def pin_relay_box_key(relay_url: str, pubkey_hex: str, *, data_dir=None) -> str:
+    from core.peer_crypto import normalize_relay_box_public_key
+
+    relay_url = normalize_relay_url(relay_url)
+    pubkey_hex = normalize_relay_box_public_key(pubkey_hex)
+    if not relay_url:
+        raise ValueError("请先配置中继地址。")
+    path = _settings_path(data_dir)
+    with private_json_lock(path):
+        saved = read_private_json(path, {})
+        pins = saved.setdefault(_BOX_PINS, {})
+        pinned = pins.get(relay_url)
+        if pinned is None:
+            pins[relay_url] = pubkey_hex
+            write_private_json(path, saved)
+        elif pinned != pubkey_hex:
+            raise ValueError("中继加密公钥已变更。请核实云端公钥，确认后再手动重置固定公钥。")
+    return pubkey_hex
+
+
+def reset_relay_box_pin(relay_url: str, *, data_dir=None) -> bool:
+    relay_url = normalize_relay_url(relay_url)
+    path = _settings_path(data_dir)
+    with private_json_lock(path):
+        saved = read_private_json(path, {})
+        pins = saved.get(_BOX_PINS, {})
+        if relay_url not in pins:
+            return False
+        del pins[relay_url]
+        write_private_json(path, saved)
+    return True

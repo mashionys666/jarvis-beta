@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import os
 import re
 import shutil
 import stat
-from collections.abc import Mapping
+import sysconfig
+import tempfile
+import urllib.request
+import zipfile
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from core.file_store import file_lock, read_json, write_json
 from core.paths import get_data_dir, require_plain_path
 
 _ENV_REFERENCE = re.compile(r"%([^%]+)%")
+_MINGIT_RELEASE = "v2.56.1.windows.2"
+_MINGIT_ARCHIVE = "MinGit-2.56.1.2-64-bit.zip"
+_MINGIT_SHA256 = "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28"
+_MINGIT_SOURCES = (
+    ("镜像站", f"https://npmmirror.com/mirrors/git-for-windows/{_MINGIT_RELEASE}/{_MINGIT_ARCHIVE}"),
+    ("Git for Windows 官方站",
+     f"https://github.com/git-for-windows/git/releases/download/{_MINGIT_RELEASE}/{_MINGIT_ARCHIVE}"),
+)
+_MINGIT_ZIP_LIMIT = 80 * 1024 * 1024
+_MINGIT_EXTRACT_LIMIT = 256 * 1024 * 1024
+_MINGIT_EXECUTABLES = ("cmd/git.exe", "mingw64/bin/git.exe")
 
 
 def get_managed_toolchain_dir(data_dir: Path | str | None = None) -> Path:
@@ -174,6 +190,133 @@ def find_managed_codex_cmd(data_dir: Path | str | None = None) -> list[str] | No
         return [str(_managed_file(root, shim))]
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _find_mingit(directory: Path) -> Path | None:
+    for relative in _MINGIT_EXECUTABLES:
+        executable = require_plain_path(directory / relative)
+        if executable.is_file():
+            return executable
+    return None
+
+
+def find_git_exe(data_dir: Path | str | None = None) -> str | None:
+    """Find system Git or the MinGit installed for this Jarvis instance."""
+    if os.name != "nt":
+        return shutil.which("git")
+
+    if executable := shutil.which("git.exe"):
+        return executable
+    for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        value = os.environ.get(key)
+        if not value or not Path(value).is_absolute():
+            continue
+        root = Path(value) / "Programs" if key == "LOCALAPPDATA" else Path(value)
+        executable = root / "Git" / "cmd" / "git.exe"
+        if executable.is_file():
+            return str(executable)
+    executable = Path(r"D:\Program Files\Git\cmd\git.exe")
+    if executable.is_file():
+        return str(executable)
+    try:
+        if managed := _find_mingit(_plain_toolchain_dir(data_dir) / "mingit"):
+            return str(managed)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    path = refresh_windows_path_env(data_dir=data_dir).get("PATH", "")
+    return shutil.which("git.exe", path=path)
+
+
+def _download_mingit_archive(url: str, archive: Path) -> None:
+    digest = hashlib.sha256()
+    size = 0
+    with urllib.request.urlopen(url, timeout=30) as response, archive.open("wb") as output:
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            if size > _MINGIT_ZIP_LIMIT:
+                raise ValueError("MinGit 安装包超过大小限制")
+            digest.update(chunk)
+            output.write(chunk)
+    if digest.hexdigest() != _MINGIT_SHA256:
+        raise ValueError("MinGit 安装包 SHA-256 校验失败")
+
+
+def _extract_mingit_archive(archive: Path, destination: Path) -> Path:
+    with zipfile.ZipFile(archive) as source:
+        members = source.infolist()
+        if sum(member.file_size for member in members) > _MINGIT_EXTRACT_LIMIT:
+            raise ValueError("MinGit 安装包解压后超过大小限制")
+        for member in members:
+            parts = member.orig_filename.removesuffix("/").split("/")
+            if any(
+                not part or part in {".", ".."} or part.endswith((".", " "))
+                or (ntpath.isreserved(part) if hasattr(ntpath, "isreserved") else PureWindowsPath(part).is_reserved())
+                or any(ord(char) < 32 or char in '\\<>:"|?*' for char in part)
+                for part in parts
+            ):
+                raise ValueError("MinGit 安装包内含无效路径")
+            mode = stat.S_IFMT(member.external_attr >> 16)
+            if mode not in {0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG} or (
+                member.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise ValueError("MinGit 安装包内含不支持的文件类型")
+            target = destination.joinpath(*parts)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with source.open(member) as git_file, target.open("xb") as output:
+                    shutil.copyfileobj(git_file, output)
+    executable = _find_mingit(destination)
+    if executable is None:
+        raise ValueError("MinGit 安装包缺少 git.exe")
+    return executable.relative_to(destination)
+
+
+def ensure_portable_git(
+    data_dir: Path | str | None = None, progress: Callable[[str], None] | None = None,
+) -> str | None:
+    """Reuse Git when available or provision a verified Windows x64 MinGit."""
+    if executable := find_git_exe(data_dir):
+        return executable
+    machine = (
+        os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE")
+        or sysconfig.get_platform().removeprefix("win-")
+    ).lower()
+    if os.environ.get("JARVIS_TEST_MODE") == "1" or os.name != "nt" or machine not in {"amd64", "x86_64"}:
+        return None
+
+    failures = []
+    with managed_tool_update(data_dir) as inventory:
+        root = inventory.root
+        destination = require_plain_path(root / "mingit")
+        if executable := _find_mingit(destination):
+            return str(executable)
+        if destination.exists():
+            raise RuntimeError("本地托管 MinGit 目录不完整")
+        root.mkdir(parents=True, exist_ok=True)
+        for label, url in _MINGIT_SOURCES:
+            if progress:
+                progress(f"正在从{label}下载并校验便携 Git…")
+            with tempfile.TemporaryDirectory(prefix=".mingit-stage-", dir=root) as temporary:
+                stage = Path(temporary)
+                archive = stage / _MINGIT_ARCHIVE
+                unpacked = stage / "unpacked"
+                try:
+                    _download_mingit_archive(url, archive)
+                    relative = _extract_mingit_archive(archive, unpacked)
+                except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as exc:
+                    failures.append(f"{label}（{exc if isinstance(exc, ValueError) else '下载或解压失败'}）")
+                    continue
+                unpacked.rename(destination)
+                executable = destination / relative
+                try:
+                    inventory.record("mingit", executable, "portable_zip")
+                except (OSError, RuntimeError, ValueError):
+                    destination.rename(unpacked)
+                    raise
+                return str(executable)
+    raise RuntimeError(f"便携 Git 准备失败：{'、'.join(failures)}")
 
 
 def _toolchain_lock(root: Path):

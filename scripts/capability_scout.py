@@ -31,12 +31,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.identity import get_agent_display_name, get_owner_title
 from core.addressing import strip_address_prefix
+from core.paths import get_data_dir, get_vault_dir
 from app.game_guard import hidden_startupinfo, run_agy_sync  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import _refresh_vault_index, atomic_write_text  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 CAPSULE = ROOT_DIR / "memory" / "vault" / "capabilities.md"
+_INIT_CAPSULE = CAPSULE
 REPORT_DIR = ROOT_DIR / "logs" / "scout"
 REUSE_DAYS = 30
 RESEARCH_TIMEOUT_SEC = 600
@@ -54,10 +56,17 @@ def _task_id(task: str) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:6]
 
 
+def _capsule() -> Path:
+    if CAPSULE != _INIT_CAPSULE:
+        return CAPSULE
+    return get_vault_dir(get_data_dir(auto_bootstrap=False)) / "capabilities.md"
+
+
 def _read_lines() -> list[str]:
-    if not CAPSULE.exists():
+    target = _capsule()
+    if not target.exists():
         return CAPSULE_HEADER.rstrip("\n").splitlines()
-    return CAPSULE.read_text(encoding="utf-8", errors="replace").splitlines()
+    return target.read_text(encoding="utf-8", errors="replace").splitlines()
 
 
 def _find(task_id: str) -> dict | None:
@@ -89,7 +98,7 @@ def _upsert(task_id: str, task: str, status: str, detail: str) -> None:
         header = [ln for ln in out if not ln.startswith("- [")]
         items = [ln for ln in out if ln.startswith("- [")]
         out = header + items[-(58 - len(header)) :]
-    atomic_write_text(CAPSULE, "\n".join(out).rstrip() + "\n")
+    atomic_write_text(_capsule(), "\n".join(out).rstrip() + "\n")
     try:
         _refresh_vault_index()
     except Exception:
@@ -205,7 +214,7 @@ def start_scout(task: str, gap: str = "") -> str:
         raise ValueError("task 不能为空")
     tid = _task_id(task)
     hit = _find(tid)
-    if hit and hit["status"] not in ("调研失败",):
+    if hit and hit["status"] not in ("调研失败", "待调研"):
         try:
             age = (date.today() - datetime.strptime(hit["date"], "%Y-%m-%d").date()).days
         except ValueError:
@@ -237,6 +246,7 @@ def main() -> int:
     parser.add_argument("--gap", default="", help="当前缺失的具体能力")
     parser.add_argument("--run", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--list", action="store_true", help="列出能力缺口台账")
+    parser.add_argument("--record-only", action="store_true", help="只登记缺口，不启动调研或发送消息")
     args = parser.parse_args()
 
     if args.list:
@@ -246,6 +256,12 @@ def main() -> int:
         return run_research(args.run, args.task, args.gap)
     if not args.task:
         parser.error("需要 --task")
+    if args.record_only:
+        task_id = _task_id(args.task)
+        if not _find(task_id):
+            _upsert(task_id, args.task, "待调研", args.gap)
+        print(f"scout_recorded id={task_id}")
+        return 0
     print(start_scout(args.task, args.gap))
     return 0
 

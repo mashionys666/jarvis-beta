@@ -527,7 +527,9 @@ def build_cockpit_html(
     slots_overview = public_slots_overview(resolve_effective_slots_summary(config_path=config_path, env_path=env))
     onboarding = build_onboarding_overview(data_dir, brain_lit=bool(slots_overview["any_provider_connected"]), theme=theme)
     mem_tree_snapshot = _read_safe_memory_tree_snapshot()
-    today_highlights = _parse_today_highlights(get_dashboard_dir(data_dir) / "TODAY.md")
+    dashboard_dir = get_dashboard_dir(data_dir)
+    today_highlights = _parse_today_highlights(dashboard_dir / "TODAY.md")
+    today_highlights["todos"].extend(_parse_today_highlights(dashboard_dir / "todos.md")["todos"])
     next_reminder = next_reminder_time(data_dir)
 
     w_stats = _read_worker_numeric_stats(env_map)
@@ -778,6 +780,7 @@ def build_cockpit_html(
       <button type="button" id="archLaunchBtn" onclick="openArchModal()" data-ui="topbar.arch_btn">{U('topbar.arch_btn')}</button>
       <button type="button" id="wakeHudBtn" onclick="wakeDesktopHud()" data-ui="overview.open_hud"{'' if live_server else ' hidden'}>{U('overview.open_hud')}</button>
       <span><span data-ui="topbar.updated_at">{U('topbar.updated_at')}</span> <time id="brandTimeVal">{now_str[11:16]}</time></span>
+      <button type="button" id="toolActivitySummary" onclick="openDrawer('kit')" hidden></button>
     </footer>
   </main>
 

@@ -117,7 +117,7 @@ def _notify_window_closed(url: str) -> None:
         pass
 
 
-def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 3.5) -> bool:
+def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 8.0) -> bool:
     """确保本机 `127.0.0.1:<port>` 总览守护服务在线；未运行时以无黑框后台进程静默拉起。"""
     if is_server_ready(port):
         return True
@@ -154,7 +154,7 @@ def _run_pywebview_blocking(
     import webview  # type: ignore[import-not-found]
 
     win = webview.create_window(
-        title if title is not None else f"{get_agent_display_name()} · 总览",
+        title if title is not None else f"{get_agent_display_name()} 全息总览舱",
         url,
         width=int(width),
         height=int(height),
@@ -191,22 +191,20 @@ def open_cockpit(
     2. 若安装了 `pywebview` 则以原生 WebView2 桌面窗口打开；
     3. 否则自动寻找 Edge / Chrome 以 `--app=http://127.0.0.1:47295` 无地址栏独立应用窗平滑拉起。
     """
-    server_ok = True
-    if ensure_server and url is None:
-        server_ok = ensure_cockpit_server(port)
-
     target_url = (url or f"http://{DEFAULT_COCKPIT_HOST}:{int(port)}").strip()
+    if ensure_server and url is None and not ensure_cockpit_server(port):
+        return {"ok": False, "url": target_url, "server_ready": False, "error": "总览舱本机服务未能启动，请检查端口或重试。"}
 
     if prefer_webview and has_pywebview():
         if title is None:
-            title = f"{get_agent_display_name()} · 总览"
+            title = f"{get_agent_display_name()} 全息总览舱"
         if block_webview:
             _run_pywebview_blocking(target_url, title=title, width=width, height=height)
             return {
                 "ok": True,
                 "mode": "webview",
                 "url": target_url,
-                "server_ready": server_ok,
+                "server_ready": True,
                 "icon": str(ICON_PATH) if ICON_PATH.is_file() else "",
             }
         py_exe = Path(sys.executable)
@@ -236,7 +234,7 @@ def open_cockpit(
                 "ok": True,
                 "mode": "webview",
                 "url": target_url,
-                "server_ready": server_ok,
+                "server_ready": True,
                 "icon": str(ICON_PATH) if ICON_PATH.is_file() else "",
             }
         except OSError:
@@ -256,7 +254,7 @@ def open_cockpit(
                 "browser": browser,
                 "args": args,
                 "url": target_url,
-                "server_ready": server_ok,
+                "server_ready": True,
                 "icon": str(ICON_PATH) if ICON_PATH.is_file() else "",
             }
         except OSError:
@@ -270,7 +268,7 @@ def open_cockpit(
         "ok": True,
         "mode": "default_browser",
         "url": target_url,
-        "server_ready": server_ok,
+        "server_ready": True,
     }
 
 

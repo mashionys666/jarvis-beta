@@ -17,6 +17,7 @@ if str(ROOT_DIR) not in sys.path:
 from app.eq import build_time_context  # noqa: E402
 from app.hud_attachments import get_attachment_cache_dir  # noqa: E402
 from app.tools import render_tool_schema  # noqa: E402
+from app.tool_budget import strip_cli_command_examples, strip_leaked_tool_markup  # noqa: E402
 from app.transcript import format_turn  # noqa: E402
 from core.contracts import PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
@@ -139,6 +140,8 @@ def build_cold_start_sections(
     guard_alerts: list[str] | None = None,
     include_agents: bool = True,
     recent_handoff: str = "",
+    *,
+    api_mode: bool = False,
 ) -> tuple[str, str]:
     """拆分字节级稳定的 (static_system, semi_static_context)，不含任何分钟级动态时间戳或本轮用户输入。"""
     data_dir = get_data_dir().resolve()
@@ -154,12 +157,25 @@ def build_cold_start_sections(
             "cold_start_capability_gap",
             "cold_start_escalation",
         )
+        if not api_mode or key not in {"cold_start_execution", "cold_start_capability_gap"}
     ]
-    static_blocks.append(render_tool_schema())
-    if include_agents:
+    static_blocks.append(render_tool_schema(api_mode=True) if api_mode else render_tool_schema())
+    if include_agents and not api_mode:
         static_blocks.extend(_read_agents_with_local(85))
 
-    return _assemble_cold_start(static_blocks, data_dir, vault_cards, guard_alerts, recent_handoff)
+    static, context = _assemble_cold_start(
+        static_blocks, data_dir, vault_cards, guard_alerts, recent_handoff, api_mode=api_mode,
+    )
+    if api_mode:
+        return _clean_api_context(static), _clean_api_context(context)
+    return static, context
+
+
+def _clean_api_context(text: str) -> str:
+    # Local memory and persona overrides can contain examples written for CLI channels.
+    clean = strip_cli_command_examples(text)
+    clean = re.sub(r"(?i)\bpy[ \t]+-3(?:\.\d+)?\b", "Python", clean)
+    return clean
 
 
 def _assemble_cold_start(
@@ -168,10 +184,13 @@ def _assemble_cold_start(
     vault_cards: list[tuple[str, str]] | None,
     guard_alerts: list[str] | None,
     recent_handoff: str,
+    *,
+    api_mode: bool = False,
 ) -> tuple[str, str]:
     if override := get_persona_override(data_dir):
         static_blocks.insert(0, override)
-    static_blocks.append(_instance_path_note(data_dir))
+    if not api_mode:
+        static_blocks.append(_instance_path_note(data_dir))
     memory_dir = get_memory_dir(data_dir).resolve()
     dash_dir = get_dashboard_dir(data_dir).resolve()
     vault_dir = get_vault_dir(data_dir).resolve()
@@ -204,6 +223,7 @@ def build_cold_start_prompt(
     *,
     split_layout: bool = False,
     time_context: str | None = None,
+    api_mode: bool = False,
 ) -> str | tuple[str, str]:
     """四层懒加载冷启动组装：只读 TODAY + profile + rules + vault/INDEX + 命中胶囊（严禁读 logs/）。
 
@@ -217,6 +237,7 @@ def build_cold_start_prompt(
         guard_alerts=guard_alerts,
         include_agents=include_agents,
         recent_handoff=recent_handoff,
+        api_mode=api_mode,
     )
     eff_time = build_time_context() if time_context is None else time_context
     clean_user = (user_prompt or "").strip()
@@ -361,6 +382,11 @@ def preview_reply(text: str, max_lines: int = 8, max_chars: int = 650) -> str:
 
 
 def clamp_boss_view(text: str, max_lines: int = 5) -> str:
+    clean = strip_leaked_tool_markup(text)
+    if not clean and text.strip():
+        return "这轮没有收到有效回复，请再试一次。"
+    if clean != text.strip():
+        text = clean
     lines = text.splitlines()
     if any(kind in _DELIVERABLE_BLOCKS for kind, _ in reply_blocks(lines)):
         return text
@@ -378,7 +404,8 @@ def format_wechat_body(text: str, max_lines: int = 5, max_chars: int = 2800) -> 
     """Preserve complete Markdown blocks within the WeChat body budget."""
     if max_chars <= 0:
         return ""
-    lines = (text or "").strip("\r\n").splitlines()
+    clean = strip_leaked_tool_markup(text)
+    lines = ((text or "").strip("\r\n") if clean == (text or "").strip() else clean).splitlines()
     blocks = list(reply_blocks(lines))
     if any(kind in _DELIVERABLE_BLOCKS for kind, _ in blocks):
         parts: list[str] = []

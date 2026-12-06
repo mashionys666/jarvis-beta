@@ -77,6 +77,7 @@ from scripts.cockpit_cli_bootstrap import (  # noqa: E402
 )
 from scripts.cockpit_identity_api import handle_identity_api, lineage_status_payload, notify_hud_identity_changed, to_plain_dict
 from scripts.cockpit_lifecycle import schedule_server_restart, spawn_updated_cockpit as _spawn_updated_cockpit
+from scripts.cockpit_net_probe import run_environment_and_network_probe
 from scripts.cockpit_inbox_api import (
     CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
 )
@@ -984,8 +985,12 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/overview":
             if not self._check_host_and_origin(require_csrf_header=True):
                 return
-            if parsed.query == "quota=1":
-                self._send_json(200, {"ok": True, "overview": build_public_overview_payload(quota_only=True)})
+            if parsed.query in {"quota=1", "activity=1"}:
+                overview = build_public_overview_payload(
+                    data_dir=self.server.effective_data_dir,
+                    quota_only=parsed.query == "quota=1", activity_only=parsed.query == "activity=1",
+                )
+                self._send_json(200, {"ok": True, "overview": overview})
                 return
             self.server.touch_activity(clear_window_closed=True)
             overview = build_public_overview_payload(
@@ -1140,9 +1145,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/hud/wake":
             from jarvis_ctl import try_ipc_control_hud, spawn_detached_hud
+            greet = body.get("onboarding_greeting") is True
             try:
-                if not try_ipc_control_hud("WAKE")["ok"]:
-                    spawn_detached_hud()
+                if not try_ipc_control_hud("WAKE_ONBOARDING" if greet else "WAKE")["ok"]:
+                    spawn_detached_hud(onboarding_greeting=greet)
             except OSError as exc:
                 self._send_json(503, {"ok": False, "error": str(exc)})
             else:
@@ -1262,9 +1268,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "未知接口路径"})
             return
 
-        if not self._require_unlocked():
+        if not (path == "/api/config/net-probe" and not self.server.auth.is_initialized()
+                and _instance_flags(self.server.effective_data_dir)["needs_onboarding"]) and not self._require_unlocked():
             return
-
         if path == "/api/config/save":
             if "routing_slots" in body or "preset" in body:
                 self._handle_routing_save(body)
@@ -1274,6 +1280,12 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         if path in ("/api/config/provider/save", "/api/providers/save"):
             self._handle_provider_save(body)
+            return
+
+        if path == "/api/config/net-probe":
+            res = run_environment_and_network_probe(target=body.get("target", "all"), env_path=self.server.env_path,
+                                                    config_path=self.server.config_path, data_dir=self.server.effective_data_dir)
+            self._send_json(200 if res["ok"] else 400, res)
             return
 
         if path == "/api/config/provider/test":

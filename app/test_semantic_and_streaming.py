@@ -18,6 +18,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from app import backends, router, semantic_router
 from app.cli_stream import CliResult, drain_cli_process
 from core import lineage
+from core.bg_tasks import drain_bg_notifications, enqueue_bg_task_result
+from core.task_journal import load_task_checkpoint, save_task_checkpoint
 
 
 class SemanticRoutingTests(unittest.TestCase):
@@ -75,9 +77,11 @@ class SemanticRoutingTests(unittest.TestCase):
     def test_auto_continuation_reuses_actual_route_and_reset_clears_it(self):
         neon = router.RouteDecision("agy", "Gemini 4 Neon (High)", "high", "Neon", "deep research")
         observed = []
+        prompts = []
 
         async def execute(orch, ch, text, route, *args, **kwargs):
             observed.append(route)
+            prompts.append((text, kwargs["user_text"]))
             return "我可以继续做讲稿。", route
 
         with (
@@ -91,6 +95,7 @@ class SemanticRoutingTests(unittest.TestCase):
             patch.object(backends, "append_blackbox"),
             patch.object(backends.SessionOrchestrator, "_safe_memory_guard", new=mock.AsyncMock(return_value={})),
             patch.object(backends.SessionOrchestrator, "_execute_with_fallback", new=execute),
+            patch.object(backends.SessionOrchestrator, "_journal_data_dir", return_value=Path(tmp)),
             patch.object(backends, "decide_route", return_value=neon) as decide,
         ):
             orch = backends.SessionOrchestrator(
@@ -116,8 +121,22 @@ class SemanticRoutingTests(unittest.TestCase):
                 submit("/new")
                 self.assertIsNone(channel.last_route)
                 self.assertEqual(channel.recent_dialogue, [])
+                save_task_checkpoint("上次未完成的任务", last_step="正在调用工具…", data_dir=Path(tmp))
+                submit("继续")
+                self.assertIn("上次未完成的任务", prompts[-1][0])
+                self.assertIn("正在调用工具…", prompts[-1][0])
+                self.assertEqual(prompts[-1][1], "继续")
+                self.assertIsNone(load_task_checkpoint(data_dir=Path(tmp)))
             finally:
                 orch.shutdown()
+
+    def test_bg_notifications_survive_until_consumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            enqueue_bg_task_result("第一项完成", data_dir=data_dir)
+            enqueue_bg_task_result("第二项完成", data_dir=data_dir)
+            self.assertEqual(drain_bg_notifications(data_dir=data_dir), ["第一项完成", "第二项完成"])
+            self.assertEqual(drain_bg_notifications(data_dir=data_dir), [])
 
 
 class StreamingCases(unittest.IsolatedAsyncioTestCase):
@@ -277,13 +296,18 @@ class StreamingCases(unittest.IsolatedAsyncioTestCase):
     async def test_midtask_failure_preserves_route_and_skips_fallback(self):
         from app import backends
         from app.router import RouteDecision
-
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        data_dir = Path(directory.name)
         for provider in ("agy", "codex"):
             primary = RouteDecision(provider, "test-model", "high", "Test", "test")
             fallback = RouteDecision("domestic", "test-backup", "low", "Backup", "test")
             runner = mock.Mock(ask=mock.AsyncMock(side_effect=RuntimeError("connection lost")))
             channel = SimpleNamespace(name="desktop", orchestra_handoff=[], get_runner=mock.Mock(return_value=runner))
-            orch = mock.Mock(_lineage_seal_path=None, _build_execution_chain=mock.Mock(return_value=[primary, fallback]))
+            orch = mock.Mock(
+                _lineage_seal_path=None, _build_execution_chain=mock.Mock(return_value=[primary, fallback]),
+                _journal_data_dir=mock.Mock(return_value=data_dir),
+            )
             with (
                 mock.patch.object(backends, "_is_test_runtime", return_value=True),
                 mock.patch.object(backends, "_active_creator_prompt_block", return_value=""),
@@ -298,6 +322,7 @@ class StreamingCases(unittest.IsolatedAsyncioTestCase):
             self.assertIs(actual, primary)
             self.assertIs(channel.last_route, primary)
             channel.get_runner.assert_called_once_with(provider)
+            self.assertEqual(load_task_checkpoint(data_dir=data_dir)["prompt"], "执行")
 
 
 @unittest.skipUnless(sys.platform == "win32", "Local sovereign activation requires Windows DPAPI")

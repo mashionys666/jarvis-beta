@@ -8,6 +8,10 @@
 orders/*
 !orders/README.md
 logs/blackbox/
+/bg/
+/task_journal/
+/tool_results/
+/dashboard/todos.md
 logs/.agy_auth_state.json
 logs/.headless_bin/
 logs/skill_proposals.json
@@ -38,6 +42,7 @@ memory/.lineage_seal.bin
 .peer_owner_tasks.json*
 peers.json*
 cloud_tenants.json*
+relay_box_key.json*
 cloud_peer.sqlite3*
 diplomat_inbox.json*
 offline_turns.json*
@@ -61,6 +66,8 @@ logs/*_seen.json
 logs/*_latest.md
 logs/.cockpit_oauth_*.ps1
 logs/ring0_audit.jsonl
+tool_audit.jsonl
+tool_audit.lock
 logs/radar_*.json
 logs/radar_*.lock
 logs/skill_*.json

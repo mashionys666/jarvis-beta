@@ -239,18 +239,20 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             settings=settings,
             on_status=lambda s: self._post_ui(self._set_status, s),
             on_busy_change=lambda busy: self._post_ui(self._set_busy, busy),
+            on_progress=lambda hint: self._post_ui(self._on_progress, hint),
         )
-
         self._startup_mode = None
         if not self._bubbles and not _is_test_runtime():
             self._startup_mode = "starters" if self._brain_lit else "welcome"
-            if self._startup_mode == "welcome":
+            if os.environ.pop("JARVIS_ONBOARDING_GREETING", "") == "1":
+                self._show_onboarding_greeting()
+            elif self._startup_mode == "welcome":
                 self._add_bubble("jarvis", hud_text("welcome", self._ui_lang), self._now_hm())
             self._render_startup_actions()
         elif not self._bubbles:
             greet_txt, greet_meta = build_eq_greeting()
             self._add_bubble("jarvis", greet_txt, greet_meta)
-
+        self._show_bg_notifications()
         self.ipc_bus: IpcBusServer | None = None
         self._init_ipc_bus()
 
@@ -1165,7 +1167,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
             def _on_bus_control(params: dict) -> dict:
                 act = str((params or {}).get("action") or "WAKE").strip().upper()
-                self._handle_ipc_command(act)
+                self._handle_ipc_command(act, reload_theme=act == "RELOAD_CONFIG" and (params or {}).get("reload_theme") is True)
                 return {"ok": True, "action": act}
 
             bus.register("hud.wake", lambda _p: _on_bus_control({"action": "WAKE"}))
@@ -1253,9 +1255,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def trigger_voice(self) -> None:
         self._voice_ui.toggle()
 
-    def _handle_ipc_command(self, cmd: str) -> None:
-        if cmd == "WAKE":
-            self._post_ui(self.activate_window)
+    def _handle_ipc_command(self, cmd: str, *, reload_theme: bool = False) -> None:
+        if cmd in ("WAKE", "WAKE_ONBOARDING"):
+            self._post_ui(self._wake_with_onboarding_greeting if cmd == "WAKE_ONBOARDING" else self.activate_window)
         elif cmd == "DECK":
             self._post_ui(self.open_cockpit)
         elif cmd == "RESET":
@@ -1263,7 +1265,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         elif cmd == "QUIT":
             self._post_ui(self.quit_app)
         elif cmd in ("RELOAD_IDENTITY", "RELOAD_CONFIG"):
-            self._post_ui(self._reload_hud_config, True)
+            self._post_ui(self._reload_theme_sources if reload_theme else self._reload_hud_config, True)
         elif cmd == "LANG" or cmd.startswith("LANG:"):
             # LANG（重读 .jarvis_lang）/ LANG:EN / LANG:ZH-CN（唤醒套接字已大写化）
             arg = cmd.split(":", 1)[1].strip() if ":" in cmd else ""
@@ -1355,6 +1357,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             return
         self._mark_interact()
         self.root.attributes("-topmost", False)
+        self._show_bg_notifications()
         self.root.lift()
         self.root.attributes("-topmost", True)
         self._sync_orb_position()

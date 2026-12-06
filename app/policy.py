@@ -28,7 +28,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from app.config import ENV_FILE, THESIS_DIR, clamp_boss_view, load_dotenv  # noqa: E402
+from app.config import ENV_FILE, THESIS_DIR, _clean_api_context, clamp_boss_view, load_dotenv  # noqa: E402
 from app.game_guard import (  # noqa: E402
     GameGuardActiveError,
     hidden_startupinfo as _hidden_startupinfo,
@@ -39,6 +39,7 @@ from app.game_guard import (  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
 from app.brain_config import _find_codex_cmd as find_codex_cmd  # noqa: E402
 from app.router import OrchestraBranch  # noqa: E402
+from app.tool_budget import strip_leaked_tool_markup  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core import (  # noqa: E402
     AgentTask,
@@ -396,7 +397,7 @@ class ButlerPolicy(OrchestraPolicy):
             transport.call,
             model=dom_model,
             user_message=usr_msg,
-            system_instruction=sys_inst,
+            system_instruction=_clean_api_context(sys_inst),
             contract=task.contract,
             max_output_tokens=task.max_output_tokens,
             temperature=task.temperature,
@@ -405,7 +406,7 @@ class ButlerPolicy(OrchestraPolicy):
             caller_scope="butler",
         )
         return TaskResult(
-            text=wg_resp.text,
+            text=strip_leaked_tool_markup(wg_resp.text),
             parsed=wg_resp.parsed,
             family=ModelFamily.DOMESTIC,
             model=wg_resp.model,

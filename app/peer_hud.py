@@ -20,6 +20,15 @@ class PeerHud:
         self._agent_profile = get_agent_profile()
         self.root.title(self.agent_name)
 
+    def _show_onboarding_greeting(self) -> None:
+        self._refresh_peer_profile()
+        greeting = hud_text("onboarding_greeting", self._ui_lang, agent_name=self.agent_name, owner_title=self.owner_title)
+        self._add_bubble("jarvis", greeting, self._now_hm())
+
+    def _wake_with_onboarding_greeting(self) -> None:
+        self._show_onboarding_greeting()
+        self.activate_window()
+
     def _peer_tooltip(self) -> str:
         return hud_text("tray_tooltip", self._ui_lang, agent_name=self.agent_name)
 

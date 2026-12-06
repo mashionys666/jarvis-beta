@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.config import load_dotenv, preview_reply, reply_blocks
+from core.bg_tasks import drain_bg_notifications
 from core.i18n import format_text, get_lang, normalize_lang, t as _i18n_t
 from core.paths import ROOT_DIR, get_data_dir
 
@@ -380,6 +381,24 @@ class ChatBubble:
 
 class _HudChatWidgets:
     """Render and scroll the HUD chat bubbles."""
+
+    def _on_progress(self, text: str) -> None:
+        if self._busy:
+            self._slow_hint_shown = True
+            self._status_text = text
+            self._draw_status_badge()
+            if not self._bubbles or self._bubbles[-1].role != "thinking" or self._bubbles[-1].text != text:
+                self._add_bubble("thinking", text, "")
+
+    def _show_bg_notifications(self) -> None:
+        if not self._visible or self._busy:
+            return
+        try:
+            pending = drain_bg_notifications()
+        except (OSError, ValueError):
+            return
+        for text in pending:
+            self._add_bubble("jarvis", text, self._now_hm())
 
     @staticmethod
     def _is_brain_lit() -> bool:
