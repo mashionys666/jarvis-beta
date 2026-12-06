@@ -705,12 +705,11 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.provider.transcribe(sample), "请客人、客户和mine来")
         self.assertIn("Jules", json.loads(path.read_text(encoding="utf-8")))
 
-    @unittest.skipUnless(private_aliases is not None, "private dictation aliases unavailable")
+    @patch("app.voice_stt._NAME_HOMOPHONES", {"星桥": ("星乔", "新桥")})
     def test_private_homophones_require_a_matching_persona_or_peer(self):
-        from app.voice_stt import load_corrections
+        from app.voice_stt import _NAME_HOMOPHONES, load_corrections
 
-        self.assertTrue(private_aliases.NAME_HOMOPHONES)
-        for name, aliases in private_aliases.NAME_HOMOPHONES.items():
+        for name, aliases in _NAME_HOMOPHONES.items():
             with self.subTest(name=name), TemporaryDirectory() as directory:
                 root = Path(directory)
                 peers = root / "memory" / "peers.json"

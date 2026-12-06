@@ -562,6 +562,7 @@ class HudVoice:
                 self.tick_job = None
         self.status = status
         if hasattr(self.hud, "status_canvas"):
+            self.hud._sync_orb_activity()
             self.hud._draw_status_badge()
 
     def _level_tick(self):

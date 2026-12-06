@@ -4,14 +4,14 @@ const IDENTITY_COPY = {
     tenant:'启用独立企业微信桥接', save:'保存', saved:'已保存身份与互联设置', peers:'可信管家',
     alias:'让对方看到的称呼（选填）', create:'生成配对码', code:'六位配对码', claim:'确认配对',
     paired:'配对成功', waiting:'配对码五分钟内有效', expired:'配对码已过期', empty:'还没有已配对的管家',
-    remove:'移除', loading:'正在读取本机身份',
+    remove:'移除', loading:'正在读取本机身份', relayHint:'http://<服务器IP>:18443',
   },
   en: {
     identity:'Butler identity', name:'Butler name', owner:'Owner title', id:'Instance ID', key:'Public key', relay:'Relay origin',
     tenant:'Enable the dedicated WeCom bridge', save:'Save', saved:'Identity and peer settings saved', peers:'Trusted peers',
     alias:'Your name as shown to peers (optional)', create:'Create code', code:'Six-digit pairing code', claim:'Pair',
     paired:'Peer paired', waiting:'This code expires in five minutes', expired:'This code has expired', empty:'No paired peers yet',
-    remove:'Remove', loading:'Loading local identity',
+    remove:'Remove', loading:'Loading local identity', relayHint:'http://<server-ip>:18443',
   },
 };
 
@@ -46,7 +46,8 @@ function drawTrustedPeers(peers, copy, section) {
 }
 
 async function identityRequest(path, body = null) {
-  const result = await apiCall(`/api/identity/${path}`, body === null ? 'GET' : 'POST', body);
+  const url = path ? `/api/identity/${path}` : '/api/identity';
+  const result = await apiCall(url, body === null ? 'GET' : 'POST', body);
   if (!result.ok) throw new Error(result.data.error || `HTTP ${result.status}`);
   return result.data;
 }
@@ -83,8 +84,8 @@ async function renderIdentityTab() {
         <label class="cfg-lbl">${copy.id}<input readonly class="cfg-inp mono" value="${esc(state.instance_id)}"></label>
         <label class="cfg-lbl">${copy.key}<input readonly class="cfg-inp mono" value="${esc(state.pubkey_hex)}"></label>
         <label class="cfg-lbl">${copy.name}<input class="cfg-inp" name="agent_name" maxlength="24" required value="${esc(state.agent_name)}"></label>
-        <label class="cfg-lbl">${copy.owner}<input class="cfg-inp" name="owner_title" maxlength="16" required value="${esc(state.owner_title)}"></label>
-        <label class="cfg-lbl">${copy.relay}<input class="cfg-inp mono" type="url" name="relay_url" maxlength="240" value="${esc(state.relay_url)}"></label>
+        <label class="cfg-lbl">${copy.owner}<input class="cfg-inp" name="user_title" maxlength="16" required value="${esc(state.owner_title)}"></label>
+        <label class="cfg-lbl">${copy.relay}<input class="cfg-inp mono" type="text" name="relay_url" placeholder="${esc(copy.relayHint)}" maxlength="240" value="${esc(state.relay_url)}"></label>
         <label class="cfg-lbl"><input type="checkbox" name="tenant_bridge_enabled" ${state.tenant_bridge_enabled ? 'checked' : ''}> ${copy.tenant}</label>
         <div><button type="submit" class="cbtn pri">${copy.save}</button></div>
       </form>
@@ -94,21 +95,30 @@ async function renderIdentityTab() {
         <label class="cfg-lbl">${copy.alias}<input class="cfg-inp" data-peer-alias maxlength="24"></label>
         <div class="cfg-row"><button type="button" class="cbtn" data-pair-create>${copy.create}</button>
           <output class="peer-code mono" aria-live="polite"></output></div>
-        <form class="cfg-row" data-pair-claim>
+        <form class="cfg-row" data-pair-accept>
           <label class="cfg-lbl">${copy.code}<input class="cfg-inp mono" name="code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label>
           <button type="submit" class="cbtn pri">${copy.claim}</button>
         </form>
       </div>
     </div>`;
   drawTrustedPeers(state.peers, copy, section);
-  const profile = section.querySelector('[data-peer-profile]');
+  const profile = section.querySelector('form[data-peer-profile]');
+  const saveProfile = async () => {
+    if (!profile?.isConnected) return;
+    const { agent_name, user_title, relay_url, tenant_bridge_enabled } = profile.elements;
+    const relayValue = relay_url.value;
+    const saved = await identityRequest('', {
+      action: 'save_profile',
+      agent_name: agent_name.value, user_title: user_title.value, relay_url: relayValue,
+      tenant_bridge_enabled: tenant_bridge_enabled.checked
+    });
+    if (relay_url.value === relayValue) relay_url.value = saved.state.relay_url;
+    applyIdentityBrand(saved.state.agent_name);
+  };
   profile.onsubmit = event => {
     event.preventDefault();
     void identityAction(profile.querySelector('button'), async () => {
-      const payload = Object.fromEntries(new FormData(profile));
-      payload.tenant_bridge_enabled = profile.elements.tenant_bridge_enabled.checked;
-      const saved = await identityRequest('save', payload);
-      applyIdentityBrand(saved.state.agent_name);
+      await saveProfile();
       showCfgToast(copy.saved);
     });
   };
@@ -116,6 +126,7 @@ async function renderIdentityTab() {
   const create = section.querySelector('[data-pair-create]');
   const output = section.querySelector('output');
   create.onclick = () => identityAction(create, async () => {
+    await saveProfile();
     const invite = await identityRequest('pair/create', { owner_alias: alias() });
     output.textContent = invite.code;
     output.title = copy.waiting;
@@ -139,10 +150,11 @@ async function renderIdentityTab() {
     };
     setTimeout(checkPairing, 2500);
   });
-  const claim = section.querySelector('[data-pair-claim]');
+  const claim = section.querySelector('[data-pair-accept]');
   claim.onsubmit = event => {
     event.preventDefault();
     void identityAction(claim.querySelector('button'), async () => {
+      await saveProfile();
       const result = await identityRequest('pair/claim', { code: claim.elements.code.value, owner_alias: alias() });
       state.peers = result.peers;
       drawTrustedPeers(result.peers, copy, section);

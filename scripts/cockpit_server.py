@@ -74,6 +74,7 @@ from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.cockpit_cli_bootstrap import CliBootstrapError, install_agy, install_codex  # noqa: E402
 from scripts.cockpit_identity_api import handle_identity_api, lineage_status_payload, notify_hud_identity_changed, to_plain_dict
+from scripts.cockpit_lifecycle import schedule_server_restart, spawn_updated_cockpit as _spawn_updated_cockpit
 from scripts.cockpit_inbox_api import (
     CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
 )
@@ -292,6 +293,7 @@ def _run_codex_login(cmd: list[str], child_env: dict[str, str]) -> None:
         return
     if proc.returncode == 0:
         _set_oauth_flow("codex", "done", "OpenAI 订阅账号已完成授权登录，可点击「连通测试」确认。")
+        notify_hud_identity_changed(action="RELOAD_CONFIG")
     else:
         snippet = out_bytes.decode("utf-8", errors="replace").strip()[-120:]
         _set_oauth_flow("codex", "error", f"OpenAI 登录未完成（{snippet or '授权已取消'}）", ok=False)
@@ -321,14 +323,17 @@ def _run_agy_login(cmd: list[str], child_env: dict[str, str], *, just_installed:
     get_model_tiers(force_refresh=True)
     _refresh_static_cockpit_html_safe()
     _set_oauth_flow("agy", "done", "Google 账号状态与可用模型已自动同步。")
+    notify_hud_identity_changed(action="RELOAD_CONFIG")
 
 
 def _run_oauth_worker(target: str, cmd: list[str] | None) -> None:
+    from core.toolchain import refresh_windows_path_env
+
     def install_progress(message: str) -> None:
         _set_oauth_flow(target, "running", message, installing=True)
 
     try:
-        child_env = dict(resolve_working_proxy_env(os.environ))
+        child_env = dict(resolve_working_proxy_env(refresh_windows_path_env()))
         px = detect_local_proxy_url(child_env)
         if px:
             child_env["HTTP_PROXY"] = px
@@ -363,6 +368,7 @@ def launch_oauth_terminal(target: str) -> dict[str, Any]:
         clear_agy_auth_breaker()
         tiers = get_model_tiers(force_refresh=True)
         _refresh_static_cockpit_html_safe()
+        notify_hud_identity_changed(action="RELOAD_CONFIG")
         return {
             "ok": True,
             "status": "done",
@@ -711,6 +717,8 @@ class CockpitHttpServer(ThreadingHTTPServer):
         self.last_ping_mono: float = time.monotonic()
         self.window_closed_mono: float | None = None
         self._shutdown_triggered = False
+        self.restart_on_update = False
+        self.restart_requested = False
         self.onboarding_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self.inbox_api = CockpitInboxApi(self.effective_data_dir, skill_data_dir=skill_data_dir)
@@ -718,6 +726,9 @@ class CockpitHttpServer(ThreadingHTTPServer):
         if enable_auto_shutdown:
             t = threading.Thread(target=self._auto_shutdown_loop, name="CockpitIdleWatchdog", daemon=True)
             t.start()
+
+    def schedule_update_restart(self) -> None:
+        schedule_server_restart(self)
 
     def touch_activity(self, *, clear_window_closed: bool = True) -> None:
         with self._state_lock:
@@ -763,6 +774,17 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         port = self.server.server_port
         return {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
+    def _drain_small_body(self) -> None:
+        if getattr(self, "_body_consumed", False) or getattr(self, "command", "") != "POST":
+            return
+        self._body_consumed = True
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+            if 0 < length <= MAX_BODY_BYTES:
+                self.rfile.read(length)
+        except Exception:
+            pass
+
     def _check_host_and_origin(self, *, require_csrf_header: bool = True) -> bool:
         client_ip = (self.client_address[0] or "").strip()
         if client_ip not in ("127.0.0.1", "::1"):
@@ -806,8 +828,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length < 0 or length > MAX_BODY_BYTES:
+            self._body_consumed = True
             self._send_json(413, {"ok": False, "error": "请求体积超出上限"})
             return None
+        self._body_consumed = True
         if length == 0:
             return {}
         raw = self.rfile.read(length)
@@ -829,6 +853,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         set_cookie_sid: str | None = None,
         clear_cookie: bool = False,
     ) -> None:
+        if status >= 400:
+            self._drain_small_body()
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1056,6 +1082,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "未知接口路径"})
 
     def do_POST(self) -> None:
+        self._body_consumed = False
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         if handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
@@ -1064,12 +1091,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/window-closed":
             if not self._check_host_and_origin(require_csrf_header=False):
                 return
-            try:
-                clen = int(self.headers.get("Content-Length") or "0")
-                if 0 < clen <= 1024:
-                    self.rfile.read(clen)
-            except Exception:
-                pass
+            self._drain_small_body()
             self.server.mark_window_closed()
             self._send_json(200, {"ok": True})
             return
@@ -1077,12 +1099,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             if not self._check_host_and_origin(require_csrf_header=False):
                 return
-            try:
-                clen = int(self.headers.get("Content-Length") or "0")
-                if 0 < clen <= 1024:
-                    self.rfile.read(clen)
-            except Exception:
-                pass
+            self._drain_small_body()
             self.server.touch_activity(clear_window_closed=True)
             self._send_json(200, {"ok": True, "app": "jarvis_cockpit"})
             return
@@ -1121,6 +1138,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 return
             result = apply_update(ROOT_DIR)
             self._send_json(200 if result["ok"] else 409, result)
+            if result["ok"] and result.get("status") == "updated":
+                self.server.schedule_update_restart()
             return
 
         if path == "/api/hud/wake":
@@ -1160,6 +1179,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                     lang=eff_lang,
                 )
                 status = 200 if res.get("ok", True) else 400
+                if status == 200:
+                    notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
             else:
                 if any(str(v or "").strip() and "****" not in str(v) for v in values.values()):
                     save_skill_config_safe(
@@ -1241,7 +1262,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "未知校验接口"})
             return
 
-        if not path.startswith("/api/config/"):
+        if path != "/api/providers/save" and not path.startswith("/api/config/"):
             self._send_json(404, {"ok": False, "error": "未知接口路径"})
             return
 
@@ -1255,7 +1276,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 self._handle_provider_save(body)
             return
 
-        if path == "/api/config/provider/save":
+        if path in ("/api/config/provider/save", "/api/providers/save"):
             self._handle_provider_save(body)
             return
 
@@ -1439,6 +1460,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             config_path=self.server.config_path,
             env_path=self.server.env_path,
         )
+        notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
         self._send_json(200, {"ok": True, "message": "已保存生效", "state": state})
 
     def _handle_routing_save(self, body: dict[str, Any]) -> None:
@@ -1465,6 +1487,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             config_path=self.server.config_path,
             env_path=self.server.env_path,
         )
+        notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
         self._send_json(200, {"ok": True, "message": "模型分配已保存，下一句对话立即生效！", "state": state})
 
 
@@ -1532,12 +1555,15 @@ def main() -> int:
     if args.open and not args.serve_only:
         threading.Timer(0.12, open_browser_app_window, args=(url,)).start()
 
+    srv.restart_on_update = True
     try:
         srv.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
+    if srv.restart_requested:
+        _spawn_updated_cockpit(srv.server_port)
     return 0
 
 

@@ -35,7 +35,9 @@ from core.settings import (
     get_setting,
     get_ssh_key_path,
     get_worker_root,
+    reload_settings_if_changed,
 )
+from core.toolchain import find_managed_codex_cmd, refresh_windows_path_env
 
 Probe = Callable[[str], tuple[bool, list[dict[str, Any]], str]]
 
@@ -189,7 +191,7 @@ def _safe_isfile(p: Path) -> bool:
 
 
 def _codex_logged_in() -> bool:
-    if not shutil.which("codex") and not shutil.which("codex.cmd"):
+    if not (find_managed_codex_cmd() or shutil.which("codex") or shutil.which("codex.cmd")):
         npm = os.environ.get("APPDATA", "").strip()
         if not (npm and _safe_isfile(Path(npm) / "npm" / "codex.cmd")):
             return False
@@ -206,10 +208,12 @@ def _codex_logged_in() -> bool:
 
 def detect_cli_brains() -> dict[str, bool]:
     """探测已安装且已登录的 CLI 订阅大脑 ``{"agy": bool, "codex": bool}``（零推理）。"""
+    reload_settings_if_changed()
     if os.environ.get("JARVIS_DISABLE_CLI_DETECT", "").strip() == "1":
         return {"agy": False, "codex": False}
     if os.environ.get("JARVIS_ASSUME_CLEAN_CLONE", "").strip() == "1":
         return {"agy": False, "codex": False}
+    refresh_windows_path_env()
     return {"agy": _agy_exe_found() and _agy_logged_in(), "codex": _codex_logged_in()}
 
 
@@ -731,8 +735,16 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         title=("大脑点火", "Brain Ignition"),
         summary=("登录 CLI 订阅或填入任一 API Key，启用智能对话。", "Sign in to a CLI subscription or paste any API key to enable chat."),
         guide=(
-            ("在终端运行 agy 或 codex 完成订阅登录（二选一即可）。", "也可在下方粘贴 DeepSeek / OpenAI / Gemini 任一 API Key。", "点击「探测」确认通道就绪。"),
-            ("Sign in with agy or codex in a terminal (either one works).", "Or paste any DeepSeek / OpenAI / Gemini API key below.", "Press Probe to confirm the channel is ready."),
+            (
+                "使用 Antigravity 需订阅 Google AI Pro 或以上方案，并确认已开通 Antigravity（agy）CLI 权限且有可用额度。可使用 Codex 订阅登录。",
+                "登录前请确认有可用的国际网络环境并遵守服务条款，也可在下方填写 DeepSeek、OpenAI 或 Gemini API Key。",
+                "点击「探测」确认通道就绪。",
+            ),
+            (
+                "Antigravity requires a Google AI Pro or higher subscription, active Antigravity (agy) CLI access, and available quota. You can also sign in with a Codex subscription.",
+                "Sign in using a reachable international network environment in accordance with the service terms, or add a DeepSeek, OpenAI, or Gemini API key below.",
+                "Press Probe to check the channel.",
+            ),
         ),
         fields=(
             _F("DOMESTIC_API_KEY", "国内模型 API Key", "Domestic API key", ph="sk-...", secret=True, required=False, aliases=("DEEPSEEK_API_KEY",)),

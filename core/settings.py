@@ -1,14 +1,13 @@
-"""Jarvis OS 集中式只读配置读取（.env + config.toml，纯标准库，零私人兜底）.
+"""Hot-reloaded instance settings with TOML defaults.
 
-安全约束：
-- 读取 ``.env`` 时绝不写入 ``os.environ``（避免 Worker 子进程继承管家密钥）；
-- ``os.environ`` 中已存在的键（哪怕为空串）优先于 ``.env`` / ``config.toml``；
-- 未配置时字符串返回 ``""``，路径返回 ``None``。
+The desktop process keeps nonempty startup variables ahead of managed dotenv
+values. A caller reading an explicit file gets an isolated view.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -27,45 +26,130 @@ PROXY_CLIENT_EXE_KEY = "JARVIS_PROXY_CLIENT_EXE"
 PROXY_CLIENT_EXE_ALIASES = (f"JARVIS_{LEGACY_PROXY_NAME.upper()}_EXE", "JARVIS_TAG_EXE")
 
 
+_INITIAL_EXTERNAL_ENV = {key for key, value in os.environ.items() if value.strip()}
+_DOTENV_MTIMES: dict[Path, int] = {}
+_DOTENV_FILE_IDS: dict[Path, tuple[int, int]] = {}
+_DOTENV_VALUES: dict[Path, dict[str, str]] = {}
+_DOTENV_MANAGED_KEYS: dict[Path, set[str]] = {}
+_DOTENV_LOCK = threading.RLock()
+
+
+def _env_key(key: str) -> str:
+    return key.upper() if os.name == "nt" else key
+
+
 def _parse_env_file(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    try:
-        if not path.is_file():
-            return out
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return out
-    for raw in text.splitlines():
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         if line.startswith("export "):
             line = line[7:].lstrip()
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
-        if key:
-            out[key] = val.strip()
-    return out
+        key, value = (part.strip() for part in line.split("=", 1))
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1].strip()
+        if key and "\0" not in key and "\0" not in value:
+            values[_env_key(key)] = value
+    return values
 
 
-def _env_candidates(env_file: Path | None) -> list[Path]:
+def _absolute_env_path(path: Path) -> Path:
+    return Path(os.path.abspath(path.expanduser()))
+
+
+def _env_candidates(env_file: Path | None = None) -> list[Path]:
     if env_file is not None:
-        return [Path(env_file)]
+        return [_absolute_env_path(Path(env_file))]
     if "JARVIS_ENV_FILE" in os.environ:
         raw = os.environ["JARVIS_ENV_FILE"].strip()
-        return [Path(raw)] if raw else []
-    dd = get_data_dir(auto_bootstrap=False)
-    if dd == ROOT_DIR or dd == (ROOT_DIR / "instance"):
-        cands = [dd / ".env", ROOT_DIR / ".env"]
-        uniq: list[Path] = []
-        for c in cands:
-            if c not in uniq:
-                uniq.append(c)
-        return uniq
-    return [dd / ".env"]
+        return [_absolute_env_path(Path(raw))] if raw else []
+    dd = _absolute_env_path(get_data_dir(auto_bootstrap=False))
+    root = _absolute_env_path(ROOT_DIR)
+    paths = (dd / ".env", root / ".env") if dd in {root, root / "instance"} else (dd / ".env",)
+    return list(dict.fromkeys(paths))
+
+
+def _dotenv_values(path: Path) -> dict[str, str]:
+    previous = _DOTENV_VALUES.get(path, {})
+    try:
+        info = path.stat()
+        # An atomic replacement or a size change can share the old timestamp on Windows.
+        mtime = info.st_mtime_ns
+        file_id = (info.st_size, info.st_ino)
+    except FileNotFoundError:
+        mtime, file_id = None, None
+    except OSError:
+        return previous
+    if path in _DOTENV_VALUES and mtime == _DOTENV_MTIMES.get(path) and file_id == _DOTENV_FILE_IDS.get(path):
+        return previous
+    try:
+        values = _parse_env_file(path) if mtime is not None else {}
+    except FileNotFoundError:
+        mtime, file_id, values = None, None, {}
+    except OSError:
+        return previous
+    if mtime is None or file_id is None:
+        _DOTENV_MTIMES.pop(path, None)
+        _DOTENV_FILE_IDS.pop(path, None)
+    else:
+        _DOTENV_MTIMES[path] = mtime
+        _DOTENV_FILE_IDS[path] = file_id
+    _DOTENV_VALUES[path] = values
+    return values
+
+
+def _managed_keys() -> set[str]:
+    return set().union(*_DOTENV_MANAGED_KEYS.values())
+
+
+def _sync_dotenv(paths: list[Path]) -> tuple[dict[str, str], bool]:
+    merged: dict[str, str] = {}
+    managed: dict[Path, set[str]] = {}
+    for path in paths:
+        values = _dotenv_values(path)
+        managed[path] = values.keys() - _INITIAL_EXTERNAL_ENV
+        for key, value in values.items():
+            if not merged.get(key):
+                merged[key] = value
+
+    defaults = {key: value for key, value in merged.items() if key not in _INITIAL_EXTERNAL_ENV}
+    changed = False
+    for key in _managed_keys() - defaults.keys() - _INITIAL_EXTERNAL_ENV:
+        if key in os.environ:
+            del os.environ[key]
+            changed = True
+    for key, value in defaults.items():
+        if os.environ.get(key) != value:
+            os.environ[key] = value
+            changed = True
+    _DOTENV_MANAGED_KEYS.clear()
+    _DOTENV_MANAGED_KEYS.update(managed)
+    return merged, changed
+
+
+def load_dotenv(env_file: Path | None = None) -> dict[str, str]:
+    """Return current dotenv values and refresh their process-level defaults."""
+    with _DOTENV_LOCK:
+        paths = _env_candidates()
+        if env_file is not None:
+            path = _absolute_env_path(Path(env_file))
+            if path not in paths:
+                paths = [path]
+        return _sync_dotenv(paths)[0]
+
+
+def reload_settings_if_changed() -> bool:
+    """Refresh configured dotenv sources and report changes to process defaults."""
+    with _DOTENV_LOCK:
+        return _sync_dotenv(_env_candidates())[1]
+
+
+def environment_for_jarvis_child() -> dict[str, str]:
+    """Pass startup overrides to another Jarvis process, which reads its own dotenv files."""
+    with _DOTENV_LOCK:
+        managed = _managed_keys()
+        return {key: value for key, value in os.environ.items() if key not in managed}
 
 
 def _config_candidates(config_file: Path | None) -> list[Path]:
@@ -104,18 +188,24 @@ def get_setting(
     config_file: Path | None = None,
     toml_aliases: Sequence[tuple[str, ...]] = (),
 ) -> str:
-    """优先级：os.environ -> .env -> config.toml -> default."""
-    keys = [env_keys] if isinstance(env_keys, str) else list(env_keys)
+    """Resolve process overrides, dotenv values, and TOML defaults."""
+    keys = [_env_key(key) for key in ([env_keys] if isinstance(env_keys, str) else env_keys)]
 
-    for key in keys:
-        if key in os.environ:
-            return os.environ[key].strip()
-
-    env_maps = [_parse_env_file(p) for p in _env_candidates(env_file)]
-    for key in keys:
-        for m in env_maps:
-            if key in m and m[key].strip():
-                return m[key].strip()
+    with _DOTENV_LOCK:
+        paths = _env_candidates(env_file)
+        if env_file is None:
+            dotenv, _ = _sync_dotenv(paths)
+        else:
+            dotenv = _dotenv_values(paths[0])
+        managed = _managed_keys()
+        for key in keys:
+            if key not in managed and key in os.environ:
+                value = os.environ[key].strip()
+                if value or env_file is not None:
+                    return value
+        for key in keys:
+            if value := dotenv.get(key):
+                return value
 
     toml_paths = ((toml_path,) if toml_path else ()) + tuple(toml_aliases)
     if toml_paths:

@@ -107,7 +107,6 @@ from core.i18n import (  # noqa: E402
 )
 from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
 from core.paths import get_blackbox_dir  # noqa: E402
-from core.skill_registry import is_skill_lit  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
 from core.upstream_radar import maybe_trigger_background_radar_check  # noqa: E402
 
@@ -157,7 +156,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._ui_lang = get_lang()
         self._lang_poll_mono = 0.0
         self._theme_poll_mono = time.monotonic()
-        self._status_text = hud_text("status_default", self._ui_lang)
+        self._brain_lit = self._is_brain_lit()
+        self._orb_dormant = not self._brain_lit
+        self._status_text = self._idle_status_text()
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
         self._input_lines = 1
@@ -242,7 +243,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
         self._startup_mode = None
         if not self._bubbles and not _is_test_runtime():
-            self._startup_mode = "starters" if is_skill_lit("core.brain") else "welcome"
+            self._startup_mode = "starters" if self._brain_lit else "welcome"
             if self._startup_mode == "welcome":
                 self._add_bubble("jarvis", hud_text("welcome", self._ui_lang), self._now_hm())
             self._render_startup_actions()
@@ -293,6 +294,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_switch_lang=lambda: self._post_ui(self._toggle_language),
         )
         self._tray.start()
+        self._reload_hud_config()
         self._start_peer_bridge()
         self._ui_pump_job = self.root.after(80, self._drain_ui_queue)
         maybe_trigger_background_radar_check()
@@ -394,9 +396,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._lang_poll_mono = now
         try:
             cur = get_lang()
-            self._refresh_peer_profile()
             if cur != self._ui_lang:
                 self.apply_language(cur)
+            self._reload_hud_config()
         except Exception:
             pass
 
@@ -449,9 +451,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 tip._text = hud_text(key, eff)
         if hasattr(self, "_voice_ui"):
             self._voice_ui.refresh()
-        known_status = {hud_text(k, lg) for lg in HUD_TEXTS for k in ("status_default", "busy_hint")}
+        known_status = {hud_text(k, lg) for lg in HUD_TEXTS for k in ("status_default", "status_unconfigured", "busy_hint")}
         if self._status_text in known_status:
-            self._status_text = hud_text("busy_hint", eff) if self._slow_hint_shown and self._busy else hud_text("status_default", eff)
+            self._status_text = hud_text("busy_hint", eff) if self._slow_hint_shown and self._busy else self._idle_status_text()
         if self._placeholder_active:
             try:
                 self._set_placeholder()
@@ -803,22 +805,24 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.orb_canvas.pack(expand=True, pady=(0, 2))
         self._bind_drag_surface(self.orb_canvas, double_click=True)
         self.orb_canvas.bind("<ButtonPress-3>", lambda _e: self._toggle_ctrl_bar())
+        self.orb_canvas.bind("<Configure>", lambda _e: self._draw_dormant_orb())
 
         # 右侧列：全高悬浮圆角聊天气泡流 + 极细冰蓝滚动指示轨
         right_col = tk.Frame(top_area, bg=CHROMA_KEY)
         right_col.pack(side="left", fill="both", expand=True)
 
         self.chat_scroll_canvas = tk.Canvas(
-            right_col, width=8, bg=CHROMA_KEY, highlightthickness=0, bd=0
+            right_col, width=12, bg=CHROMA_KEY, highlightthickness=0, bd=0
         )
         self.chat_scroll_canvas.pack(side="right", fill="y", padx=(4, 0))
+        self._bind_chat_scrollbar()
 
         self.chat_canvas = tk.Canvas(
             right_col,
             bg=CHROMA_KEY,
             highlightthickness=0,
             bd=0,
-            yscrollincrement=24,
+            yscrollincrement=1,
             yscrollcommand=self._on_chat_yscroll,
         )
         self.chat_canvas.pack(side="left", fill="both", expand=True)
@@ -901,7 +905,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         title = c.create_text(27, 17, text=self._badge_agent_name(c, name_font), fill=t["primary"], font=name_font, anchor="w")
         separator = c.bbox(title)[2] + 4
         font = ("Microsoft YaHei UI", 7)
-        status = getattr(getattr(self, "_voice_ui", None), "status", "") or self._status_text
+        idle = self._idle_status_text() if not getattr(self, "_brain_lit", True) and not self._busy else self._status_text
+        status = getattr(getattr(self, "_voice_ui", None), "status", "") or idle
         available = 207 - separator
         if c.tk.call("font", "measure", font, status) > available:
             while status and c.tk.call("font", "measure", font, status + "…") > available:
@@ -1208,6 +1213,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._busy_since_mono = 0.0
             self._slow_hint_shown = False
         self._busy = busy
+        self._sync_orb_activity()
         self._draw_status_badge()
 
     def _set_placeholder(self) -> None:
@@ -1256,8 +1262,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._post_ui(self.trigger_reset)
         elif cmd == "QUIT":
             self._post_ui(self.quit_app)
-        elif cmd == "RELOAD_IDENTITY":
-            self._post_ui(self._refresh_peer_profile)
+        elif cmd in ("RELOAD_IDENTITY", "RELOAD_CONFIG"):
+            self._post_ui(self._reload_hud_config, True)
         elif cmd == "LANG" or cmd.startswith("LANG:"):
             # LANG（重读 .jarvis_lang）/ LANG:EN / LANG:ZH-CN（唤醒套接字已大写化）
             arg = cmd.split(":", 1)[1].strip() if ":" in cmd else ""
@@ -1387,6 +1393,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             oy = self.orb_canvas.winfo_rooty()
             self._orb_overlay.show(ox, oy)
         self.activate_window()
+        self._draw_dormant_orb()
         self._start_anim()
 
     def hide_window(self) -> None:

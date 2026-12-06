@@ -148,9 +148,11 @@ def _heuristic(
 
 
 def _candidate_providers() -> Iterator[dict]:
+    config.reload_settings_if_changed()
     yield dict(protocol="openai", provider_id="domestic", use_proxy="direct",
                base_url=os.getenv("DOMESTIC_API_BASE") or os.getenv("DOMESTIC_BASE_URL") or "https://api.deepseek.com/v1",
-               api_key=os.getenv("DOMESTIC_API_KEY"), model=os.getenv("DOMESTIC_MODEL") or "deepseek-chat")
+               api_key=os.getenv("DOMESTIC_API_KEY") or os.getenv("DEEPSEEK_API_KEY"),
+               model=os.getenv("DOMESTIC_MODEL") or "deepseek-chat")
     for provider in brain_config.get_brain_config().get("custom_providers", []):
         if provider.get("enabled", True) and provider.get("protocol", "openai") == "openai":
             yield dict(provider, provider_id="custom:" + provider["id"], model=provider.get("default_model"))

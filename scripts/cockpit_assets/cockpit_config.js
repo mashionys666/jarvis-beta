@@ -64,7 +64,7 @@ async function hydrateLiveOverview(quotaOnly = false) {
 
 function applyOverviewSnapshot(ov) {
   if (!ov || typeof ov !== 'object') return;
-  if ('theme' in ov) applyTheme(ov.theme);
+  if ('theme' in ov && document.documentElement.dataset.theme !== ov.theme) applyTheme(ov.theme);
   if (isLive() && typeof ov.agent_name === 'string') applyIdentityBrand(ov.agent_name);
   if (isLive()) tourOverview(ov);
   DATA.overview = {
@@ -80,6 +80,7 @@ function applyOverviewSnapshot(ov) {
   if (typeof ov.scanned_at === 'string') DATA.scannedAt = ov.scanned_at;
   if (typeof ov.next_reminder === 'string') DATA.nextReminder = ov.next_reminder;
   refreshStageOverview();
+  window.syncStageAnimation?.();
   updateIgnition();
   if (inDrawer('router')) {
     const prevSim = document.getElementById('simBox')?.value || '';
@@ -94,6 +95,7 @@ function applyNewCfgState(newState) {
   CFG_STATE = newState;
   syncDraftSlotsFromState();
   if (isLive() && newState.overview) {
+    applyOverviewSnapshot({ ...DATA.overview, ...newState.overview });
     void hydrateLiveOverview();
     if (newState.overview.any_provider_connected) void refreshSkills();
   }

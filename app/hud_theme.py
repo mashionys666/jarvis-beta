@@ -92,6 +92,7 @@ class _HudTheme:
         self._select_theme(theme)
         if self._orb_overlay is not None:
             self._orb_overlay.set_theme(self.THEME)
+            self._draw_dormant_orb()
         else:
             self._orb_glow_photos = {
                 mode: _build_orb_glow_photo(self._orb_size, mode, self.THEME)

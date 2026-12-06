@@ -309,6 +309,8 @@ def spawn_detached_hud(
     idle_minutes: float | None = None, force_hud: bool = False,
 ) -> int:
     """在独立无黑框后台进程中拉起桌面悬浮窗。"""
+    from core.settings import environment_for_jarvis_child
+
     exe = resolve_gui_python()
     cmd = [exe, str(ROOT_DIR / "jarvis_ctl.py"), "hud", "--foreground", "--skip-onboarding"]
     if force_hud:
@@ -325,6 +327,7 @@ def spawn_detached_hud(
     proc = subprocess.Popen(
         cmd,
         cwd=str(ROOT_DIR),
+        env=environment_for_jarvis_child(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

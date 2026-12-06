@@ -13,21 +13,44 @@ RELAY_URL = "JARVIS_PEER_RELAY_URL"
 TENANT_BRIDGE = "JARVIS_TENANT_BRIDGE"
 
 
+_RELAY_ADDRESS_HINT = "中继地址请只填根地址（如 http://<服务器IP>:18443），不要带路径或参数。"
+
+
 def normalize_relay_url(value: str) -> str:
     if not isinstance(value, str):
-        raise ValueError("Expected a relay URL")
+        raise ValueError(_RELAY_ADDRESS_HINT)
     value = value.strip()
     if not value:
         return ""
-    if any(ch.isspace() or not ch.isprintable() or ch in "\\%" for ch in value):
-        raise ValueError("Invalid relay URL")
-    url = urlsplit(value)
-    if (not url.hostname or url.username is not None or url.password is not None or url.query or url.fragment
-            or url.path not in {"", "/"} or url.port == 0):
-        raise ValueError("Use a relay origin without a path or credentials")
-    if url.scheme not in {"http", "https"}:
-        raise ValueError("The relay URL scheme must be http or https")
-    return f"{url.scheme}://{url.netloc.lower()}"
+    if any(ch.isspace() or not ch.isprintable() or ch in "\\%?#" for ch in value):
+        raise ValueError(_RELAY_ADDRESS_HINT)
+
+    value = value.rstrip("/")
+    has_scheme = "://" in value
+    if not has_scheme and value.count(":") > 1 and not value.startswith("["):
+        value = f"[{value}]"
+    try:
+        url = urlsplit(value if has_scheme else f"//{value}")
+        host = url.hostname
+        port = url.port
+    except ValueError as exc:
+        raise ValueError(_RELAY_ADDRESS_HINT) from exc
+    if (not host or url.username is not None or url.password is not None or url.path
+            or url.netloc.endswith(":") or port == 0):
+        raise ValueError(_RELAY_ADDRESS_HINT)
+
+    if has_scheme:
+        scheme = url.scheme
+        if scheme not in {"http", "https"}:
+            raise ValueError(_RELAY_ADDRESS_HINT)
+    else:
+        try:
+            address = ipaddress.ip_address(host)
+            is_local = address.version == 4 or address.is_loopback
+        except ValueError:
+            is_local = host.rstrip(".") == "localhost"
+        scheme = "http" if is_local or port == 18443 else "https"
+    return f"{scheme}://{url.netloc.lower()}"
 
 
 def _settings_path(data_dir) -> Path:
@@ -42,13 +65,8 @@ def get_relay_settings(data_dir=None, *, env_path: Path | None = None) -> tuple[
     if relay_url is None:
         relay_url = get_setting(RELAY_URL, env_file=env_path)
         if not relay_url and (host := get_cloud_host(env_file=env_path)):
-            try:
-                is_ip = bool(ipaddress.ip_address(host.strip("[]")))
-            except ValueError:
-                is_ip = False
-            scheme = "http" if is_ip else "https"
             host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-            relay_url = f"{scheme}://{host}:{get_cloud_port(env_file=env_path)}"
+            relay_url = f"{host}:{get_cloud_port(env_file=env_path)}"
     bridge_enabled = saved.get(TENANT_BRIDGE)
     if bridge_enabled is None:
         bridge_enabled = get_setting(TENANT_BRIDGE, env_file=env_path) == "1"

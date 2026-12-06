@@ -364,7 +364,7 @@ class SaveAndProbeTests(IsolatedCase):
         self.assertNotIn("NOT_A_FIELD", text)
         self.assertNotIn("FEISHU_FOLDER_TOKEN", text)
         self.assertNotIn("FEISHU_RECEIVE_ID", text)
-        self.assertNotIn("FEISHU_APP_ID", os.environ)  # no pollution with brand-new keys
+        self.assertEqual(os.environ["FEISHU_APP_ID"], "cli_new123")
         self.assertEqual(res["state"], "LIT")
         self.assertTrue(res["lit"])
         self.assertEqual(res["skill"]["id"], "feishu.hub")
@@ -378,7 +378,7 @@ class SaveAndProbeTests(IsolatedCase):
         skill_registry.save_skill_config("feishu.hub", {"FEISHU_APP_ID": "cli_fresh"})
         self.assertEqual(os.environ["FEISHU_APP_ID"], "cli_fresh")
         skill_registry.save_skill_config("feishu.hub", {"FEISHU_APP_ID": ""})
-        self.assertNotIn("FEISHU_APP_ID", os.environ)
+        self.assertEqual(os.environ["FEISHU_APP_ID"], "")
 
     def test_state_file_fingerprint_and_probe_state_machine(self) -> None:
         self.boss_env()

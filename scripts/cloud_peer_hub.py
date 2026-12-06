@@ -173,7 +173,7 @@ def _body(handler, limit: int) -> bytes:
 
 
 class PeerHub:
-    def __init__(self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=22, task_timeout=120):
+    def __init__(self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=12, task_timeout=120):
         self.env = os.environ if env is None else env
         self.data_dir = _storage(data_dir, self.env)
         self.wecom = TenantWeCom() if wecom is None else wecom

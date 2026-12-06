@@ -197,6 +197,8 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
                 mock.patch.object(lineage, "GENESIS_ROOT_PUBKEY_HEX", ui_pub_hex),
                 mock.patch.object(lineage, "_GENESIS_EXPECTED_COMMITMENT_HEX", ui_commit),
                 mock.patch.object(cockpit_server, "append_blackbox"),
+                mock.patch.object(cockpit_server, "maybe_trigger_background_radar_check"),
+                mock.patch("scripts.cockpit_inbox_api.get_cached_agy_quota", return_value=None),
             ):
                 srv = CockpitHttpServer(
                     ("127.0.0.1", 0),

@@ -2,43 +2,128 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import stat
 import subprocess
+import sysconfig
+import tempfile
 import time
+import urllib.request
 import webbrowser
-from collections.abc import Callable, Mapping
-from pathlib import Path
+import zipfile
+from collections.abc import Callable
+from pathlib import Path, PureWindowsPath
 
-from core.toolchain import find_managed_codex_cmd, managed_npm_install_dirs
+from core.paths import require_plain_path
+from core.toolchain import (
+    find_managed_codex_cmd,
+    find_npm_cmd,
+    managed_npm_install_dirs,
+    managed_tool_update,
+    refresh_windows_path_env,
+)
+
+_NODE_VERSION = "v22.14.0"
+_NODE_FOLDER = f"node-{_NODE_VERSION}-win-x64"
+_NODE_SHA256 = "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217"
+_NODE_SOURCES = (
+    ("镜像站", f"https://npmmirror.com/mirrors/node/{_NODE_VERSION}/{_NODE_FOLDER}.zip"),
+    ("Node.js 官方站", f"https://nodejs.org/dist/{_NODE_VERSION}/{_NODE_FOLDER}.zip"),
+)
+_NPM_REGISTRIES = ("https://registry.npmmirror.com", "https://registry.npmjs.org")
+_NODE_ZIP_LIMIT = 80 * 1024 * 1024
+_NODE_EXTRACT_LIMIT = 256 * 1024 * 1024
 
 
 class CliBootstrapError(RuntimeError):
     """Installation failure with a message suitable for the Cockpit."""
 
 
-def _node_dir(env: Mapping[str, str]) -> Path:
-    program_files = env.get("PROGRAMW6432") or env.get("PROGRAMFILES") or r"C:\Program Files"
-    return Path(program_files) / "nodejs"
+def _download_node_archive(url: str, archive: Path) -> None:
+    digest = hashlib.sha256()
+    size = 0
+    with urllib.request.urlopen(url, timeout=30) as response, archive.open("wb") as output:
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            if size > _NODE_ZIP_LIMIT:
+                raise CliBootstrapError("Node.js 安装包超过大小限制")
+            digest.update(chunk)
+            output.write(chunk)
+    if digest.hexdigest() != _NODE_SHA256:
+        raise CliBootstrapError("Node.js 安装包 SHA-256 校验失败")
 
 
-def _find_npm_cmd(env: Mapping[str, str]) -> str | None:
-    path = env.get("PATH") or env.get("Path") or ""
-    found = shutil.which("npm.cmd", path=path) or shutil.which("npm", path=path)
-    if found:
-        return found
-    candidate = _node_dir(env) / "npm.cmd"
-    return str(candidate) if candidate.is_file() else None
+def _extract_node_archive(archive: Path, destination: Path) -> Path:
+    with zipfile.ZipFile(archive) as source:
+        members = source.infolist()
+        if sum(member.file_size for member in members) > _NODE_EXTRACT_LIMIT:
+            raise CliBootstrapError("Node.js 安装包解压后超过大小限制")
+        for member in members:
+            parts = member.orig_filename.removesuffix("/").split("/")
+            if parts[0] != _NODE_FOLDER or any(
+                not part or part in {".", ".."} or part.endswith((".", " "))
+                or (os.path.isreserved(part) if hasattr(os.path, "isreserved") else PureWindowsPath(part).is_reserved())
+                or any(ord(char) < 32 or char in '\\<>:"|?*' for char in part)
+                for part in parts
+            ):
+                raise CliBootstrapError("Node.js 安装包内含无效路径")
+            mode = stat.S_IFMT(member.external_attr >> 16)
+            if mode not in {0, stat.S_IFREG, stat.S_IFDIR} or member.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise CliBootstrapError("Node.js 安装包内含不支持的文件类型")
+            target = destination.joinpath(*parts)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with source.open(member) as node_file, target.open("xb") as output:
+                    shutil.copyfileobj(node_file, output)
+    staged = destination / _NODE_FOLDER
+    if not all((staged / filename).is_file() for filename in ("node.exe", "npm.cmd")):
+        raise CliBootstrapError("Node.js 安装包缺少 node.exe 或 npm.cmd")
+    return staged
 
 
-def _extend_npm_path(env: dict[str, str]) -> None:
-    path = env.get("PATH") or env.get("Path") or ""
-    env.pop("Path", None)
-    paths = [part for part in path.split(os.pathsep) if part]
-    paths.append(str(_node_dir(env)))
-    if appdata := env.get("APPDATA"):
-        paths.append(str(Path(appdata) / "npm"))
-    env["PATH"] = os.pathsep.join(dict.fromkeys(paths))
+def _install_portable_node(data_dir: Path | str | None, progress: Callable[[str], None]) -> None:
+    machine = (
+        os.environ.get("PROCESSOR_ARCHITEW6432")
+        or os.environ.get("PROCESSOR_ARCHITECTURE")
+        or sysconfig.get_platform().removeprefix("win-")
+    ).lower()
+    if os.name != "nt" or machine not in {"amd64", "x86_64"}:
+        raise CliBootstrapError("当前平台不支持自动安装 Windows x64 便携版")
+    progress("正在下载并校验 Node.js LTS 便携版，请稍候…")
+    failures = []
+    with managed_tool_update(data_dir) as inventory:
+        root = inventory.root
+        node_dir = require_plain_path(root / "node")
+        if all((node_dir / filename).is_file() for filename in ("node.exe", "npm.cmd")):
+            return
+        if node_dir.exists():
+            raise CliBootstrapError("本地托管 Node.js 目录不完整")
+        root.mkdir(parents=True, exist_ok=True)
+        for label, url in _NODE_SOURCES:
+            with tempfile.TemporaryDirectory(prefix=".node-stage-", dir=root) as temporary:
+                stage = Path(temporary)
+                archive = stage / "node.zip"
+                try:
+                    _download_node_archive(url, archive)
+                    staged = _extract_node_archive(archive, stage)
+                except CliBootstrapError as exc:
+                    failures.append(f"{label}（{exc}）")
+                    continue
+                except (OSError, zipfile.BadZipFile, NotImplementedError):
+                    failures.append(f"{label}（下载或解压失败）")
+                    continue
+                staged.replace(node_dir)
+                try:
+                    inventory.record("node", node_dir / "node.exe", "portable_zip")
+                except (OSError, RuntimeError, ValueError):
+                    node_dir.replace(staged)
+                    raise
+                return
+    raise CliBootstrapError("、".join(failures))
 
 
 def _run_installer(args: list[str], env: dict[str, str], timeout: int) -> int:
@@ -55,7 +140,7 @@ def _run_installer(args: list[str], env: dict[str, str], timeout: int) -> int:
 
 
 def _try_winget(package_id: str, env: dict[str, str], timeout: int) -> None:
-    winget = shutil.which("winget")
+    winget = shutil.which("winget", path=env.get("PATH"))
     if not winget:
         return
     try:
@@ -83,19 +168,28 @@ def install_codex(
     *,
     data_dir: Path | str | None = None,
 ) -> list[str]:
+    refresh_windows_path_env(env, data_dir)
     if cmd := find_codex_cmd() or find_managed_codex_cmd(data_dir):
         return cmd
-    npm_cmd = _find_npm_cmd(env)
-    _extend_npm_path(env)
-    npm_cmd = npm_cmd or _find_npm_cmd(env)
+    npm_cmd = find_npm_cmd(data_dir, env=env)
     if not npm_cmd:
-        if _open_download_page("https://nodejs.org/"):
-            raise CliBootstrapError("已打开 Node.js 官方下载页。@openai/codex 需要 Node.js LTS，安装后请重试。")
-        raise CliBootstrapError("@openai/codex 需要 Node.js LTS，请从 nodejs.org 安装后重试。")
+        try:
+            _install_portable_node(data_dir, progress)
+            refresh_windows_path_env(env, data_dir)
+            npm_cmd = find_npm_cmd(data_dir, env=env)
+            if not npm_cmd:
+                raise CliBootstrapError("安装完成后未检测到 npm")
+        except (OSError, RuntimeError, ValueError) as exc:
+            detail = str(exc) if isinstance(exc, CliBootstrapError) else "无法写入本地托管工具目录"
+            if _open_download_page("https://nodejs.org/"):
+                fallback = "已打开官方下载页。安装后请重试。"
+            else:
+                fallback = "请从 nodejs.org 安装后重试。"
+            raise CliBootstrapError(f"Node.js LTS 自动安装失败（{detail}）。{fallback}") from None
 
     progress("正在自动下载安装官方 OpenAI Codex CLI 组件，请稍候…")
-    npm_env = {key: value for key, value in env.items()
-               if key.upper() not in {"NPM_CONFIG_GLOBAL", "NPM_CONFIG_BIN_LINKS", "NPM_CONFIG_CACHE"}}
+    managed_npm_env = {"NPM_CONFIG_GLOBAL", "NPM_CONFIG_BIN_LINKS", "NPM_CONFIG_CACHE", "NPM_CONFIG_REGISTRY"}
+    npm_env = {key: value for key, value in env.items() if key.upper() not in managed_npm_env}
     npm_env.update(NPM_CONFIG_GLOBAL="false", NPM_CONFIG_BIN_LINKS="true")
     try:
         with managed_npm_install_dirs(data_dir) as (prefix, cache):
@@ -103,23 +197,19 @@ def install_codex(
             if cmd := find_managed_codex_cmd(install_data_dir):
                 return cmd
             npm_env["NPM_CONFIG_CACHE"] = str(cache)
-            returncode = _run_installer(
-                [npm_cmd, "install", "--prefix", str(prefix), "--cache", str(cache),
-                 "--no-audit", "--no-fund", "@openai/codex"],
-                npm_env,
-                timeout=240,
-            )
-            if returncode:
-                raise CliBootstrapError("OpenAI Codex CLI 安装失败，请重试。")
-            cmd = find_managed_codex_cmd(install_data_dir)
-            if not cmd:
-                raise CliBootstrapError("安装已结束，但尚未检测到 OpenAI Codex CLI，请重试。")
-            return cmd
+            args = [npm_cmd, "install", "--prefix", str(prefix), "--cache", str(cache),
+                    "--no-audit", "--no-fund", "@openai/codex"]
+            for registry in _NPM_REGISTRIES:
+                try:
+                    result = _run_installer(args, {**npm_env, "NPM_CONFIG_REGISTRY": registry}, timeout=240)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if result == 0 and (cmd := find_managed_codex_cmd(install_data_dir)):
+                    return cmd
+            raise CliBootstrapError("OpenAI Codex CLI 安装失败，请检查网络连接后重试。")
     except CliBootstrapError:
         raise
-    except subprocess.TimeoutExpired:
-        raise CliBootstrapError("OpenAI Codex CLI 安装超时，请重试。") from None
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, ValueError):
         raise CliBootstrapError("无法完成本地 Codex CLI 安装，请重试。") from None
 
 
@@ -128,7 +218,9 @@ def install_agy(
     find_agy_exe: Callable[[], str | None],
     progress: Callable[[str], None],
 ) -> str:
+    refresh_windows_path_env(env)
     _try_winget("Google.Antigravity", env, timeout=180)
+    refresh_windows_path_env(env)
     exe = find_agy_exe()
     if exe:
         return exe
@@ -146,6 +238,7 @@ def install_agy(
     deadline = time.monotonic() + 300.0
     while (remaining := deadline - time.monotonic()) > 0:
         time.sleep(min(3.0, remaining))
+        refresh_windows_path_env(env)
         exe = find_agy_exe()
         if exe:
             return exe

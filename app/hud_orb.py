@@ -1076,8 +1076,27 @@ class _HudOrbAnimation:
 
     # === 动画循环（隐藏时彻底停帧 0 FPS）===
 
+    def _sync_orb_activity(self) -> None:
+        self.set_dormant(not (self._brain_lit or self._busy or self.voice.listening))
+
+    def set_dormant(self, dormant: bool) -> None:
+        if dormant == self._orb_dormant:
+            return
+        self._orb_dormant = dormant
+        if dormant:
+            self._stop_anim()
+            self._voice_blend = 0.0
+            self._orb_tightness = 1.0
+            self._draw_dormant_orb()
+        else:
+            self._start_anim()
+
+    def _draw_dormant_orb(self) -> None:
+        if self._orb_dormant and self._visible and (self._orb_overlay is None or self._orb_overlay._shown):
+            self._render_orb_frame()
+
     def _start_anim(self) -> None:
-        if self._anim_job is not None or not self._visible:
+        if self._anim_job is not None or not self._visible or self._orb_dormant:
             return
         self._tick_anim()
 
@@ -1098,8 +1117,35 @@ class _HudOrbAnimation:
             except Exception:
                 pass
 
+    def _render_orb_frame(self, *, animate: bool = False, active: bool = False) -> None:
+        if self._orb_overlay is None:
+            if animate:
+                self._sphere.step_all(
+                    spark_mult=2.2 if active else 0.9,
+                    core_mult=1.9 if active else 0.85,
+                    dust_mult=1.75 if active else 0.85,
+                )
+            self._draw_neural_orb()
+            return
+        if animate:
+            self._orb_overlay.step_particles(active=active)
+        try:
+            self._sync_orb_position()
+            self._orb_overlay.render_and_blit(
+                angle_y=self._angle_y,
+                angle_x=self._angle_x,
+                pulse_phase=self._pulse_phase,
+                busy=self._busy,
+                voice_blend=self._voice_blend,
+                tightness=self._orb_tightness,
+            )
+        except Exception:
+            self._orb_overlay.destroy()
+            self._orb_overlay = None
+            self._draw_neural_orb()
+
     def _tick_anim(self) -> None:
-        if not self._visible:
+        if not self._visible or self._orb_dormant:
             self._anim_job = None
             return
 
@@ -1116,31 +1162,7 @@ class _HudOrbAnimation:
         self._frame_count += 1
 
         t_render0 = time.perf_counter()
-        if self._orb_overlay is not None:
-            self._orb_overlay.step_particles(active=active)
-            try:
-                ox = self.orb_canvas.winfo_rootx()
-                oy = self.orb_canvas.winfo_rooty()
-                if ox != self._orb_overlay._screen_x or oy != self._orb_overlay._screen_y:
-                    self._orb_overlay.set_position(ox, oy)
-                self._orb_overlay.render_and_blit(
-                    angle_y=self._angle_y,
-                    angle_x=self._angle_x,
-                    pulse_phase=self._pulse_phase,
-                    busy=self._busy,
-                    voice_blend=self._voice_blend,
-                    tightness=self._orb_tightness,
-                )
-            except Exception:
-                self._orb_overlay.destroy()
-                self._orb_overlay = None
-        else:
-            self._sphere.step_all(
-                spark_mult=2.2 if active else 0.9,
-                core_mult=1.9 if active else 0.85,
-                dust_mult=1.75 if active else 0.85,
-            )
-            self._draw_neural_orb()
+        self._render_orb_frame(animate=True, active=active)
         render_ms = (time.perf_counter() - t_render0) * 1000.0
 
         # 思考态时每 8 帧轻量刷新状态指示点，并在超过 8 秒时温和提示

@@ -20,14 +20,14 @@ class PersonaAddressingTests(unittest.TestCase):
     def test_rename_changes_prefixes_in_running_process(self):
         for alias in ("贾维斯，", "Jarvis,", "J.A.R.V.I.S., "):
             self.assertEqual(strip_address_prefix(alias + "帮我查天气"), "帮我查天气")
-        update_agent_profile(agent_name="星期五")
-        self.assertEqual(strip_address_prefix("星期五，帮我查天气"), "帮我查天气")
-        self.assertTrue(router.is_model_status_query("星期五，你现在走的是哪个大脑？"))
-        self.assertEqual(router.parse_new_topic_intent("星期五，换个话题，帮我查天气"), (True, "帮我查天气"))
+        update_agent_profile(agent_name="星桥")
+        self.assertEqual(strip_address_prefix("星桥，帮我查天气"), "帮我查天气")
+        self.assertTrue(router.is_model_status_query("星桥，你现在走的是哪个大脑？"))
+        self.assertEqual(router.parse_new_topic_intent("星桥，换个话题，帮我查天气"), (True, "帮我查天气"))
         update_agent_profile(agent_name="Nova")
         for prefix in ("Nova, ", "nOvA, ", "sir, ", "BOSS, "):
             self.assertEqual(strip_address_prefix(prefix + "please help"), "please help")
-        for prefix in ("星期五，", "Jarvis, ", "贾维斯，", "Novation, ", "siren, "):
+        for prefix in ("星桥，", "Jarvis, ", "贾维斯，", "Novation, ", "siren, "):
             self.assertEqual(strip_address_prefix(prefix + "please help"), prefix + "please help")
         with patch.object(router, "match_custom_provider_in_text", return_value=None):
             self.assertEqual(router.parse_standalone_switch("Nova, please switch to GPT"), ("gpt", None))

@@ -21,6 +21,7 @@ from typing import Any
 from core import skill_nodes as _nodes
 from core.i18n import get_lang, normalize_lang
 from core.paths import ROOT_DIR, get_data_dir
+from core.settings import LEGACY_PROXY_NAME
 from core.skill_nodes import SKILL_NODES, SkillField, SkillNode
 
 VALID_SKILL_STATES = ("LIT", "CONFIGURED", "DORMANT", "BLOCKED", "DEGRADED")
@@ -195,7 +196,7 @@ def _view(node: SkillNode, lang: str, state: dict[str, Any], cache: dict[str, tu
         fields.append(
             {
                 "key": f.key,
-                "aliases": list(f.aliases),
+                "aliases": [alias for alias in f.aliases if LEGACY_PROXY_NAME not in alias.lower().split("_")],
                 "label": f.label[idx],
                 "placeholder": f.placeholder,
                 "secret": f.secret,
@@ -275,12 +276,6 @@ def save_skill_config(skill_id: str, values: dict[str, str]) -> dict[str, Any]:
         before = _fingerprint(node)
         if updates:
             _update_env_file(_env_target(), updates)
-            for k, v in updates.items():
-                if k in os.environ:
-                    if v:
-                        os.environ[k] = v
-                    else:
-                        os.environ.pop(k, None)
         after = _fingerprint(node)
         state = _load_state()
         rec = state["nodes"].setdefault(node.id, {})

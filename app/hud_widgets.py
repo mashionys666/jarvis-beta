@@ -6,8 +6,9 @@ import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from app.config import preview_reply, reply_blocks
+from app.config import load_dotenv, preview_reply, reply_blocks
 from core.i18n import format_text, get_lang, normalize_lang, t as _i18n_t
+from core.paths import ROOT_DIR, get_data_dir
 
 
 HUD_TEXTS: dict[str, dict[str, str]] = {
@@ -21,6 +22,9 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "act_hide": "后台挂起",
         "act_quit": "退出 ×",
         "status_default": "AUTO · 在线",
+        "status_unconfigured": "待接入",
+        "copy_selected": "复制选中内容",
+        "copy_message": "复制整条内容",
         "busy_hint": "稍等，正在核对细节",
         "reset_bubble": "好，翻篇了。",
         "new_session": "新会话",
@@ -76,6 +80,9 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "act_hide": "Hide",
         "act_quit": "Quit ×",
         "status_default": "AUTO · Online",
+        "status_unconfigured": "Awaiting setup",
+        "copy_selected": "Copy selection",
+        "copy_message": "Copy entire message",
         "busy_hint": "One moment, checking the details",
         "reset_bubble": "Consider it wiped.",
         "new_session": "New session",
@@ -197,7 +204,7 @@ def _make_startup_pill(
     def resize(event: tk.Event) -> None:
         w, h = event.width, event.height
         wrap = max(1, w - 20)
-        if stretch and wrap != int(button.cget("wraplength")):
+        if stretch and wrap != int(str(button.cget("wraplength"))):
             button.configure(wraplength=wrap)
             pill.configure(height=button.winfo_reqheight() + 6)
         pill.delete("pill_bg")
@@ -374,6 +381,97 @@ class ChatBubble:
 class _HudChatWidgets:
     """Render and scroll the HUD chat bubbles."""
 
+    @staticmethod
+    def _is_brain_lit() -> bool:
+        from core.skill_registry import is_skill_lit
+
+        return is_skill_lit("core.brain")
+
+    def _idle_status_text(self) -> str:
+        key = "status_default" if getattr(self, "_brain_lit", True) else "status_unconfigured"
+        return hud_text(key, self._ui_lang)
+
+    def _reload_hud_config(self, force: bool = False) -> None:
+        data = get_data_dir(auto_bootstrap=False)
+        candidates = (
+            data / ".env", ROOT_DIR / ".env", data / "brain_config.json",
+            ROOT_DIR / "instance" / "brain_config.json", ROOT_DIR / "app" / ".brain_config.json",
+            data / "memory" / ".agent_identity.json", data / "memory" / ".peer_settings.json",
+        )
+        mtimes = {}
+        for path in dict.fromkeys(candidates):
+            try:
+                mtimes[path] = path.stat().st_mtime_ns
+            except OSError:
+                mtimes[path] = None
+        if not force and mtimes == getattr(self, "_hud_config_mtimes", None):
+            return
+
+        load_dotenv()
+        self._refresh_peer_profile()
+        if getattr(self, "_peer_bridge", None) is not None:
+            self._peer_bridge.notify_settings_changed()
+        brain_lit = self._is_brain_lit()
+        if self._brain_lit != brain_lit:
+            self._brain_lit = brain_lit
+            if not self._busy:
+                self._status_text = self._idle_status_text()
+            if self._startup_mode is not None:
+                welcome = hud_text("welcome", self._ui_lang)
+                self._startup_mode = "starters" if brain_lit else "welcome"
+                if brain_lit and self._bubbles and self._bubbles[0].text == welcome:
+                    self._bubbles.pop(0)
+                    self._render_bubbles()
+                elif not brain_lit and not self._bubbles:
+                    self._add_bubble("jarvis", welcome, self._now_hm())
+                self._render_startup_actions()
+            self._sync_orb_activity()
+            self._draw_status_badge()
+        self._hud_config_mtimes = mtimes
+
+    @staticmethod
+    def _bind_readonly_bubble(widget: tk.Text, text: str, lang: str) -> None:
+        def copy(value: str) -> None:
+            widget.clipboard_clear()
+            widget.clipboard_append(value)
+
+        def copy_selected() -> str:
+            if widget.tag_ranges("sel"):
+                copy(widget.get("sel.first", "sel.last"))
+            return "break"
+
+        def on_key(event: tk.Event) -> str | None:
+            key = event.keysym.lower()
+            if event.state & 0x4:
+                if key in ("c", "insert") and not event.state & 0x9:
+                    return copy_selected()
+                if key == "a" and not event.state & 0x9:
+                    widget.tag_add("sel", "1.0", "end-1c")
+                    return "break"
+            if key in ("left", "right", "up", "down", "home", "end", "prior", "next"):
+                return None
+            return "break"
+
+        menu = tk.Menu(widget, tearoff=False)
+        menu.add_command(label=hud_text("copy_selected", lang), command=copy_selected)
+        menu.add_command(label=hud_text("copy_message", lang), command=lambda: copy(text))
+
+        def open_menu(event: tk.Event) -> str:
+            menu.entryconfigure(0, state="normal" if widget.tag_ranges("sel") else "disabled")
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+
+        widget.bind("<ButtonPress-1>", lambda _event: widget.focus_set(), add="+")
+        widget.bind("<Key>", on_key)
+        widget.bind("<<Copy>>", lambda _event: copy_selected())
+        for sequence in ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<<Undo>>",
+                         "<<Redo>>", "<BackSpace>", "<Delete>", "<Button-2>", "<ButtonRelease-2>"):
+            widget.bind(sequence, lambda _event: "break")
+        widget.bind("<Button-3>", open_menu)
+
     def _copy_to_clipboard(self, text: str, btn: tk.Button) -> None:
         try:
             self.root.clipboard_clear()
@@ -491,6 +589,8 @@ class _HudChatWidgets:
                 font=("Microsoft YaHei UI", 10),
                 cursor="xterm",
                 exportselection=True,
+                state="normal",
+                insertwidth=0,
             )
             txt_w.tag_configure("bold", font=("Microsoft YaHei UI", 10, "bold"), foreground=t["FG"])
             txt_w.tag_configure("code", font=("Consolas", 9), background=t["code_bg"], foreground=t["code_fg"])
@@ -500,7 +600,7 @@ class _HudChatWidgets:
                 txt_w.insert("1.0", display_text)
             else:
                 _insert_markdown_text(txt_w, display_text)
-            txt_w.configure(state="disabled")
+            self._bind_readonly_bubble(txt_w, b.text, self._ui_lang)
             txt_w.bind("<MouseWheel>", self._on_chat_wheel)
             self._bubble_widgets.append(txt_w)
 
@@ -620,26 +720,59 @@ class _HudChatWidgets:
                 ),
             )
 
+    def _bind_chat_scrollbar(self) -> None:
+        scrollbar = self.chat_scroll_canvas
+        self._scroll_drag_offset = None
+        scrollbar.bind("<ButtonPress-1>", self._press_chat_scrollbar)
+        scrollbar.bind("<B1-Motion>", self._drag_chat_scrollbar)
+        scrollbar.bind("<ButtonRelease-1>", self._release_chat_scrollbar)
+        scrollbar.bind("<MouseWheel>", self._on_chat_wheel)
+        scrollbar.bind("<Configure>", lambda _event: self._on_chat_yscroll(*self.chat_canvas.yview()))
+
+    def _press_chat_scrollbar(self, event: tk.Event) -> None:
+        metrics = getattr(self, "_chat_scroll_metrics", None)
+        if metrics is None:
+            return
+        _, _, y0, y1, _ = metrics
+        on_thumb = y0 - 4 <= event.y <= y1 + 4
+        self._scroll_drag_offset = event.y - y0 if on_thumb else (y1 - y0) / 2
+        if not on_thumb:
+            self._drag_chat_scrollbar(event)
+
+    def _drag_chat_scrollbar(self, event: tk.Event) -> None:
+        metrics = getattr(self, "_chat_scroll_metrics", None)
+        if metrics is None or self._scroll_drag_offset is None:
+            return
+        first, last, y0, y1, track_h = metrics
+        travel = track_h - (y1 - y0)
+        if travel > 0:
+            progress = (event.y - self._scroll_drag_offset - 8) / travel
+            self.chat_canvas.yview_moveto(max(0.0, min(1.0, progress)) * (1.0 - (last - first)))
+
+    def _release_chat_scrollbar(self, _event: tk.Event) -> None:
+        self._scroll_drag_offset = None
+
     def _on_chat_yscroll(self, first: str, last: str) -> None:
         sc = self.chat_scroll_canvas
         sc.delete("all")
-        try:
-            f0, f1 = float(first), float(last)
-        except ValueError:
+        self._chat_scroll_metrics = None
+        f0, f1 = float(first), float(last)
+        visible = f1 - f0
+        sc.configure(cursor="hand2" if visible < 0.999 else "")
+        if visible >= 0.999:
             return
-        if f0 <= 0.001 and f1 >= 0.999:
-            return
-        sh = max(40, sc.winfo_height() or 300)
-        t = self.THEME
-        sc.create_line(4, 8, 4, sh - 8, fill=t["halo"], width=2, capstyle="round")
-        y0 = 8 + f0 * (sh - 16)
-        y1 = max(y0 + 24, 8 + f1 * (sh - 16))
-        y1 = min(sh - 8, y1)
-        sc.create_line(4, y0, 4, y1, fill=t["scroll_thumb"], width=4, capstyle="round")
+        track_h = max(40, sc.winfo_height()) - 16
+        thumb_h = min(track_h, max(24, visible * track_h))
+        y0 = 8 + f0 / (1 - visible) * (track_h - thumb_h)
+        y1 = y0 + thumb_h
+        self._chat_scroll_metrics = f0, f1, y0, y1, track_h
+        sc.create_rectangle(0, 0, 12, sc.winfo_height(), outline="", fill=self.THEME["orb_bg"])
+        sc.create_line(6, 8, 6, 8 + track_h, fill=self.THEME["halo"], width=2, capstyle="round")
+        sc.create_line(6, y0, 6, y1, fill=self.THEME["scroll_thumb"], width=4, capstyle="round")
 
     def _on_chat_wheel(self, event: tk.Event) -> None:
         if not self._chat_overflow:
             return
         steps = int(-1 * (event.delta / 120)) * 2
         if steps:
-            self.chat_canvas.yview_scroll(steps, "units")
+            self.chat_canvas.yview_scroll(steps * 24, "units")

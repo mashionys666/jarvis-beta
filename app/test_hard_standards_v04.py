@@ -305,11 +305,12 @@ class ToolchainIsolationTests(unittest.TestCase):
             "JARVIS_TEST_MODE": "1", "JARVIS_ENV_FILE": "", "JARVIS_DATA_DIR": str(self.data),
             "PATH": str(self.user_bin), "APPDATA": str(self.appdata),
         }))
+        self.enterContext(mock.patch.object(toolchain, "_windows_registry_paths", return_value=[]))
 
     def test_existing_user_cli_is_reused_before_any_install(self):
         user = _write(self.user_bin, self.cmd, "user-owned\n")
         user.chmod(0o700)
-        with mock.patch.object(cockpit_cli_bootstrap, "_find_npm_cmd") as find_npm:
+        with mock.patch.object(cockpit_cli_bootstrap, "find_npm_cmd") as find_npm:
             found = cockpit_cli_bootstrap.install_codex(dict(os.environ), brain_config._find_codex_cmd, mock.Mock())
         self.assertEqual([Path(item) for item in found], [user])
         find_npm.assert_not_called()
@@ -331,8 +332,7 @@ class ToolchainIsolationTests(unittest.TestCase):
 
         self.assertIsNone(brain_config._find_codex_cmd())
         with (
-            mock.patch.object(cockpit_cli_bootstrap, "_find_npm_cmd", return_value=npm),
-            mock.patch.object(cockpit_cli_bootstrap, "_extend_npm_path"),
+            mock.patch.object(cockpit_cli_bootstrap, "find_npm_cmd", return_value=npm),
             mock.patch.object(cockpit_cli_bootstrap, "_run_installer", side_effect=install) as npm_install,
         ):
             cmd = cockpit_cli_bootstrap.install_codex(dict(os.environ), brain_config._find_codex_cmd, mock.Mock())

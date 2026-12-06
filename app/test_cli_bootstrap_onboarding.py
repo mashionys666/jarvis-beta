@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from core import toolchain
+
 with mock.patch.dict(os.environ, {"JARVIS_TEST_MODE": "1", "JARVIS_ENV_FILE": ""}):
     from app import brain_config as brain
     from scripts import cockpit_cli_bootstrap as bootstrap, cockpit_server as cockpit
@@ -29,6 +31,7 @@ class CliBootstrapTests(unittest.TestCase):
         self.enterContext(mock.patch.object(cockpit, "detect_local_proxy_url", return_value="http://127.0.0.1:7890"))
         self.thread = mock.Mock()
         self.enterContext(mock.patch.object(cockpit, "threading", SimpleNamespace(Thread=self.thread)))
+        self.enterContext(mock.patch.object(toolchain, "_windows_registry_paths", return_value=[]))
         self.which = self.enterContext(mock.patch.object(bootstrap.shutil, "which", return_value=None))
         self.install = self.enterContext(mock.patch.object(bootstrap.subprocess, "run", return_value=SimpleNamespace(returncode=0)))
         self.install.side_effect = self.fake_install
@@ -100,9 +103,12 @@ class CliBootstrapTests(unittest.TestCase):
         self.assertEqual(cockpit.get_oauth_flows_snapshot()["codex"]["status"], "done")
         self.browser.assert_not_called()
 
+    @unittest.skipUnless(os.name == "nt", "Known Node paths are a Windows feature")
     def test_codex_reuses_node_from_the_extended_path(self):
         node_dir = str(self.root / "programs" / "nodejs")
         npm_dir = str(self.root / "appdata" / "npm")
+        Path(node_dir).mkdir(parents=True)
+        Path(npm_dir).mkdir(parents=True)
 
         def which(name, *, path=""):
             if name == "winget":
@@ -122,7 +128,10 @@ class CliBootstrapTests(unittest.TestCase):
 
     def test_codex_opens_official_node_page_when_npm_is_unavailable(self):
         self.which.side_effect = lambda name, **_: "winget.exe" if name == "winget" else None
-        with mock.patch.object(cockpit, "_find_codex_cmd", return_value=None):
+        with (
+            mock.patch.object(cockpit, "_find_codex_cmd", return_value=None),
+            mock.patch.object(bootstrap, "_download_node_archive", side_effect=OSError()),
+        ):
             self.assertTrue(cockpit.launch_oauth_terminal("codex")["installing"])
             self.run_worker("CockpitCodexBootstrap")
 

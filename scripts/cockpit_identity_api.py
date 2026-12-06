@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -14,21 +15,34 @@ from core.identity import (
 from core.peer_settings import get_relay_settings, normalize_relay_url, save_relay_settings
 
 _ROUTES = {
-    ("GET", "/api/identity/state"), ("POST", "/api/identity/save"), ("POST", "/api/identity/peer/remove"),
+    ("GET", "/api/identity/state"), ("POST", "/api/identity"), ("POST", "/api/identity/save"), ("POST", "/api/identity/peer/remove"),
     ("POST", "/api/identity/pair/create"), ("POST", "/api/identity/pair/claim"), ("POST", "/api/identity/pair/status"),
 }
 
 
-def notify_hud_identity_changed(data_dir=None) -> bool:
+def notify_hud_identity_changed(data_dir=None, *, action: str = "RELOAD_IDENTITY") -> bool:
     if os.environ.get("JARVIS_TEST_MODE") == "1" or get_identity_data_dir(data_dir) != get_identity_data_dir():
         return False
     try:
         from core.ipc_bus import IpcBusClient
 
-        IpcBusClient().call("hud.control", {"action": "RELOAD_IDENTITY"}, timeout=0.4)
-        return True
+        reply = IpcBusClient().call("hud.control", {"action": action}, timeout=0.4)
+        return bool(reply and reply.get("ok"))
     except Exception:
         return False
+
+
+def ensure_hud_for_bridge(data_dir=None) -> bool:
+    notified = notify_hud_identity_changed(data_dir)
+    if (notified or "unittest" in sys.modules or os.environ.get("JARVIS_TEST_MODE") == "1"
+            or os.environ.get("JARVIS_DISABLE_AUTO_HUD_SPAWN") == "1"
+            or get_identity_data_dir(data_dir) != get_identity_data_dir()):
+        return notified
+
+    from jarvis_ctl import spawn_detached_hud
+
+    spawn_detached_hud(hidden=True)
+    return False
 
 
 def identity_state(data_dir, *, env_path=None) -> dict:
@@ -45,13 +59,16 @@ def _save_identity(body: dict, data_dir, env_path) -> dict:
     bridge = body.get("tenant_bridge_enabled", old_bridge)
     if type(bridge) is not bool:
         raise ValueError("Tenant bridge setting must be a boolean")
+    if "user_title" in body and "owner_title" not in body:
+        body = {**body, "owner_title": body["user_title"]}
     profile = {key: validate_display_text(body[key], length) for key, length in (("agent_name", 24), ("owner_title", 16))
                if key in body}
     if profile:
         update_agent_profile(**profile, data_dir=data_dir)
     if (relay, bridge) != (old_url, old_bridge):
         save_relay_settings(relay, bridge, data_dir=data_dir)
-    return {"state": identity_state(data_dir, env_path=env_path), "hud_notified": notify_hud_identity_changed(data_dir)}
+    notify = ensure_hud_for_bridge if bridge or relay else notify_hud_identity_changed
+    return {"state": identity_state(data_dir, env_path=env_path), "hud_notified": notify(data_dir)}
 
 
 def handle_identity_api(request, path: str) -> bool:
@@ -70,7 +87,9 @@ def handle_identity_api(request, path: str) -> bool:
     try:
         if method == "GET":
             result = {"state": identity_state(data_dir, env_path=env_path)}
-        elif path.endswith("/save"):
+        elif path == "/api/identity" or path.endswith("/save"):
+            if path == "/api/identity" and body.get("action") != "save_profile":
+                raise ValueError("Unknown identity action")
             result = _save_identity(body, data_dir, env_path)
         elif path.endswith("/remove"):
             instance_id = body.get("instance_id")

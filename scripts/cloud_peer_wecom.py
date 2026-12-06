@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -28,6 +29,8 @@ from core.watergate import DomesticChatTransport
 from scripts.notify_wechat import WECOM_ORIGIN, _http_json, _wecom_upload_media
 from scripts.wecom_crypto import _sha1_signature
 
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_MEDIA_BYTES = 25 * 1024 * 1024
 OWNER_TYPES = {"text", "file", "image", "voice"}
@@ -108,13 +111,21 @@ class TenantWeCom:
             raise ValueError("WeCom media unavailable")
         return raw, disposition.get_filename() or ""
 
+    @staticmethod
+    def _send(endpoint: str, payload: dict, slot: str) -> bool:
+        code = _http_json(endpoint, payload).get("errcode")
+        if type(code) is int and code:
+            _LOGGER.warning("WeCom push rejected (slot=%s errcode=%d)", slot, code)
+        return code == 0
+
     def push(self, tenant: dict, text: str, attachment: Path | None = None) -> bool:
         token = self._token(tenant)
         query = urllib.parse.urlencode({"access_token": token})
         endpoint = f"{WECOM_ORIGIN}/cgi-bin/message/send?{query}"
         common = {"touser": tenant["owner_userid"], "agentid": int(tenant["wecom_agent_id"])}
         clean = text.encode("utf-8")[:2000].decode("utf-8", errors="ignore")
-        if _http_json(endpoint, {**common, "msgtype": "text", "text": {"content": clean}}).get("errcode") != 0:
+        slot = tenant.get("slot", "_primary")
+        if not self._send(endpoint, {**common, "msgtype": "text", "text": {"content": clean}}, slot):
             return False
         if attachment is None:
             return True
@@ -127,7 +138,7 @@ class TenantWeCom:
             media_type = "file"
             media_id = _wecom_upload_media(WECOM_ORIGIN, token, media_type, attachment)
         payload = {**common, "msgtype": media_type, media_type: {"media_id": media_id}}
-        return _http_json(endpoint, payload).get("errcode") == 0
+        return self._send(endpoint, payload, slot)
 
 
 def push_owner(adapter, tenant: dict, text: str, attachment: Path | None = None) -> bool:

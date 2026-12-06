@@ -108,6 +108,8 @@ class TestAgyQuota(_IsolatedTest):
         super().setUp()
         from core import agy_quota
 
+        with agy_quota._refresh_lock:
+            pass
         self.quota = agy_quota
         self.now = datetime.now(timezone.utc)
 

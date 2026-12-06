@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import socket
 import time
@@ -30,6 +29,7 @@ from app.model_sync import get_model_tiers
 from core import agy_quota
 from core.addressing import strip_address_prefix
 from core.i18n import get_lang, normalize_lang
+from core.settings import get_setting
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 VAULT_DIR = ROOT_DIR / "memory" / "vault"
@@ -694,12 +694,8 @@ def _short_tag(model_name: str, suffix: str) -> str:
 
 
 def _has_domestic_key() -> tuple[bool, str]:
-    if not os.environ.get("DOMESTIC_API_KEY", "").strip():
-        from app.config import load_dotenv
-
-        load_dotenv()
-    key = os.environ.get("DOMESTIC_API_KEY", "").strip()
-    model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    key = get_setting(("DOMESTIC_API_KEY", "DEEPSEEK_API_KEY"))
+    model = get_setting("DOMESTIC_MODEL", default="deepseek-chat")
     return bool(key), model
 
 

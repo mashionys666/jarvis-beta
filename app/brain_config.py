@@ -68,7 +68,12 @@ from app.http_providers import (  # noqa: E402
 from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
-from core.toolchain import find_managed_codex_cmd  # noqa: E402
+from core.toolchain import (  # noqa: E402
+    find_managed_codex_cmd,
+    find_node_exe,
+    managed_npm_bin_dir,
+    refresh_windows_path_env,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 BRAIN_CONFIG_FILE = APP_DIR / ".brain_config.json"
@@ -371,11 +376,8 @@ def update_dotenv_vars(
     os.replace(tmp_path, env_path)
 
     if update_environ:
-        for k, v in normalized.items():
-            if v:
-                os.environ[k] = v
-            else:
-                os.environ.pop(k, None)
+        load_dotenv(env_path)
+
 
 
 # ---------------------------------------------------------------------------
@@ -642,6 +644,7 @@ def match_custom_provider_in_text(
 # 3. Built-in CLI discovery and authentication status
 # ---------------------------------------------------------------------------
 def _find_agy_exe() -> str | None:
+    refresh_windows_path_env()
     found = shutil.which("agy")
     if found:
         return found
@@ -650,8 +653,19 @@ def _find_agy_exe() -> str | None:
 
 
 def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
+    env = refresh_windows_path_env(data_dir=data_dir)
+    managed = find_managed_codex_cmd(data_dir)
+    if managed and len(managed) > 1:
+        return managed
+
+    path = env.get("PATH", "")
+    if managed:
+        shim_dir = os.path.normcase(str(managed_npm_bin_dir(data_dir).absolute()))
+        path = os.pathsep.join(
+            part for part in path.split(os.pathsep) if os.path.normcase(os.path.normpath(part)) != shim_dir
+        )
     for name in ("codex.cmd", "codex"):
-        found = shutil.which(name)
+        found = shutil.which(name, path=path)
         if found:
             return [found]
     if appdata := os.environ.get("APPDATA"):
@@ -660,13 +674,9 @@ def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
         if candidate.is_file():
             return [str(candidate)]
         codex_js = npm_root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-        if codex_js.is_file():
-            program_files = os.environ.get("PROGRAMW6432") or os.environ.get("PROGRAMFILES") or r"C:\Program Files"
-            default_node = Path(program_files) / "nodejs" / "node.exe"
-            node = shutil.which("node") or (str(default_node) if default_node.is_file() else None)
-            if node:
-                return [node, str(codex_js)]
-    return find_managed_codex_cmd(data_dir)
+        if codex_js.is_file() and (node := find_node_exe(data_dir=data_dir)):
+            return [node, str(codex_js)]
+    return managed
 
 
 def inspect_codex_auth_status() -> dict[str, Any]:
@@ -955,15 +965,20 @@ def build_connected_default_slots(*, config_path: Path | None = None, env_path: 
     return _connected_slots(connected, config_path, env_path)
 
 
-def resolve_auto_default_slots(*, config_path: Path | None = None, env_path: Path = ENV_FILE) -> dict | None:
+def resolve_auto_default_slots(*, config_path: Path | None = None, env_path: Path | None = None) -> dict | None:
     """Preserve explicit routing and the dynamic dual-CLI policy, otherwise select connected targets."""
     cfg = get_brain_config(config_path)
     if cfg.get("routing_slots"):
         return None
-    connected = _connected_catalog(*_provider_catalog(cfg, read_dotenv_map(env_path)))
+    if env_path is None:
+        load_dotenv()
+        env_map = os.environ
+    else:
+        env_map = read_dotenv_map(env_path)
+    connected = _connected_catalog(*_provider_catalog(cfg, env_map))
     if "agy" in connected and "codex" in connected:
         return None
-    return _connected_slots(connected, config_path, env_path)
+    return _connected_slots(connected, config_path, env_path or ENV_FILE)
 
 
 def get_provider_display_tag(provider_id: str, model: str | None, effort: str = "medium") -> str:
@@ -1134,7 +1149,7 @@ def _slots_summary(cfg, builtin, customs, config_path, env_path):
     }
 
 
-def _provider_catalog(cfg: dict, env_map: dict) -> tuple[list[dict], list[dict]]:
+def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict], list[dict]]:
     agy_st = inspect_agy_status()
     codex_st = inspect_codex_auth_status()
     ov_all = cfg.get("builtin_overrides") or {}
@@ -1169,8 +1184,8 @@ def _provider_catalog(cfg: dict, env_map: dict) -> tuple[list[dict], list[dict]]
     )
 
     dom_ov = ov_all.get("domestic") or {}
-    dom_key = env_map.get("DOMESTIC_API_KEY") or ""
-    dom_base = env_map.get("DOMESTIC_BASE_URL") or "https://api.deepseek.com/v1"
+    dom_key = env_map.get("DOMESTIC_API_KEY") or env_map.get("DEEPSEEK_API_KEY") or ""
+    dom_base = env_map.get("DOMESTIC_BASE_URL") or env_map.get("DOMESTIC_API_BASE") or "https://api.deepseek.com/v1"
     dom_default = env_map.get("DOMESTIC_MODEL") or "deepseek-chat"
     dom_models = list(
         dict.fromkeys(

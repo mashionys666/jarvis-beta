@@ -85,7 +85,7 @@ class TestContextLedgerCore(unittest.TestCase):
             try:
                 ledger.append_turn(origin="local", channel="desktop", engine="unit", model="unit",
                                    user_text="question", assistant_text="answer")
-                for name, owner in (("星期五", "Boss"), ("Nova", "Captain")):
+                for name, owner in (("星桥", "Boss"), ("Nova", "Captain")):
                     update_agent_profile(agent_name=name, owner_title=owner, data_dir=td)
                     seed, _ = ledger.build_seed_context("desktop")
                     delta, _ = ledger.build_delta_context("mobile", "unit")
@@ -267,10 +267,12 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
                 mock.patch.object(backends, "run_memory_guard", return_value={"alerts": []}),
                 mock.patch.object(backends, "_find_agy_exe", return_value="agy.exe"),
                 mock.patch.object(backends, "run_agy_async", side_effect=_fake_run_agy),
+                mock.patch.object(backends, "_find_codex_cmd", return_value=None),
+                mock.patch("app.runners.compute_scope_skill_index_hash", return_value="fixture-skill-index"),
                 mock.patch.object(backends, "append_blackbox", lambda *a, **k: None),
             ):
                 orch = backends.SessionOrchestrator(
-                    settings=HudSettings(idle_timeout_sec=3600, max_turns_per_session=0, soft_context_tokens=500_000),
+                    settings=HudSettings(mode="gemini", idle_timeout_sec=3600, max_turns_per_session=0, soft_context_tokens=500_000),
                     deferred_maint_file=maint_file,
                     ledger_path=db_path,
                     enable_cloud_sync=False,

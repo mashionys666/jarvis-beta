@@ -14,6 +14,7 @@ function applyTheme(theme) {
   const root = document.documentElement;
   root.dataset.theme = theme === 'sovereign' ? 'sovereign' : 'standard';
   palette = loadPalette();
+  window.syncStageAnimation?.(true);
 }
 
 function particleColor(name, alpha) {
@@ -123,6 +124,7 @@ function resizeStage() {
   linkCv.width = Math.round(sw * dpr); linkCv.height = Math.round(sh * dpr);
   coreCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   linkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  syncStageAnimation(true);
 }
 
 stageEl?.addEventListener('mousemove', e => {
@@ -170,18 +172,20 @@ function applyRepel(p, px, py) {
   return [px + p.ox, py + p.oy];
 }
 
-let angY = 0, pulse = 0, paraX = 0, paraY = 0, animReq = null;
+let angY = 0, pulse = 0, paraX = 0, paraY = 0, animReq = null, stageFrameDrawn = false;
 
-function renderFrame() {
-  if (document.hidden) { animReq = null; return; }
+function drawStage(animate) {
   if (sw > 0 && sh > 0) {
-    paraX += (pointer.nx * 0.22 - paraX) * 0.08;
-    paraY += (pointer.ny * 0.16 - paraY) * 0.08;
-    angY += 0.0065;
-    pulse += 0.042;
+    stageFrameDrawn = true;
+    if (animate) {
+      paraX += (pointer.nx * 0.22 - paraX) * 0.08;
+      paraY += (pointer.ny * 0.16 - paraY) * 0.08;
+      angY += 0.0065;
+      pulse += 0.042;
+    }
 
-    const cx = sw * 0.5 + pointer.nx * 8;
-    const cy = sh * 0.48 + pointer.ny * 6;
+    const cx = sw * 0.5 + (animate ? pointer.nx * 8 : 0);
+    const cy = sh * 0.48 + (animate ? pointer.ny * 6 : 0);
     const scale = Math.min(sw, sh) * 0.215;
     const ax = 0.34 + Math.sin(pulse * 0.35) * 0.10 + paraY;
     const ay = angY + paraX;
@@ -209,7 +213,7 @@ function renderFrame() {
 
     const projectedNet = NET_NODES.map(nd => {
       const [px, py, pz] = proj3D(nd.x, nd.y, nd.z, ay, ax, cx, cy, scale * 0.88);
-      const [rx, ry] = applyRepel(nd, px, py);
+      const [rx, ry] = animate ? applyRepel(nd, px, py) : [px, py];
       return [rx, ry, pz];
     });
 
@@ -234,14 +238,14 @@ function renderFrame() {
 
     for (let i = 0; i < CORE_DOTS.length; i++) {
       const cp = CORE_DOTS[i];
-      cp.theta += cp.spd;
+      if (animate) cp.theta += cp.spd;
       const lx = Math.cos(cp.theta) * cp.r, lz = Math.sin(cp.theta) * cp.r;
       const cix = Math.cos(cp.ix), six = Math.sin(cp.ix);
       const yr = -lz * six, zr = lz * cix;
       const ciz = Math.cos(cp.iz), siz = Math.sin(cp.iz);
       const xr = lx * ciz - yr * siz, yr2 = lx * siz + yr * ciz;
       const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.7, ax, cx, cy, scale * 0.92);
-      const [rx, ry] = applyRepel(cp, px, py);
+      const [rx, ry] = animate ? applyRepel(cp, px, py) : [px, py];
       const alpha = Math.min(0.95, 0.45 + Math.max(0, pz + 0.4) * 0.45);
       coreCtx.fillStyle = particleColor('dot', alpha.toFixed(2));
       coreCtx.beginPath(); coreCtx.arc(rx, ry, cp.sz, 0, Math.PI * 2); coreCtx.fill();
@@ -249,14 +253,14 @@ function renderFrame() {
 
     for (let i = 0; i < STARDUST.length; i++) {
       const sd = STARDUST[i];
-      sd.theta += sd.spd;
+      if (animate) sd.theta += sd.spd;
       const lx = Math.cos(sd.theta) * sd.r, lz = Math.sin(sd.theta) * sd.r;
       const ctxv = Math.cos(sd.tx), stxv = Math.sin(sd.tx);
       const yr = -lz * stxv, zr = lz * ctxv;
       const ctzv = Math.cos(sd.tz), stzv = Math.sin(sd.tz);
       const xr = lx * ctzv - yr * stzv, yr2 = lx * stzv + yr * ctzv;
       const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.4, ax * 0.7, cx, cy, scale);
-      const [rx, ry] = applyRepel(sd, px, py);
+      const [rx, ry] = animate ? applyRepel(sd, px, py) : [px, py];
       const nz = Math.max(0, Math.min(1, (pz + 1.6) / 3.2));
       const tw = 0.78 + 0.22 * Math.sin(pulse * 1.4 + sd.phase);
       const alpha = (0.14 + nz * 0.68) * tw;
@@ -292,15 +296,33 @@ function renderFrame() {
       linkCtx.beginPath(); linkCtx.arc(px, py, hi ? 2.8 : 2.0, 0, Math.PI * 2); linkCtx.fill();
     });
   }
+}
+
+function renderFrame() {
+  animReq = null;
+  if (document.hidden || !DATA.overview?.any_provider_connected) return;
+  drawStage(true);
   animReq = requestAnimationFrame(renderFrame);
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !animReq) animReq = requestAnimationFrame(renderFrame);
-});
+function syncStageAnimation(redraw = false) {
+  if (redraw) stageFrameDrawn = false;
+  if (!document.hidden && DATA.overview?.any_provider_connected && sw > 0 && sh > 0) {
+    if (animReq === null) animReq = requestAnimationFrame(renderFrame);
+    return;
+  }
+  if (animReq !== null) {
+    cancelAnimationFrame(animReq);
+    animReq = null;
+    stageFrameDrawn = false;
+  }
+  if (!document.hidden && !stageFrameDrawn) drawStage(false);
+}
+
+window.syncStageAnimation = syncStageAnimation;
+document.addEventListener('visibilitychange', () => syncStageAnimation());
 window.addEventListener('resize', resizeStage);
 resizeStage();
-animReq = requestAnimationFrame(renderFrame);
 
 /* === 2. Overview and details === */
 const drawer = document.getElementById('drawer');

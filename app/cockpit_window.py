@@ -125,11 +125,14 @@ def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 3.
     py_exe = Path(sys.executable)
     pythonw = py_exe.with_name("pythonw.exe")
     runner = str(pythonw if pythonw.is_file() else py_exe)
+    from core.settings import environment_for_jarvis_child
+
     server_script = ROOT_DIR / "scripts" / "cockpit_server.py"
 
     subprocess.Popen(
         [runner, str(server_script), "--serve-only", "--port", str(int(port))],
         cwd=str(ROOT_DIR),
+        env=environment_for_jarvis_child(),
         creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     deadline = time.monotonic() + max(0.3, float(wait_sec))

@@ -24,7 +24,9 @@ from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_sess
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import Ring0IntegrityGuard
 from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir, safe_project_workspace_dirs
+from core.settings import get_setting
 from core.skill_governance import compute_scope_skill_index_hash, ensure_butler_runtime_isolated
+from core.toolchain import refresh_windows_path_env
 from core.triage_guard import extract_unpasted_text
 
 # 从 app.backends 动态解析已有的运行钩子。
@@ -199,6 +201,7 @@ class AgyRunner:
     ) -> str:
         import app.backends as _b
 
+        refresh_windows_path_env()
         exe = _b._find_agy_exe()
         if not exe:
             raise RuntimeError("未找到本机 agy.exe。")
@@ -426,6 +429,7 @@ class CodexRunner:
         if game_on:
             raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Codex CLI ({game_reason})，自动切换纯内存 HTTPS 通道。")
 
+        refresh_windows_path_env()
         base_cmd = _b._find_codex_cmd()
         if not base_cmd:
             raise RuntimeError("未找到本机 codex CLI。")
@@ -520,6 +524,7 @@ class CodexRunner:
         """Run a fresh workspace-write turn with the evolution worktree as its sole workspace."""
         import app.backends as _b
 
+        refresh_windows_path_env()
         base_cmd = _b._find_codex_cmd()
         if not base_cmd:
             raise RuntimeError("未找到本机 Codex CLI。")
@@ -629,16 +634,11 @@ class DomesticOpenAIRunner:
     ) -> str:
         import app.backends as _b
 
-        api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
-        if not api_key:
-            from app.config import load_dotenv
-
-            load_dotenv()
-            api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
+        api_key = get_setting(("DOMESTIC_API_KEY", "DEEPSEEK_API_KEY"))
         if not api_key:
             raise RuntimeError("未配置国内备用 DOMESTIC_API_KEY。")
-        base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-        model = route.model or os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        base = get_setting(("DOMESTIC_BASE_URL", "DOMESTIC_API_BASE"), default="https://api.deepseek.com/v1").rstrip("/")
+        model = route.model or get_setting("DOMESTIC_MODEL", default="deepseek-chat")
         url = f"{base}/chat/completions"
 
         # 为纯文本兜底模型内联读取文本/代码/Word(.docx)/可读PDF附件，图片则明确告知

@@ -72,8 +72,8 @@ class IdentityTests(_Sandbox):
         self.assertEqual(identity["instance_id"], derive_instance_id(pub))
         self.assertTrue(validate_instance_id(identity["instance_id"]))
         self.assertFalse(validate_instance_id(identity["instance_id"][:-1] + ("0" if checksum[-1] != "0" else "1")))
-        modified = update_agent_profile(agent_name=" 小橘 ", owner_title="Boss", capabilities=["peer.deliver"], data_dir=self.a)
-        self.assertEqual((modified["instance_id"], modified["agent_name"]), (identity["instance_id"], "小橘"))
+        modified = update_agent_profile(agent_name=" 星桥 ", owner_title="Boss", capabilities=["peer.deliver"], data_dir=self.a)
+        self.assertEqual((modified["instance_id"], modified["agent_name"]), (identity["instance_id"], "星桥"))
         self.assertEqual(ensure_agent_identity(self.a), modified)
         self.assertNotIn("private_seed", modified)
         self.assertTrue(verify_identity_payload({"instance_id": modified["instance_id"], "capabilities": ["peer.deliver"]},
@@ -113,7 +113,7 @@ class IdentityTests(_Sandbox):
         from core.i18n import get_persona_prompt
         from scripts import build_cockpit
 
-        identity = update_agent_profile(agent_name="小橘", owner_title="Boss", data_dir=self.a)
+        identity = update_agent_profile(agent_name="星桥", owner_title="Boss", data_dir=self.a)
         hud = jarvis_hud.JarvisHUD.__new__(jarvis_hud.JarvisHUD)
         hud.root, hud.status_canvas, hud.input_text = mock.Mock(), mock.Mock(), mock.Mock()
         hud._ui_lang, hud._placeholder_active, hud._status_text, hud._busy = "zh-CN", True, "AUTO", False
@@ -122,30 +122,30 @@ class IdentityTests(_Sandbox):
         hud.status_canvas.bbox.return_value = (0, 0, 60, 20)
         hud._sync_input_height = mock.Mock()
         hud._load_peer_profile()
-        hud.root.title.assert_called_once_with("小橘")
+        hud.root.title.assert_called_once_with("星桥")
         hud._draw_status_badge()
-        self.assertIn("小橘", [call.kwargs["text"] for call in hud.status_canvas.create_text.call_args_list])
-        self.assertIn("小橘", hud._peer_tooltip())
+        self.assertIn("星桥", [call.kwargs["text"] for call in hud.status_canvas.create_text.call_args_list])
+        self.assertIn("星桥", hud._peer_tooltip())
         hud._set_placeholder()
         self.assertIn("Boss", hud.input_text.insert.call_args.args[1])
         with mock.patch.object(build_cockpit, "_probe_local_port", return_value=False), mock.patch.object(
             build_cockpit, "_read_safe_memory_tree_snapshot", return_value=None
         ):
-            for live, name in [(True, "小橘"), (False, "J.A.R.V.I.S.")]:
+            for live, name in [(True, "星桥"), (False, "J.A.R.V.I.S.")]:
                 rendered = build_cockpit.build_cockpit_html(live_server=live, data_dir=self.a, env_path=self.a / ".env",
                                                           config_path=self.a / "brain.json")
                 self.assertIn(f"<title>{name}</title>", rendered)
                 self.assertIn(f'id="brandTitle">{name}</span>', rendered)
         for prompt in (config.build_cold_start_prompt("hello", include_agents=False), get_persona_prompt("cold_start_style", "en")):
-            self.assertIn(f"【本实例专属身份】你的唯一专属名字是「小橘」（身份证号 {identity['instance_id']}）", prompt)
+            self.assertIn(f"【本实例专属身份】你的唯一专属名字是「星桥」（身份证号 {identity['instance_id']}）", prompt)
             self.assertIn("主人称呼为「Boss」", prompt)
 
     def test_cockpit_settings_auth_and_onboarding(self):
         from core.bootstrap import save_icebreaker_answers
         from scripts.cockpit_server import CockpitAuthManager, CockpitHttpServer
 
-        icebreaker = save_icebreaker_answers({"agent_name": "小橘", "address": "Boss"}, data_dir=self.b)
-        self.assertEqual(icebreaker["agent_name"], "小橘")
+        icebreaker = save_icebreaker_answers({"agent_name": "星桥", "address": "Boss"}, data_dir=self.b)
+        self.assertEqual(icebreaker["agent_name"], "星桥")
         manager = CockpitAuthManager(self.a / "auth.json")
         _, session, _ = manager.setup_initial_password("fixture-password")
         server = CockpitHttpServer(("127.0.0.1", 0), auth_manager=manager, data_dir=self.a, env_path=self.a / ".env",
@@ -187,11 +187,11 @@ class FederationTests(_Sandbox):
         from scripts.cloud_peer_hub import PeerHub, upsert_tenant
 
         self.left = ensure_agent_identity(self.a)
-        self.right = update_agent_profile(agent_name="小橘", data_dir=self.b)
+        self.right = update_agent_profile(agent_name="星桥", data_dir=self.b)
         self.cloud = self.tmp / "relay"
         self.wecom, self.offline_history = _WeComMock(), []
-        self.tenant = dict(slot="xiaoju", instance_id=self.right["instance_id"], pubkey_hex=self.right["pubkey_hex"],
-                           agent_name="小橘", owner_userid="member_b", wecom_corp_id="fixture_corp", wecom_agent_id="102",
+        self.tenant = dict(slot="second-member", instance_id=self.right["instance_id"], pubkey_hex=self.right["pubkey_hex"],
+                           agent_name="星桥", owner_userid="member_b", wecom_corp_id="fixture_corp", wecom_agent_id="102",
                            wecom_secret="fixture-secret", wecom_token="fixture-token",
                            wecom_aes_key=base64.b64encode(bytes(range(32))).decode().rstrip("="))
         upsert_tenant(self.tenant, data_dir=self.cloud)
@@ -236,7 +236,7 @@ class FederationTests(_Sandbox):
         cipher = _aes_encrypt(self.tenant["wecom_aes_key"], ElementTree.tostring(message), self.tenant["wecom_corp_id"])
         signed = urllib.parse.urlencode(dict(timestamp=ts, nonce=nonce,
                                              msg_signature=_sha1_signature(token or self.tenant["wecom_token"], ts, nonce, cipher)))
-        request = urllib.request.Request(f"{self.url}/wecom/tenant/xiaoju?{signed}", f"<xml><Encrypt>{cipher}</Encrypt></xml>".encode())
+        request = urllib.request.Request(f"{self.url}/wecom/tenant/second-member?{signed}", f"<xml><Encrypt>{cipher}</Encrypt></xml>".encode())
         try:
             with urllib.request.urlopen(request, timeout=3) as response:
                 return response.status
@@ -281,10 +281,10 @@ class FederationTests(_Sandbox):
         def turn(session, text, data, attachments=None):
             return asyncio.run(handle_diplomatic_turn(session, text, attachments, data_dir=data))
 
-        self.assertIsNone(turn(session_a, "```\n发给小橘：无效\n```", self.a))
-        plan = turn(session_a, "帮我做个周末攻略 PDF 发给小橘", self.a)
+        self.assertIsNone(turn(session_a, "```\n发给星桥：无效\n```", self.a))
+        plan = turn(session_a, "帮我做个周末攻略 PDF 发给星桥", self.a)
         self.assertIsInstance(plan, GenerationPlan)
-        self.assertNotIn("发给小橘", plan.prompt)
+        self.assertNotIn("发给星桥", plan.prompt)
         self.assertEqual(self.wecom.outbox, [])
         file = plan.outbox / "weekend.pdf"
         file.write_bytes(PDF)
@@ -295,7 +295,7 @@ class FederationTests(_Sandbox):
         self.assertIn("已通过", turn(session_a, "发吧", self.a))
         self.assertIsNone(session_a.pending_diplomat)
         pushed = self.wecom.outbox[-1]
-        self.assertEqual(pushed[:3], ("xiaoju", "102", "member_b"))
+        self.assertEqual(pushed[:3], ("second-member", "102", "member_b"))
         self.assertIn(f"📨【来自 J.A.R.V.I.S. · {self.left['short_id']} 转交】", pushed[3])
         self.assertEqual(pushed[4], PDF)
         inbound = self.cb.poll(True)
@@ -308,7 +308,7 @@ class FederationTests(_Sandbox):
         runner.submit.assert_not_called()
         self.assertEqual(self.cb.poll(True)["envelopes"], [])
 
-        self.assertIn("代问", turn(session_a, "让小橘问问今晚想吃什么", self.a))
+        self.assertIn("代问", turn(session_a, "让星桥问问今晚想吃什么", self.a))
         self.assertIn("已通过", turn(session_a, "确认发送", self.a))
         inbound = self.cb.poll(True)
         consult = inbound["envelopes"][0]
@@ -344,7 +344,7 @@ class FederationTests(_Sandbox):
         self.assertEqual(self._callback(content="second offline"), 200)
         self._wait_for(lambda: len(self.offline_history) == 2)
         first, second = self.offline_history
-        self.assertEqual(first, ("xiaoju", "first offline", []))
+        self.assertEqual(first, ("second-member", "first offline", []))
         self.assertIn("first offline", json.dumps(second[2], ensure_ascii=False))
         self.assertFalse((self.cloud / "dashboard" / "TODAY.md").exists())
 

@@ -28,7 +28,11 @@ from core.paths import (  # noqa: E402
     get_memory_dir,
     get_vault_dir,
 )
-from core.settings import get_thesis_dir  # noqa: E402
+from core.settings import (  # noqa: E402
+    get_thesis_dir,
+    load_dotenv as _load_dotenv,
+    reload_settings_if_changed as reload_settings_if_changed,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 ATTACH_DIR = get_attachment_cache_dir(get_data_dir(auto_bootstrap=False))
@@ -51,21 +55,8 @@ CLI_WALL_TIMEOUT_SEC = 7200.0
 CLI_MIDTASK_THRESHOLD_SEC = 45.0
 
 
-def load_dotenv(env_path: Path = ENV_FILE) -> dict[str, str]:
-    loaded: dict[str, str] = {}
-    if not env_path.exists():
-        return loaded
-    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key:
-            loaded[key] = val
-            os.environ.setdefault(key, val)
-    return loaded
+def load_dotenv(env_path: Path | None = None) -> dict[str, str]:
+    return _load_dotenv(env_path)
 
 
 def _read_text_safe(path: Path, max_lines: int = 120) -> str:

@@ -211,6 +211,9 @@ class SettingsTests(EnvIsolatedCase):
         self.blank = self.tmp / "blank_data"
         self.blank.mkdir()
         os.environ["JARVIS_DATA_DIR"] = str(self.blank)
+        self.enterContext(mock.patch.object(settings, "ROOT_DIR", self.tmp / "engine"))
+        for name in ("_DOTENV_MTIMES", "_DOTENV_VALUES", "_DOTENV_MANAGED_KEYS"):
+            self.enterContext(mock.patch.object(settings, name, {}))
 
     def test_blank_instance_strings_are_empty(self) -> None:
         self.assertEqual(settings.get_cloud_host(), "")
@@ -255,10 +258,10 @@ class SettingsTests(EnvIsolatedCase):
         for k in ("JARVIS_CLOUD_HOST", "JARVIS_THESIS_DIR", "JARVIS_PROXY_URL"):
             self.assertNotIn(k, os.environ)
 
-    def test_data_dir_dotenv_is_read_without_pollution(self) -> None:
+    def test_data_dir_dotenv_refreshes_desktop_settings(self) -> None:
         (self.blank / ".env").write_text("JARVIS_CLOUD_HOST=dotenv.example.com\n", encoding="utf-8")
         self.assertEqual(settings.get_cloud_host(), "dotenv.example.com")
-        self.assertNotIn("JARVIS_CLOUD_HOST", os.environ)
+        self.assertEqual(os.environ["JARVIS_CLOUD_HOST"], "dotenv.example.com")
 
     def test_priority_environ_over_dotenv_over_toml(self) -> None:
         env = self.tmp / "p.env"

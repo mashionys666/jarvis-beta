@@ -88,8 +88,8 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertTrue(cloud_node._should_auto_wake_desktop("帮我关机"))
         self.assertTrue(cloud_node._should_auto_wake_desktop("看下这张截图", require_desktop=True))
         self.assertFalse(cloud_node._should_auto_wake_desktop("你现在走的是哪个大脑"))
-        update_agent_profile(agent_name="星期五")
-        self.assertTrue(cloud_node._is_full_wake_command("请启动星期五"))
+        update_agent_profile(agent_name="星桥")
+        self.assertTrue(cloud_node._is_full_wake_command("请启动星桥"))
         self.assertFalse(cloud_node._is_full_wake_command("请启动贾维斯"))
         self.assertFalse(cloud_node._should_auto_wake_desktop("帮我翻译这句英文：hello world"))
 

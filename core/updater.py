@@ -8,13 +8,14 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from core.paths import ROOT_DIR
+from core.paths import ROOT_DIR, find_python_cli
 from core.release_integrity import (
     ENGINE_DIRS, ENGINE_FILES, MANIFEST_FILENAME, SIG_FILENAME, excluded,
     iter_managed_engine_files, linked, verify_release_manifest,
@@ -229,4 +230,22 @@ def _apply(root, build, raw, repo_slug, verify_sig):
                 else:
                     dst.unlink(missing_ok=True)
             raise
-    return dict(ok=True, backup=str(backup) if backup.exists() else None, remote_sha=sha or metadata.get("commit", ""))
+    rebuilt = _rebuild_cockpit(root)
+    return dict(ok=True, status="updated", cockpit_rebuilt=rebuilt,
+                backup=str(backup) if backup.exists() else None, remote_sha=sha or metadata.get("commit", ""))
+
+
+def _rebuild_cockpit(root: Path) -> bool:
+    from core.settings import environment_for_jarvis_child
+
+    script = root / "scripts" / "build_cockpit.py"
+    if not script.is_file():
+        return False
+    try:
+        return subprocess.run(
+            [find_python_cli() or sys.executable, str(script)], cwd=root, env=environment_for_jarvis_child(),
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
