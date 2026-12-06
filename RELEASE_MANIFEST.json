@@ -70,7 +70,7 @@
     "app/test_sprint4_skill_governance.py": "bd5b6ac9a7322853448473d6bea08b18a713ed67b3edeb96c794420069cfa348",
     "app/test_v02_batch1.py": "f8a7320e6867d4e24eed035a1fd261431dc8057316fdb50e99c861f136f18a02",
     "app/test_v02_onboarding_and_update.py": "1e1aa079a06a0fef6f94379de7155633965a4247ec2a12e557321731f8c2609a",
-    "app/test_v062_onboarding_ux_fixes.py": "89b56ca289318a8fcb89b307fa18eb1cc67a255ba3df1d3e85b633565e2e27b9",
+    "app/test_v062_onboarding_ux_fixes.py": "7348114d355421b46e19b30ce09933cc6f79a664ab7ea407d9f9366bae0c0eab",
     "app/test_v1_integration.py": "489ea9c08293192f5b0edaf573582eee52bc83c8c92334b520dc32ccd48cb9e2",
     "app/test_voice_input.py": "62f6af9ff8cabc1bde4412f078b6f1ba61c0b3560a0ef607a050242405315f56",
     "app/test_voice_meter.py": "e179db95e335b751e548bd32f390f2599c163eac128d13a48f643d678bebdf50",
@@ -136,16 +136,16 @@
     "scripts/cockpit_assets/cockpit_base.css": "2bf7ac0b200ad62381e81352e94f88ca56b88a196470136ccf453d56ad0ebd44",
     "scripts/cockpit_assets/cockpit_config.css": "ece114fa788de4fa0bb948cc72bc065ddbfd47fe7a0897f56c53c4a24b6184b2",
     "scripts/cockpit_assets/cockpit_config.html": "96b10a375e2cea6adc5c4e1bca1a621b1874e1de5aa1edf3a89e46eb64969e86",
-    "scripts/cockpit_assets/cockpit_config.js": "6b9dd407facb0ec452950314fe2db9f4e9a866df3a985550237034d3bdf67d1c",
+    "scripts/cockpit_assets/cockpit_config.js": "4c2748f08ea940b3f5a724900e1c87d9495748dffeb6b0482951bc00f6532bad",
     "scripts/cockpit_assets/cockpit_identity.js": "e8e4c5a50ed2e5d9444c84c10b938cac9d9339f4b58299b4d65729c3e845cdf8",
     "scripts/cockpit_assets/cockpit_radar.css": "43e54311b01500f3698c0bac4fba771516213440518f55d1ab41a7cef089061f",
     "scripts/cockpit_assets/cockpit_radar.js": "a8ff86b69ff472a8dce01ef1f499a2829763d6db033de2b48574eb35bf8c3cc2",
     "scripts/cockpit_assets/cockpit_stage.js": "6cb7fab347333dc2bbe7bd62fe0f042448931c6a0405d6b8afed71f74bc7e754",
-    "scripts/cockpit_cli_bootstrap.py": "f7d53ff22233f3f019f6d7026ab802ec007a46d7fcd4a06854e73c3541b9510c",
+    "scripts/cockpit_cli_bootstrap.py": "7a1d742ac95a9c1c1013bff6231eae1ed40bd9413aeb6e909f5e6a79ce7bf9ff",
     "scripts/cockpit_identity_api.py": "4f791d590d1a3649001c8509c2603ba24d5ca3005a1adb4ecfcfd1a7adaf0370",
     "scripts/cockpit_inbox_api.py": "a97557db818a57558bc813955f2e999a2bf48d2d4aec8947166a6e73128509d1",
     "scripts/cockpit_lifecycle.py": "8dc1e4dac6973427847b0e695828f451f1f0dbdab191a99f8d04848d7dba144e",
-    "scripts/cockpit_server.py": "cd0a1e1fd3df92e822fbd64923e72f83fe93d7157c30433b9fd3d2eaca91fd4e",
+    "scripts/cockpit_server.py": "26a60e1a03485eeb7ef94921a45bd3bc14c7453f17d4ce995871740ec6dea4ab",
     "scripts/cockpit_tour.css": "fad919636f4c5b16db7b7ed5d6e501b5f4c8f3ddec5172bb724122f6b5687f76",
     "scripts/cockpit_tour.js": "c662b43c3286bd5e32f51f3fb18afbe8b8fa529f214d98d8ecf648b68ea6ef9e",
     "scripts/desk_audit.py": "0c9a3b0edeaf4c217d36961c2054fa94de65eb33f20ce9540169fb73b204f675",
@@ -199,6 +199,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-06T10:32:02.213712+00:00",
-  "version": "0.6.3-beta"
+  "signed_at": "2026-12-06T12:15:45.280947+00:00",
+  "version": "0.6.4-beta"
 }

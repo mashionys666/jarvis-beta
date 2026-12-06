@@ -248,3 +248,34 @@ class CockpitOnboardingTests(unittest.TestCase):
                 merged = brain_config.read_dotenv_map(fake_root / ".env")
             self.assertEqual(merged["DOMESTIC_API_KEY"], "sk-from-skill-tree")
             self.assertEqual(merged["FOO"], "from_root")
+
+    def test_codex_oauth_suppresses_ie_captures_auth_url_and_supports_cancel(self):
+        from scripts import cockpit_cli_bootstrap as boot
+
+        stream = io.BytesIO(
+            b"Starting local login server on http://localhost:1455.\n"
+            b"https://auth.openai.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455\n"
+        )
+        fake_proc = SimpleNamespace(pid=99999, returncode=0, stdout=stream, wait=Mock(return_value=0), kill=Mock())
+        captured_urls: list[str] = []
+        captured_env: dict[str, str] = {}
+
+        def fake_popen(args, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return fake_proc
+
+        with patch.object(boot, "open_modern_browser", return_value=True) as open_mod:
+            st, _ = boot.run_codex_oauth_login(fake_popen, ["codex.cmd"], {"PATH": "x"}, on_url=captured_urls.append)
+
+        self.assertEqual(st, "done")
+        self.assertEqual(captured_env.get("BROWSER"), "none")
+        self.assertEqual(len(captured_urls), 1)
+        self.assertTrue(captured_urls[0].startswith("https://auth.openai.com/oauth/authorize"))
+        open_mod.assert_called_once_with(captured_urls[0])
+
+        with patch.object(cockpit_server, "cancel_oauth_proc", return_value=True) as cancel_mock:
+            cockpit_server._set_oauth_flow("codex", "running", "waiting", auth_url=captured_urls[0])
+            res = cockpit_server.launch_oauth_terminal("cancel_codex")
+        self.assertEqual(res["status"], "idle")
+        cancel_mock.assert_called_once_with("codex")
+        self.assertEqual(cockpit_server.get_oauth_flows_snapshot()["codex"]["status"], "idle")

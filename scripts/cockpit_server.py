@@ -72,7 +72,9 @@ from core.upstream_radar import maybe_trigger_background_radar_check
 from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resolve_working_proxy_env  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
-from scripts.cockpit_cli_bootstrap import CliBootstrapError, install_agy, install_codex  # noqa: E402
+from scripts.cockpit_cli_bootstrap import (  # noqa: E402
+    CliBootstrapError, cancel_oauth_proc, install_agy, install_codex, register_oauth_proc, run_codex_oauth_login,
+)
 from scripts.cockpit_identity_api import handle_identity_api, lineage_status_payload, notify_hud_identity_changed, to_plain_dict
 from scripts.cockpit_lifecycle import schedule_server_restart, spawn_updated_cockpit as _spawn_updated_cockpit
 from scripts.cockpit_inbox_api import (
@@ -255,16 +257,13 @@ class CockpitAuthManager:
 # OAuth 无黑框静默登录管理 与 云端节点 同步器
 # ---------------------------------------------------------------------------
 def _set_oauth_flow(
-    target: str, status: str, message: str, *, ok: bool = True, installing: bool = False,
+    target: str, status: str, message: str, *, ok: bool = True, installing: bool = False, auth_url: str = "",
 ) -> None:
     with _OAUTH_LOCK:
+        prev_url = (_OAUTH_FLOWS.get(target) or {}).get("auth_url", "") if status == "running" else ""
         _OAUTH_FLOWS[target] = {
-            "target": target,
-            "status": status,
-            "ok": ok,
-            "message": message,
-            "installing": installing,
-            "updated_at": round(time.time(), 2),
+            "target": target, "status": status, "ok": ok, "message": message,
+            "installing": installing, "auth_url": auth_url or prev_url, "updated_at": round(time.time(), 2),
         }
 
 
@@ -274,29 +273,19 @@ def get_oauth_flows_snapshot() -> dict[str, dict[str, Any]]:
 
 
 def _run_codex_login(cmd: list[str], child_env: dict[str, str]) -> None:
-    proc = subprocess.Popen(
-        [*cmd, "login"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=child_env,
-        creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-    )
-    try:
-        out_bytes, _ = proc.communicate(timeout=300.0)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        _set_oauth_flow("codex", "error", "登录等待超时，如需继续请重新点击换号登录。", ok=False)
+    def _on_url(url: str) -> None:
+        _set_oauth_flow(
+            "codex", "running",
+            "已在 Chrome/Edge 拉起 OpenAI 授权页；若未弹出可点右侧「复制登录链接」粘到浏览器最上方地址栏打开…",
+            auth_url=url,
+        )
+
+    st, msg = run_codex_oauth_login(subprocess.Popen, cmd, child_env, on_url=_on_url)
+    if (_OAUTH_FLOWS.get("codex") or {}).get("status") == "idle":
         return
-    if proc.returncode == 0:
-        _set_oauth_flow("codex", "done", "OpenAI 订阅账号已完成授权登录，可点击「连通测试」确认。")
+    _set_oauth_flow("codex", st, msg, ok=(st == "done"))
+    if st == "done":
         notify_hud_identity_changed(action="RELOAD_CONFIG")
-    else:
-        snippet = out_bytes.decode("utf-8", errors="replace").strip()[-120:]
-        _set_oauth_flow("codex", "error", f"OpenAI 登录未完成（{snippet or '授权已取消'}）", ok=False)
 
 
 def _run_agy_login(cmd: list[str], child_env: dict[str, str], *, just_installed: bool = False) -> None:
@@ -309,6 +298,7 @@ def _run_agy_login(cmd: list[str], child_env: dict[str, str], *, just_installed:
         popen_kwargs["creationflags"] = CREATE_NEW_CONSOLE
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    register_oauth_proc("agy", proc)
     try:
         proc.wait(timeout=600.0)
     except subprocess.TimeoutExpired:
@@ -375,6 +365,12 @@ def launch_oauth_terminal(target: str) -> dict[str, Any]:
             "message": f"已同步最新可用模型列表（当前日常快答：{tiers.get('fast')}）",
             "tiers": tiers,
         }
+
+    if t in {"cancel_codex", "cancel_agy"}:
+        base = t.removeprefix("cancel_")
+        _set_oauth_flow(base, "idle", "")
+        cancel_oauth_proc(base)
+        return {"ok": True, "target": base, "status": "idle", "message": "已取消当前登录等待，可立即重新发起。"}
 
     t = {"install_codex": "codex", "install_agy": "agy"}.get(t, t)
     if t not in {"codex", "agy"}:

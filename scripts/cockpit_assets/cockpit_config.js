@@ -551,6 +551,15 @@ async function triggerOauthAction(target, btnEl) {
   }
 }
 
+async function copyOauthUrl(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    showCfgToast('已复制授权链接！请粘贴到 Chrome/Edge 最上方地址栏回车（勿粘进搜索框）', true);
+  } catch (_) {
+    window.prompt('复制以下授权链接粘贴到浏览器最上方地址栏打开：', url);
+  }
+}
+
 /* ---------------- Tab 1: 账号与 API 渠道 ---------------- */
 function focusApiKeyForm() {
   const form = document.getElementById('cfgApiKeys');
@@ -571,11 +580,18 @@ function renderAccountConnections() {
   const flows = CFG_STATE.oauth_flows || {};
   const statusView = target => {
     const flow = flows[target];
-    if (!flow?.message) return '';
+    if (!flow?.message || flow.status === 'idle') return '';
     const tone = { error: 'err', done: 'ok' }[flow.status] || 'info';
-    return `<div class="cfg-oauth-status test-res ${tone}" role="status">
+    const copyBtn = (flow.status === 'running' && flow.auth_url)
+      ? `<button type="button" class="cbtn" style="padding:3px 9px;font-size:11.5px;" onclick="copyOauthUrl('${esc(flow.auth_url)}')">复制登录链接</button>`
+      : '';
+    const cancelBtn = flow.status === 'running'
+      ? `<button type="button" class="cbtn" style="padding:3px 9px;font-size:11.5px;" onclick="triggerOauthAction('cancel_${target}', this)">取消 / 重试</button>`
+      : '';
+    return `<div class="cfg-oauth-status test-res ${tone}" role="status" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       ${flow.status === 'running' ? '<span class="cfg-oauth-spinner" aria-hidden="true"></span>' : ''}
-      <span>${esc(cleanUiTerm(flow.message))}</span>
+      <span style="flex:1;min-width:180px;">${esc(cleanUiTerm(flow.message))}</span>
+      ${copyBtn}${cancelBtn}
     </div>`;
   };
 

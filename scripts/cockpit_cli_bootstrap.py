@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sysconfig
 import tempfile
+import threading
 import time
 import urllib.request
 import webbrowser
 import zipfile
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 from core.paths import require_plain_path
 from core.toolchain import (
@@ -154,11 +158,151 @@ def _try_winget(package_id: str, env: dict[str, str], timeout: int) -> None:
         pass  # Discovery after WinGet decides whether a download page is needed.
 
 
-def _open_download_page(url: str) -> bool:
+_ACTIVE_OAUTH_PROCS: dict[str, Any] = {}
+_OAUTH_PROC_LOCK = threading.Lock()
+_OPENAI_AUTH_URL_RE = re.compile(r"https://auth\.openai\.com/\S+")
+
+
+def find_modern_browser_exe() -> str | None:
+    """Prefer Chrome then Edge on Windows so OAuth never falls back to legacy Internet Explorer."""
+    if os.name != "nt" or os.environ.get("JARVIS_TEST_MODE") == "1":
+        return None
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+    prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    candidates = [
+        shutil.which("chrome"),
+        str(Path(prog) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+        str(Path(prog_x86) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+        str(Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe") if local_app else None,
+        r"D:\Program Files\Google\Chrome\Application\chrome.exe",
+        shutil.which("msedge"),
+        str(Path(prog_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+        str(Path(prog) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+        str(Path(local_app) / "Microsoft" / "Edge" / "Application" / "msedge.exe") if local_app else None,
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(cand)
+    return None
+
+
+def open_modern_browser(url: str) -> bool:
+    exe = find_modern_browser_exe()
+    if exe:
+        try:
+            subprocess.Popen(
+                [exe, url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            pass
     try:
         return webbrowser.open(url)
     except (OSError, webbrowser.Error):
         return False
+
+
+def _open_download_page(url: str) -> bool:
+    return open_modern_browser(url)
+
+
+def register_oauth_proc(target: str, proc: Any) -> None:
+    with _OAUTH_PROC_LOCK:
+        _ACTIVE_OAUTH_PROCS[target] = proc
+
+
+def cancel_oauth_proc(target: str) -> bool:
+    with _OAUTH_PROC_LOCK:
+        proc = _ACTIVE_OAUTH_PROCS.pop(target, None)
+    if proc is None:
+        return False
+    kill_oauth_proc(proc)
+    return True
+
+
+def kill_oauth_proc(proc: Any) -> None:
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def run_codex_oauth_login(
+    popen_fn: Callable[..., Any],
+    cmd: list[str],
+    child_env: dict[str, str],
+    *,
+    on_url: Callable[[str], None],
+) -> tuple[str, str]:
+    """Run `codex login` with BROWSER=none, open Chrome/Edge directly, and return (status, message)."""
+    login_env = {**child_env, "BROWSER": "none"}
+    proc = popen_fn(
+        [*cmd, "login"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=login_env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    register_oauth_proc("codex", proc)
+    try:
+        pipe = getattr(proc, "stdout", None)
+        if not isinstance(pipe, io.IOBase):
+            out_bytes, _ = proc.communicate(timeout=180.0)
+            text = (out_bytes or b"").decode("utf-8", errors="replace") if isinstance(out_bytes, bytes) else str(out_bytes or "")
+        else:
+            chunks: list[str] = []
+            opened = False
+
+            def _reader() -> None:
+                nonlocal opened
+                try:
+                    for raw in iter(pipe.readline, b""):
+                        line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                        chunks.append(line)
+                        if not opened and (m := _OPENAI_AUTH_URL_RE.search(line)):
+                            opened = True
+                            url = m.group(0).strip()
+                            on_url(url)
+                            open_modern_browser(url)
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_reader, name="CodexOAuthUrlReader", daemon=True)
+            t.start()
+            proc.wait(timeout=180.0)
+            t.join(timeout=1.5)
+            text = "".join(chunks)
+    except subprocess.TimeoutExpired:
+        kill_oauth_proc(proc)
+        return "error", "登录等待超时，请点击上方按钮重新发起登录（或复制链接粘贴到 Chrome/Edge 最上方地址栏）。"
+    finally:
+        with _OAUTH_PROC_LOCK:
+            if _ACTIVE_OAUTH_PROCS.get("codex") is proc:
+                _ACTIVE_OAUTH_PROCS.pop("codex", None)
+
+    if proc.returncode == 0:
+        return "done", "OpenAI 订阅账号已完成授权登录，可点击「连通测试」确认。"
+    snippet = text.strip()[-120:]
+    return "error", f"OpenAI 登录未完成（{snippet or '已取消或中断'}）"
 
 
 def install_codex(
