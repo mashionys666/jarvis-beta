@@ -5,7 +5,7 @@
     "app/__init__.py": "e2553487d8953287de9febbcc71c0e0b94b9e056da50763d2e28205bb84831d2",
     "app/agy_warm_pool.py": "c5a465bb65a17bce70bbac0515f0a57d027d6eddb5a01a6b0bfcd5d72a1f07de",
     "app/backends.py": "aaa055191706ed6e45460f542b6a4d5212ba9b91bb8c9c9b592c99cf9cfb4094",
-    "app/brain_config.py": "4b4a4e285a6e19d8191819fbfb44bfdb35202b83c5aa0054b83d6b378c308221",
+    "app/brain_config.py": "1dacd3a336b145090c2383cb81fe84645172dd801503c62022916b26fa1dd4f8",
     "app/cli_stream.py": "973d425d6d9cef70dc15db373ad013cf13e7b19099ebe659ab7aa9cc8832e848",
     "app/cockpit_window.py": "9bbb9388632aa142e6cb825e5250ed07724562cd6aa4c6c2633a0bf6425e0f19",
     "app/config.py": "e19658c475fcf5345539180949933a2ce25b9aadfb762cca9a72628470d13888",
@@ -26,7 +26,7 @@
     "app/jarvis_hud.py": "3ffb17d83fcf4947f6b491115f65438405dfe22d47524ddaafd486c9f19f6f4f",
     "app/memory_tree.py": "20a04e303b0f584a015c265fe6e308d2052f742241cb166749f0693f5b5e0e5e",
     "app/memory_tree_parsing.py": "c284e66e5a031c3ade3779ad6c2cca5bfb6f9acd9af566e41f9e26103f57de1d",
-    "app/mobile_gateway.py": "e1b2c215730240afab6cbb200cc350ec88a614bce8eed1872bd4328aadc3f694",
+    "app/mobile_gateway.py": "532ab2b546d5a733a06fc3222412e1b5d78117ed702a00e901a582116160d209",
     "app/model_sync.py": "56a7f14a3f07fff9d6502e21ac2e777ae8e1530e5f3a79fc3ca2a7098bbc4bbc",
     "app/orchestrator_execution.py": "c5b2271784d72803b54e8dd8937dea9a215023e81bda8d503a15f5e521d62d05",
     "app/orchestrator_helpers.py": "75405b41130121e1a063a5b632c99d9b83a29e50c28d041d0c753952c858dcd4",
@@ -70,7 +70,7 @@
     "app/test_sprint4_skill_governance.py": "bd5b6ac9a7322853448473d6bea08b18a713ed67b3edeb96c794420069cfa348",
     "app/test_v02_batch1.py": "f8a7320e6867d4e24eed035a1fd261431dc8057316fdb50e99c861f136f18a02",
     "app/test_v02_onboarding_and_update.py": "1e1aa079a06a0fef6f94379de7155633965a4247ec2a12e557321731f8c2609a",
-    "app/test_v062_onboarding_ux_fixes.py": "7b304e66d9abfa2e18a22d637c9c722aa04486466c3af8f86d8b2d81098b8710",
+    "app/test_v062_onboarding_ux_fixes.py": "89b56ca289318a8fcb89b307fa18eb1cc67a255ba3df1d3e85b633565e2e27b9",
     "app/test_v1_integration.py": "489ea9c08293192f5b0edaf573582eee52bc83c8c92334b520dc32ccd48cb9e2",
     "app/test_voice_input.py": "62f6af9ff8cabc1bde4412f078b6f1ba61c0b3560a0ef607a050242405315f56",
     "app/test_voice_meter.py": "e179db95e335b751e548bd32f390f2599c163eac128d13a48f643d678bebdf50",
@@ -104,7 +104,7 @@
     "core/release_integrity.py": "cfeccdf3f425ee56a00d33a6026890e2ada32bdd830e6a243d21408d200f077b",
     "core/self_capability_map.toml": "9da25cc2ef9dc6949dcfe3f9626700cd9abbfb49bc5bf7b62f65b4d0d72cf4d6",
     "core/self_evolve.py": "92b0dfb3a5eb41637dba68d3063e876526952e93e73c2ee2c44117a1297e85d7",
-    "core/settings.py": "2d8717b7b9d2a09003c227cc9fa4670a37ca34332a50253f9b13e11338dd1ba3",
+    "core/settings.py": "5d6d5202058b8d6994493be6a5c14ed571c43eba5bfee4fac7bbb32092b7d254",
     "core/skill_governance.py": "2fdb9111b34b43f31763b8a19ecbe598b170db0d2f9bb4b324657900284d2abc",
     "core/skill_nodes.py": "7781a9945e7c6a105936e9929e4147c899e9d7e6f72bbca06031cf1717e0bc16",
     "core/skill_registry.py": "258f351618387771f2a26ebeaa934b8b0a5a123b3efe340cf26f5a22a2ff3747",
@@ -151,7 +151,7 @@
     "scripts/desk_audit.py": "0c9a3b0edeaf4c217d36961c2054fa94de65eb33f20ce9540169fb73b204f675",
     "scripts/dream_consolidate.py": "b185545929e88bd5fc52931070490d307fa5a375aa468a1fea9d5cf31fe93359",
     "scripts/export_public_repo.py": "cba900ba0a7995cc9f0688e220149e9a38721615706e4b3a45853cadea6e816e",
-    "scripts/feishu_hub.py": "746706fa8c0b0050d57c2e199413200ace60871ddce873f4affb5d37e074a047",
+    "scripts/feishu_hub.py": "b77469487a6d297a77f537b4fae601f10d9b2c8e558404c925255449692ac385",
     "scripts/heartbeat.py": "97b95dcc91f3aaab66a1707907fbf0ae1764ccdc9836619ba55a356ce5a093a7",
     "scripts/init_friend_instance.py": "a715f4fd59e800f61d94630370ef45164f0d9154a84a818bcf7e20671cc95aea",
     "scripts/mail_watch.py": "b628c0d2b538948fe9d2d3c00c71e2250e7e5d0afb6567d98a04c22a860f9734",
@@ -199,6 +199,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-06T07:45:53.765625+00:00",
-  "version": "0.6.2-beta"
+  "signed_at": "2026-12-06T10:32:02.213712+00:00",
+  "version": "0.6.3-beta"
 }

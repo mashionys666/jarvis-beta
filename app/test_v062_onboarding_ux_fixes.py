@@ -213,3 +213,38 @@ class CockpitOnboardingTests(unittest.TestCase):
              patch.object(cockpit_server.sys, "argv", ["cockpit_server.py", "--serve-only", "--port", "48000"]):
             self.assertEqual(cockpit_server.main(), 0)
         self.assertEqual(lifecycle.mock_calls, [call.serve(poll_interval=0.5), call.close(), call.replace(48000)])
+
+    def test_ensure_mobile_token_never_mutates_root_env_under_isolated_instance(self):
+        from app import brain_config, mobile_gateway
+
+        with tempfile.TemporaryDirectory() as td:
+            root_env = Path(td) / "root.env"
+            inst_dir = Path(td) / "instance"
+            inst_dir.mkdir()
+            root_env.write_text("JARVIS_MOBILE_TOKEN=keep-root-token\n", encoding="utf-8")
+            with patch.dict(os.environ, {"JARVIS_TEST_MODE": "0", "JARVIS_DATA_DIR": str(inst_dir)}, clear=False), \
+                 patch.object(mobile_gateway, "load_dotenv"):
+                os.environ.pop("JARVIS_ENV_FILE", None)
+                os.environ.pop("JARVIS_MOBILE_TOKEN", None)
+                tok = mobile_gateway.ensure_mobile_token()
+            self.assertTrue(tok)
+            self.assertEqual(root_env.read_text(encoding="utf-8"), "JARVIS_MOBILE_TOKEN=keep-root-token\n")
+            self.assertIn(f"JARVIS_MOBILE_TOKEN={tok}", (inst_dir / ".env").read_text(encoding="utf-8"))
+
+    def test_read_dotenv_map_merges_instance_env_on_public_layout(self):
+        from app import brain_config
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            inst = fake_root / "instance"
+            inst.mkdir()
+            (fake_root / ".env").write_text("DOMESTIC_API_KEY=\nFOO=from_root\n", encoding="utf-8")
+            (inst / ".env").write_text("DOMESTIC_API_KEY=sk-from-skill-tree\n", encoding="utf-8")
+            with patch.object(brain_config, "ROOT_DIR", fake_root), \
+                 patch.object(brain_config, "ENV_FILE", fake_root / ".env"), \
+                 patch.object(brain_config, "get_data_dir", return_value=inst), \
+                 patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("JARVIS_ENV_FILE", None)
+                merged = brain_config.read_dotenv_map(fake_root / ".env")
+            self.assertEqual(merged["DOMESTIC_API_KEY"], "sk-from-skill-tree")
+            self.assertEqual(merged["FOO"], "from_root")

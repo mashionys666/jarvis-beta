@@ -37,7 +37,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.i18n import get_lang  # noqa: E402
 from core.identity import get_agent_display_name  # noqa: E402
-from core.settings import get_cloud_host, get_cloud_port, get_ssh_key_path  # noqa: E402
+from core.settings import get_cloud_host, get_cloud_port, get_setting, get_ssh_key_path, resolve_writable_env_file  # noqa: E402
 from core.peer_settings import get_relay_settings  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
@@ -119,22 +119,26 @@ def find_ngrok_exe() -> str | None:
 
 
 def ensure_mobile_token() -> str:
-    """确保 .env 中存在随机 32 字符 JARVIS_MOBILE_TOKEN，绝不硬编码或提交版本库。"""
+    """确保当前实例 .env 中存在随机 32 字符 JARVIS_MOBILE_TOKEN，绝不跨实例污染根目录 .env。"""
     load_dotenv()
-    existing = os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()
+    existing = (os.environ.get("JARVIS_MOBILE_TOKEN") or get_setting("JARVIS_MOBILE_TOKEN")).strip()
     if existing:
         return existing
 
     token = secrets.token_urlsafe(24)
     os.environ["JARVIS_MOBILE_TOKEN"] = token
+    target = resolve_writable_env_file()
+    if target is None:
+        return token
     try:
-        txt = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else ""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        txt = target.read_text(encoding="utf-8") if target.exists() else ""
         if "JARVIS_MOBILE_TOKEN=" in txt:
             lines = [f"JARVIS_MOBILE_TOKEN={token}" if l.startswith("JARVIS_MOBILE_TOKEN=") else l for l in txt.splitlines()]
             txt = "\n".join(lines) + "\n"
         else:
             txt = txt.rstrip() + f"\n\n# iPhone 快捷指令私密直连鉴权 Token（仅 Tailscale 内网有效）\nJARVIS_MOBILE_TOKEN={token}\n"
-        ENV_FILE.write_text(txt, encoding="utf-8")
+        target.write_text(txt, encoding="utf-8")
     except OSError:
         pass
     return token

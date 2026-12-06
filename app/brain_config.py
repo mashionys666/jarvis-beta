@@ -299,12 +299,11 @@ def scrub_secret(text: str, *secrets_to_hide: str | None) -> str:
     return out
 
 
-def read_dotenv_map(env_path: Path = ENV_FILE) -> dict[str, str]:
-    """实时解析 `.env` 最新键值（不受进程旧 `os.environ` 缓存遮蔽）。"""
+def _parse_single_dotenv(path: Path) -> dict[str, str]:
     result: dict[str, str] = {}
-    if not env_path.is_file():
+    if not path.is_file():
         return result
-    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -316,6 +315,25 @@ def read_dotenv_map(env_path: Path = ENV_FILE) -> dict[str, str]:
         if ks:
             result[ks] = vs
     return result
+
+
+def read_dotenv_map(env_path: Path = ENV_FILE) -> dict[str, str]:
+    """实时解析 `.env` 最新键值（兼容开源版 instance/.env 与根目录 .env 合并视图）。"""
+    if Path(env_path).resolve() != Path(ENV_FILE).resolve():
+        return _parse_single_dotenv(Path(env_path))
+    if "JARVIS_ENV_FILE" in os.environ:
+        raw = os.environ["JARVIS_ENV_FILE"].strip()
+        return _parse_single_dotenv(Path(raw)) if raw else {}
+    dd = get_data_dir(auto_bootstrap=False)
+    if dd == ROOT_DIR:
+        return _parse_single_dotenv(ENV_FILE)
+    if dd == ROOT_DIR / "instance":
+        merged = _parse_single_dotenv(ENV_FILE)
+        for k, v in _parse_single_dotenv(dd / ".env").items():
+            if v or k not in merged:
+                merged[k] = v
+        return merged
+    return _parse_single_dotenv(dd / ".env")
 
 
 def _format_env_value(val: str) -> str:

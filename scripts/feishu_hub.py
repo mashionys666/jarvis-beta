@@ -40,7 +40,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.identity import get_agent_display_name, get_owner_title
-from app.config import ENV_FILE, load_dotenv  # noqa: E402
+from core.settings import resolve_writable_env_file
+from app.config import load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 
 FEISHU_API = "https://open.feishu.cn/open-apis"
@@ -163,13 +164,17 @@ def get_tenant_token(force_refresh: bool = False) -> str:
 
 def _save_env_key(key: str, val: str) -> None:
     os.environ[key] = val
+    target = resolve_writable_env_file()
+    if target is None:
+        return
     try:
-        txt = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else ""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        txt = target.read_text(encoding="utf-8") if target.exists() else ""
         if f"{key}=" in txt:
             lines = [f"{key}={val}" if ln.startswith(f"{key}=") else ln for ln in txt.splitlines()]
-            ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
         else:
-            ENV_FILE.write_text(txt.rstrip() + f"\n{key}={val}\n", encoding="utf-8")
+            target.write_text(txt.rstrip() + f"\n{key}={val}\n", encoding="utf-8")
     except OSError:
         pass
 

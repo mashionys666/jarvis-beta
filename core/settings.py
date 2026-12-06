@@ -334,3 +334,15 @@ def get_proxy_port(*, env_file: Path | None = None, config_file: Path | None = N
     except ValueError:
         pass
     return 7890
+
+
+def resolve_writable_env_file() -> Path | None:
+    """Resolve the active writable .env file without touching ROOT_DIR/.env in isolated test runs."""
+    if "JARVIS_ENV_FILE" in os.environ:
+        raw = os.environ["JARVIS_ENV_FILE"].strip()
+        return _absolute_env_path(Path(raw)) if raw else None
+    dd = _absolute_env_path(get_data_dir(auto_bootstrap=False))
+    root = _absolute_env_path(ROOT_DIR)
+    if os.environ.get("JARVIS_TEST_MODE") == "1" and dd in {root, root / "instance"}:
+        return None
+    return (root / ".env") if dd == root else (dd / ".env")
