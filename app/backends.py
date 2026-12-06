@@ -80,6 +80,7 @@ from app.router import (  # noqa: E402
     RouteDecision,
     _strip_system_wrapper,
     build_escalated_route,
+    can_route_native_audio,
     decide_route,
     extract_explicit_effort,
     has_attached_switch_task,
@@ -105,7 +106,7 @@ from core.skill_registry import is_skill_lit  # noqa: E402
 from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
 from core.triage_guard import extract_trusted_header, extract_unpasted_text  # noqa: E402
-from app.diplomat_orchestrator import GenerationPlan, finish_generation, handle_diplomatic_turn  # noqa: E402
+from app.diplomat_orchestrator import GenerationPlan, finish_generation, finish_peer_tool_proposal, handle_diplomatic_turn  # noqa: E402
 from core.isolation_guard import (  # noqa: E402
     DEFAULT_RING0_MANIFEST_PATH,
     Ring0IntegrityGuard,
@@ -826,15 +827,15 @@ class SessionOrchestrator(_OrchestratorExecution):
         voice_without_transcript: bool = False,
         scope_prompt: str | None = None,
         project_dirs: Sequence[str | Path] = (),
+        background_plan: bool = False,
     ) -> None:
-        asyncio.run_coroutine_threadsafe(
-            self._handle_submit(
-                user_text, on_done, on_error, attachments or [], channel=channel,
-                voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
-                project_dirs=tuple(project_dirs),
-            ),
-            self._loop,
-        )
+        if background_plan:
+            turn = self._run_scheduled_turn(user_text, on_done, on_error, channel)
+        else:
+            turn = self._handle_submit(user_text, on_done, on_error, attachments or [], channel=channel,
+                                       voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
+                                       project_dirs=tuple(project_dirs))
+        asyncio.run_coroutine_threadsafe(turn, self._loop)
 
     def reset_now(
         self,
@@ -901,8 +902,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         attachments = attachments or []
         if not text and not attachments:
             return
-        if not text and attachments:
-            text = "请帮我看看附带的图片/文件。"
+        text = text or "请帮我看看附带的图片/文件。"
 
         ch = self._get_channel(channel)
         assert ch.lock is not None
@@ -912,9 +912,18 @@ class SessionOrchestrator(_OrchestratorExecution):
             try:
                 user_utterance = _strip_system_wrapper(text)
                 scope_prompt = user_utterance if scope_prompt is None else scope_prompt
+                wrapper_prefix = text[: len(text) - len(user_utterance)] if user_utterance and text.endswith(user_utterance) else ""
+                has_audio_early = any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
+                allow_unconfigured_audio = has_audio_early and not is_skill_lit("core.brain")
+                if has_audio_early and not (allow_unconfigured_audio or can_route_native_audio(ch.sticky_mode or self._mode)):
+                    from app.voice_stt import transcribe_turn_audio
+                    recognized = user_utterance if raw_text.strip() and not voice_without_transcript else ""
+                    transcript, attachments = await transcribe_turn_audio(attachments, recognized)
+                    if not transcript:
+                        return on_done("Sir，暂时无法转写这条语音。\n可以在微信里长按语音转文字再发送，或在桌面安装离线语音识别后重试。")
+                    text, user_utterance, scope_prompt, has_audio_early = wrapper_prefix + transcript, transcript, transcript, False
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
-                wrapper_prefix = text[: len(text) - len(user_utterance)] if (user_utterance and text.endswith(user_utterance)) else ""
                 tainted_turn = bool(wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != original_user_text.strip()
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
                 diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments)
@@ -995,7 +1004,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                     "status", "model", "whoami", "brain",
                 }
                 intent = None
-                has_audio_early = any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
                 has_control_cue = bool(
                     re.search(
                         r"(?:切换|切到|切成|切回|换成|换到|换回|改用|改回|恢复|默认|自动|解除|解锁|翻篇|新话题|重开|换个话题|"
@@ -1166,7 +1174,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                     on_done(status_reply)
                     return
 
-                # 2B. 带任务正文的当轮显式指定模型（如“/sonnet 帮我润色...”或“切Claude sonnet 高，帮我审阅...”）
                 force_once_mode: str | None = None
                 force_once_effort: str | None = None
                 for prefix, mname in (
@@ -1296,7 +1303,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 ) if reuse_previous else decide_route(
                     text, mode=effective_mode, has_attachments=bool(attachments), has_audio=has_audio,
                     force_deep=force_deep, explicit_effort=effective_effort, preclassified_slot=eff_pre_slot,
-                    session=ch, has_image=has_image, allow_quota_shift=not game_active,
+                    session=ch, has_image=has_image, allow_quota_shift=not game_active, allow_unconfigured_audio=allow_unconfigured_audio,
                 )
                 vault_cards = match_vault_cards(user_utterance or text, max_cards=2)
                 drawer_prefetch_ctx = _prefetch_memory_drawer_context(
@@ -1400,7 +1407,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                     raise
                 elapsed = time.monotonic() - t0
 
-                # 消费内层大脑通过 [SESSION_CTL:...] 或 `py -3 -m app.session_ctl` 发起的合规状态切换
                 full_reply, inline_ctl = session_ctl.extract_and_strip_session_ctl(full_reply)
                 cli_ctl = session_ctl.consume_pending_session_ctl(channel=ch.name)
                 active_ctl = select_authorized_session_control(control_text, cli_ctl, inline_ctl)
@@ -1411,7 +1417,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                 elif not full_reply and (cli_ctl or inline_ctl):
                     full_reply = "请说明您希望我处理的事项。"
 
-                # Chat runners restore protected changes. Only an audited evolution can apply them.
                 if actual_route.provider in ("agy", "codex", "orchestra"):
                     touched_core = _detect_and_revert_core_changes(
                         core_snap, guard=self._ring0_guard,
@@ -1429,7 +1434,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                         "请在本机桌面用 /evolve 描述修改，审计通过后即可确认合入。"
                     )
 
-                # 6. 诚实降级披露：用户显式指定高阶模型但实际落到异构家族兜底时，绝不静默伪装
+                if not (tainted_turn or touched_core or diplomatic) and (staged := finish_peer_tool_proposal(ch, full_reply)):
+                    return on_done(staged)
+
                 disclosure_line = ""
                 if explicit_requested_mode and not is_route_matching_mode(actual_route, explicit_requested_mode):
                     requested_label = get_mode_label(explicit_requested_mode)

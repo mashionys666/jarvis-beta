@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 r"""
-Jarvis OS — 个人微信推送器（纯标准库，双通道自适应 + 60020 动态 IP 自动降级）
+Jarvis OS — 个人微信推送器（企业微信、租户中继与 PushPlus）
 
-支持双通道（均推送到个人微信聊天列表，免装企业微信 App，零封号风险）：
+消息发送到个人微信聊天列表：
 1. 企业微信自建应用 + 个人微信插件（WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET，支持可选 WECOM_PROXY_URL）
    - 适合固定 IP 云服务器；若在 GitHub Actions 动态 IP 下触发 errcode 60020，自动无缝降级到 PushPlus。
 2. PushPlus 推送加（PUSHPLUS_TOKEN）
-   - 无 IP 白名单限制，专治 GitHub Actions 动态 IP，微信扫码关注公众号即拿 Token，30 秒上线。
+   - 微信扫码关注公众号获取 Token，可用于动态 IP 环境。
+3. 已开启租户桥接的家庭管家可使用签名云中继发送文本通知。
 
 用法：
   py -3 scripts/notify_wechat.py --title "测试标题" --body "测试内容"
@@ -31,6 +32,8 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.addressing import persona_aliases
 from core.identity import get_agent_display_name
+from core.peer_settings import get_relay_settings
+
 WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
 
 def _strip_rich_tags(body: str) -> str:
@@ -226,6 +229,23 @@ def send_pushplus(
         return False, f"PUSHPLUS_EXC: {exc}"
 
 
+def _send_tenant_push(title: str, body: str, *, has_attachment: bool) -> tuple[bool, str]:
+    from app.peer_bridge import PeerRelayClient, PeerRelayError
+
+    try:
+        relay_url, tenant_bridge_enabled = get_relay_settings()
+        if not (relay_url and tenant_bridge_enabled):
+            return False, ""
+        if has_attachment:
+            return False, "租户中继仅支持微信文本通知"
+        result = PeerRelayClient(relay_url).post("/api/tenant/push", {"title": title, "body": body}, timeout=12)
+        if result.get("pushed") is True:
+            return True, "WECOM_RELAY_OK"
+        return False, "租户中继未能投递微信通知"
+    except (AttributeError, OSError, ValueError, PeerRelayError) as exc:
+        return False, f"租户中继微信推送失败：{exc}"
+
+
 def send_wechat(
     title: str,
     body: str,
@@ -234,7 +254,7 @@ def send_wechat(
     *,
     single_recipient: bool = False,
 ) -> tuple[bool, str]:
-    """优先尝试企业微信自建应用（原生独立对话栏 + 原生收图收文件）；未配置或 60020 时降级 PushPlus 加密直链。"""
+    """通过企业微信、家庭租户中继或 PushPlus 发送微信通知。"""
     from app.config import load_dotenv
 
     load_dotenv()
@@ -247,6 +267,19 @@ def send_wechat(
             return True, msg
         if msg != "SKIP_NO_WECOM_CONFIG":
             errors.append(msg)
+
+    primary_configured = all(os.environ.get(key, "").strip() for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET"))
+    proxy = os.environ.get("WECOM_PROXY_URL", WECOM_ORIGIN).strip() or WECOM_ORIGIN
+    try:
+        proxy_requires_token = urllib.parse.urlsplit(proxy).hostname != urllib.parse.urlsplit(WECOM_ORIGIN).hostname
+    except ValueError:
+        proxy_requires_token = True
+    if not primary_configured or (proxy_requires_token and not os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
+        ok, detail = _send_tenant_push(title, body, has_attachment=bool(image_path or file_path))
+        if ok:
+            return True, detail
+        if detail:
+            errors.append(detail)
 
     ok2, msg2 = send_pushplus(title, body, image_path=image_path, file_path=file_path)
     if ok2:

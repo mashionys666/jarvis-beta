@@ -20,6 +20,7 @@ from app.brain_config import (
     find_custom_provider,
     get_brain_config,
     get_provider_display_tag,
+    inspect_agy_status,
     inspect_codex_auth_status,
     match_custom_provider_in_text,
     resolve_auto_default_slots,
@@ -532,6 +533,11 @@ _APEX_CLAUDE_RE = re.compile(
     r"(?:回复审稿人|rebuttal|毒舌审稿|严苛审稿|终审修改|极难|顶配|最强模型|王牌模型|压箱底|终极审稿|大修回复)",
     re.IGNORECASE,
 )
+_DEEP_PLANNING_RE = re.compile(
+    r"长期计划|学习计划|复习计划|训练计划|备考计划|课程规划|阶段规划|循序渐进|"
+    r"每天.{0,12}(?:整理|生成|给我一个|出一道|训练)|第一.{4,120}第二",
+    re.DOTALL,
+)
 _DEEP_RE = re.compile(r"(?:深度|全面|彻底|系统性|精修|架构设计|对比权衡|深入)", re.IGNORECASE)
 
 
@@ -718,6 +724,8 @@ def _classify_intent(prompt: str, has_attachments: bool = False) -> tuple[str, b
         return "orchestra", True
     if _APEX_CLAUDE_RE.search(text):
         return "apex", True
+    if _DEEP_PLANNING_RE.search(text):
+        return "research", True
     if _IMAGE_GEN_RE.search(text):
         return "research", has_upgrade
     # 超长重度输入（>=600字）或明确编码/业务逻辑/批量活 -> 交由耐烧的 GPT 池扛
@@ -975,6 +983,10 @@ def build_escalated_route(
     return route
 
 
+def can_route_native_audio(mode: str) -> bool:
+    return mode in ("gemini", "claude", "sonnet") or bool(inspect_agy_status().get("logged_in"))
+
+
 def _audio_route(preclassified_slot: str | None) -> RouteDecision:
     tiers = get_model_tiers(force_refresh=False)
     carbon, neon = tiers["carbon_med"], tiers["neon_high"]
@@ -1007,10 +1019,9 @@ def decide_route(
     session: _QuotaShiftSession | None = None,
     has_image: bool | None = None,
     allow_quota_shift: bool = True,
+    allow_unconfigured_audio: bool = False,
 ) -> RouteDecision:
     """五层规范路由：日常/语音 Hydrogen 秒回 -> 调研/写作 Carbon·M/H & Neon·H -> 编码/烧Token重活 GPT-6.2 -> 仅点名/极难上 Claude。"""
-    if has_audio:
-        return _audio_route(preclassified_slot)
     clean_prompt = _strip_system_wrapper(prompt)
     classified = preclassified_slot in ("fast", "research", "research_deep", "workload", "apex")
     req_effort = (explicit_effort or "").strip().lower() or None
@@ -1019,6 +1030,13 @@ def decide_route(
     if req_effort not in ("low", "medium", "high", "xhigh"):
         req_effort = None
 
+    if (mode == "auto" and req_effort != "low" and preclassified_slot in (None, "fast", "research", "workload")
+            and (classified or has_audio) and _DEEP_PLANNING_RE.search(clean_prompt)):
+        preclassified_slot = "research_deep"
+    if has_audio and (
+        allow_unconfigured_audio or get_model_tiers is not model_sync.get_model_tiers or can_route_native_audio(mode)
+    ):
+        return _audio_route(preclassified_slot)
     if classified:
         cap = "research" if preclassified_slot == "research_deep" else preclassified_slot
         is_deep = preclassified_slot in ("research_deep", "apex")

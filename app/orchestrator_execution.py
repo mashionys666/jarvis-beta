@@ -20,6 +20,39 @@ from core.task_journal import save_task_checkpoint
 
 
 class _OrchestratorExecution:
+    async def _run_scheduled_turn(self, prompt: str, on_done, on_error, channel: str) -> None:
+        import app.backends as _b
+
+        mobile = self._get_channel(channel)
+        async with mobile.lock:
+            mobile.busy = True
+            self._emit_busy(True)
+            try:
+                turn = _ChannelState(channel, lambda: self.policy, ring0_guard=self._ring0_guard,
+                                     seal_path=self._lineage_seal_path)
+                core_snap = _b._snapshot_core_files(self._ring0_guard)
+                try:
+                    route = _b.decide_route(prompt, allow_quota_shift=False)
+                    reply, _ = await self._execute_with_fallback(
+                        turn, prompt, route, [], [], [], "", user_text="", tainted=True,
+                        checkpoint_allowed=False, include_history=False,
+                    )
+                finally:
+                    touched_core = _b._detect_and_revert_core_changes(core_snap, guard=self._ring0_guard)
+                    for runner in turn.runners.values():
+                        with suppress(Exception):
+                            await runner.destroy("周期计划生成结束")
+                if touched_core:
+                    raise RuntimeError("周期计划生成触及受保护文件。")
+            except Exception as exc:
+                reply, callback = str(exc), on_error
+            else:
+                callback = on_done
+            finally:
+                mobile.busy = False
+                self._emit_busy(self._any_busy())
+        callback(reply)
+
     def _evolution_bridge(self) -> EvolutionBridge:
         return EvolutionBridge(self._edit_evolution_worktree, ring0_guard=self._ring0_guard)
 
@@ -303,6 +336,7 @@ class _OrchestratorExecution:
         user_text: str | None = None,
         tainted: bool = False,
         checkpoint_allowed: bool = True,
+        include_history: bool = True,
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
@@ -314,7 +348,7 @@ class _OrchestratorExecution:
         last_err: Exception | None = None
         agy_auth_expired = agy_pre_tripped
         agy_offline_seen = False
-        can_load_history = not game_active and not getattr(ch, "pending_ledger_reset", False)
+        can_load_history = include_history and not game_active and not getattr(ch, "pending_ledger_reset", False)
         ch_prefix = "iPhone · " if ch.name == "mobile" else ""
         scope_prompt = prompt if scope_prompt is None else scope_prompt
         handoff_ctx = recent_handoff

@@ -177,7 +177,7 @@ def _body(handler, limit: int) -> bytes:
 
 
 class PeerHub:
-    def __init__(self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=12, task_timeout=120):
+    def __init__(self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=20, task_timeout=120):
         self.env = os.environ if env is None else env
         self.data_dir = _storage(data_dir, self.env)
         self.wecom = TenantWeCom() if wecom is None else wecom
@@ -187,9 +187,11 @@ class PeerHub:
         self._init_lock = threading.RLock()
         self._closed = False
         self._thread = None
-        self._ledger = self.data_dir / "memory" / "cloud_peer.sqlite3"
+        self._ledger = require_plain_path(self.data_dir / "memory" / "cloud_peer.sqlite3")
         self._relay_dir = self.data_dir / "memory" / "peer_relay"
         self._nonces = {}
+        self._push_lock, self._push_times = threading.Lock(), {}
+        self._bound_primary = self._primary() if not self._configured_primary() and self._ledger.is_file() else None
         self._owners = OwnerQueue(self.data_dir, self._changed, self.wecom, self.offline, self._binding,
                                   max(0, min(task_timeout, 120)), ENVELOPE_TTL)
 
@@ -254,7 +256,7 @@ class PeerHub:
         return next((record for record in self._secondaries() if record["instance_id"] == instance_id), None)
 
     def _secondaries(self) -> list[dict]:
-        primary = self._configured_primary() or (self._primary() if self._thread is not None else None)
+        primary = self._configured_primary() or self._bound_primary
         app = (self.env.get("WECOM_CORP_ID", "").strip(), self.env.get("WECOM_AGENT_ID", "").strip())
         return [record for record in list_tenants(self.data_dir) if record["instance_id"] != primary
                 and (record["wecom_corp_id"], record["wecom_agent_id"]) != app]
@@ -265,8 +267,7 @@ class PeerHub:
     def _primary(self) -> str | None:
         with self._db() as conn:
             row = conn.execute("SELECT id FROM primary_binding").fetchone()
-        configured = self._configured_primary()
-        return row["id"] if row and (not configured or row["id"] == configured) else None
+        return row["id"] if row and self._configured_primary() in ("", row["id"]) else None
 
     def _binding(self, instance_id: str) -> dict | None:
         if self._primary() != instance_id:
@@ -300,8 +301,7 @@ class PeerHub:
             raise _Rejected(403, "invalid_card")
         if route in {"register-self", "pair/create", "pair/claim"} and card is None:
             raise _Rejected(403, "invalid_card")
-        registered = self._tenant(instance_id) or self._card(instance_id)
-        identity = registered or card
+        identity = self._tenant(instance_id) or (None if route == "push" else self._card(instance_id) or card)
         if not identity or not verify_peer_http_request(
             handler.headers, method, handler.path, raw, identity["pubkey_hex"], self._nonces
         ):
@@ -327,6 +327,7 @@ class PeerHub:
             self._save_card(conn, card)
         result = {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
         if bind:
+            self._bound_primary = instance_id
             result["relay_box_pubkey_hex"] = self._box_public
         return result
 
@@ -468,6 +469,20 @@ class PeerHub:
         if not tenant or not self._owners.take_reply(tenant, task_id):
             raise _Rejected(404, "task_unavailable")
         return {"wecom_delivered": push_owner(self.wecom, tenant, text)}
+
+    def _push(self, tenant: dict, data: dict) -> dict:
+        title, body = data.get("title"), data.get("body")
+        if data.keys() != {"title", "body"} or not isinstance(title, str) or not isinstance(body, str) or not body.strip():
+            raise _Rejected(400, "invalid_tenant_push")
+        title = title.strip()
+        text = (f"【{title}】\n{body.strip()}" if title else body.strip()).encode("utf-8")[:2000].decode("utf-8", errors="ignore")
+        with self._push_lock:
+            now = time.monotonic()
+            times = [ts for ts in self._push_times.get(tenant["instance_id"], ()) if now - ts < 86400]
+            if len(times) >= 48 or (len(times) >= 12 and now - times[-12] < 3600):
+                raise _Rejected(429, "tenant_push_rate_limited")
+            self._push_times[tenant["instance_id"]] = [*times, now]
+        return {"pushed": push_owner(self.wecom, tenant, text)}
 
     def _ack(self, instance_id: str, data: dict) -> dict:
         msg_id = data.get("msg_id")
@@ -620,7 +635,7 @@ class PeerHub:
             except (OSError, sqlite3.Error):
                 handler._send_text(503, "temporarily_unavailable")
             return True
-        routes = {_TENANT + "poll", _TENANT + "reply", _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
+        routes = {*(_TENANT + operation for operation in ("poll", "reply", "push")), _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
                   _DIPLOMAT + "register-self", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
         if route not in routes and route not in {_DIPLOMAT + operation for operation in _TENANT_MANAGEMENT}:
             return False
@@ -628,18 +643,21 @@ class PeerHub:
         try:
             if method != "POST" and not (method == "GET" and operation == "pair/status"):
                 raise _Rejected(405, "method_not_allowed")
-            raw = _body(handler, _SEND_LIMIT if operation == "send" else 64 * 1024)
+            raw = _body(handler, {"send": _SEND_LIMIT, "push": 16 * 1024}.get(operation, 64 * 1024))
             data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
             if not isinstance(data, dict):
                 raise _Rejected(400, "invalid_json_body")
-            self._ensure()
+            if operation != "push":
+                self._ensure()
             instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
-            if route.startswith(_TENANT) and self._tenant(instance_id) is None:
+            if route.startswith(_TENANT) and (tenant := self._tenant(instance_id)) is None:
                 raise _Rejected(403, "tenant_required")
             if operation in {"poll", "inbox"}:
                 result = self._poll(instance_id, data)
             elif operation == "reply":
                 result = self._reply(instance_id, data)
+            elif operation == "push":
+                result = self._push(tenant, data)
             elif operation == "ack":
                 result = self._ack(instance_id, data)
             elif operation == "send":

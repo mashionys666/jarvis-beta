@@ -13,9 +13,11 @@ import re
 import socket
 import sqlite3
 import sys
+import threading
 import traceback
 import urllib.request
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,7 @@ from scripts.cockpit_inbox_api import build_onboarding_overview, next_reminder_t
 OUT_HTML = ROOT_DIR / "dashboard" / "jarvis_cockpit.html"
 BUTLER_LEDGER_DB = ROOT_DIR / "memory" / ".api_ledger.db"
 _ASSETS_DIR = Path(__file__).resolve().parent / "cockpit_assets"
+_STATIC_BUILD_LOCK = threading.Lock()
 
 # 清洗内部代码文档字符串中的过度包装术语，保持总览舱客观克制的事实陈述风格
 _PLAIN_TERM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
@@ -230,30 +233,35 @@ def _discover_skills() -> list[tuple[str, str]]:
     return found
 
 
+@lru_cache(maxsize=512)
+def _script_module_description(path: Path, mtime_ns: int, size: int) -> str:
+    """Extract a description for one version of a source file."""
+    doc_line = ""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        for line in (ast.get_docstring(tree) or "").splitlines():
+            if line.strip():
+                doc_line = re.sub(r"^Jarvis(?:\s+OS|-Worker)?\s*[—\-:：]\s*", "", line.strip())
+                break
+    except (SyntaxError, ValueError):
+        pass
+    return (_plain_desc(doc_line) or "功能模块")[:88]
+
+
 def _discover_script_modules() -> list[tuple[str, str]]:
-    """提取 `core/`、`app/`、`scripts/`、`worker/` 下各模块的职责说明。"""
+    """提取总览工具箱的模块职责说明。"""
     mods: list[tuple[str, str]] = []
     for sub in ("core", "app", "scripts", "worker", "worker/pipelines"):
-        d = ROOT_DIR / Path(sub)
-        if not d.exists():
-            continue
-        for py in sorted(d.glob("*.py")):
-            if py.name.startswith("_"):
+        for path in sorted((ROOT_DIR / sub).glob("*.py")):
+            if path.name.startswith("_"):
                 continue
-            doc_line = ""
             try:
-                tree = ast.parse(py.read_text(encoding="utf-8", errors="replace"))
-                doc = ast.get_docstring(tree) or ""
-                for ln in doc.splitlines():
-                    s = ln.strip()
-                    if s:
-                        doc_line = re.sub(r"^Jarvis(?:\s+OS|-Worker)?\s*[—\-:：]\s*", "", s)
-                        break
-            except Exception:
-                doc_line = ""
-            mods.append((f"{sub}/{py.name}", (_plain_desc(doc_line) or "功能模块")[:88]))
+                info = path.stat()
+                desc = _script_module_description(path, info.st_mtime_ns, info.st_size)
+            except OSError:
+                desc = "功能模块"
+            mods.append((f"{sub}/{path.name}", desc))
     return mods
-
 
 def _parse_safe_float(raw: str | None, default: float) -> float:
     txt = (raw or "").strip()
@@ -316,19 +324,22 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
         "month_pending_cny": 0.0,
     }
 
-    ctl_port = int(env_map.get("WORKER_CTL_PORT", "47293") or "47293")
-    try:
-        with socket.create_connection(("127.0.0.1", ctl_port), timeout=0.18):
-            stats["online"] = True
-    except OSError:
-        stats["online"] = False
-
-    if (env_map.get("WECOM_WORKER_AGENT_ID") and env_map.get("WECOM_WORKER_SECRET")) or (
-        env_map.get("WECOM_WORKER_LIVE", "").strip() == "1"
+    stats["wecom2_live"] = bool(
+        (env_map.get("WECOM_WORKER_AGENT_ID") and env_map.get("WECOM_WORKER_SECRET"))
+        or env_map.get("WECOM_WORKER_LIVE", "").strip() == "1"
+    )
+    worker_root = _worker_path()
+    if not worker_root.is_dir() and not any(
+        env_map.get(key)
+        for key in ("WECOM_WORKER_AGENT_ID", "WORKER_CONTROL_TOKEN")
     ):
-        stats["wecom2_live"] = True
-    else:
-        env_worker_file = _worker_path("secrets", ".env.worker")
+        return stats
+
+    ctl_port = int(env_map.get("WORKER_CTL_PORT", "47293") or "47293")
+    stats["online"] = _probe_local_port(ctl_port, timeout=0.05)
+
+    if not stats["wecom2_live"]:
+        env_worker_file = worker_root / "secrets" / ".env.worker"
         cloud_tok = ""
         tunnel_port = 18444
         if env_worker_file.is_file():
@@ -353,20 +364,20 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
                     stats["wecom2_live"] = True
             except OSError:
                 pass
-        if not stats["wecom2_live"] and cloud_tok:
+        if not stats["wecom2_live"] and cloud_tok and _probe_local_port(tunnel_port, timeout=0.05):
             try:
                 h_req = urllib.request.Request(
                     f"http://127.0.0.1:{tunnel_port}/health",
                     headers={"Authorization": f"Bearer {cloud_tok}"},
                 )
-                with urllib.request.urlopen(h_req, timeout=0.8) as h_resp:
+                with urllib.request.urlopen(h_req, timeout=0.25) as h_resp:
                     h_obj = json.loads(h_resp.read(4096).decode("utf-8", errors="replace"))
                 if isinstance(h_obj, dict) and h_obj.get("wecom_configured") is True:
                     stats["wecom2_live"] = True
             except Exception:
                 pass
 
-    db_path = _worker_path("state", "worker.db")
+    db_path = worker_root / "state" / "worker.db"
     if not db_path.is_file():
         return stats
 
@@ -413,9 +424,9 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
     return stats
 
 
-def _probe_local_port(port: int) -> bool:
+def _probe_local_port(port: int, *, timeout: float = 0.12) -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.12):
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -480,18 +491,20 @@ def _sanitize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _lang_bundle(lg: str, data_dir: Path | None, config_path: Path | None, env_path: Path) -> dict[str, Any]:
+def _lang_bundle(
+    lg: str, data_dir: Path | None, config_path: Path | None, env_path: Path, slots_overview: Mapping[str, Any],
+) -> dict[str, Any]:
     options = dict(data_dir=data_dir, config_path=config_path, env_path=env_path)
     try:
         skills = list_skills_safe(lg, **options)
     except Exception:
-        skills = []
+        skills = None
     try:
-        graph = build_architecture_graph(lg, **options)
+        graph = build_architecture_graph(lg, skills=skills, slots_overview=slots_overview, **options)
     except Exception as exc:
         traceback.print_exc()
         graph = {"lang": lg, "layers": [], "edges": [], "stats": {}, "error": f"{type(exc).__name__}: {exc}"}
-    return {"lang": lg, "skillMatrix": skills, "archGraph": graph}
+    return {"lang": lg, "skillMatrix": skills or [], "archGraph": graph}
 
 
 def _worker_path(*parts: str) -> Path:
@@ -507,13 +520,13 @@ def _read_asset(name: str) -> str:
 
 def build_cockpit_html(
     *, live_server: bool = False, lang: str | None = None, data_dir: Path | None = None,
-    config_path: Path | None = None, env_path: Path | None = None,
+    config_path: Path | None = None, env_path: Path | None = None, theme: str | None = None,
 ) -> str:
     """扫描当前仓库真实生效配置、通道状态、记忆文件与工坊数值统计，生成 3D 星核架构总览 HTML。"""
     eff_lang = normalize_lang(lang) if lang else get_lang(data_dir)
     agent_name = cockpit_brand_name(live_server=live_server, data_dir=data_dir)
     brand_name = html.escape(agent_name)
-    theme = resolve_theme() if live_server else "standard"
+    theme = (theme or resolve_theme()) if live_server else "standard"
     ui_strings = _load_ui_strings()
     ui_cur = ui_strings.get(eff_lang, {})
 
@@ -639,7 +652,7 @@ def build_cockpit_html(
     open_todos_count = sum(1 for td in today_highlights["todos"] if not td.get("done"))
 
     alt_lang = "en" if eff_lang == "zh-CN" else "zh-CN"
-    cur_bundle = _lang_bundle(eff_lang, data_dir, config_path, env)
+    cur_bundle = _lang_bundle(eff_lang, data_dir, config_path, env, slots_overview)
     skills_lit = sum(1 for skill in cur_bundle["skillMatrix"] if skill.get("state") == "LIT")
     cockpit_payload = {
         "liveServer": bool(live_server),
@@ -647,7 +660,7 @@ def build_cockpit_html(
         "uiStrings": ui_strings,
         "skillMatrix": cur_bundle["skillMatrix"],
         "archGraph": cur_bundle["archGraph"],
-        "altBundle": _lang_bundle(alt_lang, data_dir, config_path, env),
+        "altBundle": _lang_bundle(alt_lang, data_dir, config_path, env, slots_overview),
         "scannedAt": now_str,
         "overview": slots_overview,
         "onboarding": onboarding,
@@ -835,11 +848,12 @@ def build_cockpit_html(
 
 def build_cockpit() -> Path:
     """原子写入离线静态总览快照 HTML（零敏感密钥，并与 `app/.brain_config.json` 实时对齐）。"""
-    page = build_cockpit_html(live_server=False)
-    OUT_HTML.parent.mkdir(parents=True, exist_ok=True)
-    tmp_html = OUT_HTML.with_name(f".{OUT_HTML.name}.{os.getpid()}.tmp")
-    tmp_html.write_text(page, encoding="utf-8")
-    os.replace(tmp_html, OUT_HTML)
+    with _STATIC_BUILD_LOCK:
+        page = build_cockpit_html(live_server=False)
+        OUT_HTML.parent.mkdir(parents=True, exist_ok=True)
+        tmp_html = OUT_HTML.with_name(f".{OUT_HTML.name}.{os.getpid()}.tmp")
+        tmp_html.write_text(page, encoding="utf-8")
+        os.replace(tmp_html, OUT_HTML)
     return OUT_HTML
 
 

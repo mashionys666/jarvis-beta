@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import sys
 from pathlib import Path
 
 
@@ -20,18 +21,7 @@ def register_peer_commands(sub) -> None:
     identity.set_defaults(peer_handler=_identity)
 
     peers = sub.add_parser("peer", help="Pair and manage trusted butlers").add_subparsers(dest="peer_action", required=True)
-    for action in ("list", "pair-create", "pair-claim", "remove", "reset-relay-key"):
-        parser = peers.add_parser(action)
-        _data_argument(parser)
-        parser.set_defaults(peer_handler=_peer)
-        if action == "remove":
-            parser.add_argument("instance_id")
-        if action == "reset-relay-key" or action.startswith("pair-"):
-            parser.add_argument("--relay-url", required=action == "reset-relay-key")
-        if action.startswith("pair-"):
-            parser.add_argument("--owner-alias", default="")
-        if action == "pair-claim":
-            parser.add_argument("code")
+    _register_peer_actions(peers, ("list", "stage", "pair-create", "pair-claim", "remove", "reset-relay-key"))
 
     tenants = sub.add_parser("tenant", help="Manage the private WeCom tenant registry").add_subparsers(dest="tenant_action", required=True)
     for action in ("add", "list", "remove"):
@@ -46,6 +36,24 @@ def register_peer_commands(sub) -> None:
             parser.add_argument("--corp-id", "--wecom-corp-id")
             for option in ("secret", "token", "aes-key"):
                 parser.add_argument(f"--{option}", help="Prompts securely if omitted")
+
+
+def _register_peer_actions(sub, actions, *, local_only=False) -> None:
+    for action in actions:
+        parser = sub.add_parser(action)
+        _data_argument(parser)
+        parser.set_defaults(peer_handler=_peer, local_only=local_only)
+        if action == "remove":
+            parser.add_argument("instance_id")
+        if action == "stage":
+            parser.add_argument("--target", required=True)
+            parser.add_argument("--text", required=True)
+        if action == "reset-relay-key" or action.startswith("pair-"):
+            parser.add_argument("--relay-url", required=action == "reset-relay-key")
+        if action.startswith("pair-"):
+            parser.add_argument("--owner-alias", default="")
+        if action == "pair-claim":
+            parser.add_argument("code")
 
 
 def _print(payload) -> int:
@@ -70,11 +78,19 @@ def _peer(args) -> int:
     from core.identity import list_peers, remove_peer
 
     if args.peer_action == "list":
+        if getattr(args, "local_only", False):
+            fields = ("agent_name", "owner_alias", "short_id")
+            return _print([{field: peer[field] for field in fields} for peer in list_peers(args.data_dir)])
         try:
             PeerRelayClient(data_dir=args.data_dir).sync_paired_cards()
         except PeerRelayError:
             pass
         return _print(list_peers(args.data_dir))
+    if args.peer_action == "stage":
+        from app.diplomat_orchestrator import build_peer_tool_proposal
+
+        print(build_peer_tool_proposal(args.target, args.text, data_dir=args.data_dir))
+        return 0
     if args.peer_action == "remove":
         return _print({"removed": remove_peer(args.instance_id, data_dir=args.data_dir)})
     if args.peer_action == "reset-relay-key":
@@ -108,3 +124,23 @@ def _tenant(args) -> int:
                   wecom_token=args.token or getpass.getpass("WeCom callback token: "),
                   wecom_aes_key=args.aes_key or getpass.getpass("WeCom callback AES key: "))
     return _print(_public_tenant(upsert_tenant(tenant, data_dir=args.data_dir)))
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="List paired butlers or propose a local draft")
+    commands = parser.add_subparsers(dest="peer_action", required=True)
+    _register_peer_actions(commands, ("list", "stage"), local_only=True)
+    args = parser.parse_args(argv)
+    try:
+        return args.peer_handler(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(2, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

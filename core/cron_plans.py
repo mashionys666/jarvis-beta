@@ -1,0 +1,157 @@
+"""Local, per-instance schedules for reminders and generated plan content."""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+from core.file_store import file_lock, read_json, write_json
+from core.paths import get_data_dir, require_plain_path
+
+MAX_ACTIVE_PLANS = 32
+SCHEDULE_PATTERN = r"(daily|workday|mon|tue|wed|thu|fri|sat|sun)@([01][0-9]|2[0-3]):([0-5][0-9])"
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MODES = ("agent_prompt", "static_remind")
+
+
+def _path(data_dir: Path | None) -> Path:
+    base = Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False)
+    return require_plain_path(base / "memory" / "cron_plans.json")
+
+
+def _lock(path: Path):
+    return file_lock(require_plain_path(path.with_suffix(".lock")))
+
+
+def _find(plans: list[dict], query: str) -> dict:
+    query = query.strip().casefold()
+    if not query:
+        raise ValueError("请填写计划 ID 或标题。")
+    for plan in plans:
+        if plan["id"].casefold() == query:
+            return plan
+    matches = [plan for plan in plans if query in plan["title"].casefold()]
+    exact = [plan for plan in matches if plan["title"].casefold() == query]
+    matches = exact or matches
+    if len(matches) != 1:
+        raise ValueError("未找到计划，或有多条匹配。请用计划 ID 指定。")
+    return matches[0]
+
+
+def _ensure_capacity(plans: list[dict]) -> None:
+    if sum(bool(plan["enabled"]) for plan in plans) >= MAX_ACTIVE_PLANS:
+        raise ValueError(f"最多可启用 {MAX_ACTIVE_PLANS} 条计划。")
+
+
+def add_plan(
+    title: str,
+    schedule: str,
+    mode: str,
+    prompt: str,
+    *,
+    start_date: str | None = None,
+    progress: str = "",
+    data_dir: Path | None = None,
+) -> dict:
+    title, prompt = title.strip(), prompt.strip()
+    if not title or not prompt or mode not in MODES:
+        raise ValueError("请填写标题、有效计划模式和提示词或提醒正文。")
+    if re.fullmatch(SCHEDULE_PATTERN, schedule) is None:
+        raise ValueError("计划时间应为 daily@HH:MM、workday@HH:MM 或 mon@HH:MM 至 sun@HH:MM。")
+    starts = date.fromisoformat(start_date) if start_date is not None else date.today()
+    plan = {
+        "id": uuid4().hex[:12], "title": title, "schedule": schedule, "start_date": starts.isoformat(),
+        "mode": mode, "prompt": prompt, "progress": progress.strip(), "step_count": 0,
+        "skip_until": "", "last_run_date": "", "enabled": True,
+    }
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        _ensure_capacity(plans)
+        plans.append(plan)
+        write_json(path, plans)
+    return plan
+
+
+def list_plans(data_dir: Path | None = None) -> list[dict]:
+    return read_json(_path(data_dir), [])
+
+
+def defer_plan(
+    query_or_id: str, days: int = 1, *, data_dir: Path | None = None, today: date | None = None
+) -> dict:
+    if type(days) is not int or days < 1:
+        raise ValueError("顺延天数须为正整数。")
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        plan = _find(plans, query_or_id)
+        base = max(today or date.today(), date.fromisoformat(plan["start_date"]))
+        if plan["skip_until"]:
+            base = max(base, date.fromisoformat(plan["skip_until"]) + timedelta(days=1))
+        plan["skip_until"] = (base + timedelta(days=days - 1)).isoformat()
+        write_json(path, plans)
+        return plan
+
+
+def update_plan_progress(plan_id: str, progress_summary: str, *, data_dir: Path | None = None) -> dict:
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        plan = _find(plans, plan_id)
+        plan["progress"] = progress_summary.strip() or plan["progress"]
+        plan["step_count"] += 1
+        write_json(path, plans)
+        return plan
+
+
+def set_plan_enabled(query_or_id: str, enabled: bool, *, data_dir: Path | None = None) -> dict:
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        plan = _find(plans, query_or_id)
+        if enabled and not plan["enabled"]:
+            _ensure_capacity(plans)
+        plan["enabled"] = enabled
+        write_json(path, plans)
+        return plan
+
+
+def remove_plan(query_or_id: str, *, data_dir: Path | None = None) -> dict:
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        plan = _find(plans, query_or_id)
+        plans.remove(plan)
+        write_json(path, plans)
+        return plan
+
+
+def _is_due(plan: dict, now: datetime) -> bool:
+    today = now.date().isoformat()
+    if not plan["enabled"] or today < plan["start_date"] or today <= plan["skip_until"] or today == plan["last_run_date"]:
+        return False
+    cadence, hm = plan["schedule"].split("@", 1)
+    weekday = now.weekday()
+    return now.strftime("%H:%M") >= hm and (
+        cadence == "daily" or (cadence == "workday" and weekday < 5) or cadence == WEEKDAYS[weekday]
+    )
+
+
+def collect_due_plans(now: datetime, data_dir: Path | None = None) -> list[dict]:
+    return [plan for plan in list_plans(data_dir) if _is_due(plan, now)]
+
+
+def claim_due_plan(plan_id: str, now: datetime, *, data_dir: Path | None = None) -> dict | None:
+    """Recheck readiness under the write lock and reserve today's run."""
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        for plan in plans:
+            if plan["id"] == plan_id and _is_due(plan, now):
+                plan["last_run_date"] = now.date().isoformat()
+                write_json(path, plans)
+                return plan
+    return None

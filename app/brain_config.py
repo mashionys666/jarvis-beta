@@ -65,7 +65,7 @@ from app.http_providers import (  # noqa: E402
     should_use_proxy as should_use_proxy,
     test_provider_connectivity as test_provider_connectivity,
 )
-from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, get_model_tiers  # noqa: E402
+from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, _version_key, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
 from core.toolchain import (  # noqa: E402
@@ -941,7 +941,15 @@ def _connected_slots(connected, config_path, env_path):
         return {}
     if "agy" in connected and "codex" in connected:
         return build_routing_preset("default_dual_oauth", config_path=config_path, env_path=env_path)
-    tiers = _derive_tiers(connected.get("agy", {}).get("models", []), connected.get("codex", {}).get("models", []))
+    codex_models = connected.get("codex", {}).get("models", [])
+    tiers = _derive_tiers(connected.get("agy", {}).get("models", []), codex_models)
+    codex_flagship = None
+    if "gpt-6.2-sol" not in codex_models:
+        for prefix in ("gpt-6.2", "gpt-5", "o3", "o4"):
+            candidates = [m for m in codex_models if m.lower().startswith(prefix) and "terra" not in m.lower()]
+            if candidates:
+                codex_flagship = max(candidates, key=lambda m: (not re.search(r"mini|nano", m, re.I), _version_key(m)))
+                break
     slots = {}
     for definition in BRAIN_SLOT_DEFINITIONS:
         slot = definition["slot"]
@@ -955,6 +963,8 @@ def _connected_slots(connected, config_path, env_path):
                 preferred = tiers.get(tier)
             elif pid == "codex":
                 preferred = tiers.get("gpt_deep" if deep else "gpt_go")
+                if codex_flagship and (deep or slot == "research"):
+                    preferred = codex_flagship
             elif pid == "watergate_openai":
                 preferred = provider["deep_model" if deep else "go_model"]
             elif pid == "watergate_gemini":

@@ -119,10 +119,10 @@ class PeerRelayClient:
             self.post(status_path, {"card": card, "received": [peer["instance_id"] for peer in saved]}, timeout=10)
         return saved
 
-    def poll(self, tenant_bridge: bool = False) -> dict:
+    def poll(self, tenant_bridge: bool = False, *, timeout: float = 26) -> dict:
         path = "/api/tenant/poll" if tenant_bridge else "/api/diplomat/inbox"
         try:
-            return self.post(path, {}, timeout=15)
+            return self.post(path, {}, timeout=timeout)
         except PeerRelayError as exc:
             if isinstance(exc.__cause__, TimeoutError):
                 return {}  # Older relays can hold an idle poll beyond the new client timeout.

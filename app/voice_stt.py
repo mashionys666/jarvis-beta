@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from array import array
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -11,9 +12,12 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import threading
 import time
 import unicodedata
+import wave
 
 try:
     from app.voice_aliases_private import BRAND_ALIASES as _BRAND_ALIASES
@@ -731,3 +735,79 @@ class LocalSTTProvider:
         self.cancel()
         with self._model_lock:
             self._release()
+
+
+_attachment_stt = LocalSTTProvider()
+
+
+def _read_pcm_wav(path: Path, np):
+    with wave.open(str(path), "rb") as audio:
+        width, channels, rate = audio.getsampwidth(), audio.getnchannels(), audio.getframerate()
+        pcm = audio.readframes(audio.getnframes())
+
+    if width == 1:
+        # 8-bit WAV is unsigned while the other PCM widths are signed.
+        samples = np.frombuffer(pcm, dtype=np.uint8).astype(np.int16) - 128
+    elif width == 3:
+        octets = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        packed = octets[:, 0] | (octets[:, 1] << 8) | (octets[:, 2] << 16)
+        samples = (packed ^ 0x800000) - 0x800000
+    elif width in (2, 4):
+        samples = np.frombuffer(pcm, dtype="<i2" if width == 2 else "<i4")
+    else:
+        raise ValueError("Unsupported WAV PCM sample width")
+    mono = samples.reshape(-1, channels).mean(axis=1, dtype=np.float32)
+    mono /= float(1 << (width * 8 - 1))
+    if mono.size and rate != SAMPLE_RATE:
+        count = max(1, round(mono.size * SAMPLE_RATE / rate))
+        positions = np.arange(count) * (rate / SAMPLE_RATE)
+        mono = np.interp(positions, np.arange(mono.size), mono).astype(np.float32)
+    return mono
+
+
+def _read_compressed_audio(path: Path, np):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        import imageio_ffmpeg
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    result = subprocess.run(
+        [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file,pipe",
+         "-i", str(path.resolve()), "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "s16le", "-"],
+        capture_output=True, shell=False, timeout=15, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return np.frombuffer(result.stdout, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def transcribe_audio_attachment(path: Path) -> str:
+    """Decode a local audio attachment with the installed SenseVoice runtime."""
+    try:
+        from app.doc_extract import AUDIO_EXTS
+        from core.voice_assets import activate, is_voice_ready
+
+        suffix = path.suffix.lower()
+        if suffix not in AUDIO_EXTS or not is_voice_ready():
+            return ""
+        activate()
+        import numpy as np
+
+        samples = _read_pcm_wav(path, np) if suffix == ".wav" else _read_compressed_audio(path, np)
+        return _attachment_stt.transcribe(samples).strip()
+    except Exception as exc:
+        _LOG.debug("Audio attachment decode failed (%s)", type(exc).__name__)
+        return ""
+
+
+async def transcribe_turn_audio(attachments: list[Path], transcript: str) -> tuple[str, list[Path]]:
+    """Reuse WeChat's transcript when present, or decode each audio attachment."""
+    from app.doc_extract import AUDIO_EXTS
+
+    remaining = [path for path in attachments if path.suffix.lower() not in AUDIO_EXTS]
+    if not transcript:
+        parts = [
+            (await asyncio.to_thread(transcribe_audio_attachment, path)).strip()
+            for path in attachments if path.suffix.lower() in AUDIO_EXTS
+        ]
+        transcript = "\n".join(filter(None, parts))
+    return transcript, remaining

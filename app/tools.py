@@ -21,8 +21,11 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from core.cron_plans import MODES as PLAN_MODES, SCHEDULE_PATTERN
+from core.identity import list_peers
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.paths import find_python_cli, get_data_dir, require_plain_path  # noqa: E402
+from core.peer_settings import get_relay_settings  # noqa: E402
 from core.settings import get_setting, load_config_toml  # noqa: E402
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
 from core.file_store import sha256_file  # noqa: E402
@@ -34,6 +37,11 @@ class AtomicTool:
     name: str
     purpose: str
     command: str
+    tier: str = ""
+
+
+_PLAN_PURPOSE = "长期周期计划与每日动态生成调度（如：每天8点循序渐进讲一个硬件案例、元旦起每天9点提醒背单词、每天13:30生成六级长难句训练，支持设起始日期 start_date、记录阶段进度 progress，以及用户没学会/忙碌时 defer 顺延一天）。凡遇用户制定每日/每周定时提醒或动态生成学习/工作计划，必须调用本工具落盘！"
+_PLAN_PURPOSE_EN = "Schedule daily or weekly study, work and reminders, with a future start_date, current progress and deferral. Call this tool whenever the user schedules a recurring reminder or a plan that generates fresh content."
 
 
 # 正交原子动作集：数量仅随“能力种类”增长，绝不随“遇到的场景”增长
@@ -72,6 +80,18 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
         name="worker_ctl",
         purpose="对独立工作分身 Jarvis-Worker 行使单向绝对生杀控制权（查纯数值状态/独立拉起与重启/优雅停止与强杀处决/暂停恢复/清空队列/配额调拨与归零断粮/派发自定义流水线任务/批驳工单/推账本，响应严格过反注入数值白名单）",
         command='py -3 scripts/worker_ctl.py [status | start | stop | restart | kill | pause | resume | clear-queue | dispatch --kind <your_skill> [--file "<输入文件>" | --url "<链接>"] | set-quota --codex <N> --neon <M> | approve <ID> | reject <ID> --reason "<原因>" | push-ledger | sync-dlp-hashes]',
+    ),
+    AtomicTool(
+        name="plan_schedule",
+        purpose=_PLAN_PURPOSE,
+        command='py -3 scripts/plan_ctl.py [add --title "<标题>" --schedule daily@08:00 --mode <agent_prompt|static_remind> --prompt "<内容>" [--start-date YYYY-MM-DD] [--progress "<进度>"] | list | defer --target "<ID或标题>" [--days 1] | pause/resume/remove --target "<ID或标题>" | update-progress --target "<ID或标题>" --progress "<进度>"]',
+        tier="L1",
+    ),
+    AtomicTool(
+        name="peer_send",
+        purpose="查看已配对管家，或按老板明确要求为指定管家准备待发正文。将 stage 输出原样作为回复最后一行，由桌面生成确认预览。",
+        command='py -3 scripts/peer_cli.py [list | stage --target "<管家名称或短号>" --text "<正文>"]',
+        tier="L2",
     ),
     AtomicTool(
         name="timer_remind",
@@ -118,6 +138,8 @@ PURPOSE_EN: dict[str, str] = {
     "feishu_send_or_drive": "Send HD images, files or messages natively to the boss's dedicated Feishu bot chat, or archive uploads to Feishu Drive",
     "capability_scout": "Capability-gap self-iteration: when no tool can do what the boss asks, log the gap and research feasibility in the background (same topic within 30 days returns the earlier verdict)",
     "worker_ctl": "One-way absolute control over the isolated Jarvis-Worker twin (numeric status, start/restart, graceful stop or kill, pause/resume, clear queue, quota allocation, dispatch configured pipeline jobs, approve/reject tickets, push ledger; responses pass a strict anti-injection numeric whitelist)",
+    "plan_schedule": _PLAN_PURPOSE_EN,
+    "peer_send": "List paired butlers or stage a draft for the specified recipient when explicitly requested. Return the stage output verbatim on the last line for the desktop confirmation preview.",
     "timer_remind": "Minute-level countdowns, fixed-time alarms and recurring reminders (fills the gap of todo_manage handling day-level deadlines only), local and cloud 24h on-time pushes",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
     "skill_forge": "Propose proven day-to-day workflows for the boss to review, record hits on mounted skills, and save pitfalls for existing skills",
@@ -196,7 +218,7 @@ def render_tool_schema(
         if hint := build_unlit_skill_hint(user_text, eff):
             lines.append(hint)
         return "\n".join(lines)
-    exposed = get_exposed_tool_names()
+    exposed = _available_tools()
     disabled = _disabled_tools()
     lines = ["[Available atomic tools (compose them yourself from the boss's intent)]" if en else "【可用原子工具（由你根据口语意图自主组合编排）】"]
     pruned = False
@@ -231,12 +253,13 @@ def render_tool_schema(
     return "\n".join(lines)
 
 @dataclass(frozen=True)
-class _ApiTool:
+class ToolSpec:
     file: str
     label: tuple[str, str]
     description: tuple[str, str]
     actions: dict[str, tuple[str, ...]]
     fields: dict[str, dict]
+    tier: str = ""
 
 
 def _text(description: str, *, limit: int = 2000, pattern: str | None = None) -> dict:
@@ -263,8 +286,8 @@ _PC_APPS = ("uu", "gameviewer", "chrome", "edge", "wechat", "feishu", "vscode", 
 _PC_DIRS = ("explorer", "desktop", "downloads", "thesis", "jarvis")
 _PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
 
-_API_TOOLS = {
-    "todo_manage": _ApiTool(
+TOOL_SPECS = {
+    "todo_manage": ToolSpec(
         "scripts/heartbeat.py",
         ("本地待办", "Local to-dos"),
         ("新增、查询或调整本地待办及提醒规则，或确认指定邮件的本地跟进。",
@@ -274,7 +297,29 @@ _API_TOOLS = {
         {"content": _text("Single-line task description."), "date": _DATE, "keyword": _KEYWORD,
          "tier": _enum("Deadline urgency.", "soft", "hard")},
     ),
-    "timer_remind": _ApiTool(
+    "plan_schedule": ToolSpec(
+        "scripts/plan_ctl.py",
+        ("长期周期计划", "Recurring plans"),
+        (_PLAN_PURPOSE, _PLAN_PURPOSE_EN),
+        {"add": ("title", "schedule", "mode", "prompt"), "list": (), "defer": ("target",),
+         "pause": ("target",), "resume": ("target",), "remove": ("target",),
+         "update-progress": ("target", "progress")},
+        {"title": _text("Plan title.", limit=200), "schedule": _text("Local cadence, such as daily@08:00.", pattern=SCHEDULE_PATTERN),
+         "mode": _enum("Generate fresh content or send a fixed reminder.", *PLAN_MODES),
+         "prompt": _text("Instruction or fixed reminder.", limit=4000), "start_date": _DATE,
+         "target": _KEYWORD, "progress": _text("Current stage and context for the next installment.", limit=500),
+         "days": _int("Days to defer. Defaults to one.", 1, 3650)},
+        tier="L1",
+    ),
+    "peer_send": ToolSpec(
+        "scripts/peer_cli.py",
+        ("管家互联", "Paired butlers"),
+        ("查询已配对管家，或按用户明确指示准备待发消息，交由桌面确认。", PURPOSE_EN["peer_send"]),
+        {"list": (), "stage": ("target", "text")},
+        {"target": _KEYWORD, "text": _text("Message body to preview before sending.", limit=6000)},
+        tier="L2",
+    ),
+    "timer_remind": ToolSpec(
         "scripts/remind_ctl.py",
         ("定时提醒", "Timers"),
         ("新增、查看或取消本机定时提醒。", "Add, list or cancel local timers."),
@@ -282,7 +327,7 @@ _API_TOOLS = {
         {"content": _text("Reminder text."), "at": _text("Time schedule such as +25m, 21:30, 2026-12-12 14:00 or fri@17:30.", limit=64),
          "target": _KEYWORD, "all": {"type": "boolean", "description": "Include completed timers when listing."}},
     ),
-    "memory_drawer": _ApiTool(
+    "memory_drawer": ToolSpec(
         "app/memory_tree.py",
         ("记忆抽屉", "Memory drawers"),
         ("记录收支、备注、灵感，或按日期和关键词查询。", "Record ledger entries, notes or ideas, or query by date and keyword."),
@@ -292,21 +337,21 @@ _API_TOOLS = {
          "drawer": _DRAWER, "direction": _enum("Ledger direction.", "expense", "income", "note"),
          "date": _DATE, "start": _DATE, "end": _DATE, "limit": _int("Maximum returned entries.", 1, 50)},
     ),
-    "memory_recall": _ApiTool(
+    "memory_recall": ToolSpec(
         "scripts/memory_index.py",
         ("历史回溯", "Memory recall"),
         ("按用户指定的关键词检索既往记录。", "Find past records using the user's search terms."),
         {"query": ("query",)},
         {"query": _text("Keywords for a specific past record.", limit=500), "limit": _int("Maximum number of matches.", 1, 12)},
     ),
-    "capability_scout": _ApiTool(
+    "capability_scout": ToolSpec(
         "scripts/capability_scout.py",
         ("能力缺口", "Capability gaps"),
         ("登记所缺能力或查看缺口台账。登记为本地记录。", "Record a missing capability locally or list known gaps."),
         {"record": ("task", "gap"), "list": ()},
         {"task": _text("User's original task in one line."), "gap": _text("The concrete missing capability in one line.", limit=500)},
     ),
-    "pc_control": _ApiTool(
+    "pc_control": ToolSpec(
         "scripts/pc_ctl.py",
         ("电脑操控", "PC control"),
         ("查询状态、执行白名单本机操作。关机、重启、睡眠和强杀先生成确认码，然后按用户本轮亲自提供的确认码执行。",
@@ -328,7 +373,7 @@ _API_TOOLS = {
             "code": _CODE,
         },
     ),
-    "session_ctl": _ApiTool(
+    "session_ctl": ToolSpec(
         "app/session_ctl.py",
         ("会话控制", "Session controls"),
         ("设置会话模式或重置当前话题。", "Set the conversation mode or start a new topic."),
@@ -337,7 +382,7 @@ _API_TOOLS = {
          "effort": _enum("Reasoning effort.", "low", "medium", "high", "xhigh"),
          "channel": _enum("Target channel.", "desktop", "mobile", "any")},
     ),
-    "notify_wechat": _ApiTool(
+    "notify_wechat": ToolSpec(
         "scripts/notify_wechat.py",
         ("微信通知", "WeChat notification"),
         ("向已配置的微信会话发送文本、图片或附件。发送前请求用户确认。", "Send text, an image or a file to configured WeChat after user confirmation."),
@@ -345,7 +390,7 @@ _API_TOOLS = {
         {"title": _text("Message title.", limit=200), "body": _text("Message body.", limit=4000),
          "image": _ATTACHMENT, "file": _ATTACHMENT, "confirmation_code": _CODE},
     ),
-    "feishu_doc": _ApiTool(
+    "feishu_doc": ToolSpec(
         "scripts/feishu_hub.py",
         ("飞书文档", "Feishu documents"),
         ("读取飞书文档。创建或追加内容需要用户确认。", "Read a Feishu document. Creating or appending content requires user confirmation."),
@@ -353,7 +398,7 @@ _API_TOOLS = {
         {"doc": _text("Feishu document ID or HTTPS document link.", limit=500), "title": _text("Document title.", limit=200),
          "content": _text("Markdown document content.", limit=6000), "confirmation_code": _CODE},
     ),
-    "feishu_send_or_drive": _ApiTool(
+    "feishu_send_or_drive": ToolSpec(
         "scripts/feishu_hub.py",
         ("飞书消息与云盘", "Feishu messages and Drive"),
         ("向已配置的飞书发送消息或上传文件，须先取得用户确认。", "Send to configured Feishu or upload a file after user confirmation."),
@@ -361,14 +406,14 @@ _API_TOOLS = {
         {"text": _text("Message text.", limit=4000), "path": _ATTACHMENT, "caption": _text("Caption.", limit=500),
          "confirmation_code": _CODE},
     ),
-    "memory_sync": _ApiTool(
+    "memory_sync": ToolSpec(
         "scripts/dream_consolidate.py",
         ("待审记忆", "Pending memories"),
         ("采纳或经确认清空本地待审记忆。", "Approve pending local memories or clear them after confirmation."),
         {"approve-inbox": (), "clear-inbox": ()},
         {"confirmation_code": _CODE},
     ),
-    "worker_ctl": _ApiTool(
+    "worker_ctl": ToolSpec(
         "scripts/worker_ctl.py",
         ("分身控制", "Worker controls"),
         ("查询分身的状态和计数。", "Read isolated Worker status and counters."),
@@ -380,6 +425,8 @@ _API_TOOLS = {
 _OPTIONAL_FIELDS = {
     ("todo_manage", "add"): ("date", "tier"),
     ("timer_remind", "list"): ("all",),
+    ("plan_schedule", "add"): ("start_date", "progress"),
+    ("plan_schedule", "defer"): ("days",),
     ("memory_drawer", "record"): ("drawer", "direction", "date"),
     ("memory_drawer", "query"): ("drawer", "start", "end", "limit"),
     ("memory_recall", "query"): ("limit",),
@@ -403,6 +450,7 @@ _READ_ACTIONS = {
     ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
     ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
     ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
+    ("plan_schedule", "list"), ("peer_send", "list"),
 }
 
 _CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
@@ -440,6 +488,7 @@ _TOOL_ENV = {
     "notify_wechat": _SETTINGS_ENV | _NETWORK_ENV | {
         "WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USER", "WECOM_PROXY_URL", "PUSHPLUS_TOKEN",
         "JARVIS_MOBILE_TOKEN", "JARVIS_CLOUD_HOST", "JARVIS_CLOUD_PORT", "JARVIS_CLOUD_BASE_URL", "JARVIS_CLOUD_SCHEME",
+        "JARVIS_PEER_RELAY_URL", "JARVIS_TENANT_BRIDGE",
     },
     "feishu_doc": _SETTINGS_ENV | _NETWORK_ENV | {
         "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_RECEIVE_ID", "FEISHU_RECEIVE_ID_TYPE", "FEISHU_USER_OPEN_ID",
@@ -453,7 +502,7 @@ _TOOL_ENV["feishu_send_or_drive"] = _TOOL_ENV["feishu_doc"]
 def get_tool_display_name(name: str, lang: str | None = None) -> str:
     """Return a localized, human-readable name for runtime progress."""
     en = _eff_lang(lang) == "en"
-    tool = _API_TOOLS.get(name)
+    tool = TOOL_SPECS.get(name)
     return tool.label[int(en)] if tool else ("Tool" if en else "工具")
 
 
@@ -473,8 +522,22 @@ def _disabled_tools(data_dir: Path | str | None = None) -> set[str]:
     return {item.strip().casefold() for item in values if isinstance(item, str)} if isinstance(values, list) else set()
 
 
+def _available_tools(data_dir: Path | str | None = None) -> set[str]:
+    exposed = set(get_exposed_tool_names())
+    if is_skill_lit("core.brain"):
+        exposed.add("plan_schedule")
+    try:
+        if list_peers(data_dir):
+            exposed.add("peer_send")
+        if "notify_wechat" not in exposed and get_relay_settings(data_dir)[1]:
+            exposed.add("notify_wechat")
+    except (AttributeError, OSError, ValueError):
+        pass
+    return exposed
+
+
 def _api_tool_names(data_dir: Path | str | None = None) -> set[str]:
-    return (_API_TOOLS.keys() & (BASE_LOCAL_TOOLS | set(get_exposed_tool_names()))) - _disabled_tools(data_dir)
+    return (TOOL_SPECS.keys() & (BASE_LOCAL_TOOLS | _available_tools(data_dir))) - _disabled_tools(data_dir)
 
 
 def get_api_tool_schemas(
@@ -486,7 +549,7 @@ def get_api_tool_schemas(
     en = _eff_lang(lang) == "en"
     schemas = []
     for name in sorted(_api_tool_names(data_dir)):
-        tool = _API_TOOLS[name]
+        tool = TOOL_SPECS[name]
         actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}
         required_by_action = ", ".join(f"{action} ({', '.join(fields)})" for action, fields in actions.items() if fields)
         action_desc = "Tool operation." if en else "工具动作。"
@@ -525,7 +588,7 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
         raise ValueError("缺少有效的工具动作。")
     action = action.replace("_", "-")
     action = _ACTION_ALIASES.get(action, action)
-    tool = _API_TOOLS[name]
+    tool = TOOL_SPECS[name]
     if action not in tool.actions:
         raise ValueError("工具动作不在允许列表内。")
     for alias, field in _FIELD_ALIASES.get((name, action), {}).items():
@@ -550,7 +613,7 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
             or ("pattern" in schema and re.fullmatch(schema["pattern"], value) is None)
         ):
             raise ValueError(f"{key} 的值无效。")
-        elif key in {"date", "due", "start", "end"}:
+        elif key in {"date", "due", "start", "end", "start_date"}:
             date.fromisoformat(value)
     return action, args
 
@@ -644,6 +707,13 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
                 raise ValueError("待办关键词不能以连字符开头。")
             return ["--local-todos", f"--{action}", args["keyword"], args["date"]], ()
         return ["--local-todos", f"--{action}={args['keyword']}"], ()
+    if name == "plan_schedule":
+        for path in ("memory/cron_plans.json", "memory/cron_plans.lock"):
+            _data_path(base, path)
+        fields = ("title", "schedule", "mode", "prompt", "start_date", "progress", "target", "days")
+        return [action, *_options(args, fields)], ()
+    if name == "peer_send":
+        return [action, *_options(args, ("target", "text"))], ()
     if name == "timer_remind":
         _data_path(base, "memory/reminders.json")
         if action == "add":
@@ -824,6 +894,11 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
             "confirmation_required", f"{summary}。5 分钟内回复「确认 {code}」。",
             confirmation_required=True, confirmation_code=code, pending=True, summary=summary,
         )
+    if name == "peer_send" and action == "stage":
+        marker = source.strip()
+        if marker.startswith("[PEER_SEND:") and marker.endswith("]") and "\n" not in marker:
+            return _tool_result("confirmation_required", marker)
+        return _tool_result("error", "未能准备待发件。", output=output)
     return _tool_result(
         "success", "工具已执行。", output=output, returncode=process.returncode,
         tainted=read_only and (name, action) not in _TRUSTED_READ_ACTIONS,
@@ -869,7 +944,7 @@ def execute_structured_tool(
                     return gate
             launcher = find_python_cli()
             python_args = ["-3"] if Path(launcher).stem.lower() == "py" else []
-            executable = require_plain_path(_ROOT / _API_TOOLS[name].file)
+            executable = require_plain_path(_ROOT / TOOL_SPECS[name].file)
             started = time.monotonic()
             process = subprocess.run(
                 [launcher, *python_args, str(executable), *argv], cwd=str(_ROOT), shell=False, stdin=subprocess.DEVNULL,

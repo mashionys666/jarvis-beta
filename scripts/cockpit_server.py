@@ -68,6 +68,7 @@ from core.bootstrap import _instance_flags, save_icebreaker_answers, skip_onboar
 from core.updater import apply_update, check_for_updates
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host, get_ssh_key_path  # noqa: E402
+from core.theme import resolve_theme
 from core.upstream_radar import maybe_trigger_background_radar_check
 from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resolve_working_proxy_env  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
@@ -718,11 +719,35 @@ class CockpitHttpServer(ThreadingHTTPServer):
         self.restart_requested = False
         self.onboarding_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._html_lock = threading.Lock()
+        self._html_cache: tuple[tuple, float, str] | None = None
         self.inbox_api = CockpitInboxApi(self.effective_data_dir, skill_data_dir=skill_data_dir)
         maybe_trigger_background_radar_check(data_dir=self.effective_data_dir)
         if enable_auto_shutdown:
             t = threading.Thread(target=self._auto_shutdown_loop, name="CockpitIdleWatchdog", daemon=True)
             t.start()
+
+    def build_live_html(self, lang: str) -> str:
+        from scripts.build_cockpit import build_cockpit_html
+
+        data = self.effective_data_dir
+        paths = (self.env_path, self.config_path, data / "memory" / ".agent_identity.json",
+                 data / "dashboard" / "TODAY.md", data / "dashboard" / "todos.md", data / ".onboarded")
+        with self._html_lock:
+            mtimes = []
+            for path in paths:
+                try:
+                    mtimes.append(Path(path).stat().st_mtime_ns)
+                except OSError:
+                    mtimes.append(None)
+            theme = resolve_theme()
+            key = (lang, theme, *mtimes)
+            if self._html_cache and self._html_cache[0] == key and time.monotonic() - self._html_cache[1] < 20:
+                return self._html_cache[2]
+            page = build_cockpit_html(live_server=True, lang=lang, theme=theme, data_dir=data,
+                                      config_path=self.config_path, env_path=self.env_path)
+            self._html_cache = (key, time.monotonic(), page)
+            return page
 
     def schedule_update_restart(self) -> None:
         schedule_server_restart(self)
@@ -852,6 +877,11 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         if status >= 400:
             self._drain_small_body()
+        if self.command == "POST" and 200 <= status < 300 and self.path.partition("?")[0] not in (
+            "/api/ping", "/api/window-closed", "/api/config/provider/test", "/api/config/provider/models",
+        ):
+            with self.server._html_lock:
+                self.server._html_cache = None
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -886,13 +916,12 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _skills_snapshot(self, eff_lang: str) -> list[dict[str, Any]]:
-        skills = list_skills_safe(
+        return list_skills_safe(
             eff_lang,
             data_dir=self.server.effective_data_dir,
             env_path=self.server.env_path,
             config_path=self.server.config_path,
         )
-        return skills
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -904,14 +933,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             if not self._check_host_and_origin(require_csrf_header=False):
                 return
             self.server.touch_activity(clear_window_closed=True)
-            from scripts.build_cockpit import build_cockpit_html
-
-            qs = urllib.parse.parse_qs(parsed.query)
-            req_lang = (qs.get("lang") or [""])[0].strip()
+            req_lang = urllib.parse.parse_qs(parsed.query).get("lang", [""])[0].strip()
             eff_lang = normalize_lang(req_lang) if req_lang else get_lang(self.server.effective_data_dir)
-            html_doc = build_cockpit_html(live_server=True, lang=eff_lang, data_dir=self.server.effective_data_dir,
-                                         config_path=self.server.config_path, env_path=self.server.env_path)
-            self._send_html(html_doc)
+            self._send_html(self.server.build_live_html(eff_lang))
             return
 
         if path in ("/api/architecture", "/api/skills/list", "/api/i18n/lang"):
@@ -1088,7 +1112,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
             return
-
         if path == "/api/window-closed":
             if not self._check_host_and_origin(require_csrf_header=False):
                 return
@@ -1096,7 +1119,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self.server.mark_window_closed()
             self._send_json(200, {"ok": True})
             return
-
         if path == "/api/ping":
             if not self._check_host_and_origin(require_csrf_header=False):
                 return
@@ -1133,7 +1155,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                     return
             self._send_json(200, result)
             return
-
         if path == "/api/update/apply":
             if self.server.auth.is_initialized() and not self._require_unlocked():
                 return
@@ -1142,7 +1163,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             if result["ok"] and result.get("status") == "updated":
                 self.server.schedule_update_restart()
             return
-
         if path == "/api/hud/wake":
             from jarvis_ctl import try_ipc_control_hud, spawn_detached_hud
             greet = body.get("onboarding_greeting") is True
@@ -1164,7 +1184,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 hud_notified = notify_hud_lang_changed(new_lang)
             self._send_json(200, {"ok": True, "lang": new_lang, "hud_notified": hud_notified})
             return
-
         if path in ("/api/skills/save", "/api/skills/probe"):
             if not self._require_unlocked():
                 return
@@ -1215,7 +1234,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             append_blackbox("总览配置舱首次设置管理密码", "- status: `initialized`")
             self._send_json(200, {"ok": True, "initialized": True, "unlocked": True}, set_cookie_sid=sid)
             return
-
         if path == "/api/auth/login":
             ok, sid, err, code = self.server.auth.login(str(body.get("password") or ""))
             if not ok:
@@ -1223,12 +1241,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, {"ok": True, "unlocked": True}, set_cookie_sid=sid)
             return
-
         if path == "/api/auth/logout":
             self.server.auth.revoke_session(self._get_session_token())
             self._send_json(200, {"ok": True, "unlocked": False}, clear_cookie=True)
             return
-
         if path == "/api/auth/change-password":
             ok, sid, err, code = self.server.auth.change_password(
                 str(body.get("current_password") or ""),
@@ -1277,17 +1293,14 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._handle_provider_save(body)
             return
-
         if path in ("/api/config/provider/save", "/api/providers/save"):
             self._handle_provider_save(body)
             return
-
         if path == "/api/config/net-probe":
             res = run_environment_and_network_probe(target=body.get("target", "all"), env_path=self.server.env_path,
                                                     config_path=self.server.config_path, data_dir=self.server.effective_data_dir)
             self._send_json(200 if res["ok"] else 400, res)
             return
-
         if path == "/api/config/provider/test":
             res = test_provider_connectivity(
                 body,
@@ -1297,7 +1310,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, res)
             return
-
         if path == "/api/config/provider/models":
             res = fetch_provider_models(
                 body,
@@ -1306,11 +1318,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, res)
             return
-
         if path == "/api/config/routing/save":
             self._handle_routing_save(body)
             return
-
         if path == "/api/config/oauth/launch":
             res = launch_oauth_terminal(str(body.get("target") or ""))
             if res.get("installing"):
@@ -1323,7 +1333,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             state["oauth_flows"] = get_oauth_flows_snapshot()
             self._send_json(200 if res.get("ok") else 400, {**res, "state": state})
             return
-
         if path == "/api/config/sync-ecs":
             res = sync_domestic_to_ecs(
                 env_path=self.server.env_path,
@@ -1537,32 +1546,23 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=COCKPIT_PORT, help="监听端口（默认 47295）")
     args = parser.parse_args()
 
-    port = int(args.port)
+    port = args.port
     url = f"http://{COCKPIT_HOST}:{port}"
-
-    try:
-        from scripts.build_cockpit import build_cockpit
-
-        build_cockpit()
-    except Exception:
-        pass
-
-    if is_cockpit_server_alive(port):
-        if args.open and not args.serve_only:
+    should_open = args.open and not args.serve_only
+    if is_cockpit_server_alive(port, timeout=0.05):
+        if should_open:
             open_browser_app_window(url)
         return 0
-
     try:
         srv = CockpitHttpServer((COCKPIT_HOST, port), enable_auto_shutdown=True)
     except OSError:
-        if args.open and not args.serve_only:
-            time.sleep(0.15)
+        if should_open and is_cockpit_server_alive(port):
             open_browser_app_window(url)
         return 0
-
-    if args.open and not args.serve_only:
-        threading.Timer(0.12, open_browser_app_window, args=(url,)).start()
-
+    if should_open:
+        window_url = f"http://{COCKPIT_HOST}:{srv.server_port}"
+        threading.Thread(target=open_browser_app_window, args=(window_url,), daemon=True).start()
+    threading.Thread(target=_refresh_static_cockpit_html_safe, name="CockpitStaticRefresh", daemon=True).start()
     srv.restart_on_update = True
     try:
         srv.serve_forever(poll_interval=0.5)

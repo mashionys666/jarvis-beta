@@ -95,7 +95,6 @@ from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
 from core.bootstrap import is_onboarding_needed  # noqa: E402
 from core.daemons import (  # noqa: E402
-    should_push_notifications,
     should_start_memory_sync,
     should_start_mobile_gateway,
 )
@@ -274,7 +273,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 threading.Thread(target=self._silent_cloud_pull, name="JarvisCloudPull", daemon=True).start()
         except Exception:
             pass
-        threading.Thread(target=self._local_reminder_ticker, name="JarvisLocalRemindTicker", daemon=True).start()
+        if not _is_test_runtime():
+            threading.Thread(target=self._local_reminder_ticker, name="JarvisLocalScheduler", daemon=True).start()
 
         self.hotkey: GlobalHotkeyListener | None = None
         if settings.hotkey:
@@ -338,19 +338,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             pass
 
     def _local_reminder_ticker(self) -> None:
-        """每 25 秒静默扫描定点提醒并推微信（绝不抢焦点或打断全屏游戏）。"""
-        import time as _time
-        from scripts.remind_ctl import tick_due_reminders
+        from app.plan_scheduler import run_local_scheduler
 
-        while not self._quitting:
-            try:
-                tick_due_reminders(notify=should_push_notifications())
-            except Exception:
-                pass
-            for _ in range(25):
-                if self._quitting:
-                    return
-                _time.sleep(1)
+        run_local_scheduler(self.orchestrator, lambda: self._quitting)
 
     @staticmethod
     def _now_hm() -> str:

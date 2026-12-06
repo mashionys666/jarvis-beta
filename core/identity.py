@@ -385,13 +385,27 @@ def remove_peer(instance_id: str, *, data_dir=None) -> bool:
         return True
 
 
+def peer_name_aliases(peer: dict) -> tuple[str, ...]:
+    from core.addressing import persona_aliases
+
+    names = [peer.get(field) for field in ("agent_name", "name", "owner_alias")]
+    aliases = [alias for name in names if isinstance(name, str) and name.strip() for alias in persona_aliases(name.strip())]
+    return tuple(dict.fromkeys(alias for name in aliases for alias in (name, name.rstrip("."), name.replace(".", "")) if alias))
+
+
 def resolve_peer_by_name(query: str, *, data_dir=None) -> dict | None:
     value = query.strip().casefold()
     if not value:
         return None
     peers = list_peers(data_dir)
-    for fields in (("instance_id",), ("short_id",), ("agent_name", "owner_alias")):
-        matches = [peer for peer in peers if any(peer[field].casefold() == value for field in fields)]
+    for field in ("instance_id", "short_id", None):
+        if field:
+            matches = [peer for peer in peers if peer[field].casefold() == value]
+        else:
+            dotted_value = value.replace(".", "")
+            matches = [peer for peer in peers if any(
+                alias.casefold().replace(".", "") == dotted_value for alias in peer_name_aliases(peer)
+            )]
         if len(matches) > 1:
             raise AmbiguousPeerError(matches)
         if matches:

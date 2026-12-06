@@ -21,6 +21,7 @@ from typing import Any
 from core import skill_nodes as _nodes
 from core.i18n import get_lang, normalize_lang
 from core.paths import ROOT_DIR, get_data_dir
+from core.peer_settings import get_relay_settings
 from core.settings import LEGACY_PROXY_NAME
 from core.skill_nodes import SKILL_NODES, SkillField, SkillNode
 
@@ -153,6 +154,13 @@ def _valid_probe(node: SkillNode, state: dict[str, Any]) -> dict[str, Any] | Non
     return None
 
 
+def _tenant_push_configured() -> bool:
+    try:
+        return all(get_relay_settings())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _evaluate(node: SkillNode, state: dict[str, Any], cache: dict[str, tuple[str, list[str]]]) -> tuple[str, list[str]]:
     """返回 (state, missing_deps)。"""
     if node.id in cache:
@@ -169,7 +177,9 @@ def _evaluate(node: SkillNode, state: dict[str, Any], cache: dict[str, tuple[str
     else:
         configured = bool(node.configured())
         probe = _valid_probe(node, state)
-        if probe is not None and probe.get("ok") is False and configured:
+        if node.id == "notify.push" and _tenant_push_configured():
+            res = ("LIT", [])
+        elif probe is not None and probe.get("ok") is False and configured:
             res = ("DEGRADED", [])
         elif configured or (probe is not None and probe.get("ok") is True):
             res = ("LIT", [])

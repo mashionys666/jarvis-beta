@@ -106,6 +106,10 @@ def status(data_dir=None) -> dict:
     return _availability(deps, directory)
 
 
+def is_voice_ready(data_dir=None) -> bool:
+    return status(data_dir)["ready"]
+
+
 def _check_cancel(cancel):
     if cancel is not None and cancel.is_set():
         raise InstallCancelled()

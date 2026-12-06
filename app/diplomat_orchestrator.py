@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import stat
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from app.peer_bridge import PeerRelayClient, PeerRelayError, send_diplomatic_envelope
 from app.peer_inbox import close_consult, find_open_consult
-from core.identity import AmbiguousPeerError, get_identity_data_dir, list_peers, resolve_peer_by_name
+from core.identity import AmbiguousPeerError, get_identity_data_dir, list_peers, peer_name_aliases, resolve_peer_by_name
 from core.paths import require_plain_path
 from core.peer_protocol import (
     ATTACHMENT_LIMIT, ATTACHMENT_TYPES, TEXT_LIMIT, encode_attachment, make_diplomatic_envelope,
@@ -29,6 +30,12 @@ _EN_DELIVERY = re.compile(r"^(?:please\s+)?send\s+(?P<body>.+?)\s+to\s+(?P<targe
 _GENERATE = re.compile(r"(?:生成|制作|做(?:个|一|份)|写(?:个|一|份)|整理|汇总|总结|绘制|绘图|画(?:个|一|张)|起草|create|generate|draft|summari[sz]e|make\b)", re.I)
 _NEGATED = re.compile(r"(?:不要|别|不必|不用|不许|暂不|先不|禁止)\s*(?:发送|转交|发给|转发|传给|转给|代问)|\b(?:don't|do not|never)\s+send\b", re.I)
 
+_PURPOSE = re.compile(r"^(?:(?:然后|再|并|顺便)\s*)?(?:(?:让|叫|请|找|麻烦)(?:他|她|它|对方)|(?:请)?帮我)")
+_RECENT_PAIR = re.compile(r"从.{1,15}到你的回复")
+_RECENT_TWO = re.compile(r"这两条|上面两条|刚才的对话")
+_RECENT_ONE = re.compile(r"上一条|刚才那条")
+_PROPOSAL_PREFIX = "[PEER_SEND:"
+
 
 @dataclass
 class GenerationPlan:
@@ -38,6 +45,7 @@ class GenerationPlan:
     outbox: Path
     suffixes: frozenset[str]
     relay_url: str
+    delivery_purpose: str = ""
 
 
 def _target_name(query: str) -> str:
@@ -55,6 +63,47 @@ def _intent(header: str) -> tuple[str, str, str, bool] | None:
         text = match["body"].strip(" ，,。；;")
         return "DELIVER", _target_name(match["target"]), text, bool(_GENERATE.search(text))
     return None
+
+
+def _match_known_peer_prefix(raw_target: str, *, data_dir=None) -> tuple[dict | None, str]:
+    aliases = {alias for peer in list_peers(data_dir) for alias in (*peer_name_aliases(peer), peer.get("short_id", "")) if alias}
+    raw_target = raw_target.strip()
+    for alias in sorted(aliases, key=len, reverse=True):
+        match = re.match(re.escape(alias), raw_target, re.I)
+        if not match:
+            continue
+        purpose = raw_target[match.end():].lstrip(" ，,。；;：:\t")
+        if not purpose:
+            break
+        if _PURPOSE.match(purpose):
+            return _require_peer(match[0], data_dir=data_dir), purpose
+    return None, ""
+
+
+def _require_peer(target: str, *, data_dir=None) -> dict:
+    try:
+        peer = resolve_peer_by_name(target, data_dir=data_dir)
+    except AmbiguousPeerError as exc:
+        candidates = "、".join(f"{peer['agent_name']}（{peer['short_id']}）" for peer in exc.peers)
+        raise ValueError(f"有多位管家符合此称呼，请用身份短号指定：{candidates}。") from exc
+    if peer is None:
+        raise ValueError("没有找到这位管家。请在总览舱「身份与互联」使用六位配对码互加。")
+    return peer
+
+
+def _recent_delivery(session, text: str, purpose: str) -> str | None:
+    if _RECENT_PAIR.search(text) or _RECENT_ONE.search(text):
+        turn_count = 1
+    elif _RECENT_TWO.search(text):
+        turn_count = 2
+    else:
+        return None
+    turns = (getattr(session, "recent_dialogue", None) or ())[-turn_count:]
+    if not turns:
+        raise ValueError("当前会话没有可转发的近期对话。")
+    lead = f"处理要求：{purpose}\n\n" if purpose else ""
+    dialogue = "\n\n".join(f"用户：{user}\n助手：{assistant}" for user, assistant in turns)
+    return lead + dialogue[:TEXT_LIMIT - len(lead)]
 
 
 def _file_attachment(path: Path) -> dict:
@@ -82,7 +131,43 @@ def _stage(session, peer: dict, kind: str, text: str, *, data_dir, relay_url: st
     return "\n".join(lines)
 
 
-def _generation_plan(peer: dict, text: str, data_dir: Path, relay_url: str) -> GenerationPlan:
+def _validate_peer_text(text: str) -> None:
+    if not isinstance(text, str) or not text.strip() or len(text) > TEXT_LIMIT:
+        raise ValueError(f"请输入 1 至 {TEXT_LIMIT} 个字符的待发正文。")
+
+
+def stage_peer_delivery(session, target: str, text: str, *, data_dir=None) -> str:
+    try:
+        _validate_peer_text(text)
+        peer = _require_peer(target, data_dir=data_dir)
+        relay_url = PeerRelayClient(data_dir=data_dir).url
+        return _stage(session, peer, "DELIVER", text, data_dir=data_dir, relay_url=relay_url)
+    except (OSError, ValueError, PeerRelayError) as exc:
+        return f"暂未备好待发件：{exc}"
+
+
+def build_peer_tool_proposal(target: str, text: str, *, data_dir=None) -> str:
+    _validate_peer_text(text)
+    peer = _require_peer(target, data_dir=data_dir)
+    payload = json.dumps({"target": peer["short_id"], "text": text}, ensure_ascii=False, separators=(",", ":"))
+    return f"{_PROPOSAL_PREFIX}{payload}]"
+
+
+def finish_peer_tool_proposal(session, output: str, *, data_dir=None) -> str | None:
+    marker = output.rstrip().rsplit("\n", 1)[-1]
+    if len(marker) > 6 * TEXT_LIMIT + 512 or not marker.startswith(_PROPOSAL_PREFIX) or not marker.endswith("]"):
+        return None
+    try:
+        proposal = json.loads(marker[len(_PROPOSAL_PREFIX):-1])
+    except (ValueError, RecursionError):
+        proposal = None
+    if (not isinstance(proposal, dict) or proposal.keys() != {"target", "text"}
+            or not isinstance(proposal["target"], str) or not 0 < len(proposal["target"]) <= 64):
+        return "待发件格式无效，请重新指定联系人和正文。"
+    return stage_peer_delivery(session, proposal["target"], proposal["text"], data_dir=data_dir)
+
+
+def _generation_plan(peer: dict, text: str, data_dir: Path, relay_url: str, *, purpose: str = "") -> GenerationPlan:
     outbox = require_plain_path(data_dir / "workspace" / "outbox" / uuid.uuid4().hex)
     outbox.mkdir(mode=0o700, parents=True)
     lower = text.lower()
@@ -91,16 +176,18 @@ def _generation_plan(peer: dict, text: str, data_dir: Path, relay_url: str) -> G
         suffixes.update({".png", ".jpg", ".jpeg", ".webp"})
     prompt = (f"{text}\n\n本轮只制作用户要求的交付物。请将生成的文件写入此目录：{outbox.as_posix()}。"
               "只写所需交付物，完成后告诉用户文件名。所有发送操作由桌面确认流程处理。")
-    return GenerationPlan(peer, text, prompt, outbox, frozenset(suffixes), relay_url)
+    return GenerationPlan(peer, text, prompt, outbox, frozenset(suffixes), relay_url, purpose)
 
 
 def finish_generation(session, plan: GenerationPlan, output: str, *, data_dir=None) -> str:
     candidates = [path for path in plan.outbox.iterdir() if path.suffix.lower() in (plan.suffixes or ATTACHMENT_TYPES.keys())]
     try:
+        lead = f"处理要求：{plan.delivery_purpose}" if plan.delivery_purpose else ""
         if len(candidates) == 1:
-            return _stage(session, plan.peer, "DELIVER", "", data_dir=data_dir, relay_url=plan.relay_url, file_path=candidates[0])
+            return _stage(session, plan.peer, "DELIVER", lead, data_dir=data_dir, relay_url=plan.relay_url, file_path=candidates[0])
         if not candidates and not plan.suffixes and output.strip():
-            return _stage(session, plan.peer, "DELIVER", output.strip()[:TEXT_LIMIT], data_dir=data_dir, relay_url=plan.relay_url)
+            text = "\n\n".join(filter(None, (lead, output.strip())))[:TEXT_LIMIT]
+            return _stage(session, plan.peer, "DELIVER", text, data_dir=data_dir, relay_url=plan.relay_url)
     except (OSError, ValueError) as exc:
         return f"交付物暂未加入待发件：{exc}"
     return f"{output}\n请选定一份生成的附件再加入待发件。".strip()
@@ -179,22 +266,25 @@ async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] |
     if not query:
         return None
     try:
-        peer = resolve_peer_by_name(query, data_dir=data_dir)
-    except AmbiguousPeerError as exc:
-        candidates = "、".join(f"{peer['agent_name']}（{peer['short_id']}）" for peer in exc.peers)
-        return f"有多位管家符合此称呼，请用身份短号指定：{candidates}。"
-    if peer is None:
-        return "没有找到这位管家。请在总览舱「身份与互联」使用六位配对码互加。"
+        peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
+        peer = peer or _require_peer(query, data_dir=data_dir)
+    except (OSError, ValueError) as exc:
+        return str(exc)
     try:
+        recent = _recent_delivery(session, text, purpose) if kind == "DELIVER" else None
         relay_url = PeerRelayClient(data_dir=data_dir).url
         paths = attachments or [Path(path) for path in extract_trusted_project_paths(prompt)]
         if len(paths) > 1:
             return "每次可转交一份附件。请选一份或压缩成 ZIP。"
-        if generate and not paths:
-            return _generation_plan(peer, text, get_identity_data_dir(data_dir), relay_url)
+        if generate and recent is None and not paths:
+            return _generation_plan(peer, text, get_identity_data_dir(data_dir), relay_url, purpose=purpose)
+        if recent is not None:
+            text = recent
+        elif purpose:
+            text = f"处理要求：{purpose}\n\n{text}".strip()
         if not paths and (not text or re.fullmatch(r"(?:把|将)?(?:这|该|那)(?:张|个|份|些)?(?:图(?:片)?|文件|附件|资料)?", text)):
             return "请附上要转交的文件，或直接说要转达的正文。"
-        body = text if not paths or kind == "CONSULT" or _TEXT_DELIVERY.fullmatch(header) else ""
+        body = text if not paths or kind == "CONSULT" or purpose or recent is not None or _TEXT_DELIVERY.fullmatch(header) else ""
         return _stage(session, peer, kind, body, data_dir=data_dir, relay_url=relay_url, file_path=paths[0] if paths else None)
     except (OSError, ValueError, PeerRelayError) as exc:
         return f"暂未备好待发件：{exc}"

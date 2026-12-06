@@ -1,8 +1,8 @@
 """Live architecture introspection and capability-matrix helpers for the cockpit.
 
-`build_architecture_graph()` scans the real code base and runtime state on every
-call, so adding or removing a module, memory capsule or model slot is reflected
-immediately. The `*_skill*_safe` helpers delegate to `core.skill_registry` when it
+`build_architecture_graph()` checks the code base and runtime state on every
+call and reuses module metadata until the source files change.
+The `*_skill*_safe` helpers delegate to `core.skill_registry` when it
 is importable (default environment) and otherwise use a built-in 12-skill
 implementation.
 """
@@ -17,9 +17,12 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from core.cockpit_overview import public_slots_overview
@@ -118,36 +121,81 @@ def _L(lang: str, zh: str, en: str) -> str:
 # --------------------------------------------------------------------------
 # Source discovery
 # --------------------------------------------------------------------------
-def _discover_modules(root: Path, lang: str) -> dict[str, dict[str, Any]]:
-    found: dict[str, dict[str, Any]] = {}
-    files: list[Path] = []
-    for rel_dir in _SCAN_DIRS:
-        d = root / rel_dir
-        if not d.is_dir():
-            continue
-        files.extend(p for p in d.glob("*.py") if p.is_file())
-    ctl = root / "jarvis_ctl.py"
-    if ctl.is_file():
-        files.append(ctl)
-    for p in files:
-        name = p.name
-        if name.startswith("_") or name.startswith("test_"):
-            continue
-        rel = p.relative_to(root).as_posix()
+_MODULE_CACHE_LOCK = threading.Lock()
+_MODULE_CACHE: tuple[Path, tuple[int, int, int], dict[str, dict[str, Any]]] | None = None
+
+
+def _discover_modules(root: Path) -> dict[str, dict[str, Any]]:
+    global _MODULE_CACHE
+    with _MODULE_CACHE_LOCK:
+        files: dict[str, Path] = {}
+        latest_mtime = total_bytes = 0
+        candidates = [root / "jarvis_ctl.py"]
+        for rel_dir in _SCAN_DIRS:
+            candidates.extend((root / rel_dir).glob("*.py"))
+        for path in candidates:
+            if path.name.startswith(("_", "test_")):
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            files[path.relative_to(root).as_posix()] = path
+            latest_mtime = max(latest_mtime, info.st_mtime_ns)
+            total_bytes += info.st_size
+        signature = (len(files), latest_mtime, total_bytes)
+
+        if _MODULE_CACHE and _MODULE_CACHE[:2] == (root, signature) and _MODULE_CACHE[2].keys() == files.keys():
+            return _MODULE_CACHE[2]
+        cache_path = root / "build" / ".arch_modules_cache.json"
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        doc = ""
-        try:
-            doc = ast.get_docstring(ast.parse(text)) or ""
-        except (SyntaxError, ValueError):
-            doc = ""
-        found[rel] = {
-            "lines": len(text.splitlines()),
-            "doc": _clean_arch_text(doc, lang),
-        }
-    return found
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("signature") == list(signature):
+                modules = saved.get("modules")
+                if isinstance(modules, dict) and modules.keys() == files.keys() and all(
+                    isinstance(info, dict) and type(info.get("lines")) is int and isinstance(info.get("doc"), str)
+                    for info in modules.values()
+                ):
+                    _MODULE_CACHE = (root, signature, modules)
+                    return modules
+        except (OSError, ValueError):
+            pass
+
+        found: dict[str, dict[str, Any]] = {}
+        for rel, path in files.items():
+            try:
+                source = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            try:
+                doc = ast.get_docstring(ast.parse(source)) or ""
+            except (SyntaxError, ValueError):
+                doc = ""
+            found[rel] = {"lines": len(source.splitlines()), "doc": _clean_arch_text(doc)}
+        if len(found) == len(files):
+            _MODULE_CACHE = (root, signature, found)
+            _save_module_cache(cache_path, signature, found)
+        return found
+
+
+def _save_module_cache(
+    path: Path, signature: tuple[int, int, int], modules: dict[str, dict[str, Any]],
+) -> None:
+    temp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as temp:
+            temp_path = Path(temp.name)
+            json.dump({"signature": signature, "modules": modules}, temp, ensure_ascii=False)
+        os.replace(temp_path, path)
+    except OSError:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _line_badge(lang: str, n: int) -> str:
@@ -332,16 +380,18 @@ def _info_child(cid: str, label: str, badge: str, status: str, detail: str, kind
 # --------------------------------------------------------------------------
 # Layer builders
 # --------------------------------------------------------------------------
-def _brain_slot_children(lang: str, cfg: Path, env: Path) -> tuple[list[dict[str, Any]], str, str, int]:
+def _brain_slot_children(
+    lang: str, cfg: Path, env: Path, summary: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], str, str, int]:
     children: list[dict[str, Any]] = []
     fast_tag = ""
-    custom = 0
-    try:
-        from app.brain_config import resolve_effective_slots_summary
+    if summary is None:
+        try:
+            from app.brain_config import resolve_effective_slots_summary
 
-        summary = public_slots_overview(resolve_effective_slots_summary(config_path=cfg, env_path=env))
-    except Exception:
-        return [], "", "warn", 0
+            summary = public_slots_overview(resolve_effective_slots_summary(config_path=cfg, env_path=env))
+        except Exception:
+            return [], "", "warn", 0
     custom = int(summary.get("custom_provider_count") or 0)
     by_slot = {str(s.get("slot")): s for s in (summary.get("slots") or []) if isinstance(s, Mapping)}
     for sid in ("fast", "research", "research_deep", "workload", "apex", "fallback"):
@@ -389,6 +439,8 @@ def _build_layers(
     cfg: Path,
     env: Path,
     modules: dict[str, dict[str, Any]],
+    skills: list[dict[str, Any]] | None,
+    slots_overview: Mapping[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], int, int, int]:
     seen: set[str] = set()
     cards: dict[str, dict[str, Any]] = {}
@@ -400,7 +452,7 @@ def _build_layers(
     shell_bus_card_children = bus  # unassigned app/*.py appended later
 
     # --- brain ---
-    slot_children, fast_tag, slot_status, custom_cnt = _brain_slot_children(lang, cfg, env)
+    slot_children, fast_tag, slot_status, custom_cnt = _brain_slot_children(lang, cfg, env, slots_overview)
     cards["brain_slots"] = _card(
         "brain_slots", lang, status=slot_status, badge=fast_tag or "-", expanded=True, children=slot_children
     )
@@ -494,7 +546,8 @@ def _build_layers(
     )
 
     # --- skills ---
-    skills = list_skills_safe(lang, data_dir=data, env_path=env, config_path=cfg)
+    if skills is None:
+        skills = list_skills_safe(lang, data_dir=data, env_path=env, config_path=cfg)
     tier_children: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: []}
     tier_lit: dict[int, int] = {0: 0, 1: 0, 2: 0}
     tier_total: dict[int, int] = {0: 0, 1: 0, 2: 0}
@@ -666,6 +719,8 @@ def build_architecture_graph(
     data_dir: Path | None = None,
     config_path: Path | None = None,
     env_path: Path | None = None,
+    skills: list[dict[str, Any]] | None = None,
+    slots_overview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Introspect the live code base and runtime state into a layered graph."""
     eff_lang = normalize_lang(lang)
@@ -677,8 +732,10 @@ def build_architecture_graph(
     default_cfg = eff_root / "app" / ".brain_config.json" if eff_data == eff_root else eff_data / "brain_config.json"
     eff_cfg = Path(config_path).resolve() if config_path else default_cfg
 
-    modules = _discover_modules(eff_root, eff_lang)
-    layers, components, skills_lit, skills_total = _build_layers(eff_lang, eff_root, eff_data, eff_cfg, eff_env, modules)
+    modules = _discover_modules(eff_root)
+    layers, components, skills_lit, skills_total = _build_layers(
+        eff_lang, eff_root, eff_data, eff_cfg, eff_env, modules, skills, slots_overview,
+    )
     edges = [
         {
             "id": f"{a}->{b}",

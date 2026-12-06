@@ -20,10 +20,10 @@ _tools_unavailable_until: dict[tuple[str, str], float] = {}
 _COMPLETION_CLAIM = re.compile(
     r"已(?:经)?\s*(?:(?:为|帮)(?:你|您))?\s*(?:成功\s*)?"
     r"(?:添加|加入|记入|记录|设好|设置|创建|定好|登记|写入|保存|取消|完成|删除)"
-    r"(?:好|了)?\s*(?:这[条个项笔])?\s*(?:待办|提醒|闹钟|账目|账单|支出|收入|备忘)"
-    r"|(?:待办|提醒|闹钟|账目|账单|备忘)(?:已经?|已成功)\s*(?:添加|记录|设好|设置|创建|保存|取消)"
+    r"(?:好|了)?\s*(?:这[条个项笔])?\s*(?:待办|提醒|闹钟|计划|账目|账单|支出|收入|备忘)"
+    r"|(?:待办|提醒|闹钟|计划|账目|账单|备忘)(?:已经?|已成功)\s*(?:添加|记录|设好|设置|创建|保存|取消)"
     r"|\b(?:I've|I have|I)\s+(?:added|created|set|saved|recorded|cancelled|canceled)"
-    r"\s+(?:your |an? |the )?(?:to-do|todo|reminder|alarm|expense|note)\b",
+    r"\s+(?:your |an? |the )?(?:to-do|todo|reminder|alarm|plan|expense|note)\b",
     re.IGNORECASE,
 )
 _CORRECTION = "系统核对：你刚才尚未调用任何工具，请实际调用对应工具完成落盘后再回复；若无法调用则如实说明。"
@@ -204,11 +204,14 @@ async def run_api_tool_loop(
                     if isinstance(output, str):
                         result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
                     if result.get("status") == "confirmation_required":
+                        if name == "peer_send":
+                            return result["message"]
                         latest_confirmation = str(result.get("message") or result.get("output") or "")
                     elif result.get("ok") and (
                         (name == "todo_manage" and args.get("action") != "list")
                         or (name == "memory_drawer" and args.get("action") == "record")
                         or (name == "timer_remind" and args.get("action") in {"add", "cancel"})
+                        or (name == "plan_schedule" and args.get("action") != "list")
                     ):
                         confirmed_write = True
                     if result.get("tainted") or (name == "pc_control" and args.get("action") in {"clipboard-get", "clipboard_get"}):
