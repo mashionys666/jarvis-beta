@@ -15,6 +15,7 @@ from app.config import ENV_FILE
 from app.tools import ATOMIC_TOOLS
 from core import self_evolve, upstream_radar
 from core.agy_quota import build_agy_quota_overview, get_cached_agy_quota
+from core.arch_blueprint import get_process_arch_session, update_process_arch_prefs
 from core.bootstrap import _instance_flags
 from core.cockpit_overview import cockpit_brand_name, public_slots_overview
 from core.isolation_guard import Ring0IntegrityGuard
@@ -186,9 +187,13 @@ class CockpitInboxApi:
             ("GET", "/api/skills/proposals"), ("POST", "/api/skills/proposals"),
             ("POST", "/api/skills/proposals/decide"),
             ("GET", "/api/evolve/status"), ("POST", "/api/evolve/rollback"),
+            ("GET", "/api/architecture/prefs"), ("POST", "/api/architecture/prefs"),
         ):
             return False
         if not request._check_host_and_origin(require_csrf_header=True):
+            return True
+        if path == "/api/architecture/prefs":
+            self._architecture_prefs(request)
             return True
         if method == "POST":
             initialized = request.server.auth.is_initialized()
@@ -252,6 +257,24 @@ class CockpitInboxApi:
         except (OSError, RuntimeError, ValueError):
             request._send_json(503, {"ok": False, "error": "收件箱暂不可用，请稍后再试"})
         return True
+
+    def _architecture_prefs(self, request: _CockpitRequestHandler) -> None:
+        request.server.touch_activity(clear_window_closed=True)
+        session = get_process_arch_session()
+        if request.command == "POST":
+            body = request._read_json_body()
+            if body is None:
+                return
+            boot = request.headers.get("X-Cockpit-Arch-Boot")
+            if boot is not None and boot != session["process_boot_id"]:
+                request._send_json(409, {"ok": False, "error": "架构蓝图进程已重启"})
+                return
+            try:
+                session["prefs"] = update_process_arch_prefs(body)
+            except ValueError:
+                request._send_json(400, {"ok": False, "error": "架构蓝图偏好字段或值无效"})
+                return
+        request._send_json(200, {"ok": True, **session})
 
     def _rollback_evolution(self, request: _CockpitRequestHandler, body: dict[str, Any]) -> None:
         digest = body.get("expected_diff_sha256")

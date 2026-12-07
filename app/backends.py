@@ -36,7 +36,6 @@ from app.config import (  # noqa: E402
     build_continuation_prompt,
     clamp_boss_view,
     format_model_signature,
-    format_wechat_body,
     load_dotenv,
     load_recent_blackbox_handoff,
 )
@@ -98,6 +97,8 @@ from app.router import (  # noqa: E402
 from app.semantic_router import classify_turn_intent, select_authorized_session_control  # noqa: E402
 from app.tools import build_unlit_skill_hint  # noqa: E402
 from app.transcript import format_turn  # noqa: E402
+from app.style.delivery import finalize_channel_delivery  # noqa: E402
+from app.style.policy import is_hint_opt_out, maybe_consume_hint, resolve_turn_style_policy  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.identity import get_agent_display_name  # noqa: E402
@@ -925,6 +926,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 tainted_turn = bool(wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != original_user_text.strip()
+                if is_hint_opt_out(control_text) and control_text.strip() == original_user_text.strip():
+                    maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
+                    return on_done(_l("已关闭小提示。", "Hints are off."))
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
                 diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments)
                 if isinstance(diplomatic, str):
@@ -1323,7 +1327,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 t0 = time.monotonic()
                 initial_tag = ""
                 ch.last_turn_interrupted = False
+                style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir())
                 execution_options = {
+                    "style_policy": style_policy,
                     "scope_prompt": scope_prompt,
                     "drawer_context": drawer_prefetch_ctx,
                     "game_active": game_active,
@@ -1374,7 +1380,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 guard_alerts,
                                 attachments,
                                 recent_handoff,
-                                **execution_options,
+                                retry_round=1, **execution_options,
                             )
 
                     # 零裸漏兜底：严禁任何 [ESCALATE:...] 内部暗号暴露给用户
@@ -1393,7 +1399,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 guard_alerts,
                                 attachments,
                                 recent_handoff,
-                                **execution_options,
+                                retry_round=1, **execution_options,
                             )
                             full_reply = _strip_escalate_tags(full_reply)
                             if not full_reply:
@@ -1510,21 +1516,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if self._any_alive() and self._has_session_event is not None:
                     self._has_session_event.set()
 
-                if game_active:
-                    state_label = "本机游戏静音"
-                elif actual_route.provider == "domestic" and effective_mode != "domestic":
-                    state_label = "本机断梯兜底"
-                elif ch.sticky_mode:
-                    sticky_lbl = get_mode_label(ch.sticky_mode)
-                    eff_short_map = {"low": "·低档", "medium": "·中档", "high": "·高档", "xhigh": "·极高档"}
-                    tier_suf = (
-                        eff_short_map[ch.sticky_effort]
-                        if ch.sticky_effort in eff_short_map
-                        else ("·高档" if ch.sticky_high_tier else "")
-                    )
-                    state_label = f"本机·锁{sticky_lbl}{tier_suf}"
-                else:
-                    state_label = "本机·AUTO"
                 provenance_line = format_model_signature(actual_route.model, actual_route.tag)
 
                 logged_reply = (
@@ -1546,13 +1537,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                         clear_task_checkpoint(checkpoint, data_dir=self._journal_data_dir())
                 if isinstance(diplomatic, GenerationPlan):
                     on_done(finish_generation(ch, diplomatic, full_reply))
-                elif disclosure_line:
-                    body = format_wechat_body(full_reply, max_lines=4) if ch.name == "mobile" else clamp_boss_view(full_reply, 4)
-                    on_done(f"{body}\n{disclosure_line}")
-                elif ch.name == "mobile":
-                    on_done(f"{format_wechat_body(full_reply, max_lines=4)}\n{provenance_line}")
                 else:
-                    on_done(clamp_boss_view(full_reply, 5))
+                    on_done(finalize_channel_delivery(
+                        full_reply, style_policy=style_policy, channel=ch.name, data_dir=self._journal_data_dir(),
+                        disclosure=disclosure_line, provenance=provenance_line if ch.name == "mobile" else "",
+                    ))
 
             except BrainNotReadyError as exc:
                 append_blackbox(f"大脑未点火引导 [{ch.name}]", "- core.brain 未点亮：已引导用户前往驾驶舱完成「大脑点火」")

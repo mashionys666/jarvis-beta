@@ -4,17 +4,43 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 from time import sleep
 
 from core.bg_tasks import enqueue_bg_notification
-from core.cron_plans import claim_due_plan, collect_due_plans, update_plan_progress
+from core.cron_plans import collect_due_plans, update_plan_progress
+from core.i18n import get_lang
+from core.paths import get_data_dir
+from core.schedule import outbox_sync
+from core.tenant_media import trim_message
+from app.style.delivery import visual_cache_dir
+from app.style.policy import resolve_turn_style_policy
 from core.skill_registry import is_skill_lit
 from app.game_guard import is_fullscreen_or_game_active
 
 _LOG = logging.getLogger(__name__)
 _PROGRESS = re.compile(r"(?:^|\n)\[PLAN_PROGRESS:[ \t]*([^\n\]]+)\][ \t]*$")
+
+
+@dataclass(slots=True)
+class ScheduledDelivery:
+    title: str
+    body: str
+    raw_markdown: str
+    chunks: list[str]
+    images: list[Path]
+    progress: str
+
+    def chunks_with_title(self) -> list[str]:
+        title = trim_message(self.title.strip(), 160)
+        return [f"【{title}】\n{self.chunks[0]}", *self.chunks[1:]] if title and self.chunks else self.chunks
+
+    def hud_notice(self) -> dict:
+        return {"text": self.body, "raw_markdown": self.raw_markdown,
+                "images": [str(image) for image in self.images]}
 
 
 def _generate(plan: dict, orchestrator, should_stop) -> tuple[str, str]:
@@ -48,36 +74,72 @@ def _generate(plan: dict, orchestrator, should_stop) -> tuple[str, str]:
     return text, text[:500]
 
 
-def tick_local_plans(orchestrator, should_stop, *, now: datetime | None = None) -> None:
-    from scripts.notify_wechat import send_wechat
+def prepare_plan_delivery(
+    plan: dict, orchestrator, should_stop, *, data_dir: Path | None = None,
+) -> ScheduledDelivery | None:
+    from core.render.diagram_png import extract_visual_blocks
+    from core.render.wechat_fmt import render_wechat_delivery
+
+    if plan["mode"] == "agent_prompt":
+        if not is_skill_lit("core.brain"):
+            return None
+        raw, progress = _generate(plan, orchestrator, should_stop)
+    else:
+        raw, progress = plan["prompt"], ""
+    if not raw.strip():
+        return None
+    title = plan["title"]
+    policy = resolve_turn_style_policy(raw, channel="mobile", background_plan=True, data_dir=data_dir)
+    delivery = render_wechat_delivery(raw, policy=policy, out_dir=visual_cache_dir(data_dir), lang=get_lang(data_dir))
+    prose, _ = extract_visual_blocks(raw)
+    return ScheduledDelivery(
+        title, f"{title}\n\n{prose}".rstrip(), f"# {title}\n\n{raw}", delivery.chunks, delivery.images, progress,
+    )
+
+
+def tick_local_plans(
+    orchestrator, should_stop, *, now: datetime | None = None, data_dir: Path | None = None, outbox_client=None,
+) -> None:
+    from scripts.notify_wechat import send_wechat, send_wechat_delivery
     from scripts.remind_ctl import tick_due_reminders
 
     def idle() -> bool:
         return not should_stop() and not orchestrator._any_busy() and not is_fullscreen_or_game_active()[0]
 
+    if should_stop():
+        return
+    base = Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False)
+    now = now or datetime.now()
+    outbox_sync.sync_outbox_receipts(data_dir=base, now=now, client=outbox_client)
     if not idle():
         return
+    outbox_sync.flush_plan_cancellations(data_dir=base, client=outbox_client)
     tick_due_reminders(notify=True)
-    now = now or datetime.now()
-    for due in collect_due_plans(now):
+    for due in collect_due_plans(now, base):
         if not idle():
             return
         if due["mode"] == "agent_prompt" and not is_skill_lit("core.brain"):
             continue
-        plan = claim_due_plan(due["id"], now)
+        plan = outbox_sync.claim_local_occurrence(due["id"], now, data_dir=base)
         if plan is None:
             continue
         try:
-            if plan["mode"] == "static_remind":
-                send_wechat(plan["title"], plan["prompt"])
+            delivery = prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
+            if delivery is None:
                 continue
-            body, progress = _generate(plan, orchestrator, should_stop)
-            if body:
-                update_plan_progress(plan["id"], progress)
-                enqueue_bg_notification(f"{plan['title']}\n\n{body}")
-                send_wechat(plan["title"], body)
+            if plan["mode"] == "agent_prompt":
+                update_plan_progress(plan["id"], delivery.progress, data_dir=base, scheduled=True)
+                enqueue_bg_notification(delivery.body, data_dir=base, raw_markdown=delivery.raw_markdown,
+                                        images=delivery.images)
+            if len(delivery.chunks) == 1 and not delivery.images:
+                send_wechat(delivery.title, delivery.chunks[0])
+            else:
+                send_wechat_delivery(delivery.title, delivery.chunks_with_title(), delivery.images)
         except (OSError, RuntimeError, ValueError):
             _LOG.warning("Local plan %s failed", plan["id"], exc_info=True)
+    if idle():
+        outbox_sync.prebake_upcoming_plans(orchestrator, should_stop, data_dir=base, now=now, client=outbox_client,
+                                          idle=idle)
 
 
 def run_local_scheduler(orchestrator, should_stop) -> None:

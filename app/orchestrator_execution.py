@@ -14,6 +14,7 @@ from app.orchestrator_helpers import _ChannelState
 from app.router import OrchestraBranch, RouteDecision
 from app.self_evolve_bridge import EvolutionBridge, EvolutionCodingBackendMissingError
 from app.transcript import format_turn
+from app.style.policy import TurnStylePolicy, resolve_turn_style_policy
 from core.agy_quota import mark_agy_bucket_exhausted_429
 from core.orchestra import AgentTask
 from core.task_journal import save_task_checkpoint
@@ -35,7 +36,9 @@ class _OrchestratorExecution:
                     route = _b.decide_route(prompt, allow_quota_shift=False)
                     reply, _ = await self._execute_with_fallback(
                         turn, prompt, route, [], [], [], "", user_text="", tainted=True,
-                        checkpoint_allowed=False, include_history=False,
+                        checkpoint_allowed=False, include_history=False, allow_tools=False,
+                        style_policy=resolve_turn_style_policy(prompt, channel=channel, background_plan=True,
+                                                               data_dir=self._journal_data_dir()),
                     )
                 finally:
                     touched_core = _b._detect_and_revert_core_changes(core_snap, guard=self._ring0_guard)
@@ -337,6 +340,9 @@ class _OrchestratorExecution:
         tainted: bool = False,
         checkpoint_allowed: bool = True,
         include_history: bool = True,
+        style_policy: TurnStylePolicy | None = None,
+        retry_round: int = 0,
+        allow_tools: bool = True,
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
@@ -403,6 +409,8 @@ class _OrchestratorExecution:
             prefix = "备援 · " if is_fallback_hop else ""
             self._emit_status(f"{ch_prefix}{prefix}{route.tag}", channel=ch.name)
             call_prompt = f"{prompt}\n\n{drawer_context}" if drawer_context else prompt
+            if style_policy and style_policy.prompt_directive:
+                call_prompt = f"{call_prompt}\n\n{style_policy.prompt_directive}"
             if (is_fallback_hop or game_active) and route.provider == "domestic" and primary.provider != "domestic":
                 call_prompt = (
                     f"{call_prompt}\n（系统路由实况：原定高阶通道暂不可用，当前由 DeepSeek 代答；"
@@ -494,9 +502,15 @@ class _OrchestratorExecution:
                             ("on_progress", on_progress),
                             ("user_text", scope_prompt if user_text is None else user_text),
                             ("tainted", tainted or bool(attachments)),
+                            ("max_output_tokens", style_policy.max_output_tokens if style_policy else None),
+                            ("retry_round", retry_round + int(is_fallback_hop)),
+                            ("allow_tools", allow_tools),
                         ):
                             if accepts_var_kw or k in params:
                                 runner_kwargs[k] = v
+                    if isinstance(runner, _b.OpenAIWatergateRunner) and style_policy:
+                        if "max_output_tokens" in inspect.signature(runner.ask).parameters:
+                            runner_kwargs["max_output_tokens"] = style_policy.max_output_tokens
                     reply = await runner.ask(
                         call_prompt,
                         route,

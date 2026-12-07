@@ -172,7 +172,7 @@ class PeerRelaySetupTests(unittest.TestCase):
                         client.post(route, {})
             with mock.patch.object(peer_bridge._DIRECT, "open", side_effect=TimeoutError()) as opened:
                 self.assertEqual(client.poll(), {})
-                self.assertEqual(opened.call_args.kwargs["timeout"], 15)
+                self.assertEqual(opened.call_args.kwargs["timeout"], 26)
 
     def test_settings_notification_interrupts_retry_wait(self):
         with mock.patch("app.peer_owner_tasks.OwnerTasks"):

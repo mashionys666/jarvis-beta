@@ -69,7 +69,10 @@ function applyLang() {
   updateSkillsNode();
   updateIgnition();
   const archMaskEl = document.getElementById('archMask');
-  if (archMaskEl && archMaskEl.classList.contains('open')) { archGraphCur = DATA.archGraph; renderArch(); }
+  if (archMaskEl?.classList.contains('open')) {
+    syncBlueprintGraph(DATA.archGraph);
+    renderBlueprint();
+  }
 }
 
 function rerenderOpenPanels() {
@@ -84,8 +87,7 @@ async function toggleCockpitLang() {
   rerenderOpenPanels();
   if (isLive()) {
     try { await apiCall('/api/i18n/lang', 'POST', { lang: CUR_LANG }); } catch (_) {}
-    await refreshSkills();
-    if (document.getElementById('archMask')?.classList.contains('open')) await fetchArchGraph();
+    if (!(await refreshSkills())) await reloadArchGraph();
   }
 }
 
@@ -188,14 +190,19 @@ function applySkillList(list) {
   updateSkillsNode();
   updateIgnition();
   if (inDrawer('skills')) renderSkillsDrawer();
+  if (isLive()) void reloadArchGraph();
 }
 
 async function refreshSkills() {
   if (!isLive()) return;
   try {
     const { ok, data } = await apiCall(`/api/skills/list?lang=${encodeURIComponent(CUR_LANG)}`);
-    if (ok && Array.isArray(data.skills)) applySkillList(data.skills);
+    if (ok && Array.isArray(data.skills)) {
+      applySkillList(data.skills);
+      return true;
+    }
   } catch (_) {}
+  return false;
 }
 
 function collectSkillValues(id) {
@@ -241,6 +248,9 @@ const ARCH = { W: 560, PAD: 18, HEAD: 58, CH: 52, ROWH: 25, CGAP: 12, COLGAP: 17
 ARCH.CARDW = ARCH.W - ARCH.PAD * 2;
 let archGraphCur = null;
 let archExpandedCards = null;
+const archCollapsedGroups = new Map();
+let archFocusedCard = null;
+let archRequest = 0;
 let archView = { x: 20, y: 20, k: 0.6 };
 let archLayoutCache = null;
 let archSelChild = null;
@@ -255,7 +265,26 @@ function archAllCards(g) { const out = []; ((g && g.layers) || []).forEach(l => 
 function archEnsureExpanded(g) {
   if (archExpandedCards === null) archExpandedCards = new Set(archAllCards(g).filter(c => c.default_expanded).map(c => c.id));
 }
-function archCardH(c) { return ARCH.CH + (archExpandedCards.has(c.id) && (c.children || []).length ? c.children.length * ARCH.ROWH + 12 : 0); }
+function archCardRows(c) {
+  if (!archExpandedCards.has(c.id)) return [];
+  const kids = c.children || [];
+  if (kids.length < 6) return kids.map(child => ({ child }));
+  const groups = new Map();
+  kids.forEach(child => {
+    const key = child.group || 'overview';
+    if (!groups.has(key)) groups.set(key, { key, label: child.group_label || uiT('arch.group_overview'), children: [] });
+    groups.get(key).children.push(child);
+  });
+  const collapsed = archCollapsedGroups.get(c.id);
+  return [...groups.values()].flatMap(group => {
+    const expanded = !collapsed?.has(group.key);
+    return [{ group, expanded }, ...(expanded ? group.children.map(child => ({ child, nested: true })) : [])];
+  });
+}
+function archCardH(c) {
+  const rows = archCardRows(c).length;
+  return ARCH.CH + (rows ? rows * ARCH.ROWH + 12 : 0);
+}
 function archStatusColor(st) {
   return ({ ok: 'var(--ok)', warn: 'var(--warn)', info: 'var(--pri)' })[st] || 'var(--mut)';
 }
@@ -332,6 +361,7 @@ function renderArch() {
   const edgesG = document.getElementById('archEdgesGroup');
   const cardsG = document.getElementById('archCardsGroup');
   const stats = document.getElementById('archStats');
+  if (!layersG || !edgesG || !cardsG || !archInspector) return;
   if (!g || !(g.layers || []).length) {
     layersG.innerHTML = ''; edgesG.innerHTML = ''; cardsG.innerHTML = '';
     archLayoutCache = null;
@@ -373,7 +403,7 @@ function renderArch() {
     const open = archExpandedCards.has(c.id);
     const kids = c.children || [];
     ch += `<g class="arch-card" data-card-id="${esc(c.id)}">`;
-    ch += `<rect class="arch-card-rect" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${Cd.h}" rx="12"/>`;
+    ch += `<rect class="arch-card-rect${archFocusedCard === c.id ? ' arch-card-target' : ''}" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${Cd.h}" rx="12"/>`;
     ch += `<circle cx="${Cd.x + 18}" cy="${Cd.y + 25}" r="5" fill="${archStatusColor(c.status)}" filter="url(#archGlow)"/>`;
     ch += `<text class="arch-t-title" x="${Cd.x + 34}" y="${Cd.y + 22}">${esc(archClip(c.title, 34))}</text>`;
     ch += `<text class="arch-t-sub" x="${Cd.x + 34}" y="${Cd.y + 40}">${esc(archClip(c.subtitle, 62))}</text>`;
@@ -384,12 +414,21 @@ function renderArch() {
       ch += `<g class="arch-toggle" data-card-toggle="${esc(c.id)}"><rect x="${Cd.x + Cd.w - 40}" y="${Cd.y + 13}" width="26" height="24" rx="7"/><text x="${Cd.x + Cd.w - 27}" y="${Cd.y + 30}">${open ? '−' : '+'}</text></g>`;
     }
     if (open) {
-      kids.forEach((k, i) => {
+      archCardRows(c).forEach((row, i) => {
         const ry = Cd.y + ARCH.CH + 6 + i * ARCH.ROWH;
+        if (row.group) {
+          const { key, label, children } = row.group;
+          ch += `<g class="arch-subdomain" role="button" tabindex="0" aria-expanded="${row.expanded}" data-group-card="${esc(c.id)}" data-group-key="${esc(key)}">`;
+          ch += `<rect x="${Cd.x + 8}" y="${ry}" width="${Cd.w - 16}" height="${ARCH.ROWH - 3}" rx="6"/>`;
+          ch += `<text x="${Cd.x + 18}" y="${ry + 15}">${row.expanded ? '▾' : '▸'} ${esc(archClip(label, 44))} (${children.length})</text></g>`;
+          return;
+        }
+        const k = row.child;
+        const indent = row.nested ? 12 : 0;
         const sel = archSelChild === k.id;
         ch += `<rect class="arch-child-hit ${sel ? 'sel' : ''}" data-child="${esc(k.id)}" x="${Cd.x + 8}" y="${ry}" width="${Cd.w - 16}" height="${ARCH.ROWH - 3}" rx="6"/>`;
-        ch += `<g class="arch-child"><circle cx="${Cd.x + 22}" cy="${ry + 11}" r="3.4" fill="${archStatusColor(k.status)}" pointer-events="none"/>`;
-        ch += `<text class="arch-t-child" x="${Cd.x + 34}" y="${ry + 15}">${esc(archClip(k.label, 46))}</text>`;
+        ch += `<g class="arch-child"><circle cx="${Cd.x + 22 + indent}" cy="${ry + 11}" r="3.4" fill="${archStatusColor(k.status)}" pointer-events="none"/>`;
+        ch += `<text class="arch-t-child" x="${Cd.x + 34 + indent}" y="${ry + 15}">${esc(archClip(k.label, 46))}</text>`;
         ch += `<text class="arch-t-badge" style="font-weight:400" x="${Cd.x + Cd.w - 18}" y="${ry + 15}">${esc(archClip(k.badge, 22))}</text></g>`;
       });
     }
@@ -410,6 +449,7 @@ function archFindChild(id) {
 }
 
 function renderArchInspector() {
+  if (!archInspector) return;
   const hit = archSelChild ? archFindChild(archSelChild) : null;
   if (!hit) { archInspector.textContent = uiT('arch.inspector_hint'); return; }
   const k = hit.child;
@@ -419,12 +459,12 @@ function renderArchInspector() {
 }
 
 function applyArchView() {
-  archSceneEl.setAttribute('transform', `translate(${archView.x.toFixed(1)},${archView.y.toFixed(1)}) scale(${archView.k.toFixed(4)})`);
+  archSceneEl?.setAttribute('transform', `translate(${archView.x.toFixed(1)},${archView.y.toFixed(1)}) scale(${archView.k.toFixed(4)})`);
 }
 
 function archFitView() {
   const P = archLayoutCache;
-  if (!P) return;
+  if (!P || !archVp) return;
   const vw = archVp.clientWidth, vh = archVp.clientHeight;
   if (!vw || !vh) return;
   const pad = 36;
@@ -433,58 +473,137 @@ function archFitView() {
   applyArchView();
 }
 
+function centerArchCard(id) {
+  if (!archAllCards(archGraphCur).some(card => card.id === id)) return;
+  archEnsureExpanded(archGraphCur);
+  if (!archExpandedCards.has(id)) archCollapsedGroups.delete(id);
+  archExpandedCards.add(id);
+  archFocusedCard = id;
+  renderArch();
+  const card = archLayoutCache?.cards[id];
+  if (!card || !archVp?.clientWidth || !archVp.clientHeight) return;
+  const vw = archVp.clientWidth, vh = archVp.clientHeight;
+  const k = Math.max(0.12, Math.min(1.2, (vw - 64) / card.w, (vh - 52) / card.h));
+  archView = { k, x: vw / 2 - (card.x + card.w / 2) * k, y: vh / 2 - (card.y + card.h / 2) * k };
+  applyArchView();
+}
+
 function toggleArchCard(id) {
-  if (archExpandedCards.has(id)) archExpandedCards.delete(id); else archExpandedCards.add(id);
+  archEnsureExpanded(archGraphCur);
+  if (archExpandedCards.has(id)) {
+    archExpandedCards.delete(id);
+    if (archFocusedCard === id) archFocusedCard = null;
+  } else {
+    archCollapsedGroups.delete(id);
+    archExpandedCards.add(id);
+  }
   renderArch();
 }
-function archExpandAll() { archExpandedCards = new Set(archAllCards(archGraphCur).map(c => c.id)); renderArch(); }
-function archCollapseAll() { archExpandedCards = new Set(); renderArch(); }
+function toggleArchGroup(cardId, groupKey) {
+  const card = archAllCards(archGraphCur).find(item => item.id === cardId);
+  if (!card || !archExpandedCards.has(cardId) || !archCardRows(card).some(row => row.group?.key === groupKey)) return;
+  if (!archCollapsedGroups.has(cardId)) archCollapsedGroups.set(cardId, new Set());
+  const groups = archCollapsedGroups.get(cardId);
+  if (groups.has(groupKey)) groups.delete(groupKey);
+  else {
+    groups.add(groupKey);
+    const selection = card.children.find(child => child.id === archSelChild);
+    if (selection && (selection.group || 'overview') === groupKey) archSelChild = null;
+  }
+  renderArch();
+}
+function archExpandAll() {
+  archCollapsedGroups.clear();
+  archExpandedCards = new Set(archAllCards(archGraphCur).map(c => c.id));
+  renderArch();
+}
+function archCollapseAll() {
+  archCollapsedGroups.clear();
+  archExpandedCards = new Set();
+  archFocusedCard = null;
+  renderArch();
+}
 
 async function fetchArchGraph() {
   if (!isLive()) return false;
+  const request = ++archRequest;
+  const lang = CUR_LANG;
   try {
-    const { ok, data } = await apiCall(`/api/architecture?lang=${encodeURIComponent(CUR_LANG)}`);
-    if (ok && data.graph) {
-      DATA.archGraph = data.graph;
-      BUNDLES[CUR_LANG] = { ...(BUNDLES[CUR_LANG] || {}), archGraph: data.graph, skillMatrix: DATA.skillMatrix };
-      archGraphCur = data.graph;
-      return true;
-    }
-  } catch (_) {}
-  return false;
+    const { ok, data } = await apiCall(`/api/architecture?lang=${encodeURIComponent(lang)}`);
+    if (request !== archRequest || lang !== CUR_LANG) return null;
+    const graph = data.graph;
+    if (!ok || !graph?.blueprint || graph.error) return false;
+    if (graph.blueprint.developer_mode && document.documentElement.dataset.theme !== 'sovereign') return false;
+    if (!graph.blueprint.developer_mode && archGraphCur?.blueprint?.developer_mode) clearBlueprintEngineering();
+    DATA.archGraph = graph;
+    BUNDLES[lang] = { ...(BUNDLES[lang] || {}), archGraph: graph, skillMatrix: DATA.skillMatrix };
+    syncBlueprintGraph(graph, true);
+    return true;
+  } catch (_) {
+    return request === archRequest && lang === CUR_LANG ? false : null;
+  }
 }
 
 async function reloadArchGraph() {
-  archInspector.textContent = tx('arch_loading');
-  if (!(await fetchArchGraph())) { adoptLangBundle(); archGraphCur = DATA.archGraph; }
-  renderArch();
+  if (!isLive()) {
+    syncBlueprintGraph(DATA.archGraph);
+    renderBlueprint();
+    return false;
+  }
+  const previousTab = blueprintState.tab;
+  blueprintReadState = 'scanning';
+  renderBlueprintReadState();
+  const refreshed = await fetchArchGraph();
+  if (refreshed === null) return false;
+  blueprintReadState = refreshed ? 'updated' : 'stale';
+  if (archMaskEl?.classList.contains('open')) {
+    renderBlueprint();
+    if (previousTab !== 'topology' && blueprintState.tab === 'topology') archFitView();
+  }
+  return refreshed;
 }
 
 async function openArchModal() {
+  if (!archMaskEl) return;
   closeDrawer();
   archMaskEl.classList.add('open');
-  archSelChild = null;
-  archGraphCur = DATA.archGraph;
-  renderArch();
-  archFitView();
-  if (isLive()) {
-    archInspector.textContent = tx('arch_loading');
-    await fetchArchGraph();
-    renderArch();
-    archFitView();
-  }
+  archMaskEl.setAttribute('aria-hidden', 'false');
+  syncBlueprintGraph(DATA.archGraph);
+  renderBlueprint();
+  document.getElementById('bpTab' + BLUEPRINT_TABS[blueprintState.tab])?.focus();
+  if (blueprintState.tab === 'topology' && !archFocusedCard) archFitView();
+  if (isLive()) await reloadArchGraph();
 }
-function closeArchModal() { archMaskEl.classList.remove('open'); }
+
+function closeArchModal(restoreFocus = true) {
+  if (!archMaskEl) return;
+  archMaskEl.classList.remove('open');
+  archMaskEl.setAttribute('aria-hidden', 'true');
+  if (restoreFocus) document.getElementById('archLaunchBtn')?.focus();
+}
 
 document.getElementById('archSvg')?.addEventListener('click', (ev) => {
   if (archDragMoved) return;
+  const group = ev.target.closest('[data-group-key]');
+  if (group) { toggleArchGroup(group.dataset.groupCard, group.dataset.groupKey); return; }
   const tgl = ev.target.closest('[data-card-toggle]');
   if (tgl) { toggleArchCard(tgl.getAttribute('data-card-toggle')); return; }
   const kid = ev.target.closest('[data-child]');
   if (kid) { archSelChild = kid.getAttribute('data-child'); renderArch(); }
 });
 
-archVp.addEventListener('wheel', (ev) => {
+document.getElementById('archSvg')?.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter' && ev.key !== ' ') return;
+  const group = ev.target.closest('[data-group-key]');
+  if (!group) return;
+  ev.preventDefault();
+  const { groupCard, groupKey } = group.dataset;
+  toggleArchGroup(groupCard, groupKey);
+  [...ev.currentTarget.querySelectorAll('[data-group-key]')].find(node =>
+    node.dataset.groupCard === groupCard && node.dataset.groupKey === groupKey)?.focus();
+});
+
+archVp?.addEventListener('wheel', (ev) => {
   ev.preventDefault();
   const r = archVp.getBoundingClientRect();
   const mx = ev.clientX - r.left, my = ev.clientY - r.top;
@@ -497,7 +616,7 @@ archVp.addEventListener('wheel', (ev) => {
 
 (function bindArchPan() {
   let drag = null;
-  archVp.addEventListener('mousedown', (ev) => {
+  archVp?.addEventListener('mousedown', (ev) => {
     if (ev.button !== 0) return;
     drag = { sx: ev.clientX, sy: ev.clientY, ox: archView.x, oy: archView.y };
     archDragMoved = false;
@@ -516,8 +635,13 @@ archVp.addEventListener('wheel', (ev) => {
   });
 })();
 
-window.addEventListener('resize', () => { if (archMaskEl.classList.contains('open')) archFitView(); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && archMaskEl.classList.contains('open')) closeArchModal(); });
+window.addEventListener('resize', () => {
+  if (!archMaskEl?.classList.contains('open') || blueprintState.tab !== 'topology') return;
+  if (archFocusedCard) centerArchCard(archFocusedCard); else archFitView();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && archMaskEl?.classList.contains('open') && !dismissBlueprintDrawer()) closeArchModal();
+});
 
 adoptLangBundle();
 applyLang();

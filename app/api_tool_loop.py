@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 from app.tool_budget import budget_tool_output, micro_compact_messages, strip_leaked_tool_markup
 from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
 from core.i18n import get_lang
+from core.triage_guard import extract_trusted_header
 
 MAX_ROUNDS = 8
 _TOOL_CACHE_TTL = 30 * 60
@@ -119,27 +120,40 @@ async def run_api_tool_loop(
     tainted: bool = False,
     data_dir: Path | None = None,
     on_status: Callable[[str], None] | None = None,
+    retry_round: int = 0,
+    allow_tools: bool = True,
 ) -> str:
     """Send one HTTP request at a time, then execute only advertised structured calls."""
     lang = get_lang(data_dir)
     key = (protocol, endpoint)
     expiry = _tools_unavailable_until.get(key, 0)
-    if expiry <= time.monotonic():
+    tools_available = allow_tools and expiry <= time.monotonic()
+    if tools_available:
         _tools_unavailable_until.pop(key, None)
-        schemas = get_api_tool_schemas(lang, format=protocol, data_dir=data_dir)
-    else:
-        schemas = []
-    allowed = {
-        schema["name"] if protocol == "anthropic" else schema["function"]["name"] for schema in schemas
-    }
+    scope = extract_trusted_header(user_text) if tainted else user_text
+    schemas = []
+    allowed = set()
     messages = list(payload["messages"])
     corrected = False
     executed = {}
     confirmed_write = False
     latest_confirmation = ""
     last_status_at = float("-inf")
+    limit_field = next((key for key in ("max_completion_tokens", "max_tokens") if key in payload), None)
+    remaining = payload.get(limit_field)
     for round_index in range(MAX_ROUNDS):
+        if remaining is not None and remaining < 16:
+            break
+        if tools_available and (round_index == 0 or (round_index == 1 and scope and not retry_round)):
+            schemas = get_api_tool_schemas(
+                lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=round_index + retry_round,
+            )
+            allowed = {
+                schema["name"] if protocol == "anthropic" else schema["function"]["name"] for schema in schemas
+            }
         request = {**payload, "messages": micro_compact_messages(messages)}
+        if remaining is not None:
+            request[limit_field] = remaining
         if schemas:
             request["tools"] = schemas
         try:
@@ -149,11 +163,18 @@ async def run_api_tool_loop(
                 if round_index or not schemas or not _tools_rejected(exc):
                     raise
                 _tools_unavailable_until[key] = time.monotonic() + _TOOL_CACHE_TTL
+                tools_available = False
                 schemas = []
                 allowed.clear()
                 fallback_request = {key: value for key, value in request.items() if key != "tools"}
                 response = await asyncio.to_thread(send, fallback_request)
             assistant, calls, reply = _assistant(response, protocol)
+            if remaining is not None and isinstance(response, Mapping):
+                usage = response.get("usage")
+                if isinstance(usage, Mapping):
+                    used = usage.get("output_tokens" if protocol == "anthropic" else "completion_tokens")
+                    if type(used) is int and used > 0:
+                        remaining -= used
         except Exception:
             if not executed:
                 raise
@@ -163,7 +184,7 @@ async def run_api_tool_loop(
             if latest_confirmation:
                 return strip_leaked_tool_markup(latest_confirmation) or _UNVERIFIED
             if not confirmed_write and (_COMPLETION_CLAIM.search(clean) or (reply.strip() and not clean)):
-                if not schemas or corrected or round_index:
+                if not tools_available or corrected or round_index:
                     return latest_confirmation or _UNVERIFIED
                 messages.extend((assistant, {"role": "user", "content": _CORRECTION}))
                 corrected = True

@@ -695,6 +695,37 @@ function renderAccountConnections() {
   }
 }
 
+function renderResponseStyle() {
+  const current = CFG_STATE.response_style || 'adaptive';
+  const choices = ['adaptive', 'concise', 'detailed'].map(style => `
+    <button class="chip-btn" type="button" aria-pressed="${style === current}"
+      onclick="saveResponseStyle('${style}', this)">${esc(uiT('response_style.' + style))}</button>`).join('');
+  return `<section class="cfg-card response-style">
+    <div class="cfg-row">
+      <span class="d-name" id="responseStyleTitle">${esc(uiT('response_style.title'))}</span>
+      <div class="response-style-options" role="group" aria-labelledby="responseStyleTitle">${choices}</div>
+    </div>
+  </section>`;
+}
+
+async function saveResponseStyle(style, button) {
+  if (style === (CFG_STATE.response_style || 'adaptive')) return;
+  const buttons = [...button.parentElement.querySelectorAll('button')];
+  buttons.forEach(item => { item.disabled = true; });
+  try {
+    const { ok, data } = await apiCall('/api/config/save', 'POST', { routing_slots: { response_style: style } });
+    if (!ok || !data.state) {
+      showCfgToast(data.error || uiT('response_style.save_failed'), false);
+      return;
+    }
+    applyNewCfgState(data.state);
+    renderProvidersTab();
+    showCfgToast(uiT('response_style.saved'), true);
+  } finally {
+    buttons.forEach(item => { item.disabled = false; });
+  }
+}
+
 function renderProvidersTab() {
   if (!CFG_STATE) return;
   const bpMap = {};
@@ -804,6 +835,7 @@ function renderProvidersTab() {
     </div>`).join('') : `<div class="d-card"><div class="d-desc">尚未添加第三方 API 渠道。点击右上角「<b>+ 新增 API 渠道</b>」可接入硅基流动、OpenRouter、阿里云百炼、Kimi 或任意兼容接口。</div></div>`;
 
   cfgBody.innerHTML = `
+    ${renderResponseStyle()}
     <div class="cfg-account-guide">
       <p data-ui="accounts.subscription_hint">${esc(uiT('accounts.subscription_hint'))}</p>
       <p data-ui="accounts.network_prerequisite">${esc(uiT('accounts.network_prerequisite'))}</p>

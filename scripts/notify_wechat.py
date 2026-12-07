@@ -7,7 +7,7 @@ Jarvis OS — 个人微信推送器（企业微信、租户中继与 PushPlus）
    - 适合固定 IP 云服务器；若在 GitHub Actions 动态 IP 下触发 errcode 60020，自动无缝降级到 PushPlus。
 2. PushPlus 推送加（PUSHPLUS_TOKEN）
    - 微信扫码关注公众号获取 Token，可用于动态 IP 环境。
-3. 已开启租户桥接的家庭管家可使用签名云中继发送文本通知。
+3. 已开启租户桥接的家庭管家可使用签名云中继发送文字和图片。
 
 用法：
   py -3 scripts/notify_wechat.py --title "测试标题" --body "测试内容"
@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +34,7 @@ if str(ROOT_DIR) not in sys.path:
 from core.addressing import persona_aliases
 from core.identity import get_agent_display_name
 from core.peer_settings import get_relay_settings
+from core.tenant_media import MAX_CHUNKS, decode_images, encode_image, validate_chunks
 
 WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
 
@@ -134,6 +136,9 @@ def send_wecom_app(
     body: str,
     image_path: Path | None = None,
     file_path: Path | None = None,
+    *,
+    chunks: list[str] | None = None,
+    images: list[Path] | None = None,
 ) -> tuple[bool, str]:
     """企业微信自建应用消息推送（配合企业微信后台开启「微信插件」，直达个人微信独立栏，支持原生图片与文件）。"""
     corp_id = os.environ.get("WECOM_CORP_ID", "").strip()
@@ -166,17 +171,22 @@ def send_wecom_app(
             "text": {"content": content[:2000]},
             "safe": 0,
         }
-        send_resp = _http_json(f"{api_base}/cgi-bin/message/send?access_token={token}", payload=msg_payload, extra_headers=p_hdrs)
-        if send_resp.get("errcode") != 0:
-            return False, f"WECOM_SEND_ERR({send_resp.get('errcode')}): {send_resp.get('errmsg', '')}"
+        all_chunks = chunks if chunks is not None else [msg_payload["text"]["content"]]
+        for chunk in all_chunks:
+            msg_payload["text"] = {"content": chunk}
+            send_resp = _http_json(f"{api_base}/cgi-bin/message/send?access_token={token}", payload=msg_payload, extra_headers=p_hdrs)
+            if send_resp.get("errcode") != 0:
+                return False, f"WECOM_SEND_ERR({send_resp.get('errcode')}): {send_resp.get('errmsg', '')}"
 
-        if image_path and image_path.is_file():
-            mid = _wecom_upload_media(api_base, token, "image", image_path)
-            _http_json(
+        for path in images if images is not None else ([image_path] if image_path and image_path.is_file() else []):
+            mid = _wecom_upload_media(api_base, token, "image", path)
+            response = _http_json(
                 f"{api_base}/cgi-bin/message/send?access_token={token}",
                 payload={"touser": to_user, "msgtype": "image", "agentid": int(agent_id), "image": {"media_id": mid}},
                 extra_headers=p_hdrs,
             )
+            if chunks is not None and response.get("errcode") != 0:
+                return False, f"WECOM_IMAGE_ERR({response.get('errcode')})"
         if file_path and file_path.is_file():
             mid = _wecom_upload_media(api_base, token, "file", file_path)
             _http_json(
@@ -229,21 +239,56 @@ def send_pushplus(
         return False, f"PUSHPLUS_EXC: {exc}"
 
 
-def _send_tenant_push(title: str, body: str, *, has_attachment: bool) -> tuple[bool, str]:
+def _send_tenant_push(
+    title: str, body: str, *, image_path: Path | None = None, file_path: Path | None = None,
+    chunks: list[str] | None = None,
+) -> tuple[bool, str]:
     from app.peer_bridge import PeerRelayClient, PeerRelayError
 
     try:
         relay_url, tenant_bridge_enabled = get_relay_settings()
         if not (relay_url and tenant_bridge_enabled):
             return False, ""
-        if has_attachment:
-            return False, "租户中继仅支持微信文本通知"
-        result = PeerRelayClient(relay_url).post("/api/tenant/push", {"title": title, "body": body}, timeout=12)
+        if file_path is not None:
+            return False, "租户中继支持 PNG 和 JPG 图片附件"
+        payload = {"title": title, "body": body}
+        if image_path is not None:
+            payload["image"] = encode_image(image_path)
+        if chunks is not None:
+            payload["chunks"] = chunks
+        result = PeerRelayClient(relay_url).post("/api/tenant/push", payload, timeout=35 if image_path else 12)
         if result.get("pushed") is True:
             return True, "WECOM_RELAY_OK"
         return False, "租户中继未能投递微信通知"
     except (AttributeError, OSError, ValueError, PeerRelayError) as exc:
         return False, f"租户中继微信推送失败：{exc}"
+
+
+class RelayedWeChatReply(str):
+    """A desktop-rendered reply received by the primary WeChat tunnel."""
+
+    def __new__(cls, text: str, chunks: list[str], images: list[tuple[str, bytes]]):
+        reply = super().__new__(cls, text)
+        reply.chunks = chunks
+        reply.images = images
+        return reply
+
+
+def read_desktop_wechat_reply(payload: dict) -> str:
+    text = str(payload.get("reply") or "")
+    rich = payload.get("wechat")
+    if not isinstance(rich, dict):
+        return text
+    try:
+        chunks = rich["chunks"]
+        if not isinstance(chunks, list) or not 1 <= len(chunks) <= 16:
+            return text
+        for index in range(0, len(chunks), MAX_CHUNKS):
+            validate_chunks(chunks[index:index + MAX_CHUNKS])
+        images = decode_images(rich.get("images", []))
+    except (KeyError, ValueError):
+        return text
+    return RelayedWeChatReply(text, chunks, images)
 
 
 def send_wechat(
@@ -255,6 +300,18 @@ def send_wechat(
     single_recipient: bool = False,
 ) -> tuple[bool, str]:
     """通过企业微信、家庭租户中继或 PushPlus 发送微信通知。"""
+    delivery = getattr(body, "wechat", None)
+    if delivery and (delivery.images or len(delivery.chunks) > 1):
+        return send_wechat_delivery(title, delivery.chunks, delivery.images)
+    if isinstance(body, RelayedWeChatReply):
+        with tempfile.TemporaryDirectory(prefix="jarvis-wechat-") as directory:
+            paths = []
+            for index, (name, blob) in enumerate(body.images):
+                path = Path(directory) / f"{index}-{name}"
+                path.write_bytes(blob)
+                paths.append(path)
+            return send_wechat_delivery(title, body.chunks, paths)
+
     from app.config import load_dotenv
 
     load_dotenv()
@@ -275,7 +332,7 @@ def send_wechat(
     except ValueError:
         proxy_requires_token = True
     if not primary_configured or (proxy_requires_token and not os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
-        ok, detail = _send_tenant_push(title, body, has_attachment=bool(image_path or file_path))
+        ok, detail = _send_tenant_push(title, body, image_path=image_path, file_path=file_path)
         if ok:
             return True, detail
         if detail:
@@ -291,6 +348,43 @@ def send_wechat(
     if not errors:
         return False, "未配置微信推送凭据（请在 .env 或 GitHub Secrets 填写 WECOM_* 或 PUSHPLUS_TOKEN）"
     return False, " | ".join(errors)
+
+
+def send_wechat_delivery(title: str, chunks: list[str], images: list[Path]) -> tuple[bool, str]:
+    """Send ordered, preformatted chunks and native images through one configured channel."""
+    from app.config import load_dotenv
+
+    load_dotenv()
+    primary = all(os.environ.get(key, "").strip() for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET"))
+    proxy = os.environ.get("WECOM_PROXY_URL", WECOM_ORIGIN).strip() or WECOM_ORIGIN
+    try:
+        direct = urllib.parse.urlsplit(proxy).hostname == urllib.parse.urlsplit(WECOM_ORIGIN).hostname
+    except ValueError:
+        direct = False
+    if primary and (direct or os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
+        return send_wecom_app("", "", chunks=chunks, images=images)
+    relay_url, tenant_enabled = get_relay_settings()
+    if relay_url and tenant_enabled:
+        parts = [chunks[start:start + MAX_CHUNKS] for start in range(0, len(chunks), MAX_CHUNKS)] or [[]]
+        for index, batch in enumerate(parts):
+            image = images[0] if images and index == len(parts) - 1 else None
+            result = _send_tenant_push("", "", chunks=batch, image_path=image)
+            if not result[0]:
+                return result
+        for image in images[1:]:
+            result = _send_tenant_push("", "", chunks=[], image_path=image)
+            if not result[0]:
+                return result
+        return result
+    for chunk in chunks:
+        result = send_pushplus("", chunk)
+        if not result[0]:
+            return result
+    for image in images:
+        result = send_pushplus(title, "", image_path=image)
+        if not result[0]:
+            return result
+    return result if chunks or images else (False, "没有可发送内容")
 
 
 def main() -> int:

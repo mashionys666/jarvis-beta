@@ -16,6 +16,7 @@ from core.identity import (
 )
 from core.paths import require_plain_path
 from core.peer_protocol import ATTACHMENT_LIMIT, ATTACHMENT_TYPES, valid_message_id
+from core.tenant_media import MAX_CHUNKS, encode_images
 
 
 class OwnerTasks:
@@ -71,8 +72,32 @@ class OwnerTasks:
             paths.append(path)
         return paths
 
-    def _reply(self, client, task: dict, text: str) -> None:
-        client.post("/api/tenant/reply", {"task_id": task["task_id"], "text": text[:8000]}, timeout=20)
+    def _reply(self, client, task: dict, reply: str | dict) -> None:
+        body = {"task_id": task["task_id"]}
+        if isinstance(reply, str):
+            client.post("/api/tenant/reply", {**body, "text": reply[:8000]}, timeout=20)
+            return
+        chunks, images = reply["chunks"], reply["images"]
+        first = chunks[:MAX_CHUNKS]
+        extra = chunks[MAX_CHUNKS:]
+        result = client.post("/api/tenant/reply", {
+            **body, "chunks": first, "images": [] if extra else images,
+        }, timeout=45 if images else 20)
+        if not extra or not result.get("wecom_delivered"):
+            return
+        for index in range(0, len(extra), MAX_CHUNKS):
+            if not client.post("/api/tenant/push", {"chunks": extra[index:index + MAX_CHUNKS]}, timeout=20).get("pushed"):
+                return
+        for image in images:
+            if not client.post("/api/tenant/push", {"image": image}, timeout=45).get("pushed"):
+                return
+
+    @staticmethod
+    def _reply_payload(text: str) -> str | dict:
+        delivery = getattr(text, "wechat", None)
+        if delivery is None or not delivery.chunks:
+            return str(text)
+        return {"chunks": delivery.chunks, "images": encode_images(delivery.images)}
 
     def handle(self, client, poll: dict, task: dict, *, tenant_bridge: bool) -> None:
         if not self._verify(client.url, poll, task):
@@ -99,14 +124,15 @@ class OwnerTasks:
             return
 
         def finish(text: str) -> None:
+            reply = self._reply_payload(text)
             with private_json_lock(self.receipts):
                 receipts = read_private_json(self.receipts, {})
                 if task_id not in receipts or receipts[task_id]["text"] is not None:
                     return
-                receipts[task_id]["text"] = text
+                receipts[task_id]["text"] = reply
                 write_private_json(self.receipts, receipts)
             try:
-                self._reply(client, task, text)
+                self._reply(client, task, reply)
             except RuntimeError:
                 pass
             if self.on_exchange is not None:

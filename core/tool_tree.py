@@ -1,0 +1,73 @@
+"""Deterministic tool exposure for unambiguous, first-round intents."""
+
+from __future__ import annotations
+
+import re
+
+TOOL_DOMAINS = {
+    "desk_schedule": frozenset({"todo_manage", "timer_remind", "plan_schedule"}),
+    "memory_vault": frozenset({"memory_drawer", "memory_recall", "memory_sync"}),
+    "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
+    "peer_diplomat": frozenset({"peer_send"}),
+    "system_worker": frozenset({"pc_control", "worker_ctl"}),
+    "evolve_scout": frozenset({"capability_scout", "skill_forge"}),
+}
+
+_PATTERNS = {
+    domain: re.compile(pattern, re.IGNORECASE)
+    for domain, pattern in {
+        "desk_schedule": (
+            r"待办|闹钟|提醒|顺延|计时|定时|计划|倒计时|排程|每天|每周|工作日|"
+            r"\b(?:to-?do|remind(?:er)?|alarm|timer|schedule|daily|weekly|defer|plan)s?\b"
+        ),
+        "memory_vault": (
+            r"记[个笔一]?账|开销|支出|备忘|上次[说聊提]|历史记录|回忆|整理记忆|记住|(?:上次|之前).{0,8}(?:聊|讲|学|记|说)|"
+            r"\b(?:memo|expense|ledger|remember|recall|history|memory)\b"
+        ),
+        "channels_push": (
+            r"微信|企业微信|企微|飞书|云盘|推送|"
+            r"\b(?:wechat|wecom|weixin|feishu|lark|push notification)\b"
+        ),
+        "peer_diplomat": (
+            r"配对管家|管家之间|(?:发|转告|告诉|回复).{0,14}(?:管家|贾维斯|星期五)|"
+            r"(?:管家|分身|星期五).{0,12}(?:传话|通信|配对|发消息|发条消息)|"
+            r"\b(?:peer|paired butler|another butler|other butler)\b"
+        ),
+        "system_worker": (
+            r"截图|截屏|剪贴板|关机|重启|锁屏|音量|进程|工单|工作分身|"
+            r"\b(?:screenshot|clipboard|shutdown|reboot|volume|worker)\b"
+        ),
+        "evolve_scout": (
+            r"能力缺口|自迭代|自演进|工作流|锻造技能|新技能|寻找技能|"
+            r"\b(?:skill forge|capability gap|workflow|self-evolution)\b"
+        ),
+    }.items()
+}
+_EXPLAIN = re.compile(
+    r"原理|是什么|什么是|为什么|(?:有|哪)(?:什么|些)?类型|区别|对比|怎么工作|讲讲|教我|"
+    r"长难句|怎么理解|示意图|流程图|画.{0,3}图|"
+    r"\b(?:what is|how does|explain|difference between|diagram|circuit)\b", re.IGNORECASE,
+)
+# Switching and explicit continuation may be expressed jointly with another request.
+_SESSION = re.compile(
+    r"切换|切回|换回|新话题|新对话|翻篇|\b(?:switch|reset topic|new topic)\b", re.IGNORECASE,
+)
+_SCOPE = 4096
+
+
+def prune_api_tools_for_turn(
+    user_text: str, exposed_names: set[str], *, retry_round: int = 0,
+) -> set[str]:
+    """Preserve the full advertised set when the request has no clear scope."""
+    if not user_text or not user_text.strip() or retry_round > 0 or len(user_text) > _SCOPE:
+        return set(exposed_names)
+    if _SESSION.search(user_text):
+        return set(exposed_names)
+    domains = {domain for domain, pattern in _PATTERNS.items() if pattern.search(user_text)}
+    if "peer_diplomat" in domains:
+        domains.add("desk_schedule")
+    if not domains and _EXPLAIN.search(user_text):
+        return set()
+    if not 1 <= len(domains) <= 2:
+        return set(exposed_names)
+    return exposed_names & set().union(*(TOOL_DOMAINS[domain] for domain in domains))

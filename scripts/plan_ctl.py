@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -53,6 +55,15 @@ def main() -> int:
     except (OSError, ValueError, OverflowError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    if args.action in {"defer", "pause", "resume", "remove", "update-progress"} and os.environ.get("JARVIS_TEST_MODE") != "1":
+        try:
+            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+            subprocess.Popen(
+                [sys.executable, "-m", "core.schedule.outbox_sync"], cwd=ROOT, **options,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass  # The desktop scheduler also retries the durable cancellation.
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

@@ -55,9 +55,9 @@
 
   /* === 实时架构蓝图弹窗（纯矢量 SVG） === */
   .arch-mask { position: fixed; inset: 0; z-index: 58; display: none; background: color-mix(in srgb, var(--bg) 80%, transparent); backdrop-filter: blur(10px); padding: 14px; }
-  .arch-mask.open { display: flex; }
+  .arch-mask.open { display: flex; justify-content: center; }
   .arch-shell {
-    flex: 1; display: flex; flex-direction: column; min-width: 0; border-radius: 18px; overflow: hidden;
+    flex: 1; display: flex; flex-direction: column; min-width: 0; max-width: 1440px; border-radius: 18px; overflow: hidden;
     background: var(--bg-deep); border: 1px solid rgba(var(--pri-rgb), 0.30);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
   }
@@ -76,11 +76,16 @@
   .arch-inspector b { color: var(--cyan); }
   .arch-inspector .mono { color: var(--pri); }
   .arch-card-rect { fill: var(--glass-hi); stroke: rgba(var(--pri-rgb), 0.28); stroke-width: 1; }
+  .arch-card-target { stroke: var(--pri); stroke-width: 2.5; }
   .arch-toggle { cursor: pointer; }
   .arch-toggle rect { fill: var(--glass-hi); stroke: rgba(var(--pri-rgb), 0.45); }
   .arch-toggle:hover rect { fill: color-mix(in srgb, var(--glass-hi), var(--acc) 24%); }
   .arch-toggle text { fill: var(--cyan); font-size: 15px; font-weight: 700; text-anchor: middle; pointer-events: none; }
   .arch-hit { fill: transparent; cursor: pointer; }
+  .arch-subdomain { cursor: pointer; }
+  .arch-subdomain rect { fill: rgba(var(--pri-rgb), 0.08); }
+  .arch-subdomain:hover rect, .arch-subdomain:focus-visible rect { fill: rgba(var(--pri-rgb), 0.16); stroke: var(--bd-hi); }
+  .arch-subdomain text { fill: var(--pri); font-size: 11px; font-weight: 600; pointer-events: none; }
   .arch-child-hit { fill: transparent; cursor: pointer; }
   .arch-child-hit:hover { fill: rgba(var(--pri-rgb), 0.10); }
   .arch-child-hit.sel { fill: rgba(var(--pri-rgb), 0.22); stroke: var(--bd-hi); }

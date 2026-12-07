@@ -516,6 +516,9 @@ class CustomApiRunner:
         on_progress: Callable[[str], None] | None = None,
         user_text: str | None = None,
         tainted: bool = False,
+        max_output_tokens: int | None = None,
+        retry_round: int = 0,
+        allow_tools: bool = True,
     ) -> str:
         import app.brain_config as _bc
 
@@ -563,7 +566,7 @@ class CustomApiRunner:
             user_text=user_turn_msg,
             image_parts=image_parts,
             use_proxy=spec["use_proxy"],
-            max_tokens=4096,
+            max_tokens=max_output_tokens or 4096,
             temperature=0.3,
             effort=str(getattr(route, "effort", "medium") or "medium"),
             timeout_sec=110.0,
@@ -580,6 +583,7 @@ class CustomApiRunner:
                 send, payload, endpoint=url, protocol=spec["protocol"],
                 user_text=prompt if user_text is None else user_text,
                 tainted=tainted or bool(attachments), on_status=on_progress,
+                retry_round=retry_round, allow_tools=allow_tools,
             )
         else:
             reply, _ms = await asyncio.to_thread(_bc.execute_protocol_call_sync, **inference)

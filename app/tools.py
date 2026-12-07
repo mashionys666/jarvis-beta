@@ -28,6 +28,7 @@ from core.paths import find_python_cli, get_data_dir, require_plain_path  # noqa
 from core.peer_settings import get_relay_settings  # noqa: E402
 from core.settings import get_setting, load_config_toml  # noqa: E402
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
+from core.tool_tree import prune_api_tools_for_turn  # noqa: E402
 from core.file_store import sha256_file  # noqa: E402
 from core.tool_audit import record_tool_call  # noqa: E402
 
@@ -541,14 +542,16 @@ def _api_tool_names(data_dir: Path | str | None = None) -> set[str]:
 
 
 def get_api_tool_schemas(
-    lang: str | None = None, *, format: str = "openai", data_dir: Path | str | None = None
+    lang: str | None = None, *, format: str = "openai", data_dir: Path | str | None = None,
+    user_text: str = "", retry_round: int = 0,
 ) -> list[dict]:
     """Render deterministic function tool definitions for the selected API."""
     if format not in {"openai", "anthropic", "gemini", "responses", "openai_responses"}:
         raise ValueError("Unsupported tool schema format")
     en = _eff_lang(lang) == "en"
     schemas = []
-    for name in sorted(_api_tool_names(data_dir)):
+    exposed = prune_api_tools_for_turn(user_text, _api_tool_names(data_dir), retry_round=retry_round)
+    for name in sorted(exposed):
         tool = TOOL_SPECS[name]
         actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}
         required_by_action = ", ".join(f"{action} ({', '.join(fields)})" for action, fields in actions.items() if fields)

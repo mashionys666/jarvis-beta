@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from time import time_ns
 from uuid import uuid4
 
 from core.file_store import file_lock, read_json, write_json
@@ -64,7 +65,7 @@ def add_plan(
     plan = {
         "id": uuid4().hex[:12], "title": title, "schedule": schedule, "start_date": starts.isoformat(),
         "mode": mode, "prompt": prompt, "progress": progress.strip(), "step_count": 0,
-        "skip_until": "", "last_run_date": "", "enabled": True,
+        "skip_until": "", "last_run_date": "", "enabled": True, "updated_at": time_ns(),
     }
     path = _path(data_dir)
     with _lock(path):
@@ -77,6 +78,16 @@ def add_plan(
 
 def list_plans(data_dir: Path | None = None) -> list[dict]:
     return read_json(_path(data_dir), [])
+
+
+def _mark_edited(plan: dict) -> None:
+    plan["updated_at"] = max(time_ns(), int(plan.get("updated_at", 0)) + 1)
+
+
+def _cancel_prepared(plan: dict, data_dir: Path | None) -> None:
+    from core.schedule.outbox_sync import cancel_plan_outbox
+
+    cancel_plan_outbox(plan["id"], data_dir=data_dir, rev=plan["updated_at"] - 1)
 
 
 def defer_plan(
@@ -92,19 +103,27 @@ def defer_plan(
         if plan["skip_until"]:
             base = max(base, date.fromisoformat(plan["skip_until"]) + timedelta(days=1))
         plan["skip_until"] = (base + timedelta(days=days - 1)).isoformat()
+        _mark_edited(plan)
         write_json(path, plans)
-        return plan
+    _cancel_prepared(plan, data_dir)
+    return plan
 
 
-def update_plan_progress(plan_id: str, progress_summary: str, *, data_dir: Path | None = None) -> dict:
+def update_plan_progress(
+    plan_id: str, progress_summary: str, *, data_dir: Path | None = None, scheduled: bool = False,
+) -> dict:
     path = _path(data_dir)
     with _lock(path):
         plans = read_json(path, [])
         plan = _find(plans, plan_id)
         plan["progress"] = progress_summary.strip() or plan["progress"]
         plan["step_count"] += 1
+        if not scheduled:
+            _mark_edited(plan)
         write_json(path, plans)
-        return plan
+    if not scheduled:
+        _cancel_prepared(plan, data_dir)
+    return plan
 
 
 def set_plan_enabled(query_or_id: str, enabled: bool, *, data_dir: Path | None = None) -> dict:
@@ -115,8 +134,10 @@ def set_plan_enabled(query_or_id: str, enabled: bool, *, data_dir: Path | None =
         if enabled and not plan["enabled"]:
             _ensure_capacity(plans)
         plan["enabled"] = enabled
+        _mark_edited(plan)
         write_json(path, plans)
-        return plan
+    _cancel_prepared(plan, data_dir)
+    return plan
 
 
 def remove_plan(query_or_id: str, *, data_dir: Path | None = None) -> dict:
@@ -125,11 +146,13 @@ def remove_plan(query_or_id: str, *, data_dir: Path | None = None) -> dict:
         plans = read_json(path, [])
         plan = _find(plans, query_or_id)
         plans.remove(plan)
+        _mark_edited(plan)
         write_json(path, plans)
-        return plan
+    _cancel_prepared(plan, data_dir)
+    return plan
 
 
-def _is_due(plan: dict, now: datetime) -> bool:
+def is_due(plan: dict, now: datetime) -> bool:
     today = now.date().isoformat()
     if not plan["enabled"] or today < plan["start_date"] or today <= plan["skip_until"] or today == plan["last_run_date"]:
         return False
@@ -141,7 +164,7 @@ def _is_due(plan: dict, now: datetime) -> bool:
 
 
 def collect_due_plans(now: datetime, data_dir: Path | None = None) -> list[dict]:
-    return [plan for plan in list_plans(data_dir) if _is_due(plan, now)]
+    return [plan for plan in list_plans(data_dir) if is_due(plan, now)]
 
 
 def claim_due_plan(plan_id: str, now: datetime, *, data_dir: Path | None = None) -> dict | None:
@@ -150,8 +173,48 @@ def claim_due_plan(plan_id: str, now: datetime, *, data_dir: Path | None = None)
     with _lock(path):
         plans = read_json(path, [])
         for plan in plans:
-            if plan["id"] == plan_id and _is_due(plan, now):
+            if plan["id"] == plan_id and is_due(plan, now):
                 plan["last_run_date"] = now.date().isoformat()
                 write_json(path, plans)
                 return plan
     return None
+
+def apply_delivery_receipts(
+    receipts: list[dict], *, data_dir: Path | None = None, revisions: dict[str, int] | None = None,
+) -> list[dict]:
+    """Apply each occurrence at most once under the same lock as local claiming."""
+    valid = []
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            continue
+        try:
+            plan_id, due_key = receipt["plan_id"], receipt["due_key"]
+            if not isinstance(plan_id, str) or date.fromisoformat(due_key).isoformat() != due_key:
+                continue
+            if not isinstance(receipt.get("item_id"), str):
+                continue
+            valid.append(receipt)
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not valid:
+        return []
+    path = _path(data_dir)
+    applied = []
+    with _lock(path):
+        plans = read_json(path, [])
+        by_id = {plan["id"]: plan for plan in plans}
+        for receipt in sorted(valid, key=lambda item: item["due_key"]):
+            plan = by_id.get(receipt["plan_id"])
+            if plan is None or receipt["due_key"] <= plan["last_run_date"]:
+                continue
+            plan["last_run_date"] = receipt["due_key"]
+            if plan["mode"] == "agent_prompt":
+                progress = receipt.get("progress")
+                revision = (revisions or {}).get(receipt["item_id"])
+                if isinstance(progress, str) and progress.strip() and revision in (None, plan.get("updated_at", 0)):
+                    plan["progress"] = progress.strip()[:500]
+                plan["step_count"] += 1
+            applied.append(receipt)
+        if applied:
+            write_json(path, plans)
+    return applied

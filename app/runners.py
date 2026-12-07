@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import asyncio
 import json
 import logging
@@ -629,6 +631,9 @@ class CodexRunner:
         _b.append_blackbox("Codex 无痕会话重置", f"- reason: {reason}\n- cleared_turns: {turns}")
 
 
+_DOMESTIC_OUTPUT_LIMIT: ContextVar[int | None] = ContextVar("domestic_output_limit", default=None)
+
+
 class DomesticOpenAIRunner:
     """通过标准库 urllib 访问备用推理服务，兼容 DeepSeek / 智谱 / 硅基流动 / 通义千问 / Ollama。"""
 
@@ -644,6 +649,9 @@ class DomesticOpenAIRunner:
         self, url: str, api_key: str, model: str, messages: list[dict], *, tools: list[dict] | None = None,
     ) -> dict:
         payload = {"model": model, "messages": messages, "temperature": 0.4}
+        limit = _DOMESTIC_OUTPUT_LIMIT.get()
+        if limit is not None:
+            payload["max_tokens"] = limit
         if tools:
             payload["tools"] = tools
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -672,6 +680,9 @@ class DomesticOpenAIRunner:
         on_progress: Callable[[str], None] | None = None,
         user_text: str | None = None,
         tainted: bool = False,
+        max_output_tokens: int | None = None,
+        retry_round: int = 0,
+        allow_tools: bool = True,
     ) -> str:
         import app.backends as _b
 
@@ -715,12 +726,20 @@ class DomesticOpenAIRunner:
 
         def send(request: dict) -> dict:
             kwargs = {"tools": request["tools"]} if "tools" in request else {}
-            return self._call_sync(url, api_key, model, request["messages"], **kwargs)
+            token = _DOMESTIC_OUTPUT_LIMIT.set(request.get("max_tokens"))
+            try:
+                return self._call_sync(url, api_key, model, request["messages"], **kwargs)
+            finally:
+                _DOMESTIC_OUTPUT_LIMIT.reset(token)
 
+        payload = {"messages": messages}
+        if max_output_tokens is not None:
+            payload["max_tokens"] = max_output_tokens
         reply = await run_api_tool_loop(
-            send, {"messages": messages}, endpoint=url,
+            send, payload, endpoint=url,
             user_text=prompt if user_text is None else user_text,
             tainted=tainted or bool(attachments), on_status=on_progress,
+            retry_round=retry_round, allow_tools=allow_tools,
         )
         self._recent_turns.append((prompt, reply))
         if len(self._recent_turns) > 3:
@@ -751,6 +770,8 @@ class OpenAIWatergateRunner:
         guard_alerts: list[str],
         attachments: list[Path] | None = None,
         recent_handoff: str = "",
+        *,
+        max_output_tokens: int | None = None,
     ) -> str:
         import app.backends as _b
 
@@ -793,7 +814,7 @@ class OpenAIWatergateRunner:
             user_message=user_turn_msg,
             system_instruction=sys_prompt,
             effort=route.effort,
-            max_output_tokens=4096,
+            max_output_tokens=max_output_tokens or 4096,
             temperature=0.3,
             timeout_sec=120.0,
             is_deep=is_deep,

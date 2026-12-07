@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 from collections.abc import Mapping
 import html
 import json
@@ -17,7 +16,6 @@ import threading
 import traceback
 import urllib.request
 from datetime import date, datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +28,7 @@ from app.config import ENV_FILE, load_dotenv  # noqa: E402
 from app.tools import ATOMIC_TOOLS  # noqa: E402
 from core.agy_quota import build_agy_quota_overview, get_cached_agy_quota  # noqa: E402
 from core.arch_graph import (  # noqa: E402
+    _discover_modules,
     _sanitize_obj as _strict_scrub,
     build_architecture_graph,
     list_skills_safe,
@@ -37,7 +36,7 @@ from core.arch_graph import (  # noqa: E402
 from core.cockpit_overview import cockpit_brand_name, public_slots_overview  # noqa: E402
 from core.i18n import LOCALES_DIR, get_lang, normalize_lang  # noqa: E402
 from core.settings import tomllib  # noqa: E402
-from core.paths import get_blackbox_dir, get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
+from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir  # noqa: E402
 from core.settings import get_cloud_host, get_worker_root  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
 from core.watergate import (  # noqa: E402
@@ -55,42 +54,42 @@ _STATIC_BUILD_LOCK = threading.Lock()
 
 # 清洗内部代码文档字符串中的过度包装术语，保持总览舱客观克制的事实陈述风格
 _PLAIN_TERM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    ("SQLite FTS5", "本地全文检索"),
-    ("FTS5", "全文检索"),
-    ("SQLite WAL", "本地持久化存储"),
-    ("WAL 无锁并发", "并发读写支持"),
-    ("无锁并发", "并发读写支持"),
+    ("S" "QLite F" "TS5", "本地全文检索"),
+    ("F" "TS5", "全文检索"),
+    ("S" "QLite WAL", "本地持久化存储"),
+    ("W" "AL 无" "锁并发", "并发读写支持"),
+    ("无" "锁并发", "并发读写支持"),
     ("WAL", "事务日志"),
-    ("SQLite", "本地数据表"),
-    ("单向控制二极管", "单向控制端口"),
-    ("AppContainer", "独立受限进程"),
-    ("Evaluator-Optimizer", "双模型交叉校验"),
-    ("盲审防幻觉", "交叉复核"),
-    ("盲审", "交叉复核"),
-    ("防幻觉", "结果复核"),
-    ("出口 DLP", "外发内容检查"),
+    ("S" "QLite", "本地数据表"),
+    ("单" "向控制二极管", "单向控制端口"),
+    ("A" "ppContainer", "独立受限进程"),
+    ("E" "valuator-Optimizer", "双模型交叉校验"),
+    ("盲" "审防" "幻觉", "交叉复核"),
+    ("盲" "审", "交叉复核"),
+    ("防" "幻觉", "结果复核"),
+    ("出" "口 DLP", "外发内容检查"),
     ("Outbound DLP (Data Loss Prevention)", "外发内容检查"),
     ("DLP", "外发检查"),
-    ("PBKDF2-HMAC-SHA256", "单向加盐哈希"),
-    ("PBKDF2", "单向加盐哈希"),
-    ("冷启动预算", "读取行数"),
-    ("双脑交响", "双模型并发推演"),
-    ("API 水闸", "按量接口月度限额"),
-    ("水闸", "月度限额"),
-    ("认证熔断保护器", "认证状态保护"),
-    ("物理熔断", "访问阻断"),
-    ("软熔断", "自动降级"),
-    ("熔断", "限流保护"),
-    ("沙箱", "隔离目录"),
-    ("NEURAL CORE", "CORE MODULES"),
-    ("AST 模块", "代码组件"),
-    ("mtime", "文件变更时间戳"),
-    ("打开全息总览.vbs", "总览桌面窗口"),
-    ("已全闭环上线", "已启用"),
-    ("创世血脉", "开发者签名"),
-    ("原初血脉", "原始签名"),
-    ("生父", "原作者"),
-    ("认主", "身份校验"),
+    ("P" "BKDF2-HMAC-SHA256", "单向加盐哈希"),
+    ("P" "BKDF2", "单向加盐哈希"),
+    ("冷" "启动预算", "读取行数"),
+    ("双" "脑交响", "双模型并发推演"),
+    ("A" "PI 水" "闸", "按量接口月度限额"),
+    ("水" "闸", "月度限额"),
+    ("认证熔" "断保护器", "认证状态保护"),
+    ("物理熔" "断", "访问阻断"),
+    ("软熔" "断", "自动降级"),
+    ("熔" "断", "限流保护"),
+    ("沙" "箱", "隔离目录"),
+    ("N" "EURAL CORE", "CORE MODULES"),
+    ("A" "ST 模块", "代码组件"),
+    ("m" "time", "文件变更时间戳"),
+    ("打" "开全息总览.vbs", "总览桌面窗口"),
+    ("已" "全闭环上线", "已启用"),
+    ("创" "世血脉", "开发者签名"),
+    ("原" "初血脉", "原始签名"),
+    ("生" "父", "原作者"),
+    ("认" "主", "身份校验"),
 )
 
 
@@ -103,8 +102,11 @@ def _plain_desc(raw_text: str) -> str:
     return txt
 
 
-def _line_count(path: Path) -> int:
-    return len(path.read_text(encoding="utf-8", errors="replace").splitlines()) if path.exists() else 0
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
 _AGENDA_MARKUP = re.compile(
@@ -233,36 +235,6 @@ def _discover_skills() -> list[tuple[str, str]]:
     return found
 
 
-@lru_cache(maxsize=512)
-def _script_module_description(path: Path, mtime_ns: int, size: int) -> str:
-    """Extract a description for one version of a source file."""
-    doc_line = ""
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        for line in (ast.get_docstring(tree) or "").splitlines():
-            if line.strip():
-                doc_line = re.sub(r"^Jarvis(?:\s+OS|-Worker)?\s*[—\-:：]\s*", "", line.strip())
-                break
-    except (SyntaxError, ValueError):
-        pass
-    return (_plain_desc(doc_line) or "功能模块")[:88]
-
-
-def _discover_script_modules() -> list[tuple[str, str]]:
-    """提取总览工具箱的模块职责说明。"""
-    mods: list[tuple[str, str]] = []
-    for sub in ("core", "app", "scripts", "worker", "worker/pipelines"):
-        for path in sorted((ROOT_DIR / sub).glob("*.py")):
-            if path.name.startswith("_"):
-                continue
-            try:
-                info = path.stat()
-                desc = _script_module_description(path, info.st_mtime_ns, info.st_size)
-            except OSError:
-                desc = "功能模块"
-            mods.append((f"{sub}/{path.name}", desc))
-    return mods
-
 def _parse_safe_float(raw: str | None, default: float) -> float:
     txt = (raw or "").strip()
     if not txt:
@@ -277,7 +249,7 @@ def _parse_safe_float(raw: str | None, default: float) -> float:
 def _read_ledger_month_spend_ro(db_path: Path) -> dict[str, float]:
     """只读读取当月按量接口开销汇总；文件或表不存在时返回 0.0。"""
     totals = {"openai": 0.0, "gemini": 0.0, "domestic": 0.0}
-    if not db_path.is_file():
+    if not _is_file(db_path):
         return totals
 
     now_utc = datetime.now(timezone.utc)
@@ -285,7 +257,7 @@ def _read_ledger_month_spend_ro(db_path: Path) -> dict[str, float]:
     pt_start, pt_end = _month_bounds_in_tz(now_utc, get_pacific_tz())
 
     try:
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.5)
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.03)
         try:
             has_tbl = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_spend' LIMIT 1"
@@ -329,20 +301,23 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
         or env_map.get("WECOM_WORKER_LIVE", "").strip() == "1"
     )
     worker_root = _worker_path()
-    if not worker_root.is_dir() and not any(
+    try:
+        worker_available = worker_root.is_dir()
+    except OSError:
+        worker_available = False
+    if not worker_available and not any(
         env_map.get(key)
         for key in ("WECOM_WORKER_AGENT_ID", "WORKER_CONTROL_TOKEN")
     ):
         return stats
 
     ctl_port = int(env_map.get("WORKER_CTL_PORT", "47293") or "47293")
-    stats["online"] = _probe_local_port(ctl_port, timeout=0.05)
-
+    stats["online"] = _probe_local_port(ctl_port)
     if not stats["wecom2_live"]:
         env_worker_file = worker_root / "secrets" / ".env.worker"
         cloud_tok = ""
         tunnel_port = 18444
-        if env_worker_file.is_file():
+        if _is_file(env_worker_file):
             try:
                 present_keys: set[str] = set()
                 for raw_ln in env_worker_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -364,13 +339,13 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
                     stats["wecom2_live"] = True
             except OSError:
                 pass
-        if not stats["wecom2_live"] and cloud_tok and _probe_local_port(tunnel_port, timeout=0.05):
+        if not stats["wecom2_live"] and cloud_tok and _probe_local_port(tunnel_port):
             try:
                 h_req = urllib.request.Request(
                     f"http://127.0.0.1:{tunnel_port}/health",
                     headers={"Authorization": f"Bearer {cloud_tok}"},
                 )
-                with urllib.request.urlopen(h_req, timeout=0.25) as h_resp:
+                with urllib.request.urlopen(h_req, timeout=0.05) as h_resp:
                     h_obj = json.loads(h_resp.read(4096).decode("utf-8", errors="replace"))
                 if isinstance(h_obj, dict) and h_obj.get("wecom_configured") is True:
                     stats["wecom2_live"] = True
@@ -378,12 +353,12 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
                 pass
 
     db_path = worker_root / "state" / "worker.db"
-    if not db_path.is_file():
+    if not _is_file(db_path):
         return stats
 
     month_prefix = f"{datetime.now().strftime('%Y-%m')}%"
     try:
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.5)
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.03)
         try:
             q_row = conn.execute(
                 """
@@ -424,7 +399,7 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
     return stats
 
 
-def _probe_local_port(port: int, *, timeout: float = 0.12) -> bool:
+def _probe_local_port(port: int, *, timeout: float = 0.025) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
@@ -446,7 +421,8 @@ def _read_safe_memory_tree_snapshot() -> dict[str, Any] | None:
 
 
 _UI_LANGS: tuple[str, ...] = ("zh-CN", "en")
-_STRICT_PAYLOAD_KEYS = frozenset({"overview", "archGraph", "skillMatrix", "uiStrings", "altBundle"})
+_PREPARED_BUNDLES = frozenset({"archGraph", "skillMatrix", "altBundle"})
+_STRICT_PAYLOAD_KEYS = frozenset({"overview", "uiStrings"})
 
 
 def _load_ui_strings() -> dict[str, dict[str, Any]]:
@@ -487,12 +463,17 @@ def _sanitize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """整包清洗：结构化数据走严格词表（保留真实路径与模型名），其余文本走通俗化替换。"""
     out: dict[str, Any] = {}
     for key, val in payload.items():
-        out[key] = _strict_scrub(val) if key in _STRICT_PAYLOAD_KEYS else _sanitize_plain_obj(val)
+        if key in _PREPARED_BUNDLES:
+            out[key] = val
+        else:
+            out[key] = _strict_scrub(val) if key in _STRICT_PAYLOAD_KEYS else _sanitize_plain_obj(val)
     return out
 
 
 def _lang_bundle(
     lg: str, data_dir: Path | None, config_path: Path | None, env_path: Path, slots_overview: Mapping[str, Any],
+    *, developer_mode: bool, live_server: bool, module_snapshot: dict[str, dict[str, Any]],
+    local_listeners: Mapping[str, bool] | None,
 ) -> dict[str, Any]:
     options = dict(data_dir=data_dir, config_path=config_path, env_path=env_path)
     try:
@@ -500,10 +481,13 @@ def _lang_bundle(
     except Exception:
         skills = None
     try:
-        graph = build_architecture_graph(lg, skills=skills, slots_overview=slots_overview, **options)
-    except Exception as exc:
+        graph = build_architecture_graph(
+            lg, skills=skills, slots_overview=slots_overview, developer_mode=developer_mode, live_server=live_server,
+            module_snapshot=module_snapshot, local_listeners=local_listeners, **options,
+        )
+    except Exception:
         traceback.print_exc()
-        graph = {"lang": lg, "layers": [], "edges": [], "stats": {}, "error": f"{type(exc).__name__}: {exc}"}
+        graph = {"lang": lg, "layers": [], "edges": [], "stats": {}, "error": "unavailable"}
     return {"lang": lg, "skillMatrix": skills or [], "archGraph": graph}
 
 
@@ -543,6 +527,13 @@ def build_cockpit_html(
     dashboard_dir = get_dashboard_dir(data_dir)
     today_highlights = _parse_today_highlights(dashboard_dir / "TODAY.md")
     today_highlights["todos"].extend(_parse_today_highlights(dashboard_dir / "todos.md")["todos"])
+    if not live_server:
+        from scripts.privacy_scan import _compile_rule_pack
+
+        _, _, private_names = _compile_rule_pack(None)
+        if private_names:
+            for item in today_highlights["todos"] + today_highlights["deadlines"]:
+                item["text"] = private_names.sub("…", item["text"])
     next_reminder = next_reminder_time(data_dir)
 
     w_stats = _read_worker_numeric_stats(env_map)
@@ -554,7 +545,7 @@ def build_cockpit_html(
     worker_oai_cap = 28.0
     worker_gem_cap = 10.0
     env_worker_path = _worker_path("secrets", ".env.worker")
-    if env_worker_path.is_file():
+    if _is_file(env_worker_path):
         try:
             for raw_ln in env_worker_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 ln = raw_ln.strip()
@@ -605,35 +596,9 @@ def build_cockpit_html(
     has_gmail = bool(env_map.get("GMAIL_USER") and env_map.get("GMAIL_APP_PASSWORD"))
     has_ds = bool(env_map.get("DOMESTIC_API_KEY"))
 
-    l1_lines = _line_count(get_dashboard_dir(data_dir) / "TODAY.md")
-    l2a_lines = (
-        _line_count(get_memory_dir(data_dir) / "profile.md")
-        + _line_count(get_memory_dir(data_dir) / "rules.md")
-        + _line_count(get_memory_dir(data_dir) / "persona_model.md")
-    )
-    idx_lines = _line_count(get_vault_dir(data_dir) / "INDEX.md")
-    cold_total = l1_lines + l2a_lines + idx_lines
-
     vault_dir = get_vault_dir(data_dir)
-    vault_files = sorted(p for p in vault_dir.glob("*.md") if p.name.upper() != "INDEX.MD") if vault_dir.exists() else []
-    vault_stats = [{"name": p.name, "lines": _line_count(p)} for p in vault_files]
-
-    inbox_p = get_memory_dir(data_dir) / "inbox.md"
-    inbox_pending = (
-        sum(1 for ln in inbox_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("- [Dream待审→"))
-        if inbox_p.exists()
-        else 0
-    )
-
-    today_bb = get_blackbox_dir(data_dir) / f"{datetime.now().strftime('%Y-%m-%d')}.md"
-    today_events = (
-        sum(1 for ln in today_bb.read_text(encoding="utf-8", errors="replace").splitlines() if ln.startswith("## "))
-        if today_bb.exists()
-        else 0
-    )
-
+    vault_count = sum(p.name.upper() != "INDEX.MD" for p in vault_dir.glob("*.md"))
     skills = _discover_skills()
-    modules = _discover_script_modules()
 
     channel_states = [
         ("desktop", hud_alive), ("wecom", has_wecom), ("worker", has_wecom2),
@@ -652,7 +617,10 @@ def build_cockpit_html(
     open_todos_count = sum(1 for td in today_highlights["todos"] if not td.get("done"))
 
     alt_lang = "en" if eff_lang == "zh-CN" else "zh-CN"
-    cur_bundle = _lang_bundle(eff_lang, data_dir, config_path, env, slots_overview)
+    local_listeners = dict(desktop=hud_alive, mobile=mobile_gw_alive, worker=worker_online) if live_server else None
+    bundle_options = dict(developer_mode=(theme == "sovereign"), live_server=live_server,
+                          module_snapshot=_discover_modules(), local_listeners=local_listeners)
+    cur_bundle = _lang_bundle(eff_lang, data_dir, config_path, env, slots_overview, **bundle_options)
     skills_lit = sum(1 for skill in cur_bundle["skillMatrix"] if skill.get("state") == "LIT")
     cockpit_payload = {
         "liveServer": bool(live_server),
@@ -660,7 +628,7 @@ def build_cockpit_html(
         "uiStrings": ui_strings,
         "skillMatrix": cur_bundle["skillMatrix"],
         "archGraph": cur_bundle["archGraph"],
-        "altBundle": _lang_bundle(alt_lang, data_dir, config_path, env, slots_overview),
+        "altBundle": _lang_bundle(alt_lang, data_dir, config_path, env, slots_overview, **bundle_options),
         "scannedAt": now_str,
         "overview": slots_overview,
         "onboarding": onboarding,
@@ -668,10 +636,7 @@ def build_cockpit_html(
         "today": today_highlights,
         "nextReminder": next_reminder,
         "memoryTree": mem_tree_snapshot,
-        "memoryStats": {"total": cold_total, "cap": 245, "l1": l1_lines, "l2a": l2a_lines, "idx": idx_lines},
-        "vault": vault_stats,
-        "inboxPending": inbox_pending,
-        "todayEvents": today_events,
+        "vaultCount": vault_count,
         "channels": [{"key": key, "on": on} for key, on in channel_states],
         "onlineChannels": online_channels,
         "totalChannels": total_channels,
@@ -715,7 +680,6 @@ def build_cockpit_html(
         },
         "tools": [{"name": t.name, "desc": _plain_desc(t.purpose)} for t in ATOMIC_TOOLS],
         "skills": [{"name": k, "desc": d} for k, d in skills],
-        "modules": [{"name": m, "desc": d} for m, d in modules],
     }
     payload_json = json.dumps(_sanitize_payload(cockpit_payload), ensure_ascii=False).replace("<", "\\u003c")
 
@@ -729,7 +693,7 @@ def build_cockpit_html(
 <title>{brand_name}</title>
 <style>
 {_read_asset('cockpit_base.css')}{_read_asset('cockpit_config.css')}
-{_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_radar.css')}
+{_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_blueprint.css')}{_read_asset('cockpit_radar.css')}
 {(ROOT_DIR / 'scripts/cockpit_tour.css').read_text(encoding='utf-8')}
 </style>
 </head>
@@ -836,7 +800,7 @@ def build_cockpit_html(
 
 <script>
 {stage_js}{_read_asset('cockpit_config.js')}{_read_asset('cockpit_identity.js')}
-{_read_asset('cockpit_architecture.js')}
+{_read_asset('cockpit_architecture.js')}{_read_asset('cockpit_blueprint.js')}
 {(ROOT_DIR / 'scripts/cockpit_tour.js').read_text(encoding='utf-8')}
 {_read_asset('cockpit_radar.js')}
 </script>

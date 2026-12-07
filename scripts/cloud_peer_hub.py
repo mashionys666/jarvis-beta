@@ -29,9 +29,11 @@ from core.peer_protocol import (
     tenant_slot_for_instance, valid_message_id, valid_tenant_slot, validate_envelope, verify_envelope_signature, verify_peer_card,
 )
 from core.triage_guard import extract_trusted_header
+from core.tenant_media import MAX_BODY_BYTES, decode_images, trim_message, validate_chunks
+from scripts.cloud_peer_outbox import OutboxDispatcher, OutboxRejected
 from scripts.cloud_peer_wecom import (
     OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
-    probe_tenant_wecom_app, push_owner, tenant_public_metadata,
+    probe_tenant_wecom_app, push_delivery, push_owner, tenant_public_metadata,
 )
 
 _OWNER = re.compile(r"[^\s|,;\x00-\x1f\x7f]{1,128}")
@@ -44,6 +46,7 @@ _DIPLOMAT = "/api/diplomat/"
 _TENANT = "/api/tenant/"
 _WECOM = "/wecom/tenant/"
 _TENANT_MANAGEMENT = {"tenant/info", "tenant/upsert", "tenant/test-push"}
+_OUTBOX = {"outbox/upsert", "outbox/cancel", "outbox/receipts"}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, card TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS primary_binding (singleton INTEGER PRIMARY KEY CHECK (singleton=1), id TEXT NOT NULL);
@@ -194,6 +197,13 @@ class PeerHub:
         self._bound_primary = self._primary() if not self._configured_primary() and self._ledger.is_file() else None
         self._owners = OwnerQueue(self.data_dir, self._changed, self.wecom, self.offline, self._binding,
                                   max(0, min(task_timeout, 120)), ENVELOPE_TTL)
+        self._outbox = OutboxDispatcher(self._db, self._binding, self.wecom)
+
+    def resume_outbox(self) -> None:
+        """Restore existing due work at service startup, even before a desktop reconnects."""
+        if self._ledger.is_file():
+            self._ensure()
+            self._outbox.start()
 
     @contextmanager
     def _db(self, *, write=False):
@@ -226,6 +236,7 @@ class PeerHub:
             self._thread.start()
 
     def close(self) -> None:
+        self._outbox.close()
         with self._changed:
             self._closed = True
             self._changed.notify_all()
@@ -462,27 +473,40 @@ class PeerHub:
 
     def _reply(self, instance_id: str, data: dict) -> dict:
         task_id, text = data.get("task_id"), data.get("text")
-        if (set(data) - {"task_id", "text", "instance_id"} or not valid_message_id(task_id)
-                or not isinstance(text, str) or not text.strip() or len(text) > TEXT_LIMIT):
+        if set(data) - {"task_id", "text", "chunks", "images", "instance_id"} or not valid_message_id(task_id):
             raise _Rejected(400, "invalid_reply")
+        if "chunks" in data:
+            chunks = validate_chunks(data["chunks"])
+        elif isinstance(text, str) and text.strip() and len(text) <= TEXT_LIMIT:
+            chunks = [trim_message(text)]
+        else:
+            raise _Rejected(400, "invalid_reply")
+        images = decode_images(data.get("images", []))
         tenant = self._tenant(instance_id)
         if not tenant or not self._owners.take_reply(tenant, task_id):
             raise _Rejected(404, "task_unavailable")
-        return {"wecom_delivered": push_owner(self.wecom, tenant, text)}
+        return {"wecom_delivered": push_delivery(self.wecom, tenant, chunks, images)}
 
     def _push(self, tenant: dict, data: dict) -> dict:
-        title, body = data.get("title"), data.get("body")
-        if data.keys() != {"title", "body"} or not isinstance(title, str) or not isinstance(body, str) or not body.strip():
+        title, body = data.get("title", ""), data.get("body", "")
+        if set(data) - {"title", "body", "chunks", "image", "instance_id"} or not isinstance(title, str) or not isinstance(body, str):
             raise _Rejected(400, "invalid_tenant_push")
-        title = title.strip()
-        text = (f"【{title}】\n{body.strip()}" if title else body.strip()).encode("utf-8")[:2000].decode("utf-8", errors="ignore")
+        images = decode_images([data["image"]] if "image" in data else [], maximum=1)
+        if "chunks" in data:
+            chunks = validate_chunks(data["chunks"], allow_empty=bool(images))
+        elif body.strip():
+            chunks = [trim_message(f"【{title.strip()}】\n{body.strip()}" if title.strip() else body.strip())]
+        elif images:
+            chunks = []
+        else:
+            raise _Rejected(400, "invalid_tenant_push")
         with self._push_lock:
             now = time.monotonic()
             times = [ts for ts in self._push_times.get(tenant["instance_id"], ()) if now - ts < 86400]
             if len(times) >= 48 or (len(times) >= 12 and now - times[-12] < 3600):
                 raise _Rejected(429, "tenant_push_rate_limited")
             self._push_times[tenant["instance_id"]] = [*times, now]
-        return {"pushed": push_owner(self.wecom, tenant, text)}
+        return {"pushed": push_delivery(self.wecom, tenant, chunks, images)}
 
     def _ack(self, instance_id: str, data: dict) -> dict:
         msg_id = data.get("msg_id")
@@ -635,7 +659,7 @@ class PeerHub:
             except (OSError, sqlite3.Error):
                 handler._send_text(503, "temporarily_unavailable")
             return True
-        routes = {*(_TENANT + operation for operation in ("poll", "reply", "push")), _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
+        routes = {*(_TENANT + operation for operation in {"poll", "reply", "push"} | _OUTBOX), _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
                   _DIPLOMAT + "register-self", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
         if route not in routes and route not in {_DIPLOMAT + operation for operation in _TENANT_MANAGEMENT}:
             return False
@@ -643,16 +667,31 @@ class PeerHub:
         try:
             if method != "POST" and not (method == "GET" and operation == "pair/status"):
                 raise _Rejected(405, "method_not_allowed")
-            raw = _body(handler, {"send": _SEND_LIMIT, "push": 16 * 1024}.get(operation, 64 * 1024))
-            data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
+            limit = MAX_BODY_BYTES if operation in {"reply", "push", "outbox/upsert"} else 64 * 1024
+            raw = _body(handler, _SEND_LIMIT if operation == "send" else limit)
+            try:
+                data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
+            except (ValueError, RecursionError):
+                if operation == "push" and len(raw) > 16 * 1024:
+                    raise _Rejected(413, "body_too_large") from None
+                raise
             if not isinstance(data, dict):
                 raise _Rejected(400, "invalid_json_body")
+            if operation == "push" and len(raw) > 16 * 1024 and not data.keys() & {"chunks", "image"}:
+                raise _Rejected(413, "body_too_large")
             if operation != "push":
                 self._ensure()
             instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
-            if route.startswith(_TENANT) and (tenant := self._tenant(instance_id)) is None:
-                raise _Rejected(403, "tenant_required")
-            if operation in {"poll", "inbox"}:
+            if route.startswith(_TENANT):
+                tenant = self._binding(instance_id) if operation in _OUTBOX else self._tenant(instance_id)
+                if tenant is None:
+                    raise _Rejected(403, "tenant_required")
+            if operation in _OUTBOX:
+                self._outbox.start()
+                action = {"outbox/upsert": self._outbox.upsert, "outbox/cancel": self._outbox.cancel,
+                          "outbox/receipts": self._outbox.receipts}[operation]
+                result = action(tenant, data)
+            elif operation in {"poll", "inbox"}:
                 result = self._poll(instance_id, data)
             elif operation == "reply":
                 result = self._reply(instance_id, data)
@@ -671,6 +710,8 @@ class PeerHub:
             handler._send_json(200, {"ok": True, **result})
         except _Rejected as exc:
             handler._send_json(exc.status, {"ok": False, "error": exc.error})
+        except OutboxRejected as exc:
+            handler._send_json(exc.status, {"ok": False, "error": str(exc)})
         except WeComSetupError as exc:
             handler._send_json(400, {"ok": False, "error": str(exc)})
         except (ValueError, TypeError, RecursionError):

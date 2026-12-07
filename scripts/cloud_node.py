@@ -53,7 +53,7 @@ from scripts.cloud_runtime import (  # noqa: E402
     spool_worker_callback, write_waf_event,
 )
 from scripts.mail_watch import get_active_pending_followups, resolve_pending_followups  # noqa: E402
-from scripts.notify_wechat import WECOM_ORIGIN, send_wechat  # noqa: E402
+from scripts.notify_wechat import WECOM_ORIGIN, read_desktop_wechat_reply, send_wechat  # noqa: E402
 from scripts.wecom_crypto import parse_encrypted_post, verify_echostr  # noqa: E402
 
 DESKTOP_TUNNEL_BASE = "http://127.0.0.1:47292"
@@ -677,11 +677,8 @@ def _answer_payload_unified(payload: dict, fallback_text: str, secret_token: str
     desk = _try_forward_to_desktop(raw, secret_token, timeout_sec=255, is_wechat=True)
     if desk is None and _SENTINEL.is_online() and _should_auto_wake_desktop(fallback_text, require_desktop=require_desktop):
         desk = _try_wake_desktop_and_retry(raw, secret_token, is_wechat=True)
-    if desk is not None:
-        if desk.get("async_handoff"):
-            return str(desk.get("reply") or "")
-        if desk.get("reply"):
-            return str(desk["reply"])
+    if desk and (desk.get("async_handoff") or desk.get("reply")):
+        return read_desktop_wechat_reply(desk)
     if require_desktop:
         return _RAW_MEDIA_OFFLINE_REPLY
     return _cloud_deepseek_fallback(fallback_text, raw_user_text=fallback_text)
@@ -743,11 +740,8 @@ def _answer_with_staged_attachments(
         has_attachments=True,
     ):
         desk = _try_wake_desktop_and_retry(raw, secret_token, is_wechat=True)
-    if desk is not None:
-        if desk.get("async_handoff"):
-            return str(desk.get("reply") or "")
-        if desk.get("reply"):
-            return str(desk["reply"])
+    if desk and (desk.get("async_handoff") or desk.get("reply")):
+        return read_desktop_wechat_reply(desk)
 
     if audio_items and not clean_q:
         return _RAW_MEDIA_OFFLINE_REPLY
@@ -1625,10 +1619,10 @@ def main() -> int:
         raise RuntimeError("缺少 JARVIS_MOBILE_TOKEN")
     guard = _RateGuard()
     conn_guard = _ConnectionGuard()
-    handler_cls = make_cloud_handler(token, guard, conn_guard)
-
+    relay = PeerHub()
+    relay.resume_outbox()
+    handler_cls = make_cloud_handler(token, guard, conn_guard, peer_hub=relay)
     _start_reminder_ticker()
-
     _start_port(80, handler_cls)
     tls_cert = ROOT_DIR / ".tls" / "cert.pem"
     tls_key = ROOT_DIR / ".tls" / "key.pem"
@@ -1638,7 +1632,11 @@ def main() -> int:
     main_port = int(os.environ.get("JARVIS_CLOUD_PORT", "18443") or "18443")
     srv = _HardenedHTTPServer(("0.0.0.0", main_port), handler_cls)
     print(f"Jarvis Cloud Primary listening on 0.0.0.0:{main_port}", flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        relay.close()
     return 0
 
 

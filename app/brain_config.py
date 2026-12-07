@@ -256,7 +256,7 @@ VALID_PROTOCOLS: frozenset[str] = frozenset({"openai", "anthropic", "gemini"})
 VALID_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
 VALID_PROXY_MODES: frozenset[str] = frozenset({"auto", "direct", "proxy"})
 
-_CONFIG_LOCK = threading.Lock()
+_CONFIG_LOCK = threading.RLock()
 _CACHED_MTIME_NS: int = -1
 _CACHED_PATH: Path | None = None
 _CACHED_CONFIG: dict[str, Any] = {}
@@ -401,11 +401,20 @@ def update_dotenv_vars(
 # ---------------------------------------------------------------------------
 # 2. 热重载配置存储 (app/.brain_config.json)
 # ---------------------------------------------------------------------------
+RESPONSE_STYLES = frozenset({"adaptive", "concise", "detailed"})
+
+
+def _response_style(value: Any) -> str:
+    normalized = str(value or "").strip().lower()
+    return normalized if normalized in RESPONSE_STYLES else "adaptive"
+
+
 def _default_config_dict() -> dict[str, Any]:
     return {
         "version": 1,
         "updated_at": 0.0,
         "active_preset": "system_default",
+        "response_style": "adaptive",
         "builtin_overrides": {},
         "custom_providers": [],
         "routing_slots": {},
@@ -500,9 +509,12 @@ def _sanitize_slot_target(raw: Any) -> dict[str, str] | None:
     return {"provider_id": prov, "model": model, "effort": effort}
 
 
-def _sanitize_routing_slots(raw_slots: Any) -> dict[str, dict[str, Any]]:
+def _sanitize_routing_slots(raw_slots: Any, *, accept_style: bool = True) -> dict[str, Any]:
     if not isinstance(raw_slots, Mapping):
         return {}
+    # The existing Cockpit routing handler forwards only this object to the writer.
+    if accept_style and set(raw_slots) == {"response_style"}:
+        return {"response_style": _response_style(raw_slots["response_style"])}
     cleaned: dict[str, dict[str, Any]] = {}
     for slot_name, slot_cfg in raw_slots.items():
         s_key = str(slot_name or "").strip()
@@ -558,7 +570,8 @@ def get_brain_config(config_path: Path | None = None) -> dict[str, Any]:
                 for item in raw_list
                 if isinstance(item, Mapping)
             ]
-        cfg["routing_slots"] = _sanitize_routing_slots(raw.get("routing_slots"))
+        cfg["routing_slots"] = _sanitize_routing_slots(raw.get("routing_slots"), accept_style=False)
+        cfg["response_style"] = _response_style(raw.get("response_style"))
 
         _CACHED_PATH = target
         _CACHED_MTIME_NS = st.st_mtime_ns
@@ -585,9 +598,18 @@ def save_brain_config(cfg: Mapping[str, Any], *, config_path: Path | None = None
             for item in raw_list
             if isinstance(item, Mapping)
         ]
-    payload["routing_slots"] = _sanitize_routing_slots(cfg.get("routing_slots"))
+    routing = _sanitize_routing_slots(cfg.get("routing_slots"))
+    style_update = routing.get("response_style")
+    payload["routing_slots"] = routing
 
     with _CONFIG_LOCK:
+        if style_update:
+            payload = get_brain_config(target)
+            payload["updated_at"] = round(time.time(), 3)
+            payload["response_style"] = style_update
+        else:
+            value = cfg["response_style"] if "response_style" in cfg else get_brain_config(target)["response_style"]
+            payload["response_style"] = _response_style(value)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1331,6 +1353,7 @@ def get_masked_cockpit_state(
     return {
         "active_preset": cfg.get("active_preset") or "system_default",
         "has_custom_routing": bool(saved_slots),
+        "response_style": cfg["response_style"],
         "slot_definitions": list(BRAIN_SLOT_DEFINITIONS),
         "routing_slots": saved_slots,
         "effective_slots": effective_slots,

@@ -1,15 +1,23 @@
 """Localized HUD copy and reusable Tk widgets."""
 from __future__ import annotations
 
-import re
+import threading
 import tkinter as tk
-from collections.abc import Callable
+import webbrowser
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
+from tkinter import font as tkfont
+from unicodedata import combining, east_asian_width
 
 from app.config import load_dotenv, preview_reply, reply_blocks
 from core.bg_tasks import drain_bg_notifications
 from core.i18n import format_text, get_lang, normalize_lang, t as _i18n_t
 from core.paths import ROOT_DIR, get_data_dir
+from core.render.links import safe_https_url
+from core.render.markdown import (
+    HEADING, INLINE_PATTERN, ORDERED_ITEM, UNORDERED_ITEM, inline_tokens, is_table_rule, starts_table, table_cells,
+)
 
 
 HUD_TEXTS: dict[str, dict[str, str]] = {
@@ -41,6 +49,9 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "logged": "已留底",
         "copy_reply": "复制",
         "reply_copied": "已复制 ✓",
+        "study_reader": "研读页",
+        "study_reader_action": "精读视图 ↗",
+        "study_reader_error": "研读页打开失败。",
         "expand_reply": "[展开完整内容 ▾]",
         "collapse_reply": "[收起 ▴]",
         "drop_video_unavailable": "视频能力暂未启用，目前支持直接拖入图片、PDF、Office 文档、代码文件或文件夹。",
@@ -99,6 +110,9 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "logged": "Logged",
         "copy_reply": "Copy",
         "reply_copied": "Copied ✓",
+        "study_reader": "Study reader",
+        "study_reader_action": "Reader ↗",
+        "study_reader_error": "The study reader could not be opened.",
         "expand_reply": "[Show full reply ▾]",
         "collapse_reply": "[Show less ▴]",
         "drop_video_unavailable": "Video parsing is not enabled yet — drop images, PDFs, Office docs, code files, or folders.",
@@ -332,35 +346,171 @@ def _bind_hover(
     widget.bind("<Leave>", lambda _e: _paint(False), add="+")
 
 
-_INLINE_MD_RE = re.compile(r"(\*\*[^*\n]+?\*\*|`[^`\n]+?`)")
+_INLINE_MD_RE = INLINE_PATTERN
 
 
-def _insert_markdown_text(txt_w: tk.Text, raw_text: str) -> None:
-    """将轻量 Markdown（**粗体**、`行内代码`、列表点）优雅渲染进只读 Text。"""
+def _bind_markdown_action(txt_w: tk.Text, begin: str, action: Callable[[], object]) -> None:
+    tag = f"markdown_action_{len(txt_w.tag_names())}"
+    txt_w.tag_add(tag, begin, "end-1c")
+
+    def activate(_event: tk.Event) -> str:
+        action()
+        return "break"
+
+    txt_w.tag_bind(tag, "<Button-1>", activate)
+    txt_w.tag_bind(tag, "<Enter>", lambda _event: txt_w.configure(cursor="hand2"))
+    txt_w.tag_bind(tag, "<Leave>", lambda _event: txt_w.configure(cursor="xterm"))
+
+
+def _insert_inline(txt_w: tk.Text, line: str, base_tag: str = "") -> None:
+    for kind, value, target in inline_tokens(line):
+        style = kind if kind in {"bold", "code", "emphasis"} else ""
+        if kind == "link" and (url := safe_https_url(target)):
+            _insert_link(txt_w, value, url, base_tag)
+        else:
+            tags = tuple(tag for tag in (base_tag, style) if tag)
+            txt_w.insert("end", value, tags)
+
+
+def _insert_link(txt_w: tk.Text, text: str, url: str, base_tag: str) -> None:
+    begin = txt_w.index("end-1c")
+    txt_w.insert("end", text, (base_tag, "link") if base_tag else "link")
+    _bind_markdown_action(txt_w, begin, lambda: webbrowser.open(url))
+
+
+def _cell_columns(value: str) -> int:
+    return sum(0 if combining(char) else 2 if east_asian_width(char) in "WF" else 1 for char in value)
+
+
+def _table_cell_parts(value: str) -> list[tuple[str, str]]:
+    return [(text, (safe_https_url(target) or "") if kind == "link" else "")
+            for kind, text, target in inline_tokens(value)]
+
+
+def _wrap_table_cell(parts: list[tuple[str, str]], width: int) -> list[list[tuple[str, str]]]:
+    rows: list[list[tuple[str, str]]] = [[]]
+    columns = 0
+    for text, url in parts:
+        start = 0
+        for index, char in enumerate(text):
+            size = _cell_columns(char)
+            if columns + size > width:
+                if start < index:
+                    rows[-1].append((text[start:index], url))
+                rows.append([])
+                start = index
+                columns = 0
+            columns += size
+        if start < len(text):
+            rows[-1].append((text[start:], url))
+    return rows
+
+
+def _table_display_lines(block: list[str], columns: int) -> Iterator[tuple[list[tuple[str, str]], str]]:
+    rows = [table_cells(line) for line in block]
+    rows = [[_table_cell_parts(cell) for cell in row] for row in rows if row and not is_table_rule(row)]
+    if not rows:
+        return
+    count = max(map(len, rows))
+    rows = [row + [[]] * (count - len(row)) for row in rows]
+    widths = [max(2, *(sum(_cell_columns(text) for text, _ in cell) for cell in cells))
+              for cells in zip(*rows)]
+    excess = sum(widths) + (count - 1) * 3 - columns
+    while excess > 0:
+        index = widths.index(max(widths))
+        if widths[index] <= 2:
+            break
+        widths[index] -= 1
+        excess -= 1
+
+    for index, row in enumerate(rows):
+        cells = [_wrap_table_cell(value, width) for value, width in zip(row, widths)]
+        tag = "table_heading" if index == 0 else "table"
+        for line in range(max(map(len, cells))):
+            parts: list[tuple[str, str]] = []
+            for column, (cell, width) in enumerate(zip(cells, widths)):
+                values = cell[line] if line < len(cell) else []
+                parts.extend(values)
+                if column < count - 1:
+                    padding = width - sum(_cell_columns(text) for text, _ in values)
+                    parts.append((" " * padding + " │ ", ""))
+            yield parts, tag
+        if index == 0 and len(rows) > 1:
+            yield [("─┼─".join("─" * width for width in widths), "")], "table"
+
+
+def _insert_markdown_text(
+    txt_w: tk.Text,
+    raw_text: str,
+    *,
+    images: tuple[Path, ...] = (),
+    image_width: int = 425,
+    table_columns: int = 52,
+    on_reader: Callable[[], object] | None = None,
+) -> None:
+    """Render reply text and local images in a selectable Tk Text widget."""
     first = True
+
+    def new_line() -> None:
+        nonlocal first
+        if not first:
+            txt_w.insert("end", "\n")
+        first = False
+
     for kind, block in reply_blocks(raw_text.splitlines()):
-        for line in block:
-            if not first:
-                txt_w.insert("end", "\n")
-            first = False
+        index = 0
+        while index < len(block):
+            line = block[index]
+            if kind == "table" or (kind != "code" and starts_table(block, index)):
+                end = index + 1
+                while end < len(block) and "|" in block[end]:
+                    end += 1
+                for parts, tag in _table_display_lines(block[index:end], table_columns):
+                    new_line()
+                    for text, url in parts:
+                        if url:
+                            _insert_link(txt_w, text, url, tag)
+                        else:
+                            txt_w.insert("end", text, tag)
+                index = end
+                continue
+            new_line()
             if kind == "code":
                 txt_w.insert("end", line, "code")
-                continue
-            if line.startswith(("- ", "* ")):
-                txt_w.insert("end", "• ", "bullet")
-                line = line[2:]
-            pos = 0
-            for m in _INLINE_MD_RE.finditer(line):
-                if m.start() > pos:
-                    txt_w.insert("end", line[pos:m.start()])
-                tok = m.group(0)
-                if tok.startswith("**"):
-                    txt_w.insert("end", tok[2:-2], "bold")
-                else:
-                    txt_w.insert("end", f" {tok[1:-1]} ", "code")
-                pos = m.end()
-            if pos < len(line):
-                txt_w.insert("end", line[pos:])
+            elif heading := HEADING.fullmatch(line):
+                tag = "heading" if len(heading[1]) <= 2 else "subheading"
+                _insert_inline(txt_w, heading[2], tag)
+            else:
+                if numbered := ORDERED_ITEM.match(line):
+                    txt_w.insert("end", numbered[1] + numbered[2] + " ", "bullet")
+                    line = line[numbered.end():]
+                elif bullet := UNORDERED_ITEM.match(line):
+                    txt_w.insert("end", "• ", "bullet")
+                    line = line[bullet.end():]
+                _insert_inline(txt_w, line)
+            index += 1
+
+    if not images:
+        return
+    try:
+        from PIL import Image, ImageTk
+    except ImportError:
+        return
+    photos = getattr(txt_w, "_jarvis_photos", [])
+    txt_w._jarvis_photos = photos
+    for path in images:
+        try:
+            with Image.open(path) as graphic:
+                graphic.thumbnail((image_width, 520), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(graphic, master=txt_w)
+            new_line()
+            begin = txt_w.index("end-1c")
+            txt_w.image_create("end", image=photo, align="center", pady=6)
+            photos.append(photo)
+            if on_reader is not None:
+                _bind_markdown_action(txt_w, begin, on_reader)
+        except (OSError, ValueError, tk.TclError):
+            continue
 
 
 @dataclass
@@ -369,6 +519,22 @@ class ChatBubble:
     text: str
     meta: str
     expanded: bool = False
+    raw_markdown: str | None = None
+    images: tuple[Path, ...] = ()
+
+    @property
+    def reader_text(self) -> str:
+        return self.raw_markdown or self.text
+
+    @property
+    def has_reader(self) -> bool:
+        if self.role != "jarvis":
+            return False
+        if self.images:
+            return True
+        from core.render.study_reader import needs_study_reader
+
+        return needs_study_reader(self.reader_text)
 
     @property
     def collapsible(self) -> bool:
@@ -397,8 +563,14 @@ class _HudChatWidgets:
             pending = drain_bg_notifications()
         except (OSError, ValueError):
             return
-        for text in pending:
-            self._add_bubble("jarvis", text, self._now_hm())
+        for item in pending:
+            if isinstance(item, str):
+                self._add_bubble("jarvis", item, self._now_hm())
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                self._add_bubble(
+                    "jarvis", item["text"], self._now_hm(),
+                    raw_markdown=item.get("raw_markdown"), images=item.get("images"),
+                )
 
     @staticmethod
     def _is_brain_lit() -> bool:
@@ -502,6 +674,19 @@ class _HudChatWidgets:
         except tk.TclError:
             pass
 
+    def _open_bubble_reader(self, bubble: ChatBubble) -> None:
+        def open_reader() -> None:
+            from app.cockpit_window import open_study_reader
+            from core.render.study_reader import study_reader_title
+
+            title = study_reader_title(bubble.reader_text, hud_text("study_reader", self._ui_lang))
+            try:
+                open_study_reader(title, bubble.reader_text, bubble.images)
+            except (OSError, ValueError):
+                self._post_ui(self._add_bubble, "error", hud_text("study_reader_error", self._ui_lang), self._now_hm())
+
+        threading.Thread(target=open_reader, name="JarvisStudyReaderOpen", daemon=True).start()
+
     def _toggle_bubble(self, bubble: ChatBubble) -> None:
         bubble.expanded = not bubble.expanded
         self._render_bubbles()
@@ -566,9 +751,11 @@ class _HudChatWidgets:
         pad_x = 15
         pad_y = 11
         footer_h = 22
+        table_font = tkfont.Font(root=c, family="Consolas", size=9)
+        table_cell_width = max(1, table_font.measure("0" * 10) / 10)
 
         # 第一遍：构造只读 Text 并强制同步折行测算真实像素高度（彻底杜绝长回复截断）
-        measured: list[tuple[ChatBubble, tk.Text, int, int, int, int]] = []
+        measured: list[tuple[ChatBubble, tk.Text, int, int, int, int, bool]] = []
         total_h = 12
         needs_relayout = False
         for b in self._bubbles:
@@ -590,7 +777,8 @@ class _HudChatWidgets:
             c.delete(tmp_id)
             est_w = (bbox[2] - bbox[0]) if bbox else 120
             est_h = (bbox[3] - bbox[1]) if bbox else 24
-            tw = max(110, min(max_text_w, est_w + 26))
+            has_reader = b.has_reader
+            tw = max_text_w if has_reader else max(110, min(max_text_w, est_w + 26))
 
             txt_w = tk.Text(
                 c,
@@ -613,13 +801,23 @@ class _HudChatWidgets:
             )
             txt_w.tag_configure("bold", font=("Microsoft YaHei UI", 10, "bold"), foreground=t["FG"])
             txt_w.tag_configure("code", font=("Consolas", 9), background=t["code_bg"], foreground=t["code_fg"])
-            txt_w.tag_configure("bullet", foreground=t["primary"])
+            txt_w.tag_configure("bullet", foreground=t["primary"], font=("Microsoft YaHei UI", 10, "bold"))
+            txt_w.tag_configure("heading", font=("Microsoft YaHei UI", 13, "bold"), foreground=t["primary"], spacing1=7)
+            txt_w.tag_configure("subheading", font=("Microsoft YaHei UI", 11, "bold"), foreground=t["primary"], spacing1=4)
+            txt_w.tag_configure("emphasis", font=("Microsoft YaHei UI", 10, "italic"))
+            txt_w.tag_configure("table", font=("Consolas", 9), foreground=t["FG"], wrap="none")
+            txt_w.tag_configure("table_heading", font=("Consolas", 9), foreground=t["primary"], wrap="none")
+            txt_w.tag_configure("link", underline=True, foreground=t["primary"], background=t["code_bg"])
 
             if is_user or is_err or is_think:
                 txt_w.insert("1.0", display_text)
             else:
-                _insert_markdown_text(txt_w, display_text)
-            self._bind_readonly_bubble(txt_w, b.text, self._ui_lang)
+                _insert_markdown_text(
+                    txt_w, display_text, images=b.images, image_width=tw - 4,
+                    table_columns=max(8, int((tw - 8) / table_cell_width)),
+                    on_reader=(lambda bubble=b: self._open_bubble_reader(bubble)) if has_reader else None,
+                )
+            self._bind_readonly_bubble(txt_w, b.reader_text, self._ui_lang)
             txt_w.bind("<MouseWheel>", self._on_chat_wheel)
             self._bubble_widgets.append(txt_w)
 
@@ -642,13 +840,13 @@ class _HudChatWidgets:
                 needs_relayout = True
 
             bh = th + pad_y * 2 + footer_h
-            measured.append((b, txt_w, win_id, tw, th, bh))
+            measured.append((b, txt_w, win_id, tw, th, bh, has_reader))
             total_h += bh + 12
 
         y = max(8, ch - total_h)
 
         # 第二遍：定位绘制圆角气泡并移动 Text 控件就位
-        for b, txt_w, win_id, tw, th, bh in measured:
+        for b, txt_w, win_id, tw, th, bh, has_reader in measured:
             is_user = b.role == "user"
             is_err = b.role == "error"
             is_think = b.role == "thinking"
@@ -701,11 +899,12 @@ class _HudChatWidgets:
                         padx=5,
                         pady=0,
                     )
-                    copy_btn.configure(command=lambda raw=b.text, btn=copy_btn: self._copy_to_clipboard(raw, btn))
+                    copy_btn.configure(command=lambda raw=b.reader_text, btn=copy_btn: self._copy_to_clipboard(raw, btn))
                     copy_btn.bind("<MouseWheel>", self._on_chat_wheel)
                     _bind_hover(copy_btn, bg_fill, bg_fill, t["MUTED"], t["primary"])
                     self._bubble_widgets.append(copy_btn)
                     c.create_window(bx2 - pad_x + 2, by2 - 12, window=copy_btn, anchor="e")
+                    footer_offset = copy_btn.winfo_reqwidth()
                     if b.collapsible:
                         toggle_btn = tk.Button(
                             c,
@@ -719,8 +918,19 @@ class _HudChatWidgets:
                         toggle_btn.bind("<MouseWheel>", self._on_chat_wheel)
                         _bind_hover(toggle_btn, bg_fill, bg_fill, t["primary"], t["bright"])
                         self._bubble_widgets.append(toggle_btn)
-                        copy_width = copy_btn.winfo_reqwidth()
-                        c.create_window(bx2 - pad_x - copy_width, by2 - 12, window=toggle_btn, anchor="e")
+                        c.create_window(bx2 - pad_x - footer_offset, by2 - 12, window=toggle_btn, anchor="e")
+                        footer_offset += toggle_btn.winfo_reqwidth()
+                    if has_reader:
+                        reader_btn = tk.Button(
+                            c, text=hud_text("study_reader_action", self._ui_lang),
+                            command=lambda bubble=b: self._open_bubble_reader(bubble),
+                            bg=bg_fill, fg=t["primary"], activebackground=bg_fill, activeforeground=t["FG"],
+                            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 7), padx=5, pady=0,
+                        )
+                        reader_btn.bind("<MouseWheel>", self._on_chat_wheel)
+                        _bind_hover(reader_btn, bg_fill, bg_fill, t["primary"], t["bright"])
+                        self._bubble_widgets.append(reader_btn)
+                        c.create_window(bx2 - pad_x - footer_offset - 2, by2 - 12, window=reader_btn, anchor="e")
 
             y = by2 + 12
 

@@ -1132,11 +1132,18 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._startup_mode = None
             self._render_startup_actions()
 
-    def _add_bubble(self, role: str, text: str, meta: str) -> None:
+    def _add_bubble(
+        self, role: str, text: str, meta: str, *, raw_markdown: str | None = None,
+        images: list[Path | str] | tuple[Path | str, ...] | None = None,
+    ) -> None:
         if role == "user":
             self._dismiss_startup_actions()
         self._bubbles = [b for b in self._bubbles if b.role != "thinking"]
-        self._bubbles.append(ChatBubble(role=role, text=text, meta=meta))
+        image_paths = tuple(
+            Path(path) for path in (images or ()) if isinstance(path, (Path, str)) and path
+        ) if isinstance(images, (list, tuple)) else ()
+        raw = raw_markdown if isinstance(raw_markdown, str) else None
+        self._bubbles.append(ChatBubble(role=role, text=text, meta=meta, raw_markdown=raw, images=image_paths))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]
         self._render_bubbles(scroll_to_bottom=True)
@@ -1491,7 +1498,10 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def _on_reply_done(self, text: str) -> None:
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
-        self._add_bubble("jarvis", text, f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}")
+        self._add_bubble(
+            "jarvis", text, f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}",
+            raw_markdown=getattr(text, "raw_markdown", None), images=getattr(text, "images", None),
+        )
 
     def _on_reply_error(self, err: str) -> None:
         self._busy_since_mono = 0.0

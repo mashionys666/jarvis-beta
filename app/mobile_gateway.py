@@ -39,6 +39,7 @@ from core.i18n import get_lang  # noqa: E402
 from core.identity import get_agent_display_name  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_setting, get_ssh_key_path, resolve_writable_env_file  # noqa: E402
 from core.peer_settings import get_relay_settings  # noqa: E402
+from core.tenant_media import encode_images  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -581,8 +582,12 @@ class MobileGatewayServer:
                 append_blackbox(f"移动网关请求 [{source}]", f"- from: `{client_ip}`\n- text: {display_q[:120]}")
                 peer_eof = _is_peer_disconnected(self.connection)
                 send_exc: Exception | None = None
+                response = {"ok": bool(result["ok"]), "reply": reply_str}
+                delivery = getattr(result["reply"], "wechat", None)
+                if source == "wechat" and delivery and (len(delivery.chunks) > 1 or delivery.images):
+                    response["wechat"] = {"chunks": delivery.chunks, "images": encode_images(delivery.images)}
                 try:
-                    self._send_json(200 if result["ok"] else 500, {"ok": bool(result["ok"]), "reply": reply_str})
+                    self._send_json(200 if result["ok"] else 500, response)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
                     send_exc = exc
 
@@ -590,7 +595,7 @@ class MobileGatewayServer:
                     pushed_ok = False
                     push_detail = "skipped"
                     try:
-                        pushed_ok, push_detail = send_wechat(get_agent_display_name(), reply_str)
+                        pushed_ok, push_detail = send_wechat(get_agent_display_name(), result["reply"])
                     except Exception as push_exc:
                         push_detail = f"{type(push_exc).__name__}: {push_exc}"
                     reason_tag = f"{type(send_exc).__name__}: {send_exc}" if send_exc is not None else "SSH_CHANNEL_EOF/peer_half_closed"

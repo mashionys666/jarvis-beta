@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.request
 import webbrowser
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -161,10 +162,11 @@ def _run_pywebview_blocking(
         min_size=(960, 640),
         background_color="#070d19",
     )
-    try:
-        win.events.closed += lambda: _notify_window_closed(url)
-    except Exception:
-        pass
+    if not url.startswith("file:"):
+        try:
+            win.events.closed += lambda: _notify_window_closed(url)
+        except Exception:
+            pass
 
     start_kwargs: dict[str, Any] = {}
     if ICON_PATH.is_file():
@@ -270,6 +272,13 @@ def open_cockpit(
         "url": target_url,
         "server_ready": True,
     }
+
+
+def open_study_reader(title: str, raw_markdown: str, images: Iterable[Path | str]) -> dict[str, Any]:
+    """Open an offline reply reader in the desktop window shell."""
+    from core.render.study_reader import open_study_reader as open_reader
+
+    return open_reader(title, raw_markdown, images)
 
 
 def main() -> int:

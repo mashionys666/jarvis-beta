@@ -12,9 +12,11 @@ let palette = loadPalette();
 
 function applyTheme(theme) {
   const root = document.documentElement;
+  const previous = root.dataset.theme;
   root.dataset.theme = theme === 'sovereign' ? 'sovereign' : 'standard';
   palette = loadPalette();
   window.syncStageAnimation?.(true);
+  if (previous !== root.dataset.theme && typeof refreshBlueprintTheme === 'function') refreshBlueprintTheme();
 }
 
 function particleColor(name, alpha) {
@@ -488,7 +490,7 @@ function renderCapList() {
   const box = document.getElementById('capListBox');
   if (!box) return;
   const kw = capFilter.trim().toLowerCase();
-  const src = DATA[capTab] || [];
+  const src = capTab === 'modules' ? blueprintModuleCatalog() : (DATA[capTab] || []);
   const filtered = kw ? src.filter(it => it.name.toLowerCase().includes(kw) || it.desc.toLowerCase().includes(kw)) : src;
   if (!filtered.length) {
     box.textContent = overviewText('no_matches');
@@ -513,7 +515,7 @@ function renderMemoryTreeExtra(mt) {
   const entryCount = drawer => drawer.entry_count ?? drawer.count ?? drawer.entries;
   const records = Number(mt?.total_entries ?? drawers.reduce((sum, drawer) => sum + (Number(entryCount(drawer)) || 0), 0));
   const summary = overviewText(records ? 'vault_records' : 'vault_archived', {
-    vault: DATA.vault?.length || 0, records
+    vault: DATA.vaultCount || 0, records
   });
   const nameMap = { ledger: 'memory_ledger', notes: 'memory_notes', memo: 'memory_notes', ideas: 'memory_ideas' };
   const details = records ? drawers.map(drawer => {
@@ -657,9 +659,9 @@ function buildDrawerSection(section) {
         '"></ol></section><section id="capDrawerBody">' +
         '<input class="sim-input" placeholder="' + esc(overviewText('catalog_search')) + '" value="' + esc(capFilter) +
         '" oninput="capFilter=this.value;renderCapList()"/><div class="sub-tabs">' +
-        ['tools', 'skills', 'modules'].map(key =>
+        ['tools', 'skills', ...(blueprintModuleCatalog().length ? ['modules'] : [])].map(key =>
           '<button type="button" class="sub-tab ' + (capTab === key ? 'on' : '') + '" onclick="switchCapTab(\'' + key + '\', this)">' +
-          esc(overviewText(key)) + ' (' + (DATA[key] || []).length + ')</button>'
+          esc(overviewText(key)) + ' (' + (key === 'modules' ? blueprintModuleCatalog() : (DATA[key] || [])).length + ')</button>'
         ).join('') + '</div><div id="capListBox"></div></section>';
     default:
       return '';

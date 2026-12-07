@@ -1,42 +1,67 @@
-
-  <div class="arch-mask" id="archMask">
-    <div class="arch-shell">
-      <div class="arch-hd">
-        <div>
-          <div class="arch-title" data-ui="arch.title">实时系统架构蓝图</div>
-          <div class="arch-sub" data-ui="arch.subtitle">纯矢量只读拓扑</div>
-        </div>
+  <div class="arch-mask" id="archMask" aria-hidden="true">
+    <section class="arch-shell" role="dialog" aria-modal="true" aria-labelledby="archTitle">
+      <header class="arch-hd">
+        <h1 class="arch-title" id="archTitle" data-ui="arch.title">实时架构蓝图</h1>
         <div class="arch-hd-right">
-          <span class="arch-badge" data-ui="arch.readonly_badge">只读实时矢量图</span>
-          <span class="arch-stats mono" id="archStats"></span>
-          <button class="arch-btn" data-ui="arch.expand_all" onclick="archExpandAll()">展开全部</button>
-          <button class="arch-btn" data-ui="arch.collapse_all" onclick="archCollapseAll()">收起全部</button>
-          <button class="arch-btn" data-ui="arch.fit_view" onclick="archFitView()">适应窗口</button>
-          <button class="arch-btn" data-ui="arch.rescan" onclick="reloadArchGraph()">重新扫描</button>
-          <button class="drawer-close" onclick="closeArchModal()" title="Esc">×</button>
+          <span class="bp-live" id="bpLive" role="status"></span>
+          <span class="bp-dev-badge" id="bpDevBadge" data-ui="blueprint.developer" hidden>开发者深度模式</span>
+          <button type="button" class="arch-btn" data-ui="blueprint.refresh" onclick="reloadArchGraph()">刷新</button>
+          <button type="button" class="drawer-close" id="bpClose" onclick="closeArchModal()" data-ui-label="blueprint.close" aria-label="关闭蓝图">×</button>
         </div>
+      </header>
+      <nav class="bp-tabs" id="bpTabs" role="tablist" data-ui-label="blueprint.views" aria-label="蓝图视图">
+        <button type="button" id="bpTabOverview" role="tab" aria-controls="bpPanelOverview" aria-selected="true" data-ui="blueprint.overview" onclick="showBlueprintTab('overview')">总览</button>
+        <button type="button" id="bpTabParts" role="tab" aria-controls="bpPanelParts" aria-selected="false" tabindex="-1" data-ui="blueprint.parts" onclick="showBlueprintTab('parts')">零件拼装</button>
+        <button type="button" id="bpTabMemory" role="tab" aria-controls="bpPanelMemory" aria-selected="false" tabindex="-1" data-ui="blueprint.memory" onclick="showBlueprintTab('memory')">记忆分层</button>
+        <button type="button" id="bpTabTopology" role="tab" aria-controls="bpPanelTopology" aria-selected="false" tabindex="-1" data-ui="blueprint.topology" onclick="showBlueprintTab('topology')" hidden>全景拓扑</button>
+      </nav>
+      <div class="bp-simbar" id="bpSimulation" hidden>
+        <span data-ui="blueprint.preview">当前为拔插降级推演预览（不影响真实运行）</span>
+        <button type="button" class="arch-btn" id="bpRestore" data-ui="blueprint.restore" onclick="restoreBlueprintParts()">一键还原</button>
       </div>
-      <div class="arch-viewport" id="archViewport">
-        <svg id="archSvg" xmlns="http://www.w3.org/2000/svg">
-          <defs>
-            <marker id="archArrowSolid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-              <path d="M0,0 L10,5 L0,10 z" fill="var(--pri)"/>
-            </marker>
-            <marker id="archArrowDashed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-              <path d="M0,0 L10,5 L0,10 z" fill="var(--warn)"/>
-            </marker>
-            <filter id="archGlow" x="-30%" y="-30%" width="160%" height="160%">
-              <feGaussianBlur stdDeviation="2.4" result="b"/>
-              <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-            </filter>
-          </defs>
-          <g id="archScene" transform="translate(20,20) scale(0.6)">
-            <g id="archLayersGroup"></g>
-            <g id="archEdgesGroup"></g>
-            <g id="archCardsGroup"></g>
-          </g>
-        </svg>
+      <div class="bp-body" id="bpBody">
+        <div class="bp-views" id="bpViews">
+          <section class="bp-view" id="bpPanelOverview" role="tabpanel" aria-labelledby="bpTabOverview" tabindex="0"></section>
+          <section class="bp-view" id="bpPanelParts" role="tabpanel" aria-labelledby="bpTabParts" tabindex="0" hidden></section>
+          <section class="bp-view" id="bpPanelMemory" role="tabpanel" aria-labelledby="bpTabMemory" tabindex="0" hidden></section>
+          <section class="bp-topology" id="bpPanelTopology" role="tabpanel" aria-labelledby="bpTabTopology" tabindex="0" hidden>
+            <div class="bp-topology-toolbar">
+              <span class="arch-stats mono" id="archStats"></span>
+              <button type="button" class="arch-btn" data-ui="arch.expand_all" onclick="archExpandAll()">展开全部</button>
+              <button type="button" class="arch-btn" data-ui="arch.collapse_all" onclick="archCollapseAll()">收起全部</button>
+              <button type="button" class="arch-btn" data-ui="arch.fit_view" onclick="archFitView()">适应窗口</button>
+            </div>
+            <div class="arch-viewport" id="archViewport">
+              <svg id="archSvg" xmlns="http://www.w3.org/2000/svg" tabindex="0">
+                <defs>
+                  <marker id="archArrowSolid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                    <path d="M0,0 L10,5 L0,10 z" fill="var(--pri)"/>
+                  </marker>
+                  <marker id="archArrowDashed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                    <path d="M0,0 L10,5 L0,10 z" fill="var(--warn)"/>
+                  </marker>
+                  <filter id="archGlow" x="-30%" y="-30%" width="160%" height="160%">
+                    <feGaussianBlur stdDeviation="2.4" result="b"/>
+                    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+                  </filter>
+                </defs>
+                <g id="archScene" transform="translate(20,20) scale(0.6)">
+                  <g id="archLayersGroup"></g>
+                  <g id="archEdgesGroup"></g>
+                  <g id="archCardsGroup"></g>
+                </g>
+              </svg>
+            </div>
+            <div class="arch-inspector" id="archInspectorBar"></div>
+          </section>
+        </div>
+        <aside class="bp-drawer" id="bpDrawer" aria-labelledby="bpDrawerTitle" hidden>
+          <div class="bp-drawer-header">
+            <h2 id="bpDrawerTitle" tabindex="-1"></h2>
+            <button type="button" class="drawer-close" id="bpDrawerClose" onclick="dismissBlueprintDrawer()" data-ui-label="blueprint.close_detail" aria-label="关闭详情">×</button>
+          </div>
+          <div class="bp-drawer-content" id="bpDrawerContent"></div>
+        </aside>
       </div>
-      <div class="arch-inspector" id="archInspectorBar"></div>
-    </div>
+    </section>
   </div>

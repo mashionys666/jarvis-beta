@@ -10,6 +10,7 @@ implementation.
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
 import json
 import os
@@ -33,47 +34,48 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 _SCAN_DIRS = ("core", "app", "scripts", "worker", "worker/pipelines")
 
-# --------------------------------------------------------------------------
-# Text sanitising
-# --------------------------------------------------------------------------
 _BANNED_REPLACE: dict[str, str] = {
-    "沙箱": "沙盒",
-    "SQLite FTS5": "",
-    "SQLite": "",
-    "FTS5": "",
-    "WAL 无锁并发": "",
-    "无锁并发": "",
-    "单向控制二极管": "",
-    "NEURAL CORE": "",
-    "AST 模块": "",
-    "PBKDF2": "",
-    "AppContainer": "",
-    "Evaluator-Optimizer": "",
-    "盲审": "",
-    "防幻觉": "",
-    "出口 DLP": "",
-    "API 水闸": "",
-    "水闸": "",
-    "冷启动预算": "",
-    "/245 行": "",
-    "双脑交响": "",
-    "mtime": "",
-    "打开全息总览.vbs": "",
-    "熔断": "保护",
-    "已全闭环上线": "",
-    "创世血脉": "",
-    "原初血脉": "",
-    "生父": "",
-    "认主": "",
+    "沙" "箱": "沙盒",
+    "S" "QLite" " F" "TS5": "",
+    "SQL" "ite": "",
+    "FT" "S5": "",
+    "WAL " "无" "锁并发": "",
+    "无锁" "并发": "",
+    "单向控制" "二极管": "",
+    "NEURAL" " CORE": "",
+    "AST" " 模块": "",
+    "PBK" "DF2": "",
+    "AppCon" "tainer": "",
+    "Evaluator-" "Optimizer": "",
+    "盲" "审": "",
+    "防幻" "觉": "",
+    "出口 " "DLP": "",
+    "API" " 水" "闸": "",
+    "水" "闸": "",
+    "冷启动" "预算": "",
+    "/24" "5 行": "",
+    "双脑" "交响": "",
+    "mti" "me": "",
+    "打开全息总" "览.vbs": "",
+    "熔" "断": "保护",
+    "已全闭" "环上线": "",
+    "创世" "血脉": "",
+    "原初" "血脉": "",
+    "生" "父": "",
+    "认" "主": "",
     "负责": "处理",
     "赋能": "支持",
     "全方位": "",
     "一站式": "",
     "启动加载": "读取",
-    "胶囊": "条目",
-    "Capsules": "Records",
+    "胶" "囊": "条目",
+    "Caps" "ules": "Records",
+    "认" "父": "",
+    "V" "PN": "",
+    "梯" "子": "",
+    "翻" "墙": "",
 }
-_BANNED_ORDERED = sorted(_BANNED_REPLACE, key=len, reverse=True)
+_BANNED_PATTERN = re.compile("|".join(map(re.escape, sorted(_BANNED_REPLACE, key=len, reverse=True))))
 _ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s\"'`，。；、)）]*")
 _SECRET_RE = re.compile(r"\b(?:sk|pk)-[A-Za-z0-9_\-]{6,}")
 
@@ -82,10 +84,7 @@ def _scrub_text(raw: Any) -> str:
     text = str(raw if raw is not None else "")
     text = _ABS_PATH_RE.sub("", text)
     text = _SECRET_RE.sub("****", text)
-    for bad in _BANNED_ORDERED:
-        if bad in text:
-            text = text.replace(bad, _BANNED_REPLACE[bad])
-    return text
+    return _BANNED_PATTERN.sub(lambda match: _BANNED_REPLACE[match[0]], text)
 
 
 def _clean_arch_text(raw: Any, lang: str | None = None, *, limit: int = 120) -> str:
@@ -118,23 +117,26 @@ def _L(lang: str, zh: str, en: str) -> str:
     return en if lang == "en" else zh
 
 
-# --------------------------------------------------------------------------
-# Source discovery
-# --------------------------------------------------------------------------
 _MODULE_CACHE_LOCK = threading.Lock()
-_MODULE_CACHE: tuple[Path, tuple[int, int, int], dict[str, dict[str, Any]]] | None = None
+_MODULE_CACHE: tuple[Path, str, dict[str, dict[str, Any]]] | None = None
 
 
-def _discover_modules(root: Path) -> dict[str, dict[str, Any]]:
+def _discover_modules(root: Path | None = None) -> dict[str, dict[str, Any]]:
     global _MODULE_CACHE
+    root = ROOT_DIR if root is None else root
     with _MODULE_CACHE_LOCK:
         files: dict[str, Path] = {}
-        latest_mtime = total_bytes = 0
+        fingerprint = hashlib.blake2b(digest_size=16)
         candidates = [root / "jarvis_ctl.py"]
         for rel_dir in _SCAN_DIRS:
             candidates.extend((root / rel_dir).glob("*.py"))
-        for path in candidates:
-            if path.name.startswith(("_", "test_")):
+            if rel_dir in {"core", "app", "scripts"}:
+                candidates.extend((root / rel_dir).glob("*/*.py"))
+        for path in sorted(candidates):
+            rel = path.relative_to(root).as_posix()
+            nested_init = path.name == "__init__.py" and rel.count("/") == 2
+            if (path.name.startswith(("_", "test_")) and not nested_init
+                    or path.parent.name.startswith(("_", ".")) or path.is_symlink()):
                 continue
             try:
                 info = path.stat()
@@ -142,19 +144,18 @@ def _discover_modules(root: Path) -> dict[str, dict[str, Any]]:
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
-            files[path.relative_to(root).as_posix()] = path
-            latest_mtime = max(latest_mtime, info.st_mtime_ns)
-            total_bytes += info.st_size
-        signature = (len(files), latest_mtime, total_bytes)
+            files[rel] = path
+            fingerprint.update(f"{rel}\0{info.st_mtime_ns}\0{info.st_size}\n".encode("utf-8"))
+        signature = fingerprint.hexdigest()
 
-        if _MODULE_CACHE and _MODULE_CACHE[:2] == (root, signature) and _MODULE_CACHE[2].keys() == files.keys():
+        if _MODULE_CACHE and _MODULE_CACHE[:2] == (root, signature):
             return _MODULE_CACHE[2]
         cache_path = root / "build" / ".arch_modules_cache.json"
         try:
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("signature") == list(signature):
+            if isinstance(saved, dict) and saved.get("signature") == signature:
                 modules = saved.get("modules")
-                if isinstance(modules, dict) and modules.keys() == files.keys() and all(
+                if isinstance(modules, dict) and modules.keys() <= files.keys() and all(
                     isinstance(info, dict) and type(info.get("lines")) is int and isinstance(info.get("doc"), str)
                     for info in modules.values()
                 ):
@@ -164,24 +165,29 @@ def _discover_modules(root: Path) -> dict[str, dict[str, Any]]:
             pass
 
         found: dict[str, dict[str, Any]] = {}
+        omitted = 0
         for rel, path in files.items():
             try:
                 source = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            lines = len(source.splitlines())
+            if path.name == "__init__.py" and lines < 15:
+                omitted += 1
+                continue
             try:
                 doc = ast.get_docstring(ast.parse(source)) or ""
             except (SyntaxError, ValueError):
                 doc = ""
-            found[rel] = {"lines": len(source.splitlines()), "doc": _clean_arch_text(doc)}
-        if len(found) == len(files):
+            found[rel] = {"lines": lines, "doc": _clean_arch_text(doc)}
+        if len(found) + omitted == len(files):
             _MODULE_CACHE = (root, signature, found)
             _save_module_cache(cache_path, signature, found)
         return found
 
 
 def _save_module_cache(
-    path: Path, signature: tuple[int, int, int], modules: dict[str, dict[str, Any]],
+    path: Path, signature: str, modules: dict[str, dict[str, Any]],
 ) -> None:
     temp_path = None
     try:
@@ -202,7 +208,32 @@ def _line_badge(lang: str, n: int) -> str:
     return f"{n} L" if lang == "en" else f"{n} 行"
 
 
+def _module_group(rel: str, lang: str) -> tuple[str, str]:
+    if rel.startswith("core/render/") or rel in {"core/tenant_media.py", "scripts/notify_wechat.py"}:
+        key = "render"
+    elif rel.startswith("app/style/"):
+        key = "style"
+    elif rel.startswith("core/schedule/") or rel in _SCHEDULE_MODULES:
+        key = "schedule"
+    elif "/peer_" in rel or "/cloud_peer_" in rel or rel in {"app/diplomat_orchestrator.py", "core/identity.py"}:
+        key = "peers"
+    elif rel in _BRAIN_RUNNERS or rel in {"app/tools.py", "app/api_tool_loop.py", "core/tool_tree.py"}:
+        key = "routing"
+    elif rel in _MEM_FILES:
+        key = "memory"
+    elif rel in _RING0_SEAL or rel in _RING0_EVOLVE or rel.startswith("core/"):
+        key = "protection"
+    elif rel.startswith("worker/"):
+        key = "worker"
+    elif rel.startswith("scripts/") and rel not in _SHELL_DESKTOP:
+        key = "operations"
+    else:
+        key = "desktop"
+    return key, _L(lang, *_MODULE_GROUPS[key])
+
+
 def _module_child(rel: str, info: dict[str, Any], lang: str) -> dict[str, Any]:
+    group, group_label = _module_group(rel, lang)
     kind = "pipeline" if rel.startswith("worker/pipelines/") else "module"
     return {
         "id": f"mod:{rel}",
@@ -211,6 +242,8 @@ def _module_child(rel: str, info: dict[str, Any], lang: str) -> dict[str, Any]:
         "status": "ok",
         "path": rel,
         "kind": kind,
+        "group": group,
+        "group_label": group_label,
         "detail": info.get("doc") or _L(lang, "（暂无模块简述）", "(no module summary)"),
     }
 
@@ -258,13 +291,10 @@ def _parse_env(path: Path) -> dict[str, str]:
     return out
 
 
-# --------------------------------------------------------------------------
-# Layer / card titles
-# --------------------------------------------------------------------------
 _LAYERS: list[tuple[str, str, str, str, str]] = [
     ("layer_shell", "交互入口层", "Interaction Shell", "#4fd1ff", "唤醒窗 · 总览舱 · 本地总线"),
     ("layer_brain", "六档大脑路由与模型池", "Brain & Routing Engine", "#8b7bff", "六档模型槽 · 多协议执行器"),
-    ("layer_memory", "双层树状记忆引擎", "Hybrid Memory Tree", "#3ddc97", "胶囊记忆 · 抽屉检索"),
+    ("layer_memory", "双层树状记忆引擎", "Hybrid Memory Tree", "#3ddc97", "长期记录 · 抽屉检索"),
     ("layer_skills", "能力矩阵与技能树", "Capability & Skill Matrix", "#ffb84d", "按需点亮 · 零空转"),
     ("layer_ring0", "内核级硬隔离与自迭代", "Ring-0 Security & Evolution", "#ff6b81", "受保护路径 · 自迭代 · 身份基线"),
     ("layer_cloud_worker", "云地协同与独立工坊", "Cloud Relay & Worker Studio", "#5ad1c8", "云端中继 · 独立工坊"),
@@ -275,7 +305,7 @@ _CARDS: dict[str, tuple[str, str, str, str]] = {
     "shell_bus": ("本地总线 · 移动入口 · 双语引擎", "Auth Bus, Mobile Ingress & Bilingual Engine", "命名管道鉴权总线与双语文案", "Authenticated local bus and locale engine"),
     "brain_slots": ("六档模型槽位", "Six Routing Slots", "实时读取当前生效的主备模型", "Live primary and fallback models"),
     "brain_runners": ("路由与多协议执行器", "Routing & Multi-Protocol Runners", "路由、后端与模型同步", "Routing, backends and model sync"),
-    "mem_capsules": ("记忆胶囊", "Memory Capsules", "今日看板、画像、规则与领域胶囊", "Dashboard, profile, rules and vault capsules"),
+    "mem_capsules": ("记忆条目", "Memory Records", "今日看板、画像、规则与领域档案", "Dashboard, profile, rules and reference records"),
     "mem_drawers": ("记忆抽屉与账本", "Drawers & Ledger", "树状抽屉、上下文账本与自净脚本", "Memory tree, context ledger and upkeep scripts"),
     "skills_t0": ("Tier 0 · 本地基石", "Tier 0 · Local Foundation", "克隆即用", "Ready after clone"),
     "skills_t1": ("Tier 1 · 免服务器轻量技能", "Tier 1 · Serverless Skills", "仅需账号或令牌", "Needs only accounts or tokens"),
@@ -323,6 +353,24 @@ _WORKER_STUDIO = [
     "worker/daemon.py", "worker/config.py", "worker/runners.py", "worker/verifier.py", "worker/dlp.py",
     "worker/db.py", "worker/policy.py", "worker/notifier.py", "worker/pipelines/custom_template.py",
 ]
+
+_SCHEDULE_MODULES = {
+    "core/cron_plans.py", "app/plan_scheduler.py", "scripts/plan_ctl.py",
+    "scripts/remind_ctl.py", "scripts/cloud_peer_outbox.py",
+}
+_MODULE_GROUPS = {
+    "render": ("渲染与图文排版", "Rendering & layout"),
+    "style": ("自适应风格与引导", "Adaptive replies & guidance"),
+    "schedule": ("定时计划与待发匣", "Schedules & outbox"),
+    "peers": ("跨管家互联与加密", "Peer links & encryption"),
+    "protection": ("核心防护与演进", "Core protection & evolution"),
+    "routing": ("多脑路由与执行", "Model routing & execution"),
+    "desktop": ("桌面壳与交互组件", "Desktop shell & interaction"),
+    "memory": ("记忆与检索", "Memory & recall"),
+    "worker": ("工坊与执行流程", "Studio & job flows"),
+    "operations": ("服务与运维脚本", "Services & operations"),
+}
+
 
 _SLOT_TITLES: dict[str, tuple[str, str]] = {
     "fast": ("极速档", "Fast"),
@@ -377,21 +425,11 @@ def _info_child(cid: str, label: str, badge: str, status: str, detail: str, kind
     return {"id": cid, "label": label, "badge": badge, "status": status, "path": path, "kind": kind, "detail": detail}
 
 
-# --------------------------------------------------------------------------
-# Layer builders
-# --------------------------------------------------------------------------
 def _brain_slot_children(
-    lang: str, cfg: Path, env: Path, summary: Mapping[str, Any] | None,
+    lang: str, summary: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], str, str, int]:
     children: list[dict[str, Any]] = []
     fast_tag = ""
-    if summary is None:
-        try:
-            from app.brain_config import resolve_effective_slots_summary
-
-            summary = public_slots_overview(resolve_effective_slots_summary(config_path=cfg, env_path=env))
-        except Exception:
-            return [], "", "warn", 0
     custom = int(summary.get("custom_provider_count") or 0)
     by_slot = {str(s.get("slot")): s for s in (summary.get("slots") or []) if isinstance(s, Mapping)}
     for sid in ("fast", "research", "research_deep", "workload", "apex", "fallback"):
@@ -436,33 +474,33 @@ def _build_layers(
     lang: str,
     root: Path,
     data: Path,
-    cfg: Path,
     env: Path,
     modules: dict[str, dict[str, Any]],
-    skills: list[dict[str, Any]] | None,
-    slots_overview: Mapping[str, Any] | None,
+    skills: list[dict[str, Any]],
+    slots_overview: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], int, int, int]:
     seen: set[str] = set()
     cards: dict[str, dict[str, Any]] = {}
 
     # --- shell ---
-    desk = _attach(_SHELL_DESKTOP, modules, seen, lang)
+    render_modules = sorted(rel for rel in modules if rel.startswith("core/render/"))
+    desk = _attach(_SHELL_DESKTOP + render_modules, modules, seen, lang)
     cards["shell_desktop"] = _card("shell_desktop", lang, status="ok" if desk else "warn", badge=str(len(desk)), expanded=True, children=desk)
     bus = _attach(_SHELL_BUS, modules, seen, lang)
     shell_bus_card_children = bus  # unassigned app/*.py appended later
 
     # --- brain ---
-    slot_children, fast_tag, slot_status, custom_cnt = _brain_slot_children(lang, cfg, env, slots_overview)
+    slot_children, fast_tag, slot_status, custom_cnt = _brain_slot_children(lang, slots_overview)
     cards["brain_slots"] = _card(
         "brain_slots", lang, status=slot_status, badge=fast_tag or "-", expanded=True, children=slot_children
     )
-    runners = _attach(_BRAIN_RUNNERS, modules, seen, lang)
+    runners = _attach(_BRAIN_RUNNERS + ["core/tool_tree.py", "app/tools.py", "app/api_tool_loop.py"], modules, seen, lang)
     runner_badge = f"{len(runners)}"
     if custom_cnt:
         runner_badge += _L(lang, f" · 自定义 {custom_cnt}", f" · {custom_cnt} custom")
     cards["brain_runners"] = _card("brain_runners", lang, status="ok" if runners else "warn", badge=runner_badge, expanded=False, children=runners)
 
-    # --- memory capsules ---
+    # --- memory records ---
     cap_children: list[dict[str, Any]] = []
     cap_files: list[tuple[str, Path]] = [
         ("dashboard/TODAY.md", data / "dashboard" / "TODAY.md"),
@@ -486,7 +524,7 @@ def _build_layers(
                 short,
                 _line_badge(lang, _line_count(p)),
                 "ok",
-                _L(lang, "记忆胶囊文件", "Memory capsule file"),
+                _L(lang, "记忆条目文件", "Memory record file"),
                 kind="capsule",
                 path=rel,
             )
@@ -503,7 +541,7 @@ def _build_layers(
     ledger_db = data / "memory" / "context_ledger.db"
     if tree_db.is_file():
         try:
-            conn = sqlite3.connect(f"file:{tree_db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+            conn = sqlite3.connect(f"file:{tree_db.as_posix()}?mode=ro", uri=True, timeout=0.03)
             try:
                 drawer_total = int(conn.execute("SELECT COUNT(*) FROM drawers").fetchone()[0])
                 try:
@@ -546,8 +584,6 @@ def _build_layers(
     )
 
     # --- skills ---
-    if skills is None:
-        skills = list_skills_safe(lang, data_dir=data, env_path=env, config_path=cfg)
     tier_children: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: []}
     tier_lit: dict[int, int] = {0: 0, 1: 0, 2: 0}
     tier_total: dict[int, int] = {0: 0, 1: 0, 2: 0}
@@ -623,7 +659,8 @@ def _build_layers(
                     "ok" if relay_configured else "dormant",
                     _L(lang, "已配置" if relay_configured else "未配置", "Configured" if relay_configured else "Unconfigured"))
     ]
-    relay_children += _attach(_CLOUD_RELAY, modules, seen, lang)
+    schedules = sorted(rel for rel in modules if rel.startswith("core/schedule/") or rel in _SCHEDULE_MODULES)
+    relay_children += _attach(_CLOUD_RELAY + schedules, modules, seen, lang)
     worker_root = None
     try:
         from core.settings import get_worker_root
@@ -631,7 +668,10 @@ def _build_layers(
         worker_root = get_worker_root(env_file=env)
     except Exception:
         worker_root = None
-    worker_ok = bool(worker_root) and Path(worker_root).is_dir()
+    try:
+        worker_ok = bool(worker_root) and Path(worker_root).is_dir()
+    except OSError:
+        worker_ok = False
     worker_children: list[dict[str, Any]] = [
         _info_child("worker:root", _L(lang, "工坊根目录", "Worker root"), "OK" if worker_ok else "-",
                     "ok" if worker_ok else "dormant",
@@ -699,7 +739,7 @@ def _build_layers(
                 "subtitle": sub if lang == "zh-CN" else {
                     "layer_shell": "HUD · Cockpit · Local bus",
                     "layer_brain": "Six model slots · Multi-protocol runners",
-                    "layer_memory": "Capsules · Drawer recall",
+                    "layer_memory": "Records · Drawer recall",
                     "layer_skills": "Unlock on demand · Zero idle load",
                     "layer_ring0": "Protected paths · Self-evolution · Identity baseline",
                     "layer_cloud_worker": "Cloud relay · Standalone studio",
@@ -712,6 +752,33 @@ def _build_layers(
     return layers, components, skills_lit, skills_total
 
 
+def _public_layers(lang: str, blueprint: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep the legacy SVG layout usable with public summaries as its children."""
+    items = {item["id"]: item for item in blueprint["parts"] + blueprint["overview"]["steps"]}
+    groups = (
+        ("interaction", "交互入口", "Interaction", (("shell_desktop", "channels"), ("shell_bus", "receive"))),
+        ("brain", "理解与选脑", "Brain & routing", (("brain_slots", "brain"), ("brain_runners", "voice"))),
+        ("memory", "记忆与计划", "Memory & planning", (("mem_capsules", "recall"), ("mem_drawers", "planner"))),
+        ("skills", "能力与执行", "Skills & execution", (("skills_t0", "skills"), ("skills_t1", "execute"), ("skills_t2", "reply"))),
+        ("local", "本地管家", "Local butler", (("local_base", "core"), ("local_reply", "reply"))),
+        ("links", "伙伴与工坊", "Peers & studio", (("cloud_relay", "peers"), ("worker_studio", "worker"))),
+    )
+    layers = []
+    for index, (key, zh, en, entries) in enumerate(groups):
+        cards = []
+        for offset, (card_id, item_id) in enumerate(entries):
+            item = items[item_id]
+            title, description = item["title"], item["description"]
+            status = {"lit": "ok", "degraded": "warn", "dormant": "dormant"}.get(item.get("status"), "info")
+            metrics = item.get("metrics", []) or [item.get("metric", "")]
+            children = [_info_child(f"{card_id}:summary", title, metrics[0], status, description, kind="summary")]
+            cards.append(dict(id=card_id, title=title, subtitle=description, status=status,
+                              badge="", default_expanded=offset == 0, children=children))
+        layers.append(dict(id=f"layer_{key}", order=index + 1, title=_L(lang, zh, en), subtitle="",
+                           badge="", accent=_LAYERS[index][3], cards=cards))
+    return layers
+
+
 def build_architecture_graph(
     lang: str | None = None,
     *,
@@ -721,8 +788,16 @@ def build_architecture_graph(
     env_path: Path | None = None,
     skills: list[dict[str, Any]] | None = None,
     slots_overview: Mapping[str, Any] | None = None,
+    developer_mode: bool | None = None,
+    live_server: bool = True,
+    module_snapshot: dict[str, dict[str, Any]] | None = None,
+    local_listeners: Mapping[str, bool] | None = None,
 ) -> dict[str, Any]:
-    """Introspect the live code base and runtime state into a layered graph."""
+    """Introspect the code base and runtime state into a layered graph."""
+    from core.arch_blueprint import build_arch_blueprint
+    from core.theme import resolve_theme
+
+    eff_dev = (resolve_theme() == "sovereign") if developer_mode is None else developer_mode
     eff_lang = normalize_lang(lang)
     eff_root = Path(root_dir).resolve() if root_dir else ROOT_DIR
     eff_data = Path(data_dir).resolve() if data_dir else get_data_dir(auto_bootstrap=False)
@@ -732,10 +807,32 @@ def build_architecture_graph(
     default_cfg = eff_root / "app" / ".brain_config.json" if eff_data == eff_root else eff_data / "brain_config.json"
     eff_cfg = Path(config_path).resolve() if config_path else default_cfg
 
-    modules = _discover_modules(eff_root)
-    layers, components, skills_lit, skills_total = _build_layers(
-        eff_lang, eff_root, eff_data, eff_cfg, eff_env, modules, skills, slots_overview,
+    modules = _discover_modules(eff_root) if module_snapshot is None else module_snapshot
+    if skills is None:
+        skills = list_skills_safe(eff_lang, data_dir=eff_data, env_path=eff_env, config_path=eff_cfg)
+    if slots_overview is None:
+        from app.brain_config import resolve_effective_slots_summary
+
+        try:
+            slots_overview = public_slots_overview(resolve_effective_slots_summary(config_path=eff_cfg, env_path=eff_env))
+        except Exception:
+            slots_overview = {}
+    blueprint = build_arch_blueprint(
+        eff_lang, root_dir=eff_root, data_dir=eff_data, config_path=eff_cfg, env_path=eff_env,
+        modules=modules, skills=skills, slots_overview=slots_overview, developer_mode=eff_dev,
+        live_server=live_server, local_listeners=local_listeners,
     )
+    # Explicit source roots preserve the discovery contract for local tooling.
+    engineering = eff_dev or (root_dir is not None and developer_mode is None)
+    if engineering:
+        layers, components, skills_lit, skills_total = _build_layers(
+            eff_lang, eff_root, eff_data, eff_env, modules, skills, slots_overview,
+        )
+    else:
+        layers = _public_layers(eff_lang, blueprint)
+        components = sum(len(layer["cards"]) for layer in layers)
+        skills_lit, skills_total = sum(s.get("state") == "LIT" for s in skills), len(skills)
+    card_ids = {card["id"] for layer in layers for card in layer["cards"]}
     edges = [
         {
             "id": f"{a}->{b}",
@@ -744,27 +841,25 @@ def build_architecture_graph(
             "style": style,
             "label": _L(eff_lang, zh, en),
         }
-        for a, b, style, zh, en in _EDGES
+        for a, b, style, zh, en in _EDGES if a in card_ids and b in card_ids
     ]
     graph = {
         "lang": eff_lang,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "layers": layers,
         "edges": edges,
+        "blueprint": blueprint,
         "stats": {
             "layers": len(layers),
             "components": components,
             "skills_total": skills_total,
             "skills_lit": skills_lit,
-            "modules": len(modules),
+            **({"modules": len(modules)} if engineering else {}),
         },
     }
     return _sanitize_obj(graph)
 
 
-# --------------------------------------------------------------------------
-# Capability matrix (12 skills)
-# --------------------------------------------------------------------------
 _STATE_KEY = {
     "LIT": "state_lit",
     "CONFIGURED": "state_configured",

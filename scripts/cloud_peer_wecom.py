@@ -169,17 +169,21 @@ class TenantWeCom:
             _LOGGER.warning("WeCom push rejected (slot=%s errcode=%d)", slot, code)
         return code == 0
 
-    def push(self, tenant: dict, text: str, attachment: Path | None = None) -> bool:
-        token = self._token(tenant)
-        query = urllib.parse.urlencode({"access_token": token})
+    def _send_message(self, tenant: dict, kind: str, content: dict) -> bool:
+        query = urllib.parse.urlencode({"access_token": self._token(tenant)})
         endpoint = f"{WECOM_ORIGIN}/cgi-bin/message/send?{query}"
-        common = {"touser": tenant["owner_userid"], "agentid": int(tenant["wecom_agent_id"])}
+        payload = {"touser": tenant["owner_userid"], "agentid": int(tenant["wecom_agent_id"]),
+                   "msgtype": kind, kind: content}
+        return self._send(endpoint, payload, tenant.get("slot", "_primary"))
+
+    def push(self, tenant: dict, text: str, attachment: Path | None = None) -> bool:
         clean = text.encode("utf-8")[:2000].decode("utf-8", errors="ignore")
-        slot = tenant.get("slot", "_primary")
-        if not self._send(endpoint, {**common, "msgtype": "text", "text": {"content": clean}}, slot):
+        if clean and not self._send_message(tenant, "text", {"content": clean}):
             return False
-        if attachment is None:
-            return True
+        return self.push_image_only(tenant, attachment) if attachment is not None else bool(clean)
+
+    def push_image_only(self, tenant: dict, attachment: Path) -> bool:
+        token = self._token(tenant)
         media_type = "image" if attachment.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif"} else "file"
         try:
             media_id = _wecom_upload_media(WECOM_ORIGIN, token, media_type, attachment)
@@ -188,8 +192,7 @@ class TenantWeCom:
                 raise
             media_type = "file"
             media_id = _wecom_upload_media(WECOM_ORIGIN, token, media_type, attachment)
-        payload = {**common, "msgtype": media_type, media_type: {"media_id": media_id}}
-        return self._send(endpoint, payload, slot)
+        return self._send_message(tenant, media_type, {"media_id": media_id})
 
 
 def push_owner(adapter, tenant: dict, text: str, attachment: Path | None = None) -> bool:
@@ -197,6 +200,35 @@ def push_owner(adapter, tenant: dict, text: str, attachment: Path | None = None)
         return adapter.push(tenant, text, attachment) is not False
     except Exception:
         return False
+
+
+def push_delivery(adapter, tenant: dict, chunks: list[str], images: list[tuple[str, bytes]], *, check=None) -> bool:
+    """Deliver each part once, stopping immediately on rejection or a changed binding."""
+    current = check or (lambda: tenant)
+    for chunk in chunks:
+        target = current()
+        if not target or not push_owner(adapter, target, chunk):
+            return False
+    if not images:
+        return bool(chunks)
+    try:
+        with tempfile.TemporaryDirectory(prefix="jarvis-tenant-") as directory:
+            for name, blob in images:
+                target = current()
+                if not target:
+                    return False
+                path = Path(directory) / name
+                path.write_bytes(blob)
+                image_sender = getattr(adapter, "push_image_only", None)
+                if image_sender is None:
+                    sent = push_owner(adapter, target, "", path)
+                else:
+                    sent = image_sender(target, path) is not False
+                if not sent:
+                    return False
+    except Exception:
+        return False
+    return True
 
 
 def isolated_offline(env, tenant: dict, text: str, turns: list[dict]) -> str:
