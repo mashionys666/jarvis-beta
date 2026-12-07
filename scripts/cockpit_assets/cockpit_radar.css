@@ -1,3 +1,4 @@
+  #radarBellBtn[hidden], :root:not([data-theme="sovereign"]) #radarBellBtn { display: none !important; }
   .radar-unread {
     min-width: 18px; padding: 1px 5px; border-radius: 99px;
     background: var(--pri); color: var(--bg); text-align: center; font-size: 11px;

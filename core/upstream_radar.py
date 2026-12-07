@@ -535,9 +535,22 @@ def is_radar_scan_running() -> bool:
     return _background_scanning
 
 
+def _is_sovereign_active() -> bool:
+    try:
+        from core.theme import resolve_theme
+
+        return resolve_theme() == "sovereign"
+    except Exception:
+        return False
+
+
 def _background_check(data_dir: Path | str | None) -> None:
     global _background_scanning
     while os.environ.get("JARVIS_TEST_MODE") != "1":
+        if not _is_sovereign_active():
+            _background_scanning = False
+            time.sleep(3600)
+            continue
         _background_scanning = True
         try:
             scan_upstream_radar(data_dir=data_dir)
@@ -553,7 +566,7 @@ def _background_check(data_dir: Path | str | None) -> None:
 def maybe_trigger_background_radar_check(data_dir: Path | str | None = None) -> None:
     """Start the shared daemon and leave all path, CLI and HTTP work to it."""
     global _background_thread, _background_scanning
-    if os.environ.get("JARVIS_TEST_MODE") == "1" or not _background_lock.acquire(blocking=False):
+    if os.environ.get("JARVIS_TEST_MODE") == "1" or not _is_sovereign_active() or not _background_lock.acquire(blocking=False):
         return
     try:
         if _background_thread is None or not _background_thread.is_alive():

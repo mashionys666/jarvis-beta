@@ -16,7 +16,10 @@ function applyTheme(theme) {
   root.dataset.theme = theme === 'sovereign' ? 'sovereign' : 'standard';
   palette = loadPalette();
   window.syncStageAnimation?.(true);
-  if (previous !== root.dataset.theme && typeof refreshBlueprintTheme === 'function') refreshBlueprintTheme();
+  if (previous !== root.dataset.theme) {
+    if (typeof refreshBlueprintTheme === 'function') refreshBlueprintTheme();
+    window.syncRadarTheme?.();
+  }
 }
 
 function particleColor(name, alpha) {

@@ -88,8 +88,21 @@ def check_for_updates(root_dir: Path = ROOT_DIR, *, repo_slug: str | None = None
         sha = remote["sha"]
         if not re.fullmatch("[0-9a-f]{40}", sha):
             raise ValueError("Invalid commit")
-        status.update(ok=True, remote_sha=sha, remote_short_sha=sha[:8], update_available=sha != local,
-                      remote_date=remote["commit"]["committer"]["date"], remote_message=remote["commit"]["message"])
+        update_available = sha != local
+        remote_version = None
+        if update_available:
+            try:
+                raw_manifest = _download(f"https://raw.githubusercontent.com/{slug}/{sha}/{MANIFEST_FILENAME}", 2 << 20)
+                rmeta = json.loads(raw_manifest.decode("utf-8"))
+                if isinstance(rmeta, dict):
+                    remote_version = rmeta.get("version")
+                    if manifest.get("files") and rmeta.get("files") == manifest.get("files") and remote_version == manifest.get("version"):
+                        update_available = False
+            except (OSError, ValueError, TypeError):
+                pass
+        status.update(ok=True, remote_sha=sha, remote_short_sha=sha[:8], remote_version=remote_version,
+                      update_available=update_available, remote_date=remote["commit"]["committer"]["date"],
+                      remote_message=remote["commit"]["message"])
     except (ValueError, KeyError, OSError, TypeError) as exc:
         status["error"] = str(exc)
     return status

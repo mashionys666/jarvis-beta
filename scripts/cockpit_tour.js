@@ -3,13 +3,15 @@ const TOUR_I18N = {
     guide:'引导', replay:'重新查看引导', update:'检查更新', close:'关闭',
     protect:'您的所有记忆档案、API Key 与模型配置均独立存储于保护区，升级绝不覆盖。',
     backup:'本地代码将自动备份至 build/backup_* 后升级。', apply:'立即无损更新',
-    current:'已是最新版本', applied:'更新已完成', offline:'请通过桌面总览入口打开实时配置舱。', owner:'当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。'
+    current:'已是最新版本', applied:'更新已完成，正在刷新…', offline:'请通过桌面总览入口打开实时配置舱。', owner:'当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。',
+    new_ver:'✨ 发现新版本', updating:'正在无损更新…', detail:'详情', later:'稍后'
   },
   en: {
     guide:'Guide', replay:'Replay guide', update:'Check for updates', close:'Close',
     protect:'Your memory, API keys and model settings are protected during updates.',
     backup:'Local code changes will be backed up to build/backup_* before updating.',apply:'Apply update',
-    current:'Already up to date', applied:'Update complete', offline:'Open the live cockpit from the desktop launcher.', owner:'Private author repository. Use the development and public export workflow.'
+    current:'Already up to date', applied:'Update complete, reloading…', offline:'Open the live cockpit from the desktop launcher.', owner:'Private author repository. Use the development and public export workflow.',
+    new_ver:'✨ Update available', updating:'Updating…', detail:'Details', later:'Later'
   }
 };
 const tourCopy = () => TOUR_I18N[CUR_LANG] || TOUR_I18N['zh-CN'];
@@ -233,6 +235,7 @@ function translateTour() {
   if (tourPage === 'brain') tourBrain();
   if (tourPage === 'persona') renderTourQuestion();
   if (tourPage === 'done') tourFinish();
+  if (pendingUpdateInfo && !updateBubbleDismissed) renderUpdateBubble(pendingUpdateInfo);
 }
 
 function tourFinish() {
@@ -264,8 +267,66 @@ async function showUpdate(){
       data.remote_message,data.error,(!data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
       badge?.modified_files?.some(f=>f.endsWith('.py'))?t.backup:''].filter(Boolean).join('\n');
     if(data.update_available)tourButton(dialog,t.apply,async()=>{
-      dialog.close();await tourPost('/api/update/apply',{},()=>showCfgToast(t.applied));
+      dialog.close();await applyCockpitUpdate();
     });
   }catch(err){info.textContent=err.message;}
 }
+
+let pendingUpdateInfo = null, updateBubbleDismissed = false, updateApplying = false;
+
+async function applyCockpitUpdate() {
+  if (updateApplying) return;
+  updateApplying = true;
+  if (pendingUpdateInfo && !updateBubbleDismissed) renderUpdateBubble(pendingUpdateInfo);
+  try {
+    await tourPost('/api/update/apply', {}, () => {
+      updateBubbleDismissed = true;
+      document.getElementById('updateToastBubble')?.remove();
+      showCfgToast(tourCopy().applied);
+      setTimeout(() => { try { location.reload(); } catch (_) {} }, 1300);
+    });
+  } finally {
+    updateApplying = false;
+    if (pendingUpdateInfo && !updateBubbleDismissed) renderUpdateBubble(pendingUpdateInfo);
+  }
+}
+
+function renderUpdateBubble(data) {
+  if (!document.body?.appendChild || updateBubbleDismissed || !data?.update_available) return;
+  const t = tourCopy();
+  let box = document.getElementById('updateToastBubble');
+  if (!box) {
+    box = document.createElement('aside');
+    box.id = 'updateToastBubble';
+    box.className = 'update-bubble';
+    box.setAttribute('role', 'status');
+    document.body.appendChild(box);
+  }
+  box.replaceChildren();
+  const hd = tourElement('div', box, '', 'update-bubble-hd');
+  const titleWrap = tourElement('div', hd, '', 'update-bubble-title');
+  tourElement('span', titleWrap, t.new_ver);
+  const verTag = data.remote_version ? ('v' + String(data.remote_version).replace(/^v/i, '')) : (data.remote_short_sha ? ('#' + data.remote_short_sha) : '');
+  if (verTag) tourElement('span', titleWrap, verTag, 'update-bubble-ver mono');
+  tourButton(hd, '×', () => { updateBubbleDismissed = true; box.remove(); }, 'tour-close');
+  const firstLine = String(data.remote_message || '').split(/\r?\n/)[0].trim();
+  tourElement('div', box, firstLine ? (firstLine.length > 76 ? firstLine.slice(0, 75) + '…' : firstLine) : t.protect, 'update-bubble-msg');
+  const actions = tourElement('div', box, '', 'update-bubble-act');
+  tourButton(actions, t.detail, () => showUpdate(), 'cbtn');
+  const applyBtn = tourButton(actions, updateApplying ? t.updating : t.apply, () => applyCockpitUpdate(), 'cbtn pri');
+  if (updateApplying) applyBtn.disabled = true;
+}
+
+async function autoCheckCockpitUpdate() {
+  if (!isLive() || updateBubbleDismissed) return;
+  try {
+    const res = await apiCall('/api/update/check');
+    if (res.ok && res.data && !res.data.is_author_private_repo && res.data.update_available) {
+      pendingUpdateInfo = res.data;
+      renderUpdateBubble(res.data);
+    }
+  } catch (_) {}
+}
+
 tourLabels();
+if (typeof isLive === 'function' && isLive() && typeof setTimeout === 'function') setTimeout(autoCheckCockpitUpdate, 900);

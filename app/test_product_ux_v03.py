@@ -89,7 +89,7 @@ class ThemeTests(unittest.TestCase):
 
     def test_hud_palette_and_theme_source(self):
         self.assertEqual(HUD_THEMES["standard"]["accent"], "#38BDF8")
-        self.assertEqual(HUD_THEMES["sovereign"]["accent"], "#F59E0B")
+        self.assertEqual(HUD_THEMES["sovereign"]["accent"], "#E8931E")
         banned = (
             "'" + "." + "env", '"' + "." + "env", "." + "privacy_rules.local.json",
             "AGENTS." + "local.md", "." + "brain_config.json", "." + "lineage_seal.bin",
@@ -660,8 +660,8 @@ class Win32HudTests(unittest.TestCase):
 
         hud = self._make_hud(fallback=True)
         self.assertEqual(hud._theme_name, "sovereign")
-        self.assertEqual(hud.btn_send.cget("bg"), "#F59E0B")
-        self.assertEqual(hud.prompt_glyph.cget("fg"), "#FCD34D")
+        self.assertEqual(hud.btn_send.cget("bg"), "#E8931E")
+        self.assertEqual(hud.prompt_glyph.cget("fg"), "#F7C95C")
         hud.show_window()
         hud.root.update()
         reply = ChatBubble("jarvis", "```py\nprint('amber')\n```\n" + "Line\n" * 14, "12:34")
@@ -681,8 +681,8 @@ class Win32HudTests(unittest.TestCase):
         buttons = {w.cget("text"): w for w in hud._bubble_widgets if isinstance(w, tk.Button)}
         copy = buttons[hud_text("copy_reply", "en")]
         expand = buttons[hud_text("expand_reply", "en")]
-        self.assertEqual(copy.cget("activeforeground"), "#FCD34D")
-        self.assertEqual(expand.cget("fg"), "#FCD34D")
+        self.assertEqual(copy.cget("activeforeground"), "#F7C95C")
+        self.assertEqual(expand.cget("fg"), "#F7C95C")
         with mock.patch.multiple(hud.root, clipboard_clear=mock.Mock(), clipboard_append=mock.Mock()):
             copy.invoke()
         self.assertEqual(copy.cget("fg"), hud.THEME["voice"])
@@ -706,7 +706,7 @@ class Win32HudTests(unittest.TestCase):
         hud._retheme("standard")
         self.assertEqual(hud.btn_send.cget("bg"), "#38BDF8")
         hud._poll_theme(hud._theme_poll_mono + 3.0)
-        self.assertEqual(hud.btn_send.cget("bg"), "#F59E0B")
+        self.assertEqual(hud.btn_send.cget("bg"), "#E8931E")
         assistant = next(w for w in hud._bubble_widgets if isinstance(w, tk.Text))
         self.assertEqual(assistant.tag_cget("code", "background"), HUD_THEMES["sovereign"]["code_bg"])
 
@@ -734,7 +734,7 @@ class Win32HudTests(unittest.TestCase):
         hud = self._make_hud(fallback=True)
         image = hud._create_tray_image().convert("RGBA")
         visible = {(r, g, b) for _, (r, g, b, alpha) in image.getcolors(image.width * image.height) if alpha}
-        self.assertTrue({(245, 158, 11), (252, 211, 77)} <= visible)
+        self.assertTrue({(232, 147, 30), (247, 201, 92)} <= visible)
         self.assertTrue(all(red >= max(green, blue) for red, green, blue in visible))
 
         menu_item = mock.Mock(side_effect=lambda text, action, **kw: SimpleNamespace(text=text, action=action, **kw))

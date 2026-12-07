@@ -713,7 +713,7 @@ def build_cockpit_html(
         <span class="kpi-label" data-ui="overview.agenda">{U('overview.agenda')}</span>
         <span class="kpi-val mono{' ok' if not open_todos_count else ''}" id="kpiTodosVal">{open_todos_count}</span>
       </button>
-      <button type="button" class="arch-launch-btn" id="radarBellBtn" aria-controls="radarModal" aria-haspopup="dialog">
+      <button type="button" class="arch-launch-btn" id="radarBellBtn" aria-controls="radarModal" aria-haspopup="dialog"{' hidden' if theme != 'sovereign' else ''}>
         <span data-ui="radar.bell" data-pre="🔔 ">🔔 {U('radar.bell')}</span>
         <span id="radarUnreadBadge" class="radar-unread mono" hidden></span>
       </button>
@@ -814,7 +814,8 @@ def build_cockpit_html(
 def build_cockpit(*, data_dir: Path | None = None) -> Path:
     """原子写入离线静态总览快照 HTML（零敏感密钥，并与 `app/.brain_config.json` 实时对齐）。"""
     with _STATIC_BUILD_LOCK:
-        page = build_cockpit_html(live_server=False, data_dir=data_dir)
+        extra = {"data_dir": data_dir} if data_dir is not None else {}
+        page = build_cockpit_html(live_server=False, **extra)
         out = get_dashboard_dir(data_dir) / OUT_HTML.name if data_dir is not None else OUT_HTML
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp_html = out.with_name(f".{out.name}.{os.getpid()}.tmp")

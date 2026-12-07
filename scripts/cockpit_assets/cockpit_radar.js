@@ -32,6 +32,21 @@
   let inboxRequest = null;
   let pollTimer = null;
 
+  const isDeveloperTheme = () => document.documentElement?.dataset?.theme === 'sovereign';
+
+  function syncRadarVisibility() {
+    const allowed = isDeveloperTheme();
+    if (bell) bell.hidden = !allowed;
+    if (!allowed) {
+      if (pollTimer !== null && typeof clearTimeout === 'function') {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (dialog?.open) dialog.close();
+    }
+    return allowed;
+  }
+
   function githubRepoUrl(value) {
     if (typeof value !== 'string') return '';
     const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(value);
@@ -171,8 +186,11 @@
   }
 
   function schedulePoll() {
-    clearTimeout(pollTimer);
-    if (!live || busy || document.hidden) return;
+    if (pollTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (!live || !syncRadarVisibility() || busy || document.hidden) return;
     pollTimer = setTimeout(refreshRadar, scanning ? 2000 : 30000);
   }
 
@@ -247,6 +265,7 @@
   }
 
   function refreshRadar() {
+    if (!syncRadarVisibility()) return Promise.resolve();
     return Promise.all([refreshInbox(), refreshProposals()]);
   }
 
@@ -325,11 +344,17 @@
   }
 
   function openRadar() {
+    if (!syncRadarVisibility()) return Promise.resolve();
     if (!dialog.open) dialog.showModal();
     renderInbox();
     renderControls();
     return refreshRadar();
   }
+
+  window.syncRadarTheme = () => {
+    if (syncRadarVisibility() && live && !document.hidden && !busy) void refreshRadar();
+  };
+  syncRadarVisibility();
 
   bell.addEventListener('click', openRadar);
   scan.addEventListener('click', () => { void postRadar('scan', { scan_github: true }); });
@@ -358,8 +383,8 @@
   if (live) {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) clearTimeout(pollTimer);
-      else if (!busy) void refreshRadar();
+      else if (!busy && syncRadarVisibility()) void refreshRadar();
     });
-    if (!document.hidden) void refreshRadar();
+    if (!document.hidden && syncRadarVisibility()) void refreshRadar();
   }
 })();

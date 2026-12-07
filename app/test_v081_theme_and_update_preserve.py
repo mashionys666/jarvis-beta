@@ -273,6 +273,38 @@ class ThemeAndUpdateTests(unittest.TestCase):
         self.assertIn("--pri: #7dd3fc", installed)
         self.assertEqual((self.root / HUD).read_text(encoding="utf-8"), originals[HUD])
 
+    def test_radar_sovereign_only_and_zip_update_check_bubble(self):
+        from scripts.build_cockpit import build_cockpit_html
+
+        self.write(self.root, "app/main.py", "x = 1\n")
+        self.sign(self.root)
+        (self.data / ".env").parent.mkdir(parents=True, exist_ok=True)
+        (self.data / ".env").write_text("", encoding="utf-8")
+        std_html = build_cockpit_html(live_server=True, theme="standard", data_dir=self.data,
+                                      env_path=self.data / ".env", config_path=self.data / "brain.json")
+        sov_html = build_cockpit_html(live_server=True, theme="sovereign", data_dir=self.data,
+                                      env_path=self.data / ".env", config_path=self.data / "brain.json")
+        self.assertRegex(std_html, r'id="radarBellBtn"[^>]* hidden>')
+        self.assertNotRegex(sov_html, r'id="radarBellBtn"[^>]* hidden>')
+        self.assertIn("autoCheckCockpitUpdate", std_html)
+        self.assertIn("updateToastBubble", std_html)
+
+        commit_payload = json.dumps({
+            "sha": "a" * 40,
+            "commit": {"committer": {"date": "2026-12-07T14:00:00Z"}, "message": "fix(v0.8.2): auto update bubble"},
+        }).encode("utf-8")
+        same_manifest = (self.root / release.MANIFEST_FILENAME).read_bytes()
+        with mock.patch.object(updater, "_download", side_effect=[commit_payload, same_manifest]):
+            up_same = updater.check_for_updates(self.root)
+        self.assertTrue(up_same["ok"])
+        self.assertFalse(up_same["update_available"])
+
+        newer_manifest = json.dumps({"version": "0.8.2-beta", "files": {"app/other.py": "1" * 64}}).encode("utf-8")
+        with mock.patch.object(updater, "_download", side_effect=[commit_payload, newer_manifest]):
+            up_new = updater.check_for_updates(self.root)
+        self.assertTrue(up_new["update_available"])
+        self.assertEqual(up_new["remote_version"], "0.8.2-beta")
+
 
 if __name__ == "__main__":
     unittest.main()
