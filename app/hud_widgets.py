@@ -584,8 +584,11 @@ class _HudChatWidgets:
 
     def _reload_hud_config(self, force: bool = False) -> None:
         data = get_data_dir(auto_bootstrap=False)
+        from core.user_theme import RESET_FILENAME, THEME_FILENAME
+
+        theme_paths = (data / THEME_FILENAME, data / RESET_FILENAME)
         candidates = (
-            data / ".env", ROOT_DIR / ".env", data / "brain_config.json",
+            *theme_paths, data / ".env", ROOT_DIR / ".env", data / "brain_config.json",
             ROOT_DIR / "instance" / "brain_config.json", ROOT_DIR / "app" / ".brain_config.json",
             data / "memory" / ".agent_identity.json", data / "memory" / ".peer_settings.json",
         )
@@ -595,7 +598,8 @@ class _HudChatWidgets:
                 mtimes[path] = path.stat().st_mtime_ns
             except OSError:
                 mtimes[path] = None
-        if not force and mtimes == getattr(self, "_hud_config_mtimes", None):
+        previous = getattr(self, "_hud_config_mtimes", {})
+        if not force and mtimes == previous:
             return
 
         load_dotenv()
@@ -619,6 +623,8 @@ class _HudChatWidgets:
             self._sync_orb_activity()
             self._draw_status_badge()
         self._hud_config_mtimes = mtimes
+        if any(mtimes[path] != previous.get(path) for path in theme_paths):
+            self._retheme(self._theme_name)
 
     @staticmethod
     def _bind_readonly_bubble(widget: tk.Text, text: str, lang: str) -> None:

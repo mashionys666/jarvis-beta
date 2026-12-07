@@ -380,10 +380,10 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._ui_pump_job = self.root.after(12 if final_pending else 80, self._drain_ui_queue)
 
     def _poll_language_change(self) -> None:
-        """约每 1 秒轻量检测 .jarvis_lang / config.toml 语言变化（驾驶舱 Web 端切换后 HUD 免重启即时跟随）。"""
+        """轻量检测语言和实例配置变化。"""
         now = time.monotonic()
         self._poll_theme(now)
-        if now - self._lang_poll_mono < 1.0:
+        if now - self._lang_poll_mono < 0.5:
             return
         self._lang_poll_mono = now
         try:

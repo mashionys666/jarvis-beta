@@ -13,6 +13,7 @@ from core import self_evolve
 from core.addressing import persona_pattern, strip_address_prefix
 from core.isolation_guard import Ring0IntegrityGuard
 from core.triage_guard import extract_trusted_header
+from core.user_theme import THEME_SPEC_PATTERN
 
 if TYPE_CHECKING:
     from app.orchestrator_helpers import _ChannelState
@@ -40,20 +41,51 @@ _EDIT_WISH = (
 _THEME_SURFACE = r"(?:桌面(?:端)?|总览[舱仓]|悬浮窗|驾驶舱|界面|窗口|全局|聊天窗|HUD|Cockpit)"
 _THEME_SURFACES = rf"{_THEME_SURFACE}(?:\s*[、,，/+和及与跟]\s*{_THEME_SURFACE})*"
 _THEME_NAME = r"(?:主题(?:色|颜色)?|配色|颜色|皮肤|外观|样式)"
+_THEME_STRUCTURE = r"(?:布局|字体(?:大小)?|动画|动效|间距|控件)"
 _THEME_EDIT = r"(?:改|换|调|设|刷|切换|调整|设置)"
 _THEME_DESTINATION = r"\s*(?:成|为|到)\s*"
 _THEME_CHANGE = rf"\s*{_THEME_EDIT}{_THEME_DESTINATION}"
+_RESTORE_THEME = r"(?:恢复|还原|重置)(?:为|成)?\s*(?:默认(?:的)?(?:主题|配色|颜色)|主题(?:为|到)?默认)"
 _THEME_WISH = re.compile(
     r"^(?:请(?:你)?|帮我|给我|能(?:否|不能))?\s*(?:(?:把|将)\s*)?(?:"
     rf"(?:{_THEME_SURFACES}\s*的?\s*)?{_THEME_NAME}{_THEME_CHANGE}\S|"
     rf"{_THEME_EDIT}\s*(?:{_THEME_SURFACES}\s*的?\s*)?{_THEME_NAME}{_THEME_DESTINATION}\S|"
     rf"{_THEME_SURFACES}{_THEME_CHANGE}[^，,。！？!?\n]{{0,24}}(?:色|主题|配色|皮肤)|"
-    rf"{_THEME_EDIT}(?:成|为|个)?\s*[^，,。！？!?\n]{{1,16}}(?:色系|配色|主题|皮肤)"
+    rf"{_THEME_EDIT}(?:成|为|个)?\s*[^，,。！？!?\n]{{1,16}}(?:色系|配色|主题|皮肤)|"
+    rf"{_THEME_SURFACES}\s*的?\s*{_THEME_STRUCTURE}\s*{_THEME_EDIT}\S|"
+    rf"{_THEME_EDIT}\s*{_THEME_SURFACES}\s*的?\s*{_THEME_STRUCTURE}"
     r")|^(?:please\s+)?(?:change|set|switch|update)\s+(?:(?:the|your)\s+)?"
     r"(?:(?:desktop|hud|cockpit)(?:\s+and\s+(?:desktop|hud|cockpit))?\s+)?"
-    r"(?:theme|colou?r scheme)\s+to\s+\S",
+    r"(?:theme|colou?r scheme)\s+to\s+\S"
+    r"|^(?:please\s+)?(?:change|adjust|update|redesign)\s+(?:the\s+)?"
+    r"(?:your|desktop|hud|cockpit)\s+(?:layout|fonts?|animation)\b"
+    rf"|^(?:请(?:你)?|帮我|给我)?\s*{_RESTORE_THEME}",
     re.IGNORECASE,
 )
+_COLOR_WISH = re.compile(
+    r"^(?:请(?:你)?|帮我|给我|能(?:否|不能))?\s*(?:(?:把|将)\s*)?(?:"
+    rf"(?:{_THEME_SURFACES}\s*的?\s*)?{_THEME_NAME}{_THEME_CHANGE}|"
+    rf"{_THEME_EDIT}\s*(?:{_THEME_SURFACES}\s*的?\s*)?{_THEME_NAME}{_THEME_DESTINATION}|"
+    rf"{_THEME_SURFACES}{_THEME_CHANGE}|{_THEME_EDIT}(?:成|为|个)?\s*|"
+    r"(?:please\s+)?(?:change|set|switch|update)\s+(?:(?:the|your)\s+)?"
+    r"(?:(?:desktop|hud|cockpit)(?:\s+and\s+(?:desktop|hud|cockpit))?\s+)?"
+    r"(?:theme|colou?r scheme)\s+to\s+)"
+    "[\"'“‘「『]?" rf"(?P<spec>{THEME_SPEC_PATTERN})" "[\"'”’」』]?"
+    rf"(?:色?系|主题|配色|皮肤)?的?(?:[,，、]\s*(?:{_THEME_SURFACES})(?:等等|等)?)?$",
+    re.IGNORECASE,
+)
+_RESET_WISH = re.compile(rf"^(?:请(?:你)?|帮我|给我)?\s*(?:{_RESTORE_THEME}|(?:please\s+)?reset (?:the )?theme)$",
+                         re.IGNORECASE)
+
+
+def _theme_spec(request: str) -> str | None:
+    command = strip_address_prefix(request).rstrip("。！？!? .")
+    if _RESET_WISH.fullmatch(command):
+        return "default"
+    match = _COLOR_WISH.fullmatch(command)
+    return match["spec"] if match else None
+
+
 _PRESENTATION_FILES = {
     "app/cockpit_window.py", "app/jarvis_hud.py", "core/i18n.py", "core/theme.py",
     "dashboard/jarvis_cockpit.html", "scripts/build_cockpit.py",
@@ -78,7 +110,8 @@ class EvolutionCodingBackendMissingError(RuntimeError):
 
 
 def _read_intent(prompt: str) -> tuple[str, str]:
-    header = extract_trusted_header(prompt, allowed_quoted_literals=_CHARTER_LITERALS)
+    colors = frozenset(re.findall(rf"(?:{THEME_SPEC_PATTERN})", prompt[:512].casefold()))
+    header = extract_trusted_header(prompt, allowed_quoted_literals=_CHARTER_LITERALS | colors)
     header = re.sub(r"^/(?:gpt|codex|agy|gemini|auto|claude|opus|sonnet)\s+", "", header, flags=re.IGNORECASE)
     command = header.rstrip("。！？!? .").casefold()
     if persona_pattern(_ROLLBACK).fullmatch(command):
@@ -90,7 +123,7 @@ def _read_intent(prompt: str) -> tuple[str, str]:
     if slash := re.match(r"^/evolve(?:\s+|$)", header, re.IGNORECASE):
         return "wish", header[slash.end():].strip()
     request = strip_address_prefix(header).replace("\\", "/")
-    if persona_pattern(_EDIT_WISH).search(request) or _THEME_WISH.search(request):
+    if _theme_spec(request) or _THEME_WISH.search(request) or persona_pattern(_EDIT_WISH).search(request):
         return "wish", header
     return "", ""
 
@@ -133,6 +166,13 @@ class EvolutionBridge:
         pending = session.pending_evolution
         if not intent or (intent in {"confirm", "cancel"} and pending is None):
             return None
+        if intent == "wish" and (spec := _theme_spec(goal)):
+            try:
+                from scripts.theme_ctl import customize_theme
+
+                return await asyncio.to_thread(customize_theme, spec, root_dir=self.repo_root or self_evolve.ROOT_DIR)
+            except (OSError, ValueError):
+                return "主题配色保存失败。"
         if session.name != "desktop":
             return "请在本机桌面发起和确认自迭代。"
         try:

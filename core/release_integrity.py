@@ -24,7 +24,8 @@ EXCLUDED = set("""instance memory logs dashboard orders workspace build dist too
 __pycache__ .tls .attachments .outbox .brain_config.json .cockpit_auth.json .model_catalog.json
 .eq_state.json agents.local.md .privacy_rules.local.json .env .jarvis_lang .skills_state.json
 .mail_state.json .feishu_token_cache.json .agent_identity.json .peer_settings.json .peer_relay_keys.json .peer_owner_tasks.json
-peers.json cloud_tenants.json diplomat_inbox.json offline_turns.json cloud_peer peer_relay tenants inbox""".split())
+peers.json cloud_tenants.json diplomat_inbox.json offline_turns.json cloud_peer peer_relay tenants inbox
+custom_theme.json .custom_theme_reset.json""".split())
 
 
 def excluded(name: str) -> bool:

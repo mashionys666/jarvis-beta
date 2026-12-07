@@ -48,6 +48,11 @@ _PLAN_PURPOSE_EN = "Schedule daily or weekly study, work and reminders, with a f
 # 正交原子动作集：数量仅随“能力种类”增长，绝不随“遇到的场景”增长
 ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     AtomicTool(
+        name="theme_customize",
+        purpose="设置桌面 HUD 和总览舱的标准主题，可选预设或指定颜色；default 恢复默认配色",
+        command='py -3 scripts/theme_ctl.py [--preset pink|light_pink|purple|green|amber|red|default | --color "#RRGGBB"]',
+    ),
+    AtomicTool(
         name="todo_manage",
         purpose="待办与重要邮件跟进全生命周期（新增/知道了停催/永久静默/暂缓/顺延/消掉已确认邮件），自动同步云端并推微信高亮回执",
         command='py -3 scripts/heartbeat.py [--add-todo "<内容>" [--due YYYY-MM-DD] [--tier soft|hard] | --ack "<词>" | --mute "<词>" | --snooze "<词>" YYYY-MM-DD | --defer "<词>" YYYY-MM-DD | --ack-mail "<词或all>"] --sync-change',
@@ -132,6 +137,7 @@ PERIPHERAL_TOOLS = frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_dri
 
 # 英文用途说明（zh-CN 使用 AtomicTool.purpose 原文，en 使用本表）
 PURPOSE_EN: dict[str, str] = {
+    "theme_customize": "Set a preset or hex color for the standard desktop HUD and Cockpit theme. Use default to reset.",
     "todo_manage": "Full to-do and important-mail follow-up lifecycle (add / acknowledge / mute / snooze / defer / clear confirmed mail), synced to the cloud with a highlighted push receipt",
     "memory_sync": "Archive or clear nightly Dream review items (inbox.md), or update vault capsules and push to both ends with a receipt",
     "notify_wechat": "Send the boss highlighted text, HD images or files of any format over WeChat (python-docx/openpyxl/python-pptx/fpdf2/Pillow are installed locally, and the built-in image-generator subagent can render HD images for free)",
@@ -288,6 +294,16 @@ _PC_DIRS = ("explorer", "desktop", "downloads", "thesis", "jarvis")
 _PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
 
 TOOL_SPECS = {
+    "theme_customize": ToolSpec(
+        "scripts/theme_ctl.py",
+        ("自定义主题", "Customize theme"),
+        ("设置桌面 HUD 和总览舱的标准主题。set 只填写 preset 或 color 其中之一。",
+         "Set the standard HUD and Cockpit theme. For set, supply exactly one of preset or color."),
+        {"set": (), "reset": ()},
+        {"preset": _enum("Named theme preset.", "pink", "sakura", "rose", "light_pink", "soft_pink",
+                         "purple", "violet", "green", "emerald", "mint", "orange", "amber", "red", "crimson", "default"),
+         "color": _text("Custom #RRGGBB color.", limit=7, pattern=r"^#[0-9A-Fa-f]{6}$")},
+    ),
     "todo_manage": ToolSpec(
         "scripts/heartbeat.py",
         ("本地待办", "Local to-dos"),
@@ -424,6 +440,7 @@ TOOL_SPECS = {
 }
 
 _OPTIONAL_FIELDS = {
+    ("theme_customize", "set"): ("preset", "color"),
     ("todo_manage", "add"): ("date", "tier"),
     ("timer_remind", "list"): ("all",),
     ("plan_schedule", "add"): ("start_date", "progress"),
@@ -456,7 +473,7 @@ _READ_ACTIONS = {
 
 _CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
 _TRUSTED_READ_ACTIONS = {("worker_ctl", "status")}
-_DEFAULT_ACTIONS = {"memory_recall": "query", "notify_wechat": "send"}
+_DEFAULT_ACTIONS = {"memory_recall": "query", "notify_wechat": "send", "theme_customize": "set"}
 _ACTION_ALIASES = {"drawers": "list", "recall": "query"}
 _FIELD_ALIASES = {
     ("todo_manage", "add"): {"text": "content", "due": "date"},
@@ -690,6 +707,16 @@ def _single_line(*values: str) -> None:
 
 
 def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tuple[list[str], tuple[Path, ...]]:
+    if name == "theme_customize":
+        from core.user_theme import RESET_FILENAME, THEME_FILENAME
+
+        for path in (THEME_FILENAME, RESET_FILENAME, ".custom_theme.lock", "dashboard"):
+            _data_path(base, path)
+        if action == "reset":
+            return ["--preset=default"], ()
+        if len(args) != 1:
+            raise ValueError("请选择一个主题预设或一种颜色。")
+        return _options(args, ("preset", "color")), ()
     if name == "todo_manage":
         if action == "ack-mail":
             if args["keyword"].strip().casefold() in {"all", "*", "全部", "邮件"}:

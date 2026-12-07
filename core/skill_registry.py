@@ -27,7 +27,7 @@ from core.skill_nodes import SKILL_NODES, SkillField, SkillNode
 
 VALID_SKILL_STATES = ("LIT", "CONFIGURED", "DORMANT", "BLOCKED", "DEGRADED")
 BASE_LOCAL_TOOLS = frozenset(
-    {"todo_manage", "timer_remind", "memory_recall", "memory_drawer", "session_ctl", "pc_control", "skill_forge", "capability_scout"}
+    {"todo_manage", "timer_remind", "memory_recall", "memory_drawer", "session_ctl", "pc_control", "skill_forge", "capability_scout", "theme_customize"}
 )
 PROBE_TIMEOUT_SEC = 8.0
 _MASK = "****"

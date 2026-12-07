@@ -9,7 +9,7 @@ TOOL_DOMAINS = {
     "memory_vault": frozenset({"memory_drawer", "memory_recall", "memory_sync"}),
     "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
     "peer_diplomat": frozenset({"peer_send"}),
-    "system_worker": frozenset({"pc_control", "worker_ctl"}),
+    "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize"}),
     "evolve_scout": frozenset({"capability_scout", "skill_forge"}),
 }
 
@@ -35,7 +35,8 @@ _PATTERNS = {
         ),
         "system_worker": (
             r"截图|截屏|剪贴板|关机|重启|锁屏|音量|进程|工单|工作分身|"
-            r"\b(?:screenshot|clipboard|shutdown|reboot|volume|worker)\b"
+            r"主题|配色|色系|皮肤|#[a-f0-9]{6}\b|"
+            r"\b(?:screenshot|clipboard|shutdown|reboot|volume|worker|theme|colou?r scheme)\b"
         ),
         "evolve_scout": (
             r"能力缺口|自迭代|自演进|工作流|锻造技能|新技能|寻找技能|"

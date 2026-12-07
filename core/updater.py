@@ -1,6 +1,7 @@
 """Apply public releases to clone and ZIP installations using the same file inventory."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -17,12 +18,16 @@ from uuid import uuid4
 
 from core.paths import ROOT_DIR, find_python_cli
 from core.release_integrity import (
-    ENGINE_DIRS, ENGINE_FILES, MANIFEST_FILENAME, SIG_FILENAME, excluded,
+    ENGINE_DIRS, ENGINE_FILES, MANIFEST_FILENAME, SIG_FILENAME, compute_canonical_sha256, excluded,
     iter_managed_engine_files, linked, verify_release_manifest,
 )
+from core.toolchain import find_git_exe
+from core.user_theme import get_data_dir_for_root, rescue_legacy_theme
 
 PUBLIC_REPO_SLUG = "mashionys666/jarvis-beta"
 PRIVATE_MESSAGE = "当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。"
+_RELEASE_BASE_REF = "refs/tags/jarvis-release-base"
+_GOLDEN_BASE_REF = "refs/tags/jarvis-golden-init"
 
 
 def is_private_author_repo(root_dir):
@@ -150,6 +155,140 @@ def _replace(src, dst):
         temp.unlink(missing_ok=True)
 
 
+def _run_git(executable, root, args, *, data=b"", index=None, check=True):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    return subprocess.run(
+        [executable, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
+        cwd=root, env=env, input=data, capture_output=True, check=check, timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+
+
+def _git_for_update(root, data_dir):
+    if not (root / ".git").exists() or not (git := find_git_exe(data_dir)):
+        return None
+    worktree = _run_git(git, root, ["rev-parse", "--show-toplevel"], check=False)
+    if worktree.returncode == 0 and Path(os.fsdecode(worktree.stdout).rstrip("\r\n")).resolve() == root:
+        return git
+    return None
+
+
+def _git_ref(git, root, ref):
+    found = _run_git(git, root, ["rev-parse", "--verify", "--quiet", ref], check=False)
+    return found.stdout.decode("ascii").strip() if found.returncode == 0 else ""
+
+
+def _prepare_release_base(git, root, stage, files, previous_ref):
+    # Hash the untouched archive bytes without checkout filters or the user's index.
+    paths = "".join(f"{path.relative_to(root).as_posix()}\n" for path in files.values())
+    blobs = _run_git(git, root, ["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                     data=paths.encode("utf-8")).stdout.decode("ascii").splitlines()
+    entries = "".join(f"100644 {oid}\t{rel}\0" for rel, oid in zip(files, blobs, strict=True))
+    index = stage / "release.index"
+    _run_git(git, root, ["update-index", "-z", "--index-info"], data=entries.encode("utf-8"), index=index)
+    tree = _run_git(git, root, ["write-tree"], index=index).stdout.decode("ascii").strip()
+    if previous_ref and _git_ref(git, root, f"{previous_ref}^{{tree}}") == tree:
+        return previous_ref
+    args = ["-c", "user.name=Jarvis Updater", "-c", "user.email=local@jarvis.internal",
+            "-c", "commit.gpgSign=false", "commit-tree", tree, "-m", "Record official Jarvis release"]
+    if previous_ref and (parent := _git_ref(git, root, f"{previous_ref}^{{commit}}")):
+        args.extend(["-p", parent])
+    return _run_git(git, root, args).stdout.decode("ascii").strip()
+
+
+def _merge_input(raw):
+    if b"\r\n" not in raw or b"\0" in raw:
+        return raw
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    return raw.replace(b"\r\n", b"\n")
+
+
+def _read_ancestor(git, root, refs, rel, expected, scratch):
+    if not git or not expected:
+        return None
+    path = scratch / ("ancestor" + Path(rel).suffix)
+    for ref in filter(None, refs):
+        try:
+            blob = _run_git(git, root, ["cat-file", "blob", f"{ref}:{rel}"], check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if blob.returncode != 0:
+            continue
+        path.write_bytes(blob.stdout)
+        # Older local baselines can contain edits already present when Git was initialized.
+        if compute_canonical_sha256(path) == expected:
+            return _merge_input(blob.stdout)
+    return None
+
+
+def _merge_file(git, root, rel, scratch, local, ancestor, official):
+    from core.self_evolve import scan_python_ast_security
+
+    inputs = [scratch / name for name in ("local", "base", "official")]
+    for path, content in zip(inputs, (local, ancestor, official)):
+        path.write_bytes(content)
+    try:
+        merged = _run_git(git, root, ["merge-file", "-p", "--", *map(str, inputs)], check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if merged.returncode != 0:
+        return None
+    if rel.lower().endswith(".py"):
+        try:
+            if scan_python_ast_security(merged.stdout.decode("utf-8-sig"), rel):
+                return None
+        except (UnicodeDecodeError, RecursionError):
+            return None
+    return merged.stdout
+
+
+def _preserve_local_edits(root, files, modified, previous_inventory, git, refs, scratch, backup, theme):
+    from core.self_evolve import HARD_BLOCKED_RING0_PATHS
+    from core.user_theme import THEME_FILES, strip_legacy_palette
+
+    preserved_files = []
+    conflict_backups = []
+    blocked = {rel.casefold() for rel in (*HARD_BLOCKED_RING0_PATHS, MANIFEST_FILENAME, SIG_FILENAME)}
+    for rel in modified:
+        if rel not in files or rel.casefold() in blocked:
+            continue
+        destination = _safe_path(root, rel)
+        if not destination.is_file():
+            continue
+        scratch.mkdir(exist_ok=True)
+        local = _merge_input(destination.read_bytes())
+        official = _merge_input(files[rel].read_bytes())
+        expected = previous_inventory.get(rel)
+        ancestor = _read_ancestor(git, root, refs, rel, expected, scratch)
+        if theme and rel in THEME_FILES:
+            reference = ancestor if ancestor is not None else official
+            try:
+                local = strip_legacy_palette(rel, local.decode("utf-8"), reference.decode("utf-8")).encode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            if local == reference or (ancestor is None and hashlib.sha256(local).hexdigest() == expected):
+                continue
+
+        merged = None if ancestor is None else _merge_file(git, root, rel, scratch, local, ancestor, official)
+        if merged is None:
+            _replace(destination, backup / rel)
+            conflict_backups.append(rel)
+            continue
+        if merged != official:
+            path = scratch / "merged" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(merged)
+            files[rel] = path
+        preserved_files.append(rel)
+    return preserved_files, conflict_backups
+
+
 def apply_update(root_dir: Path = ROOT_DIR, *, archive_bytes: bytes | None = None,
                  repo_slug: str | None = None, verify_sig: bool = True, restart_hud: bool = True) -> dict:
     root = root_dir.resolve()
@@ -164,7 +303,7 @@ def apply_update(root_dir: Path = ROOT_DIR, *, archive_bytes: bytes | None = Non
             finally:
                 lock.close()
                 (build / ".updating").unlink()
-    except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         return dict(ok=False, error=str(exc))
     if restart_hud and root == ROOT_DIR:
         from jarvis_ctl import _hud_instance_exists, spawn_detached_hud
@@ -175,7 +314,6 @@ def apply_update(root_dir: Path = ROOT_DIR, *, archive_bytes: bytes | None = Non
 
 
 def _apply(root, build, raw, repo_slug, verify_sig):
-    sha = ""
     if raw is None:
         slug = _slug(repo_slug)
         raw = _download(f"https://codeload.github.com/{slug}/zip/refs/heads/main", 128 << 20)
@@ -196,15 +334,30 @@ def _apply(root, build, raw, repo_slug, verify_sig):
             if (stage / name).is_file():
                 files[name] = stage / name
         metadata = _metadata(stage / MANIFEST_FILENAME)
+        data_dir = get_data_dir_for_root(root)
+        theme = rescue_legacy_theme(root, data_dir)
+        git = _git_for_update(root, data_dir)
+        previous_ref = _git_ref(git, root, _RELEASE_BASE_REF) if git else ""
+        base_commit = _prepare_release_base(git, root, stage, files, previous_ref) if git else None
+        old_inventory = {}
+        if previous["status"] in {"official_intact", "local_modified"}:
+            old_inventory = _metadata(root / MANIFEST_FILENAME)["files"]
+        preserved_files, conflict_backups = [], []
+        if previous["status"] == "local_modified":
+            golden_ref = _git_ref(git, root, _GOLDEN_BASE_REF) if git else ""
+            preserved_files, conflict_backups = _preserve_local_edits(
+                root, files, previous["modified_files"], old_inventory, git, (previous_ref, golden_ref),
+                stage / "merge", build / ("preserved_local_" + stamp), theme,
+            )
+
         state = stage / "state.json"
         state.write_text(json.dumps(dict(remote_sha=sha or metadata.get("commit", ""),
                                          updated_at=datetime.now(timezone.utc).isoformat())), encoding="utf-8")
         files["build/.update_state.json"] = state
         # Only retire files covered by the previous authenticated inventory.
         if signed and previous["status"] in {"official_intact", "local_modified"}:
-            old = _metadata(root / MANIFEST_FILENAME)["files"]
             for rel, _ in iter_managed_engine_files(root):
-                if rel in old and rel not in files:
+                if rel in old_inventory and rel not in files:
                     files[rel] = None
         changes = []
         for rel, src in files.items():
@@ -222,7 +375,9 @@ def _apply(root, build, raw, repo_slug, verify_sig):
                 else:
                     _replace(src, dst)
                 applied.append((rel, dst))
-        except OSError:
+            if base_commit is not None:
+                _run_git(git, root, ["update-ref", "--no-deref", _RELEASE_BASE_REF, base_commit, previous_ref])
+        except (OSError, RuntimeError, subprocess.SubprocessError):
             for rel, dst in reversed(applied):
                 saved = backup / rel
                 if saved.is_file():
@@ -232,7 +387,8 @@ def _apply(root, build, raw, repo_slug, verify_sig):
             raise
     rebuilt = _rebuild_cockpit(root)
     return dict(ok=True, status="updated", cockpit_rebuilt=rebuilt,
-                backup=str(backup) if backup.exists() else None, remote_sha=sha or metadata.get("commit", ""))
+                backup=str(backup) if backup.exists() else None, remote_sha=sha or metadata.get("commit", ""),
+                preserved_files=preserved_files, conflict_backups=conflict_backups)
 
 
 def _rebuild_cockpit(root: Path) -> bool:
@@ -241,9 +397,12 @@ def _rebuild_cockpit(root: Path) -> bool:
     script = root / "scripts" / "build_cockpit.py"
     if not script.is_file():
         return False
+    env = environment_for_jarvis_child()
+    if root != ROOT_DIR:
+        env["JARVIS_DATA_DIR"] = str(get_data_dir_for_root(root))
     try:
         return subprocess.run(
-            [find_python_cli() or sys.executable, str(script)], cwd=root, env=environment_for_jarvis_child(),
+            [find_python_cli() or sys.executable, str(script)], cwd=root, env=env,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         ).returncode == 0

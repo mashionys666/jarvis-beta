@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.hud_widgets import _bind_hover
 from core.theme import resolve_theme
+from core.user_theme import get_custom_hud_overrides
 
 
 HUD_THEMES = {
@@ -80,6 +81,8 @@ class _HudTheme:
     def _select_theme(self, theme: str) -> None:
         self._theme_name = theme
         self.THEME = dict(HUD_THEMES[theme])
+        if theme == "standard":
+            self.THEME.update(get_custom_hud_overrides())
         for attr, key in _THEME_ATTRIBUTES.items():
             setattr(self, attr, self.THEME[key])
 

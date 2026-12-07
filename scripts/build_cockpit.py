@@ -39,6 +39,7 @@ from core.settings import tomllib  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir  # noqa: E402
 from core.settings import get_cloud_host, get_worker_root  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
+from core.user_theme import render_custom_cockpit_css  # noqa: E402
 from core.watergate import (  # noqa: E402
     DEFAULT_GEMINI_MONTHLY_CAP_USD,
     DEFAULT_OPENAI_MONTHLY_CAP_USD,
@@ -692,7 +693,7 @@ def build_cockpit_html(
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>{brand_name}</title>
 <style>
-{_read_asset('cockpit_base.css')}{_read_asset('cockpit_config.css')}
+{_read_asset('cockpit_base.css')}{render_custom_cockpit_css(data_dir)}{_read_asset('cockpit_config.css')}
 {_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_blueprint.css')}{_read_asset('cockpit_radar.css')}
 {(ROOT_DIR / 'scripts/cockpit_tour.css').read_text(encoding='utf-8')}
 </style>
@@ -810,15 +811,16 @@ def build_cockpit_html(
     return page
 
 
-def build_cockpit() -> Path:
+def build_cockpit(*, data_dir: Path | None = None) -> Path:
     """原子写入离线静态总览快照 HTML（零敏感密钥，并与 `app/.brain_config.json` 实时对齐）。"""
     with _STATIC_BUILD_LOCK:
-        page = build_cockpit_html(live_server=False)
-        OUT_HTML.parent.mkdir(parents=True, exist_ok=True)
-        tmp_html = OUT_HTML.with_name(f".{OUT_HTML.name}.{os.getpid()}.tmp")
+        page = build_cockpit_html(live_server=False, data_dir=data_dir)
+        out = get_dashboard_dir(data_dir) / OUT_HTML.name if data_dir is not None else OUT_HTML
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp_html = out.with_name(f".{out.name}.{os.getpid()}.tmp")
         tmp_html.write_text(page, encoding="utf-8")
-        os.replace(tmp_html, OUT_HTML)
-    return OUT_HTML
+        os.replace(tmp_html, out)
+    return out
 
 
 def launch_cockpit_window() -> Path:

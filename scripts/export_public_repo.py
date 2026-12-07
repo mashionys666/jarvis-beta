@@ -47,7 +47,7 @@ def _skip(rel: str) -> bool:
         return True
     if rel in BUSINESS_EXCLUSIONS:
         return True
-    if rel in EXCLUDE_REL_FILES:
+    if rel in EXCLUDE_REL_FILES or parts[-1].casefold() in {"custom_theme.json", ".custom_theme_reset.json"}:
         return True
     name = parts[-1]
     if (name.casefold() in PRIVATE_PEER_FILES or name.casefold().startswith(("cloud_peer.sqlite3", "relay_box_key.json"))
