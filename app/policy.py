@@ -524,7 +524,7 @@ def build_orchestra_synthesis_task(
     semi_static_context: str,
     time_context: str,
 ) -> AgentTask:
-    """构造将双脑结构化分析收敛为 3~5 行英伦管家拍板结论的极速合成任务。"""
+    """将双脑结构化分析合成为结论、风险与决策选项。"""
     isolated_blocks: list[str] = []
     for branch, distilled in branch_perspectives:
         serialized = json.dumps(distilled, ensure_ascii=False, indent=2)
@@ -539,11 +539,8 @@ def build_orchestra_synthesis_task(
         f"### {get_owner_title()} 原始问题\n{user_prompt.strip()}\n\n"
         + "\n\n".join(isolated_blocks)
         + "\n\n### 收敛指令\n"
-        f"请以 {get_agent_display_name()} 从容克制、平视有主见的英伦管家口吻（称呼「{get_owner_title()}」），"
-        "将上述双脑独立推演合成为 **严格 3～5 行** 的高信息密度最终结论：\n"
-        "1. 第一行直给双脑核心共识与明确倾向结论；\n"
-        "2. 中间 1～2 行精准点破两翼关键视角分歧与最需警惕的风险盲区（量化成本 vs 理论/安全边界）；\n"
-        "3. 最后一行给出立即可执行的拍板建议（若有需老板定夺的分叉点顺嘴点明，严禁输出生硬头标签或超出 5 行）。"
+        "沿用当前对话风格，先给综合结论与明确倾向，指出关键分歧和风险。"
+        "遇到真正需要拍板的分支，给出可执行选项、推荐依据和下一步。按问题复杂度安排篇幅。"
     )
     return AgentTask(
         prompt=synth_prompt,

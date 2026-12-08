@@ -233,6 +233,7 @@ async def run_api_tool_loop(
                         or (name == "memory_drawer" and args.get("action") == "record")
                         or (name == "timer_remind" and args.get("action") in {"add", "cancel"})
                         or (name == "plan_schedule" and args.get("action") != "list")
+                        or (name == "persona_customize" and args.get("action") in {"set", "reset"})
                     ):
                         confirmed_write = True
                     if result.get("tainted") or (name == "pc_control" and args.get("action") in {"clipboard-get", "clipboard_get"}):

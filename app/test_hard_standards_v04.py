@@ -118,7 +118,8 @@ class WorkspaceMountTests(unittest.IsolatedAsyncioTestCase):
             for call in run_codex.await_args_list:
                 cmd, _, cwd, _, _ = call.args
                 self.assertIn(str(self.project), _mounted(cmd))
-                self.assertEqual(cwd, self.runtime)
+                self.assertEqual(cwd, self.project)
+                self.assertNotIn("project_doc_max_bytes=0", cmd)
 
             with (
                 mock.patch.object(agy, "uses_warm_pool", return_value=True),
@@ -127,8 +128,8 @@ class WorkspaceMountTests(unittest.IsolatedAsyncioTestCase):
                 agy_route = backends.RouteDecision("agy", "fixture", "high", "Fixture", "Engineering")
                 await orchestrator._execute_with_fallback(ch, "继续", agy_route, [], [], [], "")
                 key = agy._warm_pool.ask.await_args.args[0]
-                self.assertIn(str(self.project), key[1])
-                self.assertEqual(Path(key[2]), self.runtime)
+                self.assertEqual(Path(key[2]), self.project)
+                self.assertTrue(key[4].startswith("proj:"))
 
             await orchestrator._handle_submit("/new", reply, error)
             self.assertEqual(ch.active_project_dirs, [])

@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -25,8 +26,11 @@ from app.router import RouteDecision
 from app.transcript import format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
+from core.file_store import atomic_write_text
+from core.persona import compile_persona, resolve_backend_detic
+from core.i18n import get_lang
 from core.isolation_guard import Ring0IntegrityGuard
-from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir, safe_project_workspace_dirs
+from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir, require_plain_path, safe_project_workspace_dirs
 from core.settings import get_setting
 from core.skill_governance import compute_scope_skill_index_hash, ensure_butler_runtime_isolated
 from core.toolchain import refresh_windows_path_env
@@ -86,24 +90,47 @@ def resolve_agy_execution_cwd(
     prompt: str, extra_dirs: Sequence[Path] = (), attachments: Sequence[Path] = (),
     *, project_dirs: Sequence[str | Path] = (),
 ) -> Path:
-    """Select the engine tree only for a repository reference in the current turn."""
-    if project_dirs:
-        return ensure_butler_runtime_isolated()
+    """Keep normal chats in the Butler runtime and honor explicit project roots."""
+    allowed = safe_project_workspace_dirs(project_dirs)
+    return Path(allowed[0]) if allowed else ensure_butler_runtime_isolated()
+
+
+def _needs_agy_repo_access(prompt: str, attachments: Sequence[Path]) -> bool:
     root = ROOT_DIR.resolve()
     for token in _AGY_REPO_REFERENCE_RE.finditer(extract_unpasted_text(prompt)):
         if token.group("repo"):
-            return root
+            return True
         path = Path((token.group("quoted") or token.group("bare")).replace("\\", "/"))
         if _is_repo_path(root / path, root):
-            return root
-
-    if any(_is_repo_path(Path(candidate), root) for candidate in extra_dirs):
-        return root
+            return True
     staging_dir = Path(os.path.normpath(config.ATTACH_DIR.expanduser().absolute()))
     staging_dirs = (root / "app" / ".attachments", staging_dir)
-    if any(_is_repo_path(Path(candidate), root, excluded=staging_dirs) for candidate in attachments):
-        return root
-    return ensure_butler_runtime_isolated()
+    return any(_is_repo_path(Path(candidate), root, excluded=staging_dirs) for candidate in attachments)
+
+
+def agy_topic_key(project_dirs: Sequence[str | Path], topic_key: str) -> str:
+    if not project_dirs:
+        return topic_key
+    normalized = "|".join(sorted(str(directory) for directory in project_dirs))
+    return "proj:" + hashlib.sha1(normalized.encode("utf-8"), usedforsecurity=False).hexdigest()[:10]
+
+
+def _install_agy_persona(cwd: Path, text: str) -> None:
+    path = require_plain_path(cwd / "AGENTS.md")
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except FileNotFoundError:
+        pass
+    atomic_write_text(path, text)
+
+
+def _codex_persona_args(model: str) -> list[str]:
+    # JSON string escapes are valid TOML basic-string escapes. Keep non-ASCII
+    # characters literal so astral characters never become surrogate escapes.
+    text = compile_persona(model_hint=model).text
+    instructions = json.dumps(text, ensure_ascii=False).replace("\x7f", r"\u007f")
+    return ["-c", 'personality="none"', "-c", 'service_tier="priority"', "-c", f"developer_instructions={instructions}"]
 
 
 class AgyRunner:
@@ -116,7 +143,7 @@ class AgyRunner:
         self._lineage_seal_path = seal_path
         self._conversation_id: str | None = None
         self._one_off_conversation_id: str | None = None
-        self._conversation_scope: tuple[tuple[str, ...], str, str] | None = None
+        self._conversation_scope: tuple | None = None
         self._model_family: str = "gemini"
         self._active_in_ram: bool = False
         self._active_proc: asyncio.subprocess.Process | None = None
@@ -140,9 +167,9 @@ class AgyRunner:
             self._model_family = family
             self._loaded_cards.clear()
 
-    def park(self) -> None:
+    async def park(self) -> None:
         """释放内存进程并保留已持久化的会话指针。"""
-        self._warm_pool.close()
+        await self._warm_pool.park_async()
         self._active_in_ram = False
 
     def uses_warm_pool(self, route: RouteDecision) -> bool:
@@ -154,7 +181,8 @@ class AgyRunner:
         ) and (self._enable_warm_pool_in_test or not _b._is_test_runtime())
 
     @staticmethod
-    def _extra_dirs(attachments: Sequence[Path], cwd: Path, project_dirs: Sequence[str] | None = None) -> tuple[str, ...]:
+    def _extra_dirs(attachments: Sequence[Path], cwd: Path, project_dirs: Sequence[str] | None = None,
+                    *, repo_access: bool = False) -> tuple[str, ...]:
         import app.backends as _b
 
         root = ROOT_DIR.resolve()
@@ -170,23 +198,30 @@ class AgyRunner:
         directories.update(attachment_dirs)
         directories.discard(cwd)
         directories.discard(root)
+        if repo_access and project_dirs is None:
+            directories.add(root)
         return tuple(sorted(str(path) for path in directories))
 
     def _execution_key(
         self, route: RouteDecision, cwd: Path, attachments: Sequence[Path], project_dirs: Sequence[str] | None = None,
+        *, topic_key: str = "default", repo_access: bool = False, persona_hash: str = "",
     ) -> AgySessionKey:
-        return route.model or "", self._extra_dirs(attachments, cwd, project_dirs), str(cwd), compute_scope_skill_index_hash(cwd)
+        key = (route.model or "", self._extra_dirs(attachments, cwd, project_dirs, repo_access=repo_access), str(cwd),
+               f"{compute_scope_skill_index_hash(cwd)}:{persona_hash}")
+        topic = agy_topic_key(project_dirs or (), topic_key)
+        return (*key, topic) if topic != "default" else key
 
     def warm_conversation_id(
         self, route: RouteDecision, attachments: list[Path] | None = None, *, prompt: str = "",
-        project_dirs: Sequence[str | Path] = (),
+        project_dirs: Sequence[str | Path] = (), topic_key: str = "default",
     ) -> str | None:
         if not self.uses_warm_pool(route):
             return None
         paths = attachments or []
         cwd = resolve_agy_execution_cwd(prompt, attachments=paths, project_dirs=project_dirs)
         allowed_dirs = safe_project_workspace_dirs(project_dirs) if project_dirs else None
-        key = self._execution_key(route, cwd, paths, allowed_dirs)
+        key = self._execution_key(route, cwd, paths, allowed_dirs or None, topic_key=topic_key,
+                                  repo_access=_needs_agy_repo_access(prompt, paths), persona_hash=compile_persona().sha256)
         return self._warm_pool.conversation_id(key)
 
     async def ask(
@@ -202,6 +237,7 @@ class AgyRunner:
         warm_handoff: Callable[[str | None], str] | None = None,
         scope_prompt: str | None = None,
         project_dirs: Sequence[str | Path] = (),
+        topic_key: str = "default",
     ) -> str:
         import app.backends as _b
 
@@ -210,14 +246,21 @@ class AgyRunner:
         if not exe:
             raise RuntimeError("未找到本机 agy.exe。")
 
-        cwd = resolve_agy_execution_cwd(
-            prompt if scope_prompt is None else scope_prompt, attachments=attachments or [], project_dirs=project_dirs,
-        )
+        current_prompt = prompt if scope_prompt is None else scope_prompt
         attachments = [path.expanduser().resolve() for path in attachments or []]
-        allowed_dirs = safe_project_workspace_dirs(project_dirs) if project_dirs else None
-        att_block = _b._format_attachment_prompt(attachments, allowed_dirs or ())
+        allowed_dirs = safe_project_workspace_dirs(project_dirs)
+        cwd = resolve_agy_execution_cwd(current_prompt, attachments=attachments, project_dirs=allowed_dirs)
+        data_dir = get_data_dir(auto_bootstrap=False)
+        persona = compile_persona(data_dir)
+        model_hint = route.model or route.provider
+        if not allowed_dirs:
+            _install_agy_persona(cwd, persona.text)
+        detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not allowed_dirs else ""
+        att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
-        key = self._execution_key(route, cwd, attachments, allowed_dirs)
+        key = self._execution_key(route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
+                                  repo_access=_needs_agy_repo_access(current_prompt, attachments), persona_hash=persona.sha256)
+        turn_prompt = f"{prompt}{tail_block}" + (f"\n{detic}" if detic else "")
         epoch = self._reset_epoch
 
         def build_payload(conv_id: str | None, loaded_cards: set[str]) -> tuple[str, list[str]]:
@@ -225,18 +268,20 @@ class AgyRunner:
             handoff = recent_handoff or (warm_handoff(conv_id) if warm_handoff is not None else "")
             if conv_id is None:
                 payload = _b.build_cold_start_prompt(
-                    f"{prompt}{tail_block}", vault_cards=new_cards, guard_alerts=guard_alerts,
-                    include_agents=False, recent_handoff=handoff,
+                    turn_prompt, vault_cards=new_cards, guard_alerts=guard_alerts,
+                    include_agents=False, recent_handoff=handoff, model_hint=model_hint, include_persona=bool(allowed_dirs),
                 )
             else:
                 payload = _b.build_continuation_prompt(
-                    f"{prompt}{tail_block}", new_cards=new_cards, extra_context=handoff,
+                    turn_prompt, new_cards=new_cards, extra_context=handoff,
+                    model_hint=model_hint, include_persona=bool(allowed_dirs),
                 )
             return str(payload), [name for name, _ in new_cards]
 
         # 强制通过 isolation_guard 剥离 .env 全部后台机密，仅保留代理与基础系统运行环境
         proxy_env = _b.resolve_working_proxy_env(os.environ)
         child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
+        child_env["JARVIS_DATA_DIR"] = str(data_dir)
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
         if active_guard is not None:
@@ -322,7 +367,7 @@ class AgyRunner:
     ) -> str:
         import app.backends as _b
 
-        _, extra_dirs, cwd, _ = key
+        _, extra_dirs, cwd, *_ = key
         cmd = [exe, "--output-format", "stream-json", "--print-timeout", "0", "--dangerously-skip-permissions"]
         if route.model:
             cmd.extend(["--model", route.model])
@@ -377,7 +422,6 @@ class AgyRunner:
         import app.backends as _b
 
         self._reset_epoch += 1
-        warm_tasks = self._warm_pool.close()
         if self._active_proc and self._active_proc.returncode is None:
             try:
                 self._active_proc.kill()
@@ -390,10 +434,7 @@ class AgyRunner:
         self._conversation_id = None
         self._conversation_scope = None
         self._loaded_cards.clear()
-        if warm_tasks:
-            _, pending = await asyncio.wait(warm_tasks, timeout=1.0)
-            for task in pending:
-                task.cancel()
+        await self._warm_pool.clear_async()
         if old_id is not None:
             retire_jarvis_agy_session(old_id)
             if not _b._is_test_runtime():
@@ -470,7 +511,7 @@ class CodexRunner:
 
         attachments = attachments or []
         allowed_dirs = safe_project_workspace_dirs(project_dirs)
-        cwd = ensure_butler_runtime_isolated() if project_dirs else _b.ROOT_DIR
+        cwd = Path(allowed_dirs[0]) if allowed_dirs else _b.ROOT_DIR
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         effort_cfg = f'model_reasoning_effort="{route.effort}"'
         recent_block = ""
@@ -482,7 +523,8 @@ class CodexRunner:
             f"{recent_block}{prompt}{att_block}{_b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))}",
             vault_cards=vault_cards,
             guard_alerts=guard_alerts,
-            include_agents=not project_dirs,
+            include_agents=False,
+            include_persona=False,
             recent_handoff=recent_handoff,
         )
         cmd = [
@@ -495,9 +537,12 @@ class CodexRunner:
             "workspace-write",
             "-c",
             effort_cfg,
+            *_codex_persona_args(route.model or "codex"),
             "-C",
             str(cwd),
         ]
+        if not allowed_dirs:
+            cmd.extend(["-c", "project_doc_max_bytes=0"])
         if route.model:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
@@ -521,6 +566,7 @@ class CodexRunner:
         # 强制通过 isolation_guard 剥离 .env 全部后台机密，并在 WinJobProcessGuard 进程树围栏内执行
         proxy_env = _b.resolve_working_proxy_env(os.environ)
         child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
+        child_env["JARVIS_DATA_DIR"] = str(get_data_dir(auto_bootstrap=False))
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
         if active_guard is not None:
@@ -565,6 +611,7 @@ class CodexRunner:
         cmd = [
             *base_cmd, "exec", "--json", "--ephemeral", "-s", "workspace-write", "-C", str(worktree),
             "-c", f'model_reasoning_effort="{route.effort}"', "-c", 'approval_policy="never"',
+            *_codex_persona_args(route.model or "codex"),
             "-c", "sandbox_workspace_write.writable_roots=[]",
             "-c", "sandbox_workspace_write.network_access=false",
         ]
@@ -716,6 +763,7 @@ class DomesticOpenAIRunner:
             recent_handoff=recent_handoff,
             split_layout=True,
             api_mode=True,
+            model_hint=route.model or route.provider,
         )
         messages: list[dict] = [{"role": "system", "content": sys_prompt}]
         if not recent_handoff:
@@ -805,6 +853,7 @@ class OpenAIWatergateRunner:
             recent_handoff=recent_handoff,
             split_layout=True,
             api_mode=True,
+            model_hint=route.model or route.provider,
         )
         req_model = (route.model or "").strip()
         is_deep = ("astra" in req_model.lower()) or (route.effort in ("high", "xhigh"))

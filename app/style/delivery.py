@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from app.config import clamp_boss_view
-from app.style.policy import TurnStylePolicy, maybe_consume_hint
+from app.style.policy import TurnStylePolicy, _preferred_style, maybe_consume_hint
 from app.tool_budget import strip_leaked_tool_markup
 from core.i18n import get_lang
 from core.paths import get_data_dir, require_plain_path
@@ -41,6 +42,8 @@ def finalize_channel_delivery(
     full_reply: str, *, style_policy: TurnStylePolicy, channel: str = "desktop",
     data_dir: Path | None = None, disclosure: str = "", provenance: str = "",
 ) -> str:
+    if style_policy.max_lines is not None and _preferred_style(data_dir, None) != "concise":
+        style_policy = replace(style_policy, max_lines=None)
     lang = get_lang(data_dir) if style_policy.allow_visual_aid else "zh-CN"
     raw = strip_leaked_tool_markup(full_reply)
     visual = bool(_VISUAL.search(raw))

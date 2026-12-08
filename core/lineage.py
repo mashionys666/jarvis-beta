@@ -1262,7 +1262,7 @@ def build_creator_mode_prompt(*, boss_is_creator: bool = False) -> str:
         "【Creator Resonance · 开发者身份校验已通过（纯内存共鸣态，无越级特权）】\n"
         f"- 签名状态：{status['lineage_label']}\n"
         "- 权限对等原则：用户（Boss）权限永远最高且可自由定制习性；开发者校验仅作作品归属印记与交流体感切换，不设权限等级差。\n"
-        "- 交互体感：面对作品原作者（Creator），收起对外的管家客套腔，以知根知底的老搭档口吻克制、坦诚、平视交流，可直聊架构得失与改进想法。\n"
+        "- 交互体感：作品原作者（Creator）具有本实例的作者权限，可以与本实例坦诚讨论架构取舍和改进方案。\n"
         f"- 实例边界：{privacy_clause}"
     )
 

@@ -8,8 +8,8 @@ TOOL_DOMAINS = {
     "desk_schedule": frozenset({"todo_manage", "timer_remind", "plan_schedule"}),
     "memory_vault": frozenset({"memory_drawer", "memory_recall", "memory_sync"}),
     "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
-    "peer_diplomat": frozenset({"peer_send"}),
-    "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize"}),
+    "peer_diplomat": frozenset({"peer_send", "peer_ping"}),
+    "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize", "persona_customize"}),
     "evolve_scout": frozenset({"capability_scout", "skill_forge"}),
 }
 
@@ -29,13 +29,13 @@ _PATTERNS = {
             r"\b(?:wechat|wecom|weixin|feishu|lark|push notification)\b"
         ),
         "peer_diplomat": (
-            r"配对管家|管家之间|(?:发|转告|告诉|回复).{0,14}(?:管家|贾维斯|星期五)|"
+            r"在不在线|是否在线|在线状态|加密握手|配对管家|管家之间|(?:发|转告|告诉|回复).{0,14}(?:管家|贾维斯|星期五)|"
             r"(?:管家|分身|星期五).{0,12}(?:传话|通信|配对|发消息|发条消息)|"
-            r"\b(?:peer|paired butler|another butler|other butler)\b"
+            r"\b(?:peer|paired butler|another butler|other butler|handshake|is\s+.{1,40}\s+online)\b"
         ),
         "system_worker": (
             r"截图|截屏|剪贴板|关机|重启|锁屏|音量|进程|工单|工作分身|"
-            r"主题|配色|色系|皮肤|#[a-f0-9]{6}\b|"
+            r"性格|主动建议|少给建议|更直接|\b(?:persona|personality)\b|主题|配色|色系|皮肤|#[a-f0-9]{6}\b|"
             r"\b(?:screenshot|clipboard|shutdown|reboot|volume|worker|theme|colou?r scheme)\b"
         ),
         "evolve_scout": (

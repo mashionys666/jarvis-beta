@@ -513,7 +513,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         """闲置收口：休眠内存运行态与挥发性缓冲并触发维护，保留 SQLite 中的持久化 conversation_id 指针。"""
         for r in ch.runners.values():
             if isinstance(r, AgyRunner):
-                r.park()
+                await r.park()
             else:
                 await r.destroy(f"[{ch.name}] {reason}")
         ch.orchestra_handoff.clear()
@@ -557,6 +557,7 @@ class SessionOrchestrator(_OrchestratorExecution):
 
     async def _destroy_channel(self, ch: _ChannelState, reason: str, sweep_done: bool = True) -> None:
         ch.clear_routing_context()
+        ch.advance_topic()
         ch.pending_diplomat = None
         ch.active_project_dirs.clear()
         ch.pending_ledger_reset = True
@@ -1309,6 +1310,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     force_deep=force_deep, explicit_effort=effective_effort, preclassified_slot=eff_pre_slot,
                     session=ch, has_image=has_image, allow_quota_shift=not game_active, allow_unconfigured_audio=allow_unconfigured_audio,
                 )
+                if intent and intent.action == "route" and not reuse_previous and ch.last_route and not ch.sticky_mode:
+                    if time.monotonic() - ch.last_active > 600:
+                        ch.advance_topic()
                 vault_cards = match_vault_cards(user_utterance or text, max_cards=2)
                 drawer_prefetch_ctx = _prefetch_memory_drawer_context(
                     user_utterance or text,

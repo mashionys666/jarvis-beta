@@ -315,10 +315,16 @@ class _ChannelState:
         self.last_route: RouteDecision | None = None
         self.last_turn_interrupted = False
         self.last_slot = "fast"
+        self.topic_seq = 0
+        self.last_topic_key = "topic:0"
         self.recent_dialogue: list[tuple[str, str]] = []
         self.active_project_dirs: list[str] = []
         self.pending_evolution: dict | None = None
         self.pending_diplomat: dict | None = None
+
+    def advance_topic(self) -> None:
+        self.topic_seq += 1
+        self.last_topic_key = f"topic:{self.topic_seq}"
 
     def clear_routing_context(self) -> None:
         self.last_route = None

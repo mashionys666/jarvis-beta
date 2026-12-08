@@ -409,3 +409,11 @@ saved = "接收成员 UserID 为 {userid}。现在去企业微信后台保存 AP
 test = "2. 发送微信连通测试"
 pushed = "测试消息已发送，请让接收成员在微信里查看。"
 push_failed = "发送失败，请核对应用可见范围、接收成员和企业可信 IP。"
+
+[cockpit.peer_presence]
+handshake = "握手"
+checking = "正在握手…"
+verified = "已验证在线"
+online = "近期在线 · 握手未确认"
+stale = "最近活跃 · 握手未确认"
+offline = "离线 · 握手未确认"

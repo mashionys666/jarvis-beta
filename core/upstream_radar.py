@@ -21,6 +21,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from core.file_store import FileLockBusy as _LockBusy, file_lock as _file_lock
 from core.file_store import read_json as _read_json, write_json as _write_json
+from core import radar_filter
+from core.work_orders import accept_work_order
 from core.paths import get_data_dir
 from core.settings import tomllib
 
@@ -36,13 +38,6 @@ _VERSION_TOKEN = re.compile(rf"(?<![\w.]){_VERSION}(?![\w.])", re.I)
 _SECTION = re.compile(rf"^(?:#{{1,6}}\s+)?(?:(?:agy|antigravity cli|version|release)\s+)?\[?{_VERSION}(?=$|[\s\])：:])", re.I)
 _BULLET = re.compile(r"^\s*(?:[-*+•]|\d+\.)\s+(.+)")
 _ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
-_FLAGS = re.compile(r"(?<![\w-])--[a-z][\w-]*", re.I)
-_COMMANDS = re.compile(
-    r"\b(?:subcommand|command)(?:\s+named|\s*:)?\s+[`'\"]?([a-z][\w-]*)"
-    r"|[`'\"](?:agy|codex)(?:\.exe)?\s+([a-z][\w-]*)"
-    r"|[`'\"]([a-z][\w-]*)[`'\"]\s+(?:subcommand|command)\b"
-    r"|\b(?:new|added|introduced)\s+([a-z][\w-]*)\s+(?:subcommand|command)\b", re.I,
-)
 _WORDS = re.compile(r"[^\w]+|_")
 _REPO_URL = re.compile(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+")
 _EXCLUDED = re.compile(
@@ -95,13 +90,35 @@ def _wake_snoozed(cards: list[dict], now: datetime) -> bool:
     return changed
 
 
+def _pending_cards(cards, logs, now):
+    mutes = _read_json(logs / "radar_mutes.json", {})
+    kept = []
+    for card in cards:
+        raw = radar_filter.card_keys(card)[2]
+        drop = card["status"] in {"pending", "unread"} and (
+            radar_filter.is_maintenance_noise(raw, labels=card.get("labels") or (), author=card.get("author") or "")
+            or (card.get("source_kind") == "upstream_cli" and not card.get("verified_local") and radar_filter.is_internal_defer_fix(raw))
+            or radar_filter.is_muted(card, mutes, now.timestamp())
+        )
+        if not drop:
+            kept.append(card)
+    return kept
+
+
+def _load_inbox(path: Path, now: datetime) -> list[dict]:
+    cards = _read_json(path, [])
+    woke = _wake_snoozed(cards, now)
+    filtered = _pending_cards(cards, path.parent, now)
+    if woke or len(filtered) != len(cards):
+        _write_json(path, filtered)
+    return filtered
+
+
 def list_radar_items(*, status: str | None = None, data_dir: Path | str | None = None) -> list[dict]:
     logs = _logs(data_dir)
     path = logs / "radar_inbox.json"
     with _file_lock(logs / "radar_inbox.lock"):
-        cards = _read_json(path, [])
-        if _wake_snoozed(cards, _now()):
-            _write_json(path, cards)
+        cards = _load_inbox(path, _now())
     return cards if status is None else [card for card in cards if card["status"] == status]
 
 
@@ -121,9 +138,7 @@ def decide_radar_item(
     path = logs / "radar_inbox.json"
     with _file_lock(logs / "radar_inbox.lock"):
         now = _now()
-        cards = _read_json(path, [])
-        if _wake_snoozed(cards, now):
-            _write_json(path, cards)
+        cards = _load_inbox(path, now)
         card = next((card for card in cards if card["id"] == item_id), None)
         if card is None:
             raise KeyError(item_id)
@@ -132,7 +147,18 @@ def decide_radar_item(
         if card["status"] in ("accepted", "ignored"):
             if card["status"] != desired:
                 raise RadarConflictError(card)
+            if action == "accept":
+                order_id = accept_work_order(logs.parent, card, now)
+                if card.get("work_order_id") != order_id:
+                    card["work_order_id"] = order_id
+                    _write_json(path, cards)
+            elif action == "ignore":
+                radar_filter.persist_mute(logs / "radar_mutes.json", card, now.timestamp(), existing=True)
             return card
+        if action == "accept":
+            card["work_order_id"] = accept_work_order(logs.parent, card, now)
+        elif action == "ignore":
+            radar_filter.persist_mute(logs / "radar_mutes.json", card, now.timestamp())
         card.update(status=desired, rev=card["rev"] + 1)
         card["snoozed_until"] = _stamp(now + _SNOOZE) if action == "snooze" else ""
         if action == "accept":
@@ -176,7 +202,9 @@ def _run_cli(tool: str, *args: str) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    return _ANSI.sub("", result.stdout or result.stderr).strip() if result.returncode == 0 else ""
+    if result.returncode != 0:
+        return ""
+    return _ANSI.sub("", result.stdout or "").strip() or _ANSI.sub("", result.stderr or "").strip()
 
 
 def _words(value: str) -> str:
@@ -200,13 +228,12 @@ def _bullets(text: str, version: str, source_url: str | None = None):
 
 
 def _local_evidence(line: str, help_text: str, changelog_is_local: bool) -> bool:
-    tokens = set(_FLAGS.findall(line))
-    tokens.update(token for parts in _COMMANDS.findall(line) for token in parts if token and token not in {"agy", "codex"})
+    tokens = radar_filter.extract_cli_tokens(line)
     if re.search(r"\boverwriteResult\b", line, re.I):
         tokens.add("overwriteResult")
     if not tokens:
         return changelog_is_local
-    return all(re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", help_text, re.I) for token in tokens)
+    return all(radar_filter.token_in_help(token, help_text) for token in tokens)
 
 
 def _card(key: str, source: str, shim: dict, now: datetime, **fields) -> dict:
@@ -215,17 +242,24 @@ def _card(key: str, source: str, shim: dict, now: datetime, **fields) -> dict:
     return {
         "id": hashlib.sha1(key.encode("utf-8"), usedforsecurity=False).hexdigest()[:16],
         "source_kind": source, "shim_id": shim["id"], "status": "unread", "rev": 1,
+        "target_files": shim["files"], "recommended_action": shim["replacement_zh"],
         "snoozed_until": "", "created_at": _stamp(now), "impact_zh": impact, **fields,
     }
 
 
-def _upstream_cards(tool: str, notes, help_text: str, shims: list[dict], now: datetime) -> list[dict]:
+def _upstream_cards(tool: str, notes, help_text: str, shims: list[dict], now: datetime, *, low_signal=None) -> list[dict]:
     matched = {}
     for version, line, url in notes:
         haystack = _words(line)
         verified = _local_evidence(line, help_text, url is None)
+        rejected = radar_filter.is_maintenance_noise(line)
         for shim in shims:
             if shim["upstream"] not in (tool, "both") or not (keywords := _matching_keywords(shim, haystack)):
+                continue
+            if not radar_filter.passes_signal_gate(
+                line, keywords, help_text, verified_local_token=verified and bool(radar_filter.extract_cli_tokens(line)),
+            ):
+                rejected = True
                 continue
             adopted = shim.get("adopted_upstream", "").removeprefix(f"{tool} ")
             if adopted and _words(adopted) in haystack:
@@ -243,8 +277,12 @@ def _upstream_cards(tool: str, notes, help_text: str, shims: list[dict], now: da
                 summary += "待核对本机 CLI 支持情况。"
             matched[key] = score, _card(
                 key, "upstream_cli", shim, now, title_zh=title, summary_zh=summary,
-                raw_ref=f"{tool} {version} · {line[:240]}", verified_local=verified, source_url=url,
+                raw_ref=f"{tool} {version} · {line[:240]}", raw_snippet=line[:240], tool_or_repo=tool,
+                mute_key=radar_filter.mute_key("upstream_cli", tool, shim["id"], line),
+                capability_mute_key=f"cap:upstream_cli:{shim['id']}", verified_local=verified, source_url=url,
             )
+        if rejected and low_signal is not None:
+            low_signal.append(dict(source=tool, version=version, text=line, source_url=url))
     return [card for _, card in matched.values()]
 
 
@@ -351,7 +389,7 @@ def _is_due(state: dict, key: str, now: datetime) -> bool:
     return (last := _date(state.get(key))) is None or now - last >= _INTERVAL
 
 
-def _scan_upstream(state: dict, shims: list[dict], now: datetime, include_github: bool) -> tuple[str, list[dict]]:
+def _scan_upstream(state: dict, shims: list[dict], now: datetime, include_github: bool, *, low_signal=None) -> tuple[str, list[dict]]:
     versions = {}
     for tool in ("agy", "codex"):
         output = _run_cli(tool, "--version")
@@ -370,10 +408,10 @@ def _scan_upstream(state: dict, shims: list[dict], now: datetime, include_github
         changelog, help_text = _run_cli("agy", "changelog"), _run_cli("agy", "--help")
         if not changelog or not help_text:
             return "failed", []
-        cards.extend(_upstream_cards("agy", _bullets(changelog, versions["agy"]), help_text, shims, now))
+        cards.extend(_upstream_cards("agy", _bullets(changelog, versions["agy"]), help_text, shims, now, low_signal=low_signal))
     if include_github and (notes := _codex_notes(state)):
         help_text = _run_cli("codex", "--help") if "codex" in versions else None
-        cards.extend(_upstream_cards("codex", notes, help_text or "", shims, now))
+        cards.extend(_upstream_cards("codex", notes, help_text or "", shims, now, low_signal=low_signal))
     state.update({f"last_{tool}_version": version for tool, version in versions.items()})
     state["source_a_last_success_utc"] = _stamp(_now())
     return "success", cards
@@ -428,6 +466,8 @@ def _github_candidates(repos: dict, baselines: dict, shims: list[dict], now: dat
             summary_zh=f"仓库匹配 {'、'.join(keywords[:3])}，当前 {stars} 星，日均新增 {velocity:.1f} 星。{shim['replacement_zh']}",
             raw_ref=f"{repo['license']['spdx_id']} · {description[:180]}",
             source_url=repo["html_url"], verified_local=False, repo_id=repo["id"],
+            tool_or_repo=repo["full_name"], mute_key=radar_filter.mute_key("github_darkhorse", repo["full_name"], shim["id"], description),
+            capability_mute_key=f"cap:github_darkhorse:{shim['id']}",
             stars=stars, star_velocity=round(velocity, 2), fit_score=round(score, 2),
         ))
     return sorted(candidates, key=lambda c: (-c["fit_score"], -c["star_velocity"], c["repo_id"]))
@@ -509,16 +549,23 @@ def scan_upstream_radar(
                 "repo_star_baselines": {}, "etags": {}, **old_state,
             }
             shims = tomllib.loads(_MAP_FILE.read_text(encoding="utf-8"))["shims"]
-            source_a, new_cards = _scan_upstream(state, shims, now, include_github)
+            low_signal = []
+            source_a, new_cards = _scan_upstream(state, shims, now, include_github, low_signal=low_signal)
+            radar_filter.record_low_signal(logs / "radar_lowsignal.jsonl", low_signal)
             source_b = "disabled"
             if include_github:
                 source_b, more_cards = _scan_dark_horses(state, shims, now, scan_github, known)
                 new_cards.extend(more_cards)
-            added = [card for card in new_cards if card["id"] not in known]
             with _file_lock(inbox_lock):
                 inbox = _read_json(inbox_path, [])
-                if _wake_snoozed(inbox, _now()) or added:
-                    _write_json(inbox_path, inbox + added)
+                now = _now()
+                woke = _wake_snoozed(inbox, now)
+                filtered = _pending_cards(inbox, logs, now)
+                mutes = _read_json(logs / "radar_mutes.json", {})
+                added = [card for card in new_cards if card["id"] not in known
+                         and not radar_filter.is_muted(card, mutes, now.timestamp())]
+                if woke or added or len(filtered) != len(inbox):
+                    _write_json(inbox_path, filtered + added)
                 if state != old_state:
                     _write_json(state_path, state)
             return dict(source_a=source_a, source_b=source_b, added=len(added), items=added)

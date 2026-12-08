@@ -385,19 +385,17 @@ class I18nTests(EnvIsolatedCase):
         self.assertEqual(set(zh), set(en))
         self.assertTrue(all(isinstance(v, str) and v.strip() for v in en.values()))
 
-    def test_english_persona_is_idiomatic_british_butler(self) -> None:
+    def test_english_persona_describes_a_candid_peer(self) -> None:
         en = _flatten(self._load("en", "prompts.toml"))
         style = str(en["cold_start_style"])
         self.assertIn("{owner_title}", style)
-        self.assertIn("British", style)
-        self.assertIn("Never use American", style, "the ban on customer-service filler must be explicit")
+        self.assertIn("as a peer", style)
+        self.assertIn("name risks directly", style)
         banned = ("awesome!", "i'd be happy to help", "sure thing", "great question", "absolutely!",
                   "no problem!", "oops", "hey there")
         for key, val in en.items():
             low = str(val).lower()
             self.assertFalse(_CJK_RE.search(low), f"CJK leaked into en prompt: {key}")
-            if key == "cold_start_style":
-                continue  # this prompt quotes the banned phrases as prohibited examples
             self.assertNotIn("!", low, key)
             for phrase in banned:
                 self.assertIsNone(re.search(r"\b" + re.escape(phrase), low), f"{key}: {phrase}")
@@ -529,7 +527,7 @@ class AgentsAndColdStartTests(EnvIsolatedCase):
             os.environ["JARVIS_LANG"] = "zh-CN"
             zh_static, _ = cfg.build_cold_start_sections()
         self.assertIn(i18n.get_persona_prompt("cold_start_header", "en"), en_static)
-        self.assertIn("Never use American", en_static)
+        self.assertIn("favor evidence over agreement", en_static)
         self.assertNotIn("运行态人格", en_static)
         self.assertIn("运行态人格", zh_static)
         self.assertNotEqual(en_static, zh_static)

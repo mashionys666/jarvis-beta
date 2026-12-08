@@ -11,7 +11,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from app.peer_bridge import PeerRelayClient, PeerRelayError
+from app.peer_bridge import PeerRelayClient, PeerRelayError, probe_peer_status
 from core.identity import (
     ensure_agent_identity, get_identity_data_dir, list_peers, remove_peer, update_agent_profile, validate_display_text,
 )
@@ -22,6 +22,7 @@ from core.peer_settings import get_relay_settings, normalize_relay_url, save_rel
 _TENANT_ROUTES = {"/api/identity/tenant/" + action for action in ("prepare", "upsert", "test-push")}
 _ROUTES = {
     *(("POST", path) for path in _TENANT_ROUTES),
+    ("POST", "/api/identity/peer/ping"),
     ("GET", "/api/identity/state"), ("POST", "/api/identity"), ("POST", "/api/identity/save"), ("POST", "/api/identity/peer/remove"),
     ("POST", "/api/identity/pair/create"), ("POST", "/api/identity/pair/claim"), ("POST", "/api/identity/pair/status"),
 }
@@ -147,6 +148,9 @@ def handle_identity_api(request, path: str) -> bool:
             result = _save_identity(body, data_dir, env_path)
         elif path in _TENANT_ROUTES:
             result = _tenant_wizard(path, body, data_dir, env_path)
+        elif path == "/api/identity/peer/ping":
+            result = probe_peer_status(body.get("instance_id") or body.get("peer") or "", handshake=True,
+                                       data_dir=data_dir, env_path=env_path)
         elif path.endswith("/remove"):
             instance_id = body.get("instance_id")
             if not isinstance(instance_id, str):

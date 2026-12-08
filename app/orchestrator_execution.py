@@ -196,7 +196,7 @@ class _OrchestratorExecution:
                 synth_res = await self.orchestra.step(synth_task, policy=self.policy)
                 candidate_txt = (synth_res.text or "").strip()
                 if candidate_txt and not _b.ESCALATE_RE.search(candidate_txt):
-                    final_reply = _b.clamp_boss_view(candidate_txt, 5)
+                    final_reply = candidate_txt
                     synth_via = f"{synth_res.model} ({synth_res.via})"
             except Exception as synth_exc:
                 branch_errors.append(f"synthesis_fallback: {synth_exc}")
@@ -462,6 +462,7 @@ class _OrchestratorExecution:
                         runner_kwargs["project_dirs"] = ch.active_project_dirs
                     if isinstance(runner, _b.AgyRunner):
                         runner_kwargs["scope_prompt"] = scope_prompt
+                        runner_kwargs["topic_key"] = getattr(ch, "last_topic_key", "default")
                         runner_kwargs["on_progress"] = on_progress
                         family = self._route_family(route)
                         if can_load_history:

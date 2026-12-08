@@ -25,7 +25,7 @@ from core.identity import (
 from core.paths import require_plain_path
 from core.peer_crypto import load_relay_box_key, open_from_primary, tenant_credentials_aad
 from core.peer_protocol import (
-    ATTACHMENT_LIMIT, ENVELOPE_TTL, TEXT_LIMIT, diplomatic_badge, matches_diplomatic_target, parse_diplomatic_reply,
+    ATTACHMENT_LIMIT, CONTROL_KINDS, CONTROL_TTL, ENVELOPE_TTL, TEXT_LIMIT, diplomatic_badge, matches_diplomatic_target, parse_diplomatic_reply,
     tenant_slot_for_instance, valid_message_id, valid_tenant_slot, validate_envelope, verify_envelope_signature, verify_peer_card,
 )
 from core.triage_guard import extract_trusted_header
@@ -187,6 +187,7 @@ class PeerHub:
         self.offline = offline or (lambda tenant, text, turns: isolated_offline(self.env, tenant, text, turns))
         self.poll_timeout = max(0, min(poll_timeout, 22))
         self._changed = threading.Condition()
+        self._presence: dict[str, dict[str, float]] = {}
         self._init_lock = threading.RLock()
         self._closed = False
         self._thread = None
@@ -443,33 +444,69 @@ class PeerHub:
                              [(actor, now + _PAIR_TTL, now, now) for actor in actors])
         raise _Rejected(403, "invalid_pair_code")
 
-    def _poll(self, instance_id: str, data: dict) -> dict:
-        if set(data) - {"instance_id"}:
-            raise _Rejected(400, "invalid_poll")
-        deadline = time.monotonic() + self.poll_timeout
+    def _peer_presence(self, instance_id: str, data: dict) -> dict:
+        if set(data) - {"instance_id", "peer_id"}:
+            raise _Rejected(400, "invalid_presence")
+        target = data.get("peer_id")
+        with self._db() as conn:
+            paired = [row["peer"] for row in conn.execute("SELECT peer FROM pairs WHERE owner=?", (instance_id,))]
+        if target is not None:
+            if target not in paired:
+                raise _Rejected(403, "recipient_not_paired")
+            paired = [target]
         with self._changed:
-            while True:
-                tenant = self._binding(instance_id)
-                task = self._owners.lease(tenant, diplomatic_only=self._primary() == instance_id) if tenant else None
-                with self._db() as conn:
-                    now = time.time()
-                    if task and task.get("reply_to") and not conn.execute(
-                        "SELECT 1 FROM messages WHERE msg_id=? AND receiver=? AND settled_by IS NULL AND expires>?",
-                        (task["reply_to"], instance_id, now),
-                    ).fetchone():
-                        self._owners.settled(instance_id, task["reply_to"])
-                        continue
-                    row = conn.execute("SELECT envelope FROM messages WHERE receiver=? AND expires>? AND envelope IS NOT NULL LIMIT 1",
-                                       (instance_id, now)).fetchone()
-                remaining = deadline - time.monotonic()
-                if task or row or remaining <= 0 or self._closed:
-                    result = {"tasks": [], "envelopes": [json.loads(row["envelope"])] if row else []}
-                    if task:
-                        relay = ensure_agent_identity(self._relay_dir)
-                        result.update(relay_id=relay["instance_id"], relay_pubkey_hex=relay["pubkey_hex"])
-                        result["tasks"] = [{**task, "sig": sign_identity_payload(task, data_dir=self._relay_dir)}]
-                    return result
-                self._changed.wait(remaining)
+            now = time.time()
+            peers = {}
+            for peer in paired:
+                record = self._presence.get(peer, {})
+                last = max(record.get("poll_started_ts", 0), record.get("poll_ended_ts", 0))
+                age = round(max(0.0, now - last), 1) if last else None
+                inflight = int(record.get("inflight", 0))
+                online = inflight > 0 or (age is not None and age <= 45.0)
+                status = "online" if online else ("stale" if age is not None and age <= 120.0 else "offline")
+                peers[peer] = dict(online=online, status=status, age_sec=age, inflight=inflight)
+        return {"peers": peers}
+
+    def _poll(self, instance_id: str, data: dict) -> dict:
+        control_only = data.get("control_only", False)
+        if set(data) - {"instance_id", "control_only"} or type(control_only) is not bool:
+            raise _Rejected(400, "invalid_poll")
+        with self._changed:
+            record = self._presence.setdefault(instance_id, {})
+            record["inflight"] = record.get("inflight", 0) + 1
+            record["poll_started_ts"] = time.time()
+            try:
+                return self._poll_wait(instance_id, control_only=control_only)
+            finally:
+                record["inflight"] = max(0, record["inflight"] - 1)
+                record["poll_ended_ts"] = time.time()
+
+    def _poll_wait(self, instance_id: str, *, control_only: bool) -> dict:
+        deadline = time.monotonic() + (0 if control_only else self.poll_timeout)
+        while True:
+            tenant = self._binding(instance_id) if not control_only else None
+            task = self._owners.lease(tenant, diplomatic_only=self._primary() == instance_id) if tenant else None
+            with self._db() as conn:
+                now = time.time()
+                if task and task.get("reply_to") and not conn.execute(
+                    "SELECT 1 FROM messages WHERE msg_id=? AND receiver=? AND settled_by IS NULL AND expires>?",
+                    (task["reply_to"], instance_id, now),
+                ).fetchone():
+                    self._owners.settled(instance_id, task["reply_to"])
+                    continue
+                query = "SELECT envelope FROM messages WHERE receiver=? AND expires>? AND envelope IS NOT NULL"
+                if control_only:
+                    query += " AND kind='PONG'"
+                row = conn.execute(query + " ORDER BY kind IN ('PING', 'PONG') DESC LIMIT 1", (instance_id, now)).fetchone()
+            remaining = deadline - time.monotonic()
+            if task or row or remaining <= 0 or self._closed:
+                result = {"tasks": [], "envelopes": [json.loads(row["envelope"])] if row else []}
+                if task:
+                    relay = ensure_agent_identity(self._relay_dir)
+                    result.update(relay_id=relay["instance_id"], relay_pubkey_hex=relay["pubkey_hex"])
+                    result["tasks"] = [{**task, "sig": sign_identity_payload(task, data_dir=self._relay_dir)}]
+                return result
+            self._changed.wait(remaining)
 
     def _reply(self, instance_id: str, data: dict) -> dict:
         task_id, text = data.get("task_id"), data.get("text")
@@ -524,6 +561,7 @@ class PeerHub:
         if envelope["from_id"] != instance_id or not verify_envelope_signature(envelope, pubkey):
             raise _Rejected(403, "invalid_envelope_signature")
         msg_id, recipient, kind, reply_to = (envelope[key] for key in ("msg_id", "to_id", "kind", "reply_to"))
+        control = kind in CONTROL_KINDS
         wire = canonical_json(envelope)
         digest = hashlib.sha256(wire).hexdigest()
         tenant = self._binding(recipient)
@@ -533,7 +571,7 @@ class PeerHub:
             if existing and existing["digest"] != digest:
                 raise _Rejected(409, "message_id_conflict")
             if not existing:
-                if not ({instance_id, recipient} <= registered or conn.execute(
+                if not ((not control and {instance_id, recipient} <= registered) or conn.execute(
                     "SELECT 1 FROM pairs WHERE owner=? AND peer=?", (instance_id, recipient),
                 ).fetchone()):
                     raise _Rejected(403, "recipient_not_paired")
@@ -547,8 +585,9 @@ class PeerHub:
                 conn.execute("""INSERT INTO messages(msg_id,sender,sender_name,receiver,kind,expires,digest,envelope,wecom_binding)
                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                              (msg_id, instance_id, envelope["from_name"], recipient, kind,
-                              min(now, envelope["ts"]) + ENVELOPE_TTL, digest, wire.decode("utf-8"),
-                              owner_binding(tenant) if tenant else None))
+                              now + CONTROL_TTL if control else min(now, envelope["ts"]) + ENVELOPE_TTL,
+                              digest, wire.decode("utf-8"),
+                              owner_binding(tenant) if tenant and not control else None))
         if reply_to:
             try:
                 self._owners.settled(instance_id, reply_to)
@@ -559,6 +598,8 @@ class PeerHub:
         else:
             with self._changed:
                 self._changed.notify_all()
+            if control:
+                return {"msg_id": msg_id, "wecom_delivered": None}
             try:
                 delivered = self._push_envelope(tenant, envelope, attachment) if tenant else None
             except (OSError, ValueError):
@@ -659,8 +700,8 @@ class PeerHub:
             except (OSError, sqlite3.Error):
                 handler._send_text(503, "temporarily_unavailable")
             return True
-        routes = {*(_TENANT + operation for operation in {"poll", "reply", "push"} | _OUTBOX), _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
-                  _DIPLOMAT + "register-self", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
+        routes = {*(_TENANT + operation for operation in {"poll", "reply", "push", "presence"} | _OUTBOX), _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
+                  _DIPLOMAT + "register-self", _DIPLOMAT + "presence", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
         if route not in routes and route not in {_DIPLOMAT + operation for operation in _TENANT_MANAGEMENT}:
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
@@ -693,6 +734,8 @@ class PeerHub:
                 result = action(tenant, data)
             elif operation in {"poll", "inbox"}:
                 result = self._poll(instance_id, data)
+            elif operation == "presence":
+                result = self._peer_presence(instance_id, data)
             elif operation == "reply":
                 result = self._reply(instance_id, data)
             elif operation == "push":

@@ -525,7 +525,7 @@ class TestUpstreamRadar(_IsolatedTest):
         decided = next(candidate for candidate in self._items() if candidate["id"] == item["id"])
         self.assertEqual(decided["rev"], item["rev"] + 1)
 
-    def test_scan_and_accept_only_write_the_radar_store(self) -> None:
+    def test_scan_and_accept_record_work_without_running_it(self) -> None:
         from scripts import notify_wechat
 
         today = self.data_dir / "dashboard" / "TODAY.md"
@@ -548,7 +548,8 @@ class TestUpstreamRadar(_IsolatedTest):
             self.assertEqual(decided["status"], "accepted")
             wechat.assert_not_called()
             wecom.assert_not_called()
-        self.assertEqual(today.read_bytes(), original)
+        self.assertTrue(today.read_bytes().startswith(original))
+        self.assertEqual(today.read_text(encoding="utf-8").count(decided["work_order_id"]), 1)
         if real_bytes is not None:
             self.assertEqual(real_today.read_bytes(), real_bytes)
 

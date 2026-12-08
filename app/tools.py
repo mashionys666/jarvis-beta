@@ -25,6 +25,7 @@ from core.cron_plans import MODES as PLAN_MODES, SCHEDULE_PATTERN
 from core.identity import list_peers
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.paths import find_python_cli, get_data_dir, require_plain_path  # noqa: E402
+from core.persona import PERSONA_CHOICES, customize_persona
 from core.peer_settings import get_relay_settings  # noqa: E402
 from core.settings import get_setting, load_config_toml  # noqa: E402
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
@@ -51,6 +52,17 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
         name="theme_customize",
         purpose="设置桌面 HUD 和总览舱的标准主题，可选预设或指定颜色；default 恢复默认配色",
         command='py -3 scripts/theme_ctl.py [--preset pink|light_pink|purple|green|amber|red|default | --color "#RRGGBB"]',
+    ),
+    AtomicTool(
+        name="persona_customize",
+        purpose="按用户明确要求查询、调整或恢复对话性格，支持预设、主动性、直率度、温度、称呼频率和自定义备注",
+        command='py -3 core/persona.py [status | reset | set --preset sharp_peer|executive_brief|deep_partner|classic_butler --proactivity low|balanced|high --directness gentle|candid|blunt --warmth crisp|natural|warm --honorific-freq never|occasional|frequent --custom-notes "<偏好>"]',
+    ),
+    AtomicTool(
+        name="peer_ping",
+        purpose="按需检查已配对管家是否在线或完成加密握手",
+        command='py -3 app/peer_bridge.py [--peer "<管家名称或短号>"] [--presence-only]',
+        tier="L2",
     ),
     AtomicTool(
         name="todo_manage",
@@ -137,6 +149,8 @@ PERIPHERAL_TOOLS = frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_dri
 
 # 英文用途说明（zh-CN 使用 AtomicTool.purpose 原文，en 使用本表）
 PURPOSE_EN: dict[str, str] = {
+    "persona_customize": "View, update, or reset conversational style at the user’s request. For set, pass only the traits that should change.",
+    "peer_ping": "Check a paired peer’s presence and optionally verify it with an encrypted handshake.",
     "theme_customize": "Set a preset or hex color for the standard desktop HUD and Cockpit theme. Use default to reset.",
     "todo_manage": "Full to-do and important-mail follow-up lifecycle (add / acknowledge / mute / snooze / defer / clear confirmed mail), synced to the cloud with a highlighted push receipt",
     "memory_sync": "Archive or clear nightly Dream review items (inbox.md), or update vault capsules and push to both ends with a receipt",
@@ -232,12 +246,12 @@ def render_tool_schema(
     for t in ATOMIC_TOOLS:
         if t.name in disabled:
             continue
-        if t.name not in BASE_LOCAL_TOOLS and t.name not in exposed:
+        if t.name != "persona_customize" and t.name not in BASE_LOCAL_TOOLS and t.name not in exposed:
             pruned = True
             continue
         purpose = PURPOSE_EN.get(t.name, t.purpose) if en else t.purpose
         command = t.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.session_ctl", "app/session_ctl.py")
-        command = re.sub(r"(?<=py -3 )((?:app|scripts)/[a-z_]+\.py)\b",
+        command = re.sub(r"(?<=py -3 )((?:app|scripts|core)/[a-z_]+\.py)\b",
                          lambda match: f'"{(_ROOT / match[1]).resolve()}"', command)
         lines.append(f"- {t.name}: {purpose} -> `{command}`")
     if pruned:
@@ -294,6 +308,22 @@ _PC_DIRS = ("explorer", "desktop", "downloads", "thesis", "jarvis")
 _PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
 
 TOOL_SPECS = {
+    "persona_customize": ToolSpec(
+        "core/persona.py", ("对话性格", "Conversation persona"),
+        ("查询、设置或恢复对话性格。设置时仅传入需要变更的特征。", PURPOSE_EN["persona_customize"]),
+        {"status": (), "set": (), "reset": ()},
+        {**{key: _enum(f"Persona {key}.", *values) for key, values in PERSONA_CHOICES.items()},
+         "custom_notes": {**_text("Optional style preferences, or empty to clear.", limit=600), "minLength": 0}},
+    ),
+    "peer_ping": ToolSpec(
+        "app/peer_bridge.py", ("管家在线状态", "Peer presence"),
+        ("检查已配对管家在线状态，默认进行加密握手。", PURPOSE_EN["peer_ping"]),
+        {"probe": ()},
+        {"peer": {**_text("Peer name, ID, or alias.", limit=100), "minLength": 0},
+         "handshake": {"type": "boolean", "description": "Verify with an encrypted PING/PONG. Defaults to true."}},
+        tier="L2",
+    ),
+
     "theme_customize": ToolSpec(
         "scripts/theme_ctl.py",
         ("自定义主题", "Customize theme"),
@@ -440,6 +470,8 @@ TOOL_SPECS = {
 }
 
 _OPTIONAL_FIELDS = {
+    ("persona_customize", "set"): (*PERSONA_CHOICES, "custom_notes"),
+    ("peer_ping", "probe"): ("peer", "handshake"),
     ("theme_customize", "set"): ("preset", "color"),
     ("todo_manage", "add"): ("date", "tier"),
     ("timer_remind", "list"): ("all",),
@@ -468,12 +500,12 @@ _READ_ACTIONS = {
     ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
     ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
     ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
-    ("plan_schedule", "list"), ("peer_send", "list"),
+    ("plan_schedule", "list"), ("peer_send", "list"), ("peer_ping", "probe"), ("persona_customize", "status"),
 }
 
 _CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
 _TRUSTED_READ_ACTIONS = {("worker_ctl", "status")}
-_DEFAULT_ACTIONS = {"memory_recall": "query", "notify_wechat": "send", "theme_customize": "set"}
+_DEFAULT_ACTIONS = {"peer_ping": "probe", "memory_recall": "query", "notify_wechat": "send", "theme_customize": "set"}
 _ACTION_ALIASES = {"drawers": "list", "recall": "query"}
 _FIELD_ALIASES = {
     ("todo_manage", "add"): {"text": "content", "due": "date"},
@@ -541,12 +573,12 @@ def _disabled_tools(data_dir: Path | str | None = None) -> set[str]:
 
 
 def _available_tools(data_dir: Path | str | None = None) -> set[str]:
-    exposed = set(get_exposed_tool_names())
+    exposed = set(get_exposed_tool_names()) | {"persona_customize"}
     if is_skill_lit("core.brain"):
         exposed.add("plan_schedule")
     try:
         if list_peers(data_dir):
-            exposed.add("peer_send")
+            exposed.update({"peer_send", "peer_ping"})
         if "notify_wechat" not in exposed and get_relay_settings(data_dir)[1]:
             exposed.add("notify_wechat")
     except (AttributeError, OSError, ValueError):
@@ -627,7 +659,7 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
             if type(value) is not bool:
                 raise ValueError(f"{key} 须为布尔值。")
         elif (
-            not isinstance(value, str) or not value.strip() or any(ord(ch) < 32 and ch not in "\n\t\r" for ch in value)
+            not isinstance(value, str) or (not value.strip() and schema.get("minLength", 1)) or any(ord(ch) < 32 and ch not in "\n\t\r" for ch in value)
             or not schema.get("minLength", 1) <= len(value) <= schema.get("maxLength", 6000)
             or ("enum" in schema and value not in schema["enum"])
             or ("pattern" in schema and re.fullmatch(schema["pattern"], value) is None)
@@ -948,7 +980,7 @@ def execute_structured_tool(
     read_only = (name, action) in _READ_ACTIONS or (
         name == "pc_control" and action in {"proxy", "uu"} and args.get("value") == "status"
     )
-    if tainted and (not read_only or name == "feishu_doc"):
+    if tainted and (not read_only or name in {"feishu_doc", "peer_ping"}):
         return _tool_result("blocked", "当前上下文含不受信任的内容，请用新的用户消息发起操作。")
     if name == "pc_control" and action == "confirm" and not _user_confirmed(args["code"], user_text):
         return _tool_result("blocked", "请在当前消息中提供电脑操作的确认码。")
@@ -960,6 +992,18 @@ def execute_structured_tool(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
+            if name in {"persona_customize", "peer_ping"}:
+                started = time.monotonic()
+                if name == "persona_customize":
+                    data = customize_persona(action, data_dir=base, **args)
+                else:
+                    from app.peer_bridge import probe_peer_status
+
+                    data = probe_peer_status(args.get("peer", ""), handshake=args.get("handshake", True), data_dir=base)
+                result = _tool_result("success", "工具已执行。", data=data)
+                record_tool_call(base, tool=name, tier="read" if read_only else "write",
+                                 duration_ms=round((time.monotonic() - started) * 1000), ok=True)
+                return result
             if not read_only and name in {"todo_manage", "pc_control", "memory_sync"}:
                 _data_path(base, "logs/blackbox", check_children=True)
             allowed_env = _SYSTEM_ENV | _TOOL_ENV.get(name, set())

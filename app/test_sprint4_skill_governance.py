@@ -118,10 +118,10 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
         for prompt in ("维护 Jarvis_OS", "检查 AGENTS.md", "改 app/runners.py", "更新 core/paths.py",
                        "review scripts/skill_forge.py", "修复 jarvis_ctl"):
             with self.subTest(prompt=prompt):
-                self.assertEqual(resolve_agy_execution_cwd(prompt), root)
+                self.assertEqual(resolve_agy_execution_cwd(prompt), runtime)
         self.assertEqual(resolve_agy_execution_cwd("看一下附件", attachments=[self.top / "report.docx"]), runtime)
-        self.assertEqual(resolve_agy_execution_cwd("看一下附件", attachments=[root / "core" / "paths.py"]), root)
-        self.assertEqual(resolve_agy_execution_cwd("看一下附件", attachments=[root / "dashboard" / "TODAY.md"]), root)
+        self.assertEqual(resolve_agy_execution_cwd("看一下附件", attachments=[root / "core" / "paths.py"]), runtime)
+        self.assertEqual(resolve_agy_execution_cwd("看一下附件", attachments=[root / "dashboard" / "TODAY.md"]), runtime)
         self.assertEqual(resolve_agy_execution_cwd("看一下附件", attachments=[root / "app" / ".attachments" / "upload.docx"]), runtime)
 
     def test_folded_yaml_and_text_budgets(self) -> None:
@@ -373,12 +373,12 @@ class TestAgyScopeFencing(SkillSandbox, unittest.IsolatedAsyncioTestCase):
         await ask("准备复习笔记", "fixture-0")
         await ask("改 app/runners.py", "fixture-1")
         await ask("总结这份报告", "fixture-0")
-        self.assertEqual([Path(call.kwargs["cwd"]) for call in self.spawn.call_args_list], [runtime, self.workshop])
+        self.assertEqual([Path(call.kwargs["cwd"]) for call in self.spawn.call_args_list], [runtime, runtime])
         cli = self.spawn.call_args.args
         actual_dirs = [Path(cli[i + 1]) for i, arg in enumerate(cli) if arg == "--add-dir"]
         self.assertEqual(actual_dirs, sorted(set(actual_dirs), key=str))
         self.assertTrue(all(path.is_absolute() for path in actual_dirs))
-        self.assertTrue({self.data / "memory", self.data / "dashboard", report.parent}.issubset(actual_dirs))
+        self.assertTrue({self.data / "memory", self.data / "dashboard", report.parent, self.workshop}.issubset(actual_dirs))
 
         proposal = skills.propose_skill("mail-digest", "Summarize inbound correspondence", "Group by sender.")
         skills.decide_skill_proposal(proposal["id"], "approve", expected_sha256=proposal["content_sha256"])
@@ -395,7 +395,8 @@ class TestAgyScopeFencing(SkillSandbox, unittest.IsolatedAsyncioTestCase):
         self.workshop.mkdir()
 
         async def respond(_cmd, _payload, **opts):
-            conv_id = "12345678-workshop" if opts["cwd"] == self.workshop else "87654321-runtime"
+            self.assertEqual(opts["cwd"], skills.ensure_butler_runtime_isolated())
+            conv_id = "12345678-workshop" if str(self.workshop) in _cmd else "87654321-runtime"
             result = {"event": "result", "result": {"status": "SUCCESS", "response": conv_id, "conversation_id": conv_id}}
             return 0, json.dumps(result) + "\n", ""
 

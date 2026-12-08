@@ -50,7 +50,23 @@ function drawTrustedPeers(peers, copy, section, updateIdentityPeers) {
       const result = await identityRequest('peer/remove', { instance_id: peer.instance_id });
       updateIdentityPeers(result.peers);
     });
-    row.append(label, remove);
+    const handshake = document.createElement('button');
+    handshake.type = 'button';
+    handshake.className = 'cbtn';
+    handshake.textContent = uiT('peer_presence.handshake');
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    handshake.onclick = () => identityAction(handshake, async () => {
+      status.textContent = uiT('peer_presence.checking');
+      try {
+        const result = await identityRequest('peer/ping', { instance_id: peer.instance_id });
+        const state = ['online', 'stale', 'offline'].includes(result.status) ? result.status : 'offline';
+        status.textContent = uiT(result.handshake ? 'peer_presence.verified' : "peer_presence." + state);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+    row.append(label, handshake, remove, status);
     list.append(row);
   }
 }

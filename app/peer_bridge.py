@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
+from pathlib import Path
 import os
+import math
+import secrets
+import time
+from collections import OrderedDict
+from typing import Any
 import ssl
 import threading
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from app.peer_inbox import accept_envelope
-from core.identity import canonical_json, get_identity_data_dir, sign_peer_http_request, upsert_peer
-from core.peer_protocol import make_peer_card, valid_message_id, verify_peer_card
+from core.file_store import file_lock, read_json, write_json
+from core.identity import canonical_json, ensure_agent_identity, get_identity_data_dir, list_peers, sign_peer_http_request, upsert_peer
+from core.peer_crypto import open_peer_identity_box
+from core.peer_protocol import (
+    CONTROL_KINDS, build_control_envelope, control_aad, make_peer_card, valid_message_id, validate_envelope,
+    verify_envelope_signature, verify_peer_card,
+)
 from core.peer_settings import get_relay_settings, normalize_relay_url, pin_relay_box_key
 
 _RESPONSE_LIMIT = 72 * 1024 * 1024
@@ -119,10 +135,10 @@ class PeerRelayClient:
             self.post(status_path, {"card": card, "received": [peer["instance_id"] for peer in saved]}, timeout=10)
         return saved
 
-    def poll(self, tenant_bridge: bool = False, *, timeout: float = 26) -> dict:
+    def poll(self, tenant_bridge: bool = False, *, timeout: float = 26, control_only: bool = False) -> dict:
         path = "/api/tenant/poll" if tenant_bridge else "/api/diplomat/inbox"
         try:
-            return self.post(path, {}, timeout=timeout)
+            return self.post(path, {"control_only": True} if control_only else {}, timeout=timeout)
         except PeerRelayError as exc:
             if isinstance(exc.__cause__, TimeoutError):
                 return {}  # Older relays can hold an idle poll beyond the new client timeout.
@@ -133,12 +149,119 @@ def send_diplomatic_envelope(envelope: dict, *, data_dir=None, relay_url=None) -
     return PeerRelayClient(relay_url, data_dir=data_dir).post("/api/diplomat/send", envelope, timeout=60)
 
 
+class _PeerControl:
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+        self.receipt_path = data_dir / "logs" / "peer_pong_receipts.json"
+        self.receipts: list[dict] = []
+        self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+    def handle(self, client: PeerRelayClient, envelope: dict, *, timeout: float = 4.0) -> None:
+        try:
+            validate_envelope(envelope)
+            sender = envelope["from_id"]
+            peer = next((p for p in list_peers(self.data_dir) if p["instance_id"] == sender), None)
+            if (not peer or envelope["to_id"] != ensure_agent_identity(self.data_dir)["instance_id"]
+                    or not verify_envelope_signature(envelope, peer["pubkey_hex"])):
+                return
+            payload = json.loads(open_peer_identity_box(envelope["box"], aad=control_aad(envelope), data_dir=self.data_dir))
+            nonce = payload.get("nonce") if isinstance(payload, dict) else None
+            if not isinstance(nonce, str) or not 1 <= len(nonce) <= 96:
+                return
+            kind = envelope["kind"]
+            sent = payload.get("sent_ts") if kind == "PING" else payload.get("pong_ts")
+            now = time.time()
+            if type(sent) not in (int, float) or not now - 120 <= sent <= now + 120:
+                return
+            if kind == "PONG" and payload.get("agent_state") not in ("idle", "busy"):
+                return
+        except (ValueError, TypeError, RecursionError):
+            return
+        key = (sender, nonce)
+        if key not in self._seen:
+            if kind == "PING":
+                response = build_control_envelope(peer, "PONG", {
+                    "nonce": nonce, "agent_state": "idle", "pong_ts": time.time(),
+                }, data_dir=self.data_dir)
+                client.post("/api/diplomat/send", response, timeout=timeout)
+            else:
+                receipt = dict(from_id=sender, nonce=nonce, pong_ts=sent, recv_ts=now, agent_state=payload["agent_state"])
+                with file_lock(self.receipt_path.with_suffix(".lock")):
+                    receipts = read_json(self.receipt_path, [])
+                    if not any(r.get("nonce") == nonce and r.get("from_id") == sender for r in receipts):
+                        receipts = (receipts + [receipt])[-32:]
+                        write_json(self.receipt_path, receipts)
+                    self.receipts = receipts
+            self._seen[key] = None
+            if len(self._seen) > 256:
+                self._seen.popitem(last=False)
+        else:
+            self._seen.move_to_end(key)
+        client.post("/api/diplomat/ack", {"msg_id": envelope["msg_id"]}, timeout=timeout)
+
+
+def _hud_running(data_dir) -> bool:
+    if os.environ.get("JARVIS_TEST_MODE") == "1" or data_dir != get_identity_data_dir():
+        return False
+    try:
+        from core.ipc_bus import IpcBusClient
+
+        return bool(IpcBusClient().call("hud.control", {"action": "STATUS"}, timeout=0.3))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def probe_peer_status(peer_query: str, *, handshake: bool = True, timeout: float = 4.0, data_dir=None,
+                      env_path=None) -> dict[str, Any]:
+    if not isinstance(peer_query, str) or type(handshake) is not bool or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("请核对管家名称与握手参数。")
+    data_dir = get_identity_data_dir(data_dir)
+    peers = list_peers(data_dir)
+    query = peer_query.strip().casefold()
+    if query:
+        matches = [(peer, [str(peer.get(field, "")).casefold() for field in
+                           ("instance_id", "short_id", "agent_name", "owner_alias")]) for peer in peers]
+        peers = [peer for peer, names in matches if query in names] or [
+            peer for peer, names in matches if any(query in name for name in names)]
+    if len(peers) != 1:
+        raise ValueError("请指定唯一一位已配对的管家。")
+    peer = peers[0]
+    peer_id = peer["instance_id"]
+    client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+    presence = client.post("/api/diplomat/presence", {"peer_id": peer_id}, timeout=timeout)
+    result = {**presence.get("peers", {}).get(peer_id, {}), "instance_id": peer_id,
+              "agent_name": peer["agent_name"], "handshake": False}
+    if not handshake:
+        return result
+    nonce = secrets.token_hex(16)
+    envelope = build_control_envelope(peer, "PING", {"nonce": nonce, "sent_ts": time.time()}, data_dir=data_dir)
+    client.post("/api/diplomat/send", envelope, timeout=timeout)
+    control = _PeerControl(data_dir)
+    start = time.monotonic()
+    deadline = start + timeout
+    hud = _hud_running(data_dir)
+    while True:
+        for receipt in reversed(read_json(control.receipt_path, [])):
+            if receipt.get("from_id") == peer_id and receipt.get("nonce") == nonce:
+                return {**result, "handshake": True, "online": True, "status": "online", "receipt": receipt}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return result
+        if not hud and time.monotonic() - start >= 0.8:
+            response = client.poll(timeout=min(2, remaining), control_only=True)
+            for item in response.get("envelopes", []):
+                if isinstance(item, dict) and item.get("kind") == "PONG":
+                    control.handle(client, item, timeout=max(0.01, min(2, deadline - time.monotonic())))
+        time.sleep(min(0.08, max(0, deadline - time.monotonic())))
+
+
 class PeerBridge:
     def __init__(self, orchestrator, *, data_dir=None, on_card=None, on_exchange=None):
         from app.peer_owner_tasks import OwnerTasks
 
         self.data_dir = get_identity_data_dir(data_dir)
         self.on_card = on_card
+        self._control = _PeerControl(self.data_dir)
         self.owner_tasks = OwnerTasks(orchestrator, self.data_dir, on_exchange)
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -148,6 +271,9 @@ class PeerBridge:
         envelopes = response.get("envelopes", [])
         for envelope in envelopes:
             if not isinstance(envelope, dict) or not valid_message_id(envelope.get("msg_id")):
+                continue
+            if envelope.get("kind") in CONTROL_KINDS:
+                self._control.handle(client, envelope)
                 continue
             if not accept_envelope(envelope, data_dir=self.data_dir, on_card=self.on_card):
                 client.sync_paired_cards()
@@ -204,3 +330,15 @@ class PeerBridge:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Check a trusted peer's presence")
+    parser.add_argument("--peer", default="")
+    parser.add_argument("--presence-only", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(probe_peer_status(args.peer, handshake=not args.presence_only), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

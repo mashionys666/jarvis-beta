@@ -17,9 +17,10 @@ from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_sess
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
 
-AgySessionKey = tuple[str, tuple[str, ...], str, str]  # model, extra directories, cwd, skill index hash
+AgySessionKey = tuple[str, tuple[str, ...], str, str] | tuple[str, tuple[str, ...], str, str, str]
 PayloadBuilder = Callable[[str | None, set[str]], tuple[str, Collection[str]]]
 _LIVE_IDS: set[str] = set()
+_PARKED_IDS: set[str] = set()
 _LIVE_IDS_LOCK = threading.Lock()
 _PROGRESS_INTERVAL = 1.2
 
@@ -38,6 +39,11 @@ def _progress_hint(frame: dict) -> str:
 def live_agy_conversation_ids() -> set[str]:
     with _LIVE_IDS_LOCK:
         return _LIVE_IDS.copy()
+
+
+def get_parked_agy_session_ids() -> set[str]:
+    with _LIVE_IDS_LOCK:
+        return _PARKED_IDS.copy()
 
 
 class AgyWarmError(RuntimeError):
@@ -95,17 +101,57 @@ class AgyWarmSession:
             self.idle_timer.cancel()
             self.idle_timer = None
 
-    def close(self) -> None:
+    def close(self, *, retire: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
         self.disarm_idle_timer()
         self._close_process()
-        if self.stderr_task is not None and self.stderr_task is not asyncio.current_task():
+        self._finish_close(retire=retire)
+
+    async def aclose(self, *, grace_seconds: float = 4.0, retire: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.disarm_idle_timer()
+        proc = self._proc
+        drain = None
+        try:
+            if proc is not None and proc.returncode is None and proc.stdin is not None:
+                proc.stdin.close()
+                if proc.stdout is not None:
+                    drain = asyncio.create_task(self._drain_stdout(proc.stdout))
+                await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+        except (TimeoutError, OSError):
+            pass
+        finally:
+            self._close_process()
+            if drain is not None:
+                drain.cancel()
+            if self.exit_task is not None and proc is not None and proc.returncode is None:
+                self.exit_task.cancel()
+            self._finish_close(retire=retire)
+            tasks = [task for task in (drain, self.stderr_task, self.exit_task)
+                     if task is not None and task is not asyncio.current_task()]
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    async def _drain_stdout(stream: asyncio.StreamReader) -> None:
+        while await stream.read(65536):
+            pass
+
+    def _finish_close(self, *, retire: bool) -> None:
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if self.stderr_task is not None and self.stderr_task is not current:
             self.stderr_task.cancel()
         self.loaded_cards.clear()
         if self.conversation_id:
-            retire_jarvis_agy_session(self.conversation_id)
+            if retire:
+                retire_jarvis_agy_session(self.conversation_id)
             with _LIVE_IDS_LOCK:
                 _LIVE_IDS.discard(self.conversation_id.lower())
 
@@ -150,7 +196,7 @@ class AgyWarmSession:
 
     async def _watch_exit(self, proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
-        if not self._busy and proc.returncode is not None:
+        if not self._busy and not self._closed and proc.returncode is not None:
             self._discard(self)
 
     async def _read_frame(self, idle_timeout: float) -> tuple[str, dict]:
@@ -181,8 +227,9 @@ class AgyWarmSession:
             raise _AuthenticationError
         raise _TransportError("Antigravity 流式会话已关闭。")
 
-    async def _start(self, exe: str, env: dict[str, str], *, enforce_guards: bool, idle_timeout: float) -> None:
-        model, extra_dirs, cwd, _skill_index_hash = self.key
+    async def _start(self, exe: str, env: dict[str, str], *, enforce_guards: bool, idle_timeout: float,
+                     resume_conversation_id: str | None = None) -> None:
+        model, extra_dirs, cwd, *_ = self.key
         cmd = [
             exe, "--input-format", "stream-json", "--output-format", "stream-json",
             "--dangerously-skip-permissions", "--disable-slash-commands", "--print-timeout", "0",
@@ -190,6 +237,8 @@ class AgyWarmSession:
         ]
         for directory in extra_dirs:
             cmd.extend(["--add-dir", directory])
+        if resume_conversation_id:
+            cmd.extend(["--conversation", resume_conversation_id])
 
         self._enforce_guards = enforce_guards
         self._env = env
@@ -222,6 +271,8 @@ class AgyWarmSession:
             if kind == "init":
                 conv_id = frame.get("conversation_id")
                 if isinstance(conv_id, str) and conv_id.strip():
+                    if resume_conversation_id and conv_id != resume_conversation_id:
+                        raise _TransportError("Antigravity 未恢复已停放的会话。")
                     self.conversation_id = conv_id
                     with _LIVE_IDS_LOCK:
                         _LIVE_IDS.add(conv_id.lower())
@@ -298,6 +349,7 @@ class AgyWarmSession:
         self, exe: str, env: dict[str, str], build_payload: PayloadBuilder, *,
         wall_timeout: float, idle_timeout: float, enforce_guards: bool,
         on_progress: Callable[[str], None] | None = None,
+        resume_conversation_id: str | None = None,
     ) -> tuple[str, str]:
         started = time.monotonic()
         self._busy = True
@@ -308,8 +360,22 @@ class AgyWarmSession:
         async def exchange():
             nonlocal sent
             if self._proc is None:
-                await self._start(exe, env, enforce_guards=enforce_guards, idle_timeout=idle_timeout)
-            payload, new_cards = build_payload(self.conversation_id if self.turn_count else None, self.loaded_cards)
+                start_kwargs = dict(enforce_guards=enforce_guards, idle_timeout=idle_timeout)
+                if resume_conversation_id:
+                    try:
+                        await self._start(exe, env, resume_conversation_id=resume_conversation_id, **start_kwargs)
+                    except (AgyWarmError, _TransportError):
+                        await self.aclose()
+                        retire_jarvis_agy_session(resume_conversation_id)
+                        self._proc = self.stderr_task = self.exit_task = None
+                        self._closed = self._auth_seen = self._quota_exhausted = self._invalid_model = False
+                        self._busy = True
+                        await self._start(exe, env, **start_kwargs)
+                else:
+                    await self._start(exe, env, **start_kwargs)
+            current = self.conversation_id
+            payload, new_cards = build_payload(current if self.turn_count or current == resume_conversation_id else None,
+                                               self.loaded_cards)
             sent = True
             return await self._send(payload, idle_timeout, on_progress), new_cards
 
@@ -344,13 +410,15 @@ class AgyWarmSession:
 
 
 class AgyWarmPool:
-    """每个 runner 独享的两槽 LRU。锁覆盖进程选择、完整一轮与记忆胶囊的提交。"""
+    """Serialize turns and rotate live processes without losing parked topics."""
 
-    def __init__(self, *, capacity: int = 2, max_turns: int = 16, idle_seconds: float = 1800.0) -> None:
+    def __init__(self, *, capacity: int = 3, max_turns: int = 64, idle_seconds: float = 1800.0) -> None:
         self._capacity = capacity
         self._max_turns = max_turns
         self._idle_seconds = idle_seconds
         self._sessions: OrderedDict[AgySessionKey, AgyWarmSession] = OrderedDict()
+        self._parked_conversations: OrderedDict[AgySessionKey, str] = OrderedDict()
+        self._park_closures: dict[AgySessionKey, asyncio.Task] = {}
         self._lock = asyncio.Lock()
         self._active_task: asyncio.Task | None = None
         self._generation = 0
@@ -359,8 +427,12 @@ class AgyWarmPool:
     def _reusable(self, session: AgyWarmSession) -> bool:
         return session.reusable(max_turns=self._max_turns, idle_seconds=self._idle_seconds)
 
-    def conversation_id(self, key: AgySessionKey) -> str | None:
-        session = self._sessions.get(key)
+    @staticmethod
+    def _topic_key(key: AgySessionKey, topic_key: str) -> AgySessionKey:
+        return (*key[:4], topic_key) if topic_key != "default" else key
+
+    def conversation_id(self, key: AgySessionKey, *, topic_key: str = "default") -> str | None:
+        session = self._sessions.get(self._topic_key(key, topic_key))
         if session is not None and self._reusable(session):
             return session.conversation_id or None
         return None
@@ -370,22 +442,74 @@ class AgyWarmPool:
             del self._sessions[session.key]
             session.close()
 
-    def close(self) -> list[asyncio.Task[None]]:
+    def _unpark(self, key: AgySessionKey, *, retire: bool = False) -> str | None:
+        conversation = self._parked_conversations.pop(key, None)
+        if conversation:
+            if retire:
+                retire_jarvis_agy_session(conversation)
+            with _LIVE_IDS_LOCK:
+                _PARKED_IDS.discard(conversation.lower())
+        return conversation
+
+    def _on_idle(self, session: AgyWarmSession) -> asyncio.Task | None:
+        if self._sessions.get(session.key) is not session or session._busy:
+            return None
+        del self._sessions[session.key]
+        key, conversation = session.key, session.conversation_id
+        if conversation:
+            self._parked_conversations[key] = conversation
+            with _LIVE_IDS_LOCK:
+                _PARKED_IDS.add(conversation.lower())
+            if len(self._parked_conversations) > 16:
+                self._unpark(next(iter(self._parked_conversations)), retire=True)
+        task = asyncio.create_task(session.aclose(retire=not conversation))
+        self._park_closures[key] = task
+        task.add_done_callback(lambda _: self._park_closures.pop(key, None))
+        return task
+
+    async def park_async(self) -> None:
+        async with self._lock:
+            for session in list(self._sessions.values()):
+                self._on_idle(session)
+            await asyncio.gather(*self._park_closures.values(), return_exceptions=True)
+
+    def _reset(self) -> list[AgyWarmSession]:
         self._reset_epoch += 1
         if self._active_task is not None:
-            self._active_task.cancel()
-        tasks: list[asyncio.Task[None]] = []
-        for session in list(self._sessions.values()):
-            self._discard(session)
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if self._active_task is not current:
+                self._active_task.cancel()
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        return sessions
+
+    def close(self) -> list[asyncio.Task[None]]:
+        tasks = list(self._park_closures.values())
+        for session in self._reset():
+            session.close()
             tasks.extend(task for task in (session.stderr_task, session.exit_task) if task is not None)
+        for key in list(self._parked_conversations):
+            self._unpark(key, retire=True)
         return tasks
+
+    async def clear_async(self) -> None:
+        sessions = self._reset()
+        closures = list(self._park_closures.values())
+        await asyncio.gather(*(session.aclose() for session in sessions), *closures, return_exceptions=True)
+        for key in list(self._parked_conversations):
+            self._unpark(key, retire=True)
 
     async def ask(
         self, key: AgySessionKey, *, exe: str, env: dict[str, str], build_payload: PayloadBuilder,
         wall_timeout: float, idle_timeout: float, enforce_guards: bool,
-        on_progress: Callable[[str], None] | None = None,
+        on_progress: Callable[[str], None] | None = None, topic_key: str = "default",
+        resume_conversation_id: str | None = None,
     ) -> tuple[str, str]:
         epoch = self._reset_epoch
+        key = self._topic_key(key, topic_key)
         async with self._lock:
             if epoch != self._reset_epoch:
                 raise asyncio.CancelledError
@@ -393,35 +517,54 @@ class AgyWarmPool:
                 try:
                     game_guard.check_agy_ready()
                 except (game_guard.GameGuardActiveError, game_guard.AgyAuthCircuitOpenError):
-                    self.close()
+                    await self.clear_async()
                     raise
-            for entry in list(self._sessions.values()):
-                same_cwd = entry.key[2] == key[2]
-                changed_skills = entry.key[3] != key[3]
-                if not self._reusable(entry) or (same_cwd and changed_skills):
-                    self._discard(entry)
-            session = self._sessions.get(key)
-            if session is None:
-                if len(self._sessions) >= self._capacity:
-                    self._discard(next(iter(self._sessions.values())))
-                self._generation += 1
-                session = AgyWarmSession(key, self._generation, self._discard)
-                self._sessions[key] = session
-            session.disarm_idle_timer()
             self._active_task = asyncio.current_task()
+            session = None
             try:
-                reply = await session.ask(
-                    exe, env, build_payload, wall_timeout=wall_timeout, idle_timeout=idle_timeout,
-                    enforce_guards=enforce_guards, on_progress=on_progress,
-                )
+                for entry in list(self._sessions.values()):
+                    if entry.key[2] == key[2] and entry.key[3] != key[3]:
+                        self._discard(entry)
+                    elif not self._reusable(entry):
+                        if entry._proc is not None and entry._proc.returncode is None and entry.turn_count < self._max_turns:
+                            if closure := self._on_idle(entry):
+                                await asyncio.shield(closure)
+                        else:
+                            self._discard(entry)
+                session = self._sessions.get(key)
+                parked = None
+                if session is None:
+                    if len(self._sessions) >= self._capacity:
+                        if closure := self._on_idle(next(iter(self._sessions.values()))):
+                            await asyncio.shield(closure)
+                    if closure := self._park_closures.get(key):
+                        await asyncio.shield(closure)
+                    parked = self._parked_conversations.get(key)
+                    self._generation += 1
+                    session = AgyWarmSession(key, self._generation, self._discard)
+                    self._sessions[key] = session
+                session.disarm_idle_timer()
+                resume = parked or resume_conversation_id
+                try:
+                    reply = await session.ask(
+                        exe, env, build_payload, wall_timeout=wall_timeout, idle_timeout=idle_timeout,
+                        enforce_guards=enforce_guards, on_progress=on_progress, resume_conversation_id=resume,
+                    )
+                finally:
+                    if parked:
+                        self._unpark(key, retire=session.conversation_id != parked)
             except BaseException:
-                self._discard(session)
+                if session is not None:
+                    self._discard(session)
                 raise
             finally:
                 self._active_task = None
+            if epoch != self._reset_epoch:
+                raise asyncio.CancelledError
             if self._reusable(session):
                 self._sessions.move_to_end(key)
-                session.idle_timer = asyncio.get_running_loop().call_later(self._idle_seconds, self._discard, session)
+                session.idle_timer = asyncio.get_running_loop().call_later(self._idle_seconds, self._on_idle, session)
             else:
-                self._discard(session)
+                del self._sessions[key]
+                await session.aclose()
             return reply

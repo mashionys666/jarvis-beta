@@ -11,9 +11,15 @@ from pathlib import Path
 
 from core.addressing import persona_aliases
 from core.identity import (
-    ensure_agent_identity, identity_matches_key, sign_identity_payload, validate_display_text,
+    canonical_json, ensure_agent_identity, identity_matches_key, sign_identity_payload, validate_display_text,
     validate_instance_id, verify_identity_payload,
 )
+
+from core.peer_crypto import seal_for_peer, validate_peer_box
+
+CONTROL_KINDS = frozenset({"PING", "PONG"})
+CONTROL_TTL = 30
+ALLOWED_KINDS = CONTROL_KINDS | {"DELIVER", "CONSULT", "CONSULT_REPLY"}
 
 ATTACHMENT_LIMIT = 25 * 1024 * 1024
 ENVELOPE_TTL = 72 * 3600
@@ -109,7 +115,9 @@ def valid_message_id(value) -> bool:
 
 
 def validate_envelope(envelope: dict) -> bytes | None:
-    if not isinstance(envelope, dict) or envelope.keys() != _ENVELOPE_FIELDS:
+    control = isinstance(envelope, dict) and envelope.get("kind") in CONTROL_KINDS
+    fields = _ENVELOPE_FIELDS | {"box"} if control else _ENVELOPE_FIELDS
+    if not isinstance(envelope, dict) or envelope.keys() != fields:
         raise ValueError("Invalid envelope fields")
     kind, hop, reply_to, ts = (envelope[field] for field in ("kind", "hop", "reply_to", "ts"))
     now = time.time()
@@ -119,7 +127,7 @@ def validate_envelope(envelope: dict) -> bytes | None:
         raise ValueError("An envelope must have a different recipient")
     if type(ts) is not int or not now - ENVELOPE_TTL <= ts <= now + 120:
         raise ValueError("Expired envelope or invalid timestamp")
-    if type(hop) is not int or kind not in ("DELIVER", "CONSULT", "CONSULT_REPLY"):
+    if type(hop) is not int or kind not in ALLOWED_KINDS:
         raise ValueError("Invalid message kind or hop")
     if kind == "CONSULT_REPLY" and (hop != 1 or not valid_message_id(reply_to)):
         raise ValueError("A reply must settle one CONSULT at hop 1")
@@ -130,6 +138,11 @@ def validate_envelope(envelope: dict) -> bytes | None:
     if validate_display_text(envelope["from_name"], 24) != envelope["from_name"]:
         raise ValueError("Invalid sender name")
     attachment = envelope["attachment"]
+    if control:
+        if abs(now - ts) > 120 or attachment is not None or envelope["text"]:
+            raise ValueError("Invalid peer control message")
+        validate_peer_box(envelope["box"], max_encoded_size=4096)
+        return None
     if attachment is None and not envelope["text"].strip():
         raise ValueError("An envelope needs text or an attachment")
     return _decode_attachment(attachment) if attachment is not None else None
@@ -146,6 +159,23 @@ def make_diplomatic_envelope(to_id: str, kind: str, text: str, *, attachment: di
     envelope = dict(msg_id=msg_id or uuid.uuid4().hex, from_id=identity["instance_id"], from_name=identity["agent_name"],
                     to_id=to_id, kind=kind, reply_to=reply_to, hop=int(kind == "CONSULT_REPLY"),
                     text=text, attachment=attachment, ts=int(time.time()), sig="")
+    validate_envelope(envelope)
+    envelope["sig"] = sign_identity_payload(_unsigned(envelope), data_dir=data_dir)
+    return envelope
+
+
+def control_aad(envelope: dict) -> bytes:
+    return canonical_json({field: envelope[field] for field in ("msg_id", "from_id", "to_id", "kind", "ts")})
+
+
+def build_control_envelope(peer: dict, kind: str, payload: dict, *, data_dir=None) -> dict:
+    if kind not in CONTROL_KINDS:
+        raise ValueError("Invalid peer control kind")
+    identity = ensure_agent_identity(data_dir)
+    envelope = dict(msg_id=uuid.uuid4().hex, from_id=identity["instance_id"], from_name=identity["agent_name"],
+                    to_id=peer["instance_id"], kind=kind, reply_to=None, hop=0, text="", attachment=None,
+                    ts=int(time.time()), sig="")
+    envelope["box"] = seal_for_peer(peer["pubkey_hex"], canonical_json(payload), aad=control_aad(envelope))
     validate_envelope(envelope)
     envelope["sig"] = sign_identity_payload(_unsigned(envelope), data_dir=data_dir)
     return envelope

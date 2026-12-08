@@ -21,7 +21,8 @@ from app.tool_budget import strip_cli_command_examples, strip_leaked_tool_markup
 from app.transcript import format_turn  # noqa: E402
 from core.contracts import PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
-from core.identity import get_agent_display_name, get_persona_override  # noqa: E402
+from core.identity import get_agent_display_name
+from core.persona import compile_persona  # noqa: E402
 from core.paths import (  # noqa: E402
     get_blackbox_dir,
     get_dashboard_dir,
@@ -61,9 +62,10 @@ def load_dotenv(env_path: Path | None = None) -> dict[str, str]:
 
 
 def _read_text_safe(path: Path, max_lines: int = 120) -> str:
-    if not path.exists():
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
         return ""
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     return "\n".join(lines[:max_lines]).strip()
 
 
@@ -142,6 +144,8 @@ def build_cold_start_sections(
     recent_handoff: str = "",
     *,
     api_mode: bool = False,
+    model_hint: str = "",
+    include_persona: bool = True,
 ) -> tuple[str, str]:
     """拆分字节级稳定的 (static_system, semi_static_context)，不含任何分钟级动态时间戳或本轮用户输入。"""
     data_dir = get_data_dir().resolve()
@@ -150,15 +154,14 @@ def build_cold_start_sections(
     static_blocks = [
         get_persona_prompt(key, lang, data_dir=data_dir, include_identity=False)
         for key in (
-            "cold_start_header",
-            "cold_start_style",
             "cold_start_execution",
-            "cold_start_anticipation",
             "cold_start_capability_gap",
             "cold_start_escalation",
         )
         if not api_mode or key not in {"cold_start_execution", "cold_start_capability_gap"}
     ]
+    if include_persona:
+        static_blocks.insert(0, compile_persona(data_dir, lang=lang, model_hint=model_hint).text)
     static_blocks.append(render_tool_schema(api_mode=True) if api_mode else render_tool_schema())
     if include_agents and not api_mode:
         static_blocks.extend(_read_agents_with_local(85))
@@ -178,6 +181,12 @@ def _clean_api_context(text: str) -> str:
     return clean
 
 
+_LEGACY_TONE = re.compile(
+    r"英伦管家|Antigravity\s*(?:开发窗|主窗口)|硬限\s*3[～~–-]5\s*行|默认\s*[23][～~–-]5\s*行"
+    r"|British butler|Default to [23][–-]5 lines", re.I,
+)
+
+
 def _assemble_cold_start(
     static_blocks: list[str],
     data_dir: Path,
@@ -187,8 +196,6 @@ def _assemble_cold_start(
     *,
     api_mode: bool = False,
 ) -> tuple[str, str]:
-    if override := get_persona_override(data_dir):
-        static_blocks.insert(0, override)
     if not api_mode:
         static_blocks.append(_instance_path_note(data_dir))
     memory_dir = get_memory_dir(data_dir).resolve()
@@ -202,7 +209,10 @@ def _assemble_cold_start(
         (vault_dir / "INDEX.md", "", 25),
         (dash_dir / "TODAY.md", "", 100),
     ):
-        semi_blocks.extend([f"\n--- {path.as_posix()}{label} ---", _read_text_safe(path, max_lines)])
+        contents = _read_text_safe(path, max_lines)
+        if path.name == "rules.md":
+            contents = "\n".join(line for line in contents.splitlines() if not _LEGACY_TONE.search(line))
+        semi_blocks.extend([f"\n--- {path.as_posix()}{label} ---", contents])
     if guard_alerts:
         semi_blocks.append(f"\n【记忆超限自检告警】：{'; '.join(guard_alerts)}（请顺手或择机压缩冗余）")
     if vault_cards:
@@ -224,6 +234,8 @@ def build_cold_start_prompt(
     split_layout: bool = False,
     time_context: str | None = None,
     api_mode: bool = False,
+    model_hint: str = "",
+    include_persona: bool = True,
 ) -> str | tuple[str, str]:
     """四层懒加载冷启动组装：只读 TODAY + profile + rules + vault/INDEX + 命中胶囊（严禁读 logs/）。
 
@@ -237,7 +249,7 @@ def build_cold_start_prompt(
         guard_alerts=guard_alerts,
         include_agents=include_agents,
         recent_handoff=recent_handoff,
-        api_mode=api_mode,
+        api_mode=api_mode, model_hint=model_hint, include_persona=include_persona,
     )
     eff_time = build_time_context() if time_context is None else time_context
     clean_user = (user_prompt or "").strip()
@@ -265,13 +277,14 @@ def build_continuation_prompt(
     *,
     split_layout: bool = False,
     time_context: str | None = None,
+    model_hint: str = "",
+    include_persona: bool = True,
 ) -> str | tuple[str, str]:
     """多轮续聊前缀稳定组装：静态续轮准则与增量胶囊在左，动态用户指令与时间戳严格置底。"""
     data_dir = get_data_dir(auto_bootstrap=False).resolve()
-    reminder = get_persona_prompt("continuation_reminder", data_dir=data_dir, include_identity=False)
-    static_system = f"{reminder}\n{_instance_path_note(data_dir)}"
-    if override := get_persona_override(data_dir):
-        static_system = f"{override}\n{static_system}"
+    static_system = _instance_path_note(data_dir)
+    if include_persona:
+        static_system = f"{compile_persona(data_dir, model_hint=model_hint).text}\n{static_system}"
     semi_parts: list[str] = []
     if new_cards:
         vault_dir = get_vault_dir(data_dir).resolve()
@@ -395,8 +408,12 @@ def clamp_boss_view(text: str, max_lines: int = 5) -> str:
         return "办妥了，细节已留底备查。"
     if len(cleaned) <= max_lines:
         return "\n".join(cleaned)
-    kept = cleaned[: max_lines - 1]
-    kept.append("…（细节我都留着底，需要细看随时叫我）")
+    tail = cleaned[-1] if cleaned[-1].lstrip().startswith("→") else ""
+    kept = cleaned[: max(0, max_lines - 1 - bool(tail))]
+    if max_lines > bool(tail):
+        kept.append("…（细节我都留着底，需要细看随时叫我）")
+    if tail:
+        kept.append(tail)
     return "\n".join(kept)
 
 

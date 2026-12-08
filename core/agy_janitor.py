@@ -7,8 +7,10 @@ import os
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -215,20 +217,55 @@ def _delete_session(folder: Path, brain: Path, scanned: os.stat_result, summary:
     return size
 
 
+def _clean_agy_conversation(conversation_id: str) -> None:
+    exe = shutil.which("agy")
+    if not exe and (local := os.environ.get("LOCALAPPDATA")):
+        candidate = Path(local) / "agy" / "bin" / "agy.EXE"
+        if candidate.is_file():
+            exe = str(candidate)
+    if not exe:
+        return
+    windows = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    subprocess.run([exe, "conversations", "clean", "-y", conversation_id], capture_output=True,
+                   text=True, encoding="utf-8", errors="replace", timeout=10, **windows)
+
+
+def _cleanup_retired(folder, brain, info, size, summary, clean_cli_fn) -> int | None:
+    if clean_cli_fn is not None:
+        current = _plain_session_dir(folder, brain)
+        if current is None or not os.path.samestat(info, current):
+            return None
+        if any(folder.glob("*.metadata.json")):
+            summary["skipped_ide_guard"] += 1
+            return None
+        try:
+            clean_cli_fn(folder.name)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if not folder.exists():
+            summary["cli_cleaned_count"] += 1
+            return size
+    return _delete_session(folder, brain, info, summary)
+
+
 def sweep_jarvis_agy_brain(
     *, brain_dir: Path | None = None, data_dir: Path | None = None,
     active_ids: Collection[str] = (), seeded_owned_ids: Collection[str] = (),
     keep_recent_retired: int = 3, max_retired_age_hours: float = 12.0,
     max_total_mb: float = 30.0, dry_run: bool = False,
+    clean_cli_fn: Callable[[str], None] | None = None,
 ) -> dict:
     """Apply age, count and size caps to eligible retired folders under one registry lock."""
     if not (keep_recent_retired >= 0 and max_retired_age_hours >= 0 and max_total_mb >= 0):
         raise ValueError("Antigravity retention limits must be nonnegative")
     summary = dict(scanned_owned=0, deleted_count=0, freed_bytes=0, skipped_active=0, skipped_ide_guard=0,
-                   dry_run=dry_run)
+                   cli_cleaned_count=0, dry_run=dry_run)
     if _test_mode() and brain_dir is None and not os.environ.get("JARVIS_AGY_BRAIN_DIR"):
         return summary
     active = _ids(active_ids) | _ids((os.environ.get("AGY_CONVERSATION_ID", ""),))
+    pool = sys.modules.get("app.agy_warm_pool")
+    if pool is not None:
+        active.update(pool.live_agy_conversation_ids() | pool.get_parked_agy_session_ids())
     seeded = _ids(seeded_owned_ids)
     try:
         path = None if _test_mode() and data_dir is None else _registry_path(data_dir)
@@ -237,6 +274,10 @@ def sweep_jarvis_agy_brain(
         brain = _sweep_root(brain_dir)
         if brain is None or not brain.is_dir():
             return summary
+
+        clean = clean_cli_fn
+        if clean is None and not _test_mode() and brain == _default_brain_dir().resolve():
+            clean = _clean_agy_conversation
 
         # Atomic writes let previews read a complete snapshot without creating a lock file.
         with _registry_lock(path) if path is not None and not dry_run else nullcontext():
@@ -251,7 +292,7 @@ def sweep_jarvis_agy_brain(
             for index, (used_at, folder, info, scanned_size) in enumerate(candidates):
                 if index >= overflow and used_at >= cutoff and total <= max_bytes:
                     break
-                freed = scanned_size if dry_run else _delete_session(folder, brain, info, summary)
+                freed = scanned_size if dry_run else _cleanup_retired(folder, brain, info, scanned_size, summary, clean)
                 if freed is None:
                     continue
                 total -= scanned_size

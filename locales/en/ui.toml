@@ -409,3 +409,11 @@ saved = "Recipient UserID is {userid}. Save the API callback URL in the WeCom co
 test = "2. Send a WeCom test message"
 pushed = "Test message sent. Ask the recipient to check WeChat."
 push_failed = "Send failed. Check app visibility, the recipient and the trusted IP settings."
+
+[cockpit.peer_presence]
+handshake = "Handshake"
+checking = "Checking…"
+verified = "Verified online"
+online = "Online recently · handshake unconfirmed"
+stale = "Last seen recently · handshake unconfirmed"
+offline = "Offline · handshake unconfirmed"

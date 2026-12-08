@@ -498,6 +498,7 @@ class WarmAgyPoolTests(unittest.IsolatedAsyncioTestCase):
         self.proc.assert_awaited_once()
 
     async def test_third_key_evicts_the_least_recently_used_session(self):
+        self.runner._warm_pool = agy_warm_pool.AgyWarmPool(capacity=2)
         initial = _FakeAgyProcess("first", [[_agy_result("first", "one")], [_agy_result("first", "again")]])
         second = _FakeAgyProcess("second", [[_agy_result("second", "two")]])
         third = _FakeAgyProcess("third", [[_agy_result("third", "three")]])
