@@ -10,7 +10,11 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_MESSAGE_BYTES = 2000
 MAX_CHUNKS = 4
 MAX_OUTBOX_CHUNKS = 12
-MAX_BODY_BYTES = 3 * 1024 * 1024
+MAX_FILE_BYTES = 6 * 1024 * 1024
+MAX_BODY_BYTES = 9 * 1024 * 1024
+SAFE_FILE_SUFFIXES = frozenset(
+    ".txt .md .csv .json .pdf .docx .xlsx .pptx .zip .png .jpg .jpeg .gif .webp .mp4 .wav .mp3 .m4a .amr".split()
+)
 _IMAGE_NAME = re.compile(r"[\w.-]{1,100}\.(?:png|jpe?g)", re.IGNORECASE)
 _PNG = b"\x89PNG\r\n\x1a\n"
 _JPEG = b"\xff\xd8\xff"
@@ -68,6 +72,45 @@ def decode_images(value: object, *, maximum: int = 2) -> list[tuple[str, bytes]]
         images.append(_image(image["name"], raw))
         remaining -= len(raw)
     return images
+
+
+def _file_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise ValueError("invalid_file_name")
+    leaf = Path(name.replace("\\", "/").rsplit("/", 1)[-1])
+    suffix = leaf.suffix.lower()
+    if suffix not in SAFE_FILE_SUFFIXES or leaf.name.startswith("."):
+        raise ValueError("invalid_file_type")
+    stem = re.sub(r"[^\w.-]", "_", leaf.stem).strip("._")[:80] or "attachment"
+    if re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", stem.split(".", 1)[0]):
+        stem = "_" + stem
+    return stem + suffix
+
+
+def _validate_file_size(raw: bytes) -> None:
+    if not 1 <= len(raw) <= MAX_FILE_BYTES:
+        raise ValueError("invalid_file_size")
+
+
+def encode_file(path: Path) -> dict[str, str]:
+    path = Path(path)
+    name = _file_name(path.name)
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_FILE_BYTES + 1)
+    _validate_file_size(raw)
+    return {"name": name, "data_b64": base64.b64encode(raw).decode("ascii")}
+
+
+def decode_file(value: object) -> tuple[str, bytes]:
+    if not isinstance(value, dict) or set(value) != {"name", "data_b64"}:
+        raise ValueError("invalid_file")
+    name = _file_name(value["name"])
+    b64 = value["data_b64"]
+    if not isinstance(b64, str) or len(b64) > 4 * ((MAX_FILE_BYTES + 2) // 3):
+        raise ValueError("invalid_file_size")
+    raw = base64.b64decode(b64, validate=True)
+    _validate_file_size(raw)
+    return name, raw
 
 
 def validate_chunks(value: object, *, maximum: int = MAX_CHUNKS, allow_empty: bool = False) -> list[str]:

@@ -648,7 +648,7 @@ class TestRadarHttp(_IsolatedTest):
                 self.assertTrue(started.wait(3))
                 self.assertTrue(request("GET", inbox_path)[1]["scanning"])
                 self.assertEqual(request("POST", scan_url, {}, **headers)[0], 202)
-                scan_job.assert_called_once_with(data_dir=self.data_dir, scan_github=False, include_github=False)
+                scan_job.assert_called_once_with(data_dir=self.data_dir, scan_github=False, include_github=False, force=True)
             finally:
                 finish.set()
 

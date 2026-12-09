@@ -21,11 +21,25 @@ _TEST_SUFFIX = re.compile(r"[\s\x60]+(?:tests?|spec|mock|fixture)\b", re.I)
 _CHANGE = re.compile(r"\b(?:add|added|adds|support|supports|introduce|introduces|new|enable|deprecate|breaking)\b", re.I)
 _INTERNAL = re.compile(r"^(?:#\d+\s+)?(?:defer|fix|skip|workaround|revert)\b", re.I)
 _ESCALATION = re.compile(r"\b(?:breaking|security|removed)\b", re.I)
+_HEADLESS_SIGNAL = re.compile(
+    r"\b(?:stream-json|hooks\.json|PreToolUse|PostToolUse|overwriteResult|codex\s+exec|exec\s+--cloud|"
+    r"agy\s+acp|autoReview|conversations\s+clean|developer_instructions|service_tier|"
+    r"model_reasoning_effort|usage\s+--json)\b|(?<![\w-])--conversation\b", re.I,
+)
+_UI_VISUAL = re.compile(
+    r"\b(?:Remote Control browser view|color scheme|Seasonal Themes|24-bit truecolor|cursor on light themes|"
+    r"tui\.max_conversation_width|keyboard shortcuts|shortcut guide|copying wrapped prose|leading left margin|"
+    r"syntax-highlighting and diff-computation Web Workers|composer text nodes)\b|(?<!\w)/theme\b", re.I,
+)
 _RELEASE_NUMBER = re.compile(r"(?<!\w)(?:v?\d+(?:[.-]\d+)+(?:[-+][\w.-]+)?|\d+)(?!\w)", re.I)
 
 
 def is_internal_defer_fix(text: str) -> bool:
-    return bool(_INTERNAL.match(text.strip()) and not _FLAGS.search(text))
+    return bool(_INTERNAL.match(text.strip()) and not _FLAGS.search(text) and not _HEADLESS_SIGNAL.search(text))
+
+
+def is_pure_ui_noise(text: str) -> bool:
+    return bool(_UI_VISUAL.search(text) and not _HEADLESS_SIGNAL.search(text))
 
 
 def is_maintenance_noise(text, *, labels=(), author="") -> bool:
@@ -35,7 +49,7 @@ def is_maintenance_noise(text, *, labels=(), author="") -> bool:
     return bool(
         author.removesuffix("[bot]") in {"dependabot", "renovate"} or author.endswith("[bot]")
         or label_names & {"test", "testing", "ci", "dependencies"}
-        or _PREFIX.match(text) or _TEST_ONLY.search(text)
+        or _PREFIX.match(text) or _TEST_ONLY.search(text) or is_pure_ui_noise(text)
     )
 
 
@@ -56,9 +70,33 @@ def passes_signal_gate(text, matched_keywords, help_text="", *, verified_local_t
     if is_maintenance_noise(text):
         return False
     return len(matched_keywords) >= 2 or bool(matched_keywords) and (
-        verified_local_token or any(token_in_help(token, help_text) for token in extract_cli_tokens(text))
+        _HEADLESS_SIGNAL.search(text) or verified_local_token or any(token_in_help(token, help_text) for token in extract_cli_tokens(text))
         or bool(_CHANGE.search(text) and not _INTERNAL.match(text.strip()))
     )
+
+
+def pending_cards(cards, logs, now):
+    mutes = read_json(logs / "radar_mutes.json", {})
+    kept = []
+    for card in cards:
+        raw = card_keys(card)[2]
+        drop = card["status"] in {"pending", "unread"} and (
+            is_maintenance_noise(raw, labels=card.get("labels") or (), author=card.get("author") or "")
+            or (card.get("source_kind") == "upstream_cli" and not card.get("verified_local") and is_internal_defer_fix(raw))
+            or is_muted(card, mutes, now.timestamp())
+        )
+        if not drop:
+            kept.append(card)
+    return kept
+
+
+def local_evidence(line: str, help_text: str, changelog_is_local: bool) -> bool:
+    tokens = extract_cli_tokens(line)
+    if re.search(r"\boverwriteResult\b", line, re.I):
+        tokens.add("overwriteResult")
+    if not tokens:
+        return changelog_is_local
+    return all(token_in_help(token, help_text) for token in tokens)
 
 
 def mute_key(source, tool_or_repo, shim_id, raw_text) -> str:

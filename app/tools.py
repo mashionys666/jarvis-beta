@@ -49,6 +49,16 @@ _PLAN_PURPOSE_EN = "Schedule daily or weekly study, work and reminders, with a f
 # 正交原子动作集：数量仅随“能力种类”增长，绝不随“遇到的场景”增长
 ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     AtomicTool(
+        name="local_workspace",
+        purpose="在 Jarvis 工作区或已配置的目录列出、读取、搜索、写入、替换文本，或导出 TXT、Markdown、DOCX、PDF、XLSX。",
+        command="py -3 -m app.local_workspace '<JSON 参数，含 action: list|read|grep|write|edit|export_doc>'",
+    ),
+    AtomicTool(
+        name="media_craft",
+        purpose="生成 GIF 动图、朗读 WAV 或铃声 WAV，保存在 workspace/media，可把返回路径作为微信附件。",
+        command='py -3 scripts/media_craft.py [gif --title "<标题>" | speech --text "<文本>" | tone --pattern chime]',
+    ),
+    AtomicTool(
         name="theme_customize",
         purpose="设置桌面 HUD 和总览舱的标准主题，可选预设或指定颜色；default 恢复默认配色",
         command='py -3 scripts/theme_ctl.py [--preset pink|light_pink|purple|green|amber|red|default | --color "#RRGGBB"]',
@@ -149,6 +159,8 @@ PERIPHERAL_TOOLS = frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_dri
 
 # 英文用途说明（zh-CN 使用 AtomicTool.purpose 原文，en 使用本表）
 PURPOSE_EN: dict[str, str] = {
+    "local_workspace": "List, read, search, write or edit text in Jarvis workspaces. Export TXT, Markdown, DOCX, PDF or XLSX.",
+    "media_craft": "Create an animated GIF, spoken WAV, or tone WAV in workspace/media. Use the returned path to attach it.",
     "persona_customize": "View, update, or reset conversational style at the user’s request. For set, pass only the traits that should change.",
     "peer_ping": "Check a paired peer’s presence and optionally verify it with an encrypted handshake.",
     "theme_customize": "Set a preset or hex color for the standard desktop HUD and Cockpit theme. Use default to reset.",
@@ -308,6 +320,32 @@ _PC_DIRS = ("explorer", "desktop", "downloads", "thesis", "jarvis")
 _PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
 
 TOOL_SPECS = {
+    "local_workspace": ToolSpec(
+        "app/local_workspace.py", ("本地工作区", "Local workspace"),
+        ("在工作区读写文本，或导出文档。导出的路径可作为微信附件。", PURPOSE_EN["local_workspace"]),
+        {"list": (), "read": ("path",), "grep": ("query",), "write": ("path", "content"),
+         "edit": ("path", "target", "replacement"), "export_doc": ("path", "content")},
+        {"path": _text("Workspace-relative path or an absolute path in an approved workspace.", limit=500),
+         "query": _text("Text to find (case-insensitive).", limit=500),
+         "start_line": _int("First line, counting from 1.", 1, 1_000_000),
+         "max_lines": _int("Maximum lines to return.", 1, 160),
+         "target": _text("Exact text to replace once.", limit=256_000),
+         "replacement": {**_text("Replacement text.", limit=256_000), "minLength": 0},
+         "content": {**_text("UTF-8 text or document content. Use TSV or CSV for XLSX.", limit=256_000), "minLength": 0},
+         "title": _text("Optional document title.", limit=200)},
+    ),
+    "media_craft": ToolSpec(
+        "scripts/media_craft.py", ("媒体制作", "Media creation"),
+        ("生成可作为微信附件的 GIF 动图、朗读或铃声。", PURPOSE_EN["media_craft"]),
+        {"gif": ("title",), "speech": ("text",), "tone": ()},
+        {"title": _text("Card title.", limit=240), "subtitle": _text("Card subtitle.", limit=300),
+         "style": _enum("Animation style.", "pulse", "wave", "progress", "cards"),
+         "frames": _int("Number of frames.", 4, 36),
+         "text": _text("Speech text.", limit=1000), "rate": _int("Speech rate.", -5, 5),
+         "pattern": _enum("Tone pattern.", "chime", "melody", "alert", "focus"),
+         "duration_ms": _int("Tone duration in milliseconds.", 300, 8000),
+         "filename": _text("Optional output filename, without directories.", limit=200)},
+    ),
     "persona_customize": ToolSpec(
         "core/persona.py", ("对话性格", "Conversation persona"),
         ("查询、设置或恢复对话性格。设置时仅传入需要变更的特征。", PURPOSE_EN["persona_customize"]),
@@ -432,10 +470,10 @@ TOOL_SPECS = {
     "notify_wechat": ToolSpec(
         "scripts/notify_wechat.py",
         ("微信通知", "WeChat notification"),
-        ("向已配置的微信会话发送文本、图片或附件。发送前请求用户确认。", "Send text, an image or a file to configured WeChat after user confirmation."),
+        ("按用户要求向其个人微信发送文本、图片或附件。", "Send text, an image or a file to the owner’s WeChat at their request."),
         {"send": ("title", "body")},
-        {"title": _text("Message title.", limit=200), "body": _text("Message body.", limit=4000),
-         "image": _ATTACHMENT, "file": _ATTACHMENT, "confirmation_code": _CODE},
+        {"title": _text("Message title.", limit=200), "body": {**_text("Message body, which may be empty for attachments.", limit=4000), "minLength": 0},
+         "image": _ATTACHMENT, "file": _ATTACHMENT},
     ),
     "feishu_doc": ToolSpec(
         "scripts/feishu_hub.py",
@@ -470,6 +508,13 @@ TOOL_SPECS = {
 }
 
 _OPTIONAL_FIELDS = {
+    ("local_workspace", "list"): ("path",),
+    ("local_workspace", "read"): ("start_line", "max_lines"),
+    ("local_workspace", "grep"): ("path",),
+    ("local_workspace", "export_doc"): ("title",),
+    ("media_craft", "gif"): ("subtitle", "style", "frames", "filename"),
+    ("media_craft", "speech"): ("rate", "filename"),
+    ("media_craft", "tone"): ("pattern", "duration_ms", "filename"),
     ("persona_customize", "set"): (*PERSONA_CHOICES, "custom_notes"),
     ("peer_ping", "probe"): ("peer", "handshake"),
     ("theme_customize", "set"): ("preset", "color"),
@@ -486,7 +531,7 @@ _OPTIONAL_FIELDS = {
     ("pc_control", "reboot"): ("delay",),
     ("session_ctl", "set-mode"): ("effort", "channel"),
     ("session_ctl", "reset-topic"): ("channel",),
-    ("notify_wechat", "send"): ("image", "file", "confirmation_code"),
+    ("notify_wechat", "send"): ("image", "file"),
     ("feishu_doc", "doc-create"): ("content", "confirmation_code"),
     ("feishu_doc", "doc-append"): ("confirmation_code",),
     ("feishu_send_or_drive", "send-text"): ("confirmation_code",),
@@ -497,6 +542,7 @@ _OPTIONAL_FIELDS = {
 }
 
 _READ_ACTIONS = {
+    ("local_workspace", "list"), ("local_workspace", "read"), ("local_workspace", "grep"),
     ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
     ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
     ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
@@ -504,7 +550,7 @@ _READ_ACTIONS = {
 }
 
 _CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
-_TRUSTED_READ_ACTIONS = {("worker_ctl", "status")}
+_TRUSTED_READ_ACTIONS = {("worker_ctl", "status"), ("local_workspace", "list")}
 _DEFAULT_ACTIONS = {"peer_ping": "probe", "memory_recall": "query", "notify_wechat": "send", "theme_customize": "set"}
 _ACTION_ALIASES = {"drawers": "list", "recall": "query"}
 _FIELD_ALIASES = {
@@ -638,7 +684,7 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
     action = args.pop("action", _DEFAULT_ACTIONS.get(name))
     if not isinstance(action, str):
         raise ValueError("缺少有效的工具动作。")
-    action = action.replace("_", "-")
+    action = action.replace("-", "_") if name == "local_workspace" else action.replace("_", "-")
     action = _ACTION_ALIASES.get(action, action)
     tool = TOOL_SPECS[name]
     if action not in tool.actions:
@@ -694,7 +740,7 @@ def _attachment_path(value: str, base: Path) -> Path:
     else:
         candidates = tuple(root / raw for root in workspaces)
         if raw.parts and raw.parts[0] == "workspace":
-            candidates = (_ROOT / raw, base / raw, *candidates)
+            candidates = (base / raw, _ROOT / raw, *candidates)
     for candidate in candidates:
         if not candidate.is_file():
             continue
@@ -879,9 +925,6 @@ def _approval_preview(name: str, action: str, args: dict, files: tuple[Path, ...
         return text if len(text) <= limit else text[:limit] + "…"
 
     attachments = "、".join(f"「{clip(file.name, 60)}」" for file in files)
-    if name == "notify_wechat":
-        summary = f"向已配置的微信收件人发送「{clip(args['title'], 60)}」，正文「{clip(args['body'])}」"
-        return summary + (f"，附件 {attachments}" if attachments else "")
     if name == "feishu_doc" and action == "doc-create":
         content = clip(args.get("content", ""))
         return f"创建飞书文档「{clip(args['title'], 60)}」" + (f"，正文「{content}」" if content else "")
@@ -992,15 +1035,27 @@ def execute_structured_tool(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
-            if name in {"persona_customize", "peer_ping"}:
+            if name in {"persona_customize", "peer_ping", "local_workspace", "media_craft"}:
                 started = time.monotonic()
                 if name == "persona_customize":
                     data = customize_persona(action, data_dir=base, **args)
+                elif name == "local_workspace":
+                    from app.local_workspace import run_local_workspace
+
+                    data = run_local_workspace(action, data_dir=base, **args)
+                elif name == "media_craft":
+                    from scripts.media_craft import craft_media
+
+                    data = craft_media(action, data_dir=base, **args)
                 else:
                     from app.peer_bridge import probe_peer_status
 
                     data = probe_peer_status(args.get("peer", ""), handshake=args.get("handshake", True), data_dir=base)
                 result = _tool_result("success", "工具已执行。", data=data)
+                if name == "local_workspace":
+                    result["tainted"] = (
+                        read_only and (name, action) not in _TRUSTED_READ_ACTIONS and bool(data.get("external"))
+                    )
                 record_tool_call(base, tool=name, tier="read" if read_only else "write",
                                  duration_ms=round((time.monotonic() - started) * 1000), ok=True)
                 return result
@@ -1022,11 +1077,11 @@ def execute_structured_tool(
             started = time.monotonic()
             process = subprocess.run(
                 [launcher, *python_args, str(executable), *argv], cwd=str(_ROOT), shell=False, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=100 if name == "notify_wechat" else 30, env=env,
             )
         except subprocess.TimeoutExpired:
             result = _tool_result("error", "工具执行超时，请先核对操作状态。")
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, ImportError):
             result = _tool_result("error", "工具无法执行，请核对参数和运行环境。")
         else:
             result = _process_output(name, action, process, read_only)

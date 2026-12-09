@@ -29,7 +29,7 @@ from core.peer_protocol import (
     tenant_slot_for_instance, valid_message_id, valid_tenant_slot, validate_envelope, verify_envelope_signature, verify_peer_card,
 )
 from core.triage_guard import extract_trusted_header
-from core.tenant_media import MAX_BODY_BYTES, decode_images, trim_message, validate_chunks
+from core.tenant_media import MAX_BODY_BYTES, decode_file, decode_images, trim_message, validate_chunks
 from scripts.cloud_peer_outbox import OutboxDispatcher, OutboxRejected
 from scripts.cloud_peer_wecom import (
     OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
@@ -526,14 +526,15 @@ class PeerHub:
 
     def _push(self, tenant: dict, data: dict) -> dict:
         title, body = data.get("title", ""), data.get("body", "")
-        if set(data) - {"title", "body", "chunks", "image", "instance_id"} or not isinstance(title, str) or not isinstance(body, str):
+        if set(data) - {"title", "body", "chunks", "image", "file", "instance_id"} or not isinstance(title, str) or not isinstance(body, str):
             raise _Rejected(400, "invalid_tenant_push")
         images = decode_images([data["image"]] if "image" in data else [], maximum=1)
+        files = [decode_file(data["file"])] if "file" in data else []
         if "chunks" in data:
-            chunks = validate_chunks(data["chunks"], allow_empty=bool(images))
+            chunks = validate_chunks(data["chunks"], allow_empty=bool(images or files))
         elif body.strip():
             chunks = [trim_message(f"【{title.strip()}】\n{body.strip()}" if title.strip() else body.strip())]
-        elif images:
+        elif images or files:
             chunks = []
         else:
             raise _Rejected(400, "invalid_tenant_push")
@@ -543,7 +544,7 @@ class PeerHub:
             if len(times) >= 48 or (len(times) >= 12 and now - times[-12] < 3600):
                 raise _Rejected(429, "tenant_push_rate_limited")
             self._push_times[tenant["instance_id"]] = [*times, now]
-        return {"pushed": push_delivery(self.wecom, tenant, chunks, images)}
+        return {"pushed": push_delivery(self.wecom, tenant, chunks, images, files=files)}
 
     def _ack(self, instance_id: str, data: dict) -> dict:
         msg_id = data.get("msg_id")
@@ -718,7 +719,7 @@ class PeerHub:
                 raise
             if not isinstance(data, dict):
                 raise _Rejected(400, "invalid_json_body")
-            if operation == "push" and len(raw) > 16 * 1024 and not data.keys() & {"chunks", "image"}:
+            if operation == "push" and len(raw) > 16 * 1024 and not data.keys() & {"chunks", "image", "file"}:
                 raise _Rejected(413, "body_too_large")
             if operation != "push":
                 self._ensure()

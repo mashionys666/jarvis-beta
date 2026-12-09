@@ -73,11 +73,11 @@ class StructureTests(LocalCase):
         )
         subprocess.run([sys.executable, "-B", "-c", code], cwd=_ROOT, check=True, timeout=15)
 
-    def test_six_domains_shrink_serialized_schemas_with_full_fallback(self) -> None:
+    def test_domains_shrink_serialized_schemas_with_full_fallback(self) -> None:
         from app.tools import TOOL_SPECS, get_api_tool_schemas
 
         names = {"session_ctl"} | set().union(*TOOL_DOMAINS.values())
-        self.assertEqual(len(TOOL_DOMAINS), 6)
+        self.assertEqual(len(TOOL_DOMAINS), 7)
         self.assertEqual(prune_api_tools_for_turn("明天早上提醒我", names), TOOL_DOMAINS["desk_schedule"])
         self.assertEqual(prune_api_tools_for_turn("给配对管家发消息", names),
                          TOOL_DOMAINS["desk_schedule"] | TOOL_DOMAINS["peer_diplomat"])

@@ -26,7 +26,7 @@ from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_b
 from core.identity import canonical_json, read_private_json, validate_instance_id, write_private_json
 from core.paths import require_plain_path
 from core.watergate import DomesticChatTransport
-from scripts.notify_wechat import WECOM_ORIGIN, _http_json, _wecom_upload_media
+from scripts.notify_wechat import WECOM_ORIGIN, _deliver_wecom_media, _http_json, _wecom_upload_media
 from scripts.wecom_crypto import _sha1_signature
 
 
@@ -182,17 +182,19 @@ class TenantWeCom:
             return False
         return self.push_image_only(tenant, attachment) if attachment is not None else bool(clean)
 
-    def push_image_only(self, tenant: dict, attachment: Path) -> bool:
+    def push_attachment(self, tenant: dict, attachment: Path) -> bool:
         token = self._token(tenant)
-        media_type = "image" if attachment.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif"} else "file"
-        try:
-            media_id = _wecom_upload_media(WECOM_ORIGIN, token, media_type, attachment)
-        except (OSError, RuntimeError, ValueError):
-            if media_type != "image":
-                raise
-            media_type = "file"
-            media_id = _wecom_upload_media(WECOM_ORIGIN, token, media_type, attachment)
-        return self._send_message(tenant, media_type, {"media_id": media_id})
+
+        def send(kind: str, content: dict) -> tuple[bool, str]:
+            return self._send_message(tenant, kind, content), ""
+
+        ok, _ = _deliver_wecom_media(
+            attachment, "", lambda kind, path: _wecom_upload_media(WECOM_ORIGIN, token, kind, path), send,
+        )
+        return ok
+
+    def push_image_only(self, tenant: dict, attachment: Path) -> bool:
+        return self.push_attachment(tenant, attachment)
 
 
 def push_owner(adapter, tenant: dict, text: str, attachment: Path | None = None) -> bool:
@@ -202,28 +204,32 @@ def push_owner(adapter, tenant: dict, text: str, attachment: Path | None = None)
         return False
 
 
-def push_delivery(adapter, tenant: dict, chunks: list[str], images: list[tuple[str, bytes]], *, check=None) -> bool:
+def push_delivery(
+    adapter, tenant: dict, chunks: list[str], images: list[tuple[str, bytes]], *,
+    files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...] = (), check=None,
+) -> bool:
     """Deliver each part once, stopping immediately on rejection or a changed binding."""
     current = check or (lambda: tenant)
     for chunk in chunks:
         target = current()
         if not target or not push_owner(adapter, target, chunk):
             return False
-    if not images:
+    if not (images or files):
         return bool(chunks)
     try:
         with tempfile.TemporaryDirectory(prefix="jarvis-tenant-") as directory:
-            for name, blob in images:
+            for index, (name, blob) in enumerate((*images, *files)):
+                method = "push_image_only" if index < len(images) else "push_attachment"
                 target = current()
                 if not target:
                     return False
                 path = Path(directory) / name
                 path.write_bytes(blob)
-                image_sender = getattr(adapter, "push_image_only", None)
-                if image_sender is None:
+                sender = getattr(adapter, method, None)
+                if sender is None:
                     sent = push_owner(adapter, target, "", path)
                 else:
-                    sent = image_sender(target, path) is not False
+                    sent = sender(target, path) is not False
                 if not sent:
                     return False
     except Exception:

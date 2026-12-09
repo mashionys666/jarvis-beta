@@ -7,6 +7,7 @@ import re
 TOOL_DOMAINS = {
     "desk_schedule": frozenset({"todo_manage", "timer_remind", "plan_schedule"}),
     "memory_vault": frozenset({"memory_drawer", "memory_recall", "memory_sync"}),
+    "workspace_media": frozenset({"local_workspace", "media_craft"}),
     "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
     "peer_diplomat": frozenset({"peer_send", "peer_ping"}),
     "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize", "persona_customize"}),
@@ -24,8 +25,13 @@ _PATTERNS = {
             r"记[个笔一]?账|开销|支出|备忘|上次[说聊提]|历史记录|回忆|整理记忆|记住|(?:上次|之前).{0,8}(?:聊|讲|学|记|说)|"
             r"\b(?:memo|expense|ledger|remember|recall|history|memory)\b"
         ),
+        "workspace_media": (
+            r"文档|文件|目录|文件夹|工作区|写[个一篇份]|生成|制作|做[个一段]|导出|保存|动画|动图|音频|语音|配音|朗读|铃声|旋律|"
+            r"\b(?:txt|md|pdf|docx?|xlsx?|pptx?|csv|gif|mp4|wav|mp3|file|document|animation|audio|speech|tts)\b"
+        ),
         "channels_push": (
-            r"微信|企业微信|企微|飞书|云盘|推送|"
+            r"微信|企业微信|企微|飞书|云盘|推送|发给?我|甩给?我|传给?我|发过来|传过来|附件|"
+            r"\b(?:send\s+(?:it\s+)?to\s+me|send\s+me)\b|"
             r"\b(?:wechat|wecom|weixin|feishu|lark|push notification)\b"
         ),
         "peer_diplomat": (
@@ -69,6 +75,8 @@ def prune_api_tools_for_turn(
         domains.add("desk_schedule")
     if not domains and _EXPLAIN.search(user_text):
         return set()
-    if not 1 <= len(domains) <= 2:
+    if "channels_push" in domains:
+        domains.add("workspace_media")
+    if not 1 <= len(domains) <= (3 if "channels_push" in domains else 2):
         return set(exposed_names)
     return exposed_names & set().union(*(TOOL_DOMAINS[domain] for domain in domains))

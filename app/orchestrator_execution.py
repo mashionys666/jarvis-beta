@@ -9,6 +9,7 @@ import threading
 from contextlib import suppress
 from pathlib import Path
 
+from app.api_evolve_editor import edit_worktree_via_api, has_configured_api_coding_brain
 from app.brain_config import inspect_agy_status, inspect_codex_auth_status
 from app.orchestrator_helpers import _ChannelState
 from app.router import OrchestraBranch, RouteDecision
@@ -72,6 +73,10 @@ class _OrchestratorExecution:
             provider, runner = "codex", _b.CodexRunner()
         elif inspect_agy_status().get("logged_in"):
             provider, runner = "agy", _b.AgyRunner()
+        elif has_configured_api_coding_brain():
+            self._emit_status("自迭代 · API 隔离草稿", channel="desktop")
+            await edit_worktree_via_api(goal, worktree)
+            return
         else:
             raise EvolutionCodingBackendMissingError()
         workload = _b.decide_route(goal, preclassified_slot="workload", allow_quota_shift=False)

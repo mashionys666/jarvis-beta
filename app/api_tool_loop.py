@@ -233,6 +233,8 @@ async def run_api_tool_loop(
                         or (name == "memory_drawer" and args.get("action") == "record")
                         or (name == "timer_remind" and args.get("action") in {"add", "cancel"})
                         or (name == "plan_schedule" and args.get("action") != "list")
+                        or (name == "local_workspace" and args.get("action") in {"write", "edit", "export_doc"})
+                        or name in {"media_craft", "notify_wechat"}
                         or (name == "persona_customize" and args.get("action") in {"set", "reset"})
                     ):
                         confirmed_write = True

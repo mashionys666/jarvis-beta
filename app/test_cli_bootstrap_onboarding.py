@@ -143,8 +143,6 @@ class CliBootstrapTests(unittest.TestCase):
         self.assertIn("Node.js LTS", flow["message"])
 
     def test_agy_falls_back_to_official_download_then_chains_login(self):
-        self.which.return_value = "winget.exe"
-        self.install.return_value.returncode = 1
         calls = mock.Mock()
         for name, call in (("install", self.install), ("browse", self.browser), ("clear", self.clear_breaker),
                            ("login", self.login), ("wait", self.process.wait), ("refresh", self.refresh)):
@@ -152,37 +150,73 @@ class CliBootstrapTests(unittest.TestCase):
 
         def poll_sleep(seconds):
             self.assertEqual(seconds, 3.0)
-            self.assertIn("官方下载页", cockpit.get_oauth_flows_snapshot()["agy"]["message"])
+            message = cockpit.get_oauth_flows_snapshot()["agy"]["message"]
+            self.assertIn("官方下载页", message)
+            self.assertIn("Antigravity CLI", message)
 
         fake_clock = SimpleNamespace(monotonic=mock.Mock(return_value=0.0), sleep=mock.Mock(side_effect=poll_sleep))
+
+        def reject_redirect(*handlers):
+            opener = mock.Mock()
+            opener.open.side_effect = lambda url, **_: handlers[-1].redirect_request(
+                bootstrap.urllib.request.Request(url), None, 302, "redirect", {}, "https://example.invalid/install.ps1",
+            )
+            return opener
+
         with (
-            mock.patch.object(cockpit, "_find_agy_exe", side_effect=[None, None, None, "agy.exe"]),
+            mock.patch.object(cockpit, "_find_agy_exe", side_effect=[None, None, None, None, "agy.exe"]),
+            mock.patch.object(bootstrap, "os", SimpleNamespace(name="nt", environ=os.environ)),
+            mock.patch.object(bootstrap.urllib.request, "build_opener", side_effect=reject_redirect),
+            mock.patch.object(bootstrap, "resolve_working_proxy_env", side_effect=dict),
             mock.patch.object(bootstrap, "time", fake_clock),
         ):
             reply = cockpit.launch_oauth_terminal("agy")
             self.assertEqual((reply["target"], reply["status"], reply["installing"]), ("agy", "running", True))
             self.run_worker("CockpitAgyBootstrap")
 
-        self.assertEqual(self.install.call_args.args[0], [
-            "winget.exe", "install", "--id", "Google.Antigravity", "-e",
-            "--accept-package-agreements", "--accept-source-agreements", "--silent",
-        ])
-        self.assertEqual(self.install.call_args.kwargs["timeout"], 180)
+        self.install.assert_not_called()
+        self.assertNotIn(mock.call("winget", path="base-path"), self.which.call_args_list)
         self.browser.assert_called_once_with("https://antigravity.google/download")
         self.assertEqual(fake_clock.sleep.call_args_list, [mock.call(3.0), mock.call(3.0)])
         self.assertEqual(self.login.call_args.args[0], ["agy.exe"])
         self.refresh.assert_called_once_with(force_refresh=True)
         self.assertEqual([call[0] for call in calls.mock_calls], [
-            "install", "browse", "clear", "login", "wait", "clear", "refresh",
+            "browse", "clear", "login", "wait", "clear", "refresh",
         ])
         self.assertEqual(cockpit.get_oauth_flows_snapshot()["agy"]["status"], "done")
 
-    def test_agy_winget_install_chains_without_browser_download(self):
-        self.which.return_value = "winget.exe"
-        with mock.patch.object(cockpit, "_find_agy_exe", side_effect=[None, "agy.exe"]):
+    def test_agy_official_cli_install_chains_without_browser_download(self):
+        script = "# Antigravity CLI fixture\n"
+        self.which.side_effect = lambda name, **_: "powershell.exe" if name == "powershell" else None
+
+        def install(args, **options):
+            self.assertEqual(args[:-1], [
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+            ])
+            installer = Path(args[-1])
+            self.assertTrue(installer.parent.name.startswith("jarvis-agy-cli-"))
+            self.assertEqual(installer.read_text(encoding="utf-8"), script)
+            self.assertEqual(options["timeout"], 180)
+            self.assertEqual(options["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+            return self.install.return_value
+
+        self.install.side_effect = install
+        with (
+            mock.patch.object(cockpit, "_find_agy_exe", side_effect=[None, None, "agy.exe"]),
+            mock.patch.object(bootstrap, "os", SimpleNamespace(name="nt", environ=os.environ)),
+            mock.patch.object(bootstrap, "resolve_working_proxy_env", side_effect=dict),
+            mock.patch.object(bootstrap.urllib.request, "build_opener") as build,
+        ):
+            response = build.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = script.encode("utf-8")
             self.assertTrue(cockpit.launch_oauth_terminal("install_agy")["installing"])
             self.run_worker("CockpitAgyBootstrap")
 
+        self.install.assert_called_once()
+        build.return_value.open.assert_called_once_with("https://antigravity.google/cli/install.ps1", timeout=30)
+        response.read.assert_called_once_with(262_145)
+        self.assertFalse(any(call.args[0] == "winget" for call in self.which.call_args_list))
+        self.assertNotIn("Google.Antigravity", self.install.call_args.args[0])
         self.browser.assert_not_called()
         self.assertEqual(self.login.call_args.args[0], ["agy.exe"])
         self.assertEqual(cockpit.get_oauth_flows_snapshot()["agy"]["status"], "done")

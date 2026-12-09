@@ -32,9 +32,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.addressing import persona_aliases
-from core.identity import get_agent_display_name
+from core.identity import canonical_json, get_agent_display_name
 from core.peer_settings import get_relay_settings
-from core.tenant_media import MAX_CHUNKS, decode_images, encode_image, validate_chunks
+from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_images, encode_file, encode_image, validate_chunks
 
 WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
 
@@ -113,7 +113,8 @@ def _wecom_upload_media(api_base: str, token: str, media_type: str, file_path: P
     boundary = f"----JarvisWeCom{uuid.uuid4().hex}"
     data = bytearray()
     data.extend(f"--{boundary}\r\n".encode("utf-8"))
-    data.extend(f'Content-Disposition: form-data; name="media"; filename="{file_path.name}"\r\n'.encode("utf-8"))
+    safe_name = re.sub(r'[\x00-\x1f"]', "_", file_path.name)
+    data.extend(f'Content-Disposition: form-data; name="media"; filename="{safe_name}"\r\n'.encode("utf-8"))
     data.extend(b"Content-Type: application/octet-stream\r\n\r\n")
     data.extend(file_path.read_bytes())
     data.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
@@ -131,6 +132,59 @@ def _wecom_upload_media(api_base: str, token: str, media_type: str, file_path: P
     return str(res["media_id"])
 
 
+def _prepare_wecom_upload_file(path: Path, temp_dir: Path) -> Path:
+    size = path.stat().st_size
+    if size > 20 * 1024 * 1024:
+        raise ValueError("WECOM_MEDIA_TOO_LARGE(>20MB)")
+    if size < 5:
+        if path.suffix.lower() not in {".txt", ".md", ".csv", ".json", ".log"}:
+            raise ValueError("WECOM_MEDIA_TOO_SMALL(<5B)")
+        padded = temp_dir / path.name
+        padded.write_bytes(path.read_bytes().ljust(5, b"\n"))
+        return padded
+    return path
+
+
+def _deliver_wecom_media(path: Path, title: str, upload, send) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="jarvis-wecom-") as temp:
+        upload_path = _prepare_wecom_upload_file(path, Path(temp))
+        suffix, size = path.suffix.lower(), upload_path.stat().st_size
+        preferred = "file"
+        if suffix in {".png", ".jpg", ".jpeg"} and size <= 10 * 1024 * 1024:
+            preferred = "image"
+        elif suffix == ".mp4" and size <= 10 * 1024 * 1024:
+            preferred = "video"
+        elif suffix == ".amr" and size <= 2 * 1024 * 1024:
+            preferred = "voice"
+        for kind in dict.fromkeys((preferred, "file")):
+            try:
+                content = {"media_id": upload(kind, upload_path)}
+                if kind == "video":
+                    content["title"] = (title or path.stem)[:64]
+                ok, detail = send(kind, content)
+                if ok:
+                    return True, detail
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                detail = f"WECOM_MEDIA_ERR: {exc}"
+        return False, detail
+
+
+def _send_wecom_media_item(
+    api_base: str, token: str, agent_id: int, to_user: str, path: Path, *,
+    title: str = "", p_hdrs: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    def send(kind: str, content: dict) -> tuple[bool, str]:
+        response = _http_json(
+            f"{api_base}/cgi-bin/message/send?access_token={token}",
+            payload={"touser": to_user, "msgtype": kind, "agentid": agent_id, kind: content},
+            extra_headers=p_hdrs,
+        )
+        code = response.get("errcode", 0)
+        return (False, f"WECOM_SEND_ERR({code}): {response.get('errmsg', '')}") if code != 0 else (True, "WECOM_OK")
+
+    return _deliver_wecom_media(path, title, lambda kind, p: _wecom_upload_media(api_base, token, kind, p), send)
+
+
 def send_wecom_app(
     title: str,
     body: str,
@@ -141,6 +195,11 @@ def send_wecom_app(
     images: list[Path] | None = None,
 ) -> tuple[bool, str]:
     """企业微信自建应用消息推送（配合企业微信后台开启「微信插件」，直达个人微信独立栏，支持原生图片与文件）。"""
+    attachments = [*([image_path] if images is None and image_path is not None else images or []),
+                   *([file_path] if file_path is not None else [])]
+    for path in (image_path, *attachments):
+        if path is not None and not Path(path).is_file():
+            return False, f"FILE_NOT_FOUND: {path}"
     corp_id = os.environ.get("WECOM_CORP_ID", "").strip()
     agent_id = os.environ.get("WECOM_AGENT_ID", "").strip()
     secret = os.environ.get("WECOM_SECRET", "").strip()
@@ -171,29 +230,19 @@ def send_wecom_app(
             "text": {"content": content[:2000]},
             "safe": 0,
         }
-        all_chunks = chunks if chunks is not None else [msg_payload["text"]["content"]]
+        all_chunks = chunks if chunks is not None else ([content[:2000]] if content.strip() or not attachments else [])
         for chunk in all_chunks:
             msg_payload["text"] = {"content": chunk}
             send_resp = _http_json(f"{api_base}/cgi-bin/message/send?access_token={token}", payload=msg_payload, extra_headers=p_hdrs)
-            if send_resp.get("errcode") != 0:
+            if send_resp.get("errcode", 0) != 0:
                 return False, f"WECOM_SEND_ERR({send_resp.get('errcode')}): {send_resp.get('errmsg', '')}"
 
-        for path in images if images is not None else ([image_path] if image_path and image_path.is_file() else []):
-            mid = _wecom_upload_media(api_base, token, "image", path)
-            response = _http_json(
-                f"{api_base}/cgi-bin/message/send?access_token={token}",
-                payload={"touser": to_user, "msgtype": "image", "agentid": int(agent_id), "image": {"media_id": mid}},
-                extra_headers=p_hdrs,
+        for path in attachments:
+            ok, detail = _send_wecom_media_item(
+                api_base, token, int(agent_id), to_user, Path(path), title=title, p_hdrs=p_hdrs,
             )
-            if chunks is not None and response.get("errcode") != 0:
-                return False, f"WECOM_IMAGE_ERR({response.get('errcode')})"
-        if file_path and file_path.is_file():
-            mid = _wecom_upload_media(api_base, token, "file", file_path)
-            _http_json(
-                f"{api_base}/cgi-bin/message/send?access_token={token}",
-                payload={"touser": to_user, "msgtype": "file", "agentid": int(agent_id), "file": {"media_id": mid}},
-                extra_headers=p_hdrs,
-            )
+            if not ok:
+                return False, detail
         return True, "WECOM_OK"
     except Exception as exc:
         return False, f"WECOM_EXC: {exc}"
@@ -249,14 +298,31 @@ def _send_tenant_push(
         relay_url, tenant_bridge_enabled = get_relay_settings()
         if not (relay_url and tenant_bridge_enabled):
             return False, ""
-        if file_path is not None:
-            return False, "租户中继支持 PNG 和 JPG 图片附件"
         payload = {"title": title, "body": body}
-        if image_path is not None:
-            payload["image"] = encode_image(image_path)
+        timeout = 12
+        extra = None
+        client = PeerRelayClient(relay_url)
         if chunks is not None:
             payload["chunks"] = chunks
-        result = PeerRelayClient(relay_url).post("/api/tenant/push", payload, timeout=35 if image_path else 12)
+        if image_path is not None:
+            image_path = Path(image_path)
+            if image_path.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                payload["image"] = encode_image(image_path)
+                timeout = 35
+            else:
+                payload["file"] = encode_file(image_path)
+                timeout = 45
+        if file_path is not None:
+            attachment = encode_file(Path(file_path))
+            combined = {**payload, "file": attachment}
+            if "file" in payload or ("image" in payload and len(canonical_json(combined)) > MAX_BODY_BYTES):
+                extra = {"title": "", "body": "", "file": attachment}
+            else:
+                payload = combined
+            timeout = 45
+        result = client.post("/api/tenant/push", payload, timeout=timeout)
+        if result.get("pushed") is True and extra is not None:
+            result = client.post("/api/tenant/push", extra, timeout=45)
         if result.get("pushed") is True:
             return True, "WECOM_RELAY_OK"
         return False, "租户中继未能投递微信通知"
@@ -300,6 +366,9 @@ def send_wechat(
     single_recipient: bool = False,
 ) -> tuple[bool, str]:
     """通过企业微信、家庭租户中继或 PushPlus 发送微信通知。"""
+    for path in (image_path, file_path):
+        if path is not None and not Path(path).is_file():
+            return False, f"FILE_NOT_FOUND: {path}"
     delivery = getattr(body, "wechat", None)
     if delivery and (delivery.images or len(delivery.chunks) > 1):
         return send_wechat_delivery(title, delivery.chunks, delivery.images)
@@ -318,7 +387,10 @@ def send_wechat(
     errors: list[str] = []
 
     recipient = os.environ.get("WECOM_TO_USER", "").strip()
-    if not single_recipient or (recipient.casefold() != "@all" and re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", recipient)):
+    direct_recipient = not single_recipient or (
+        recipient.casefold() != "@all" and bool(re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", recipient))
+    )
+    if direct_recipient:
         ok, msg = send_wecom_app(title, body, image_path=image_path, file_path=file_path)
         if ok:
             return True, msg
@@ -331,7 +403,7 @@ def send_wechat(
         proxy_requires_token = urllib.parse.urlsplit(proxy).hostname != urllib.parse.urlsplit(WECOM_ORIGIN).hostname
     except ValueError:
         proxy_requires_token = True
-    if not primary_configured or (proxy_requires_token and not os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
+    if not (primary_configured and direct_recipient) or (proxy_requires_token and not os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
         ok, detail = _send_tenant_push(title, body, image_path=image_path, file_path=file_path)
         if ok:
             return True, detail

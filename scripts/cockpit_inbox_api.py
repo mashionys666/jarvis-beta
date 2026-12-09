@@ -161,7 +161,7 @@ class CockpitInboxApi:
     def _scan(self, scan_github: bool) -> None:
         try:
             result = upstream_radar.scan_upstream_radar(
-                data_dir=self.data_dir, scan_github=scan_github, include_github=scan_github,
+                data_dir=self.data_dir, scan_github=scan_github, include_github=scan_github, force=True,
             )
             self._scan_error = result["source_a"] == "failed" or result["source_b"] in ("failed", "backoff")
         except Exception:

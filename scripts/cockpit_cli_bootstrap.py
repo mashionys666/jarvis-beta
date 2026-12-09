@@ -13,6 +13,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
@@ -20,6 +21,7 @@ from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from app.game_guard import resolve_working_proxy_env
 from core.paths import require_plain_path
 from core.toolchain import (
     find_managed_codex_cmd,
@@ -29,6 +31,8 @@ from core.toolchain import (
     refresh_windows_path_env,
 )
 
+_AGY_INSTALL_PS1_URL = "https://antigravity.google/cli/install.ps1"
+_AGY_SCRIPT_LIMIT = 262_144
 _NODE_VERSION = "v22.14.0"
 _NODE_FOLDER = f"node-{_NODE_VERSION}-win-x64"
 _NODE_SHA256 = "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217"
@@ -143,19 +147,48 @@ def _run_installer(args: list[str], env: dict[str, str], timeout: int) -> int:
     ).returncode
 
 
-def _try_winget(package_id: str, env: dict[str, str], timeout: int) -> None:
-    winget = shutil.which("winget", path=env.get("PATH"))
-    if not winget:
-        return
+class _AgyInstallerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urllib.parse.urlsplit(newurl)
+        if url.scheme != "https" or url.hostname != "antigravity.google":
+            raise ValueError("Invalid Antigravity CLI installer redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _install_official_agy_cli(env: dict[str, str], progress: Callable[[str], None]) -> bool:
+    if os.name != "nt":
+        return False
     try:
-        _run_installer(
-            [winget, "install", "--id", package_id, "-e", "--accept-package-agreements",
-             "--accept-source-agreements", "--silent"],
-            env,
-            timeout,
+        ps_exe = shutil.which("powershell", path=env.get("PATH")) or (
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         )
-    except (OSError, subprocess.SubprocessError):
-        pass  # Discovery after WinGet decides whether a download page is needed.
+        install_env = resolve_working_proxy_env(env)
+        proxies = {scheme: value for scheme in ("http", "https") if (
+            value := install_env.get(f"{scheme}_proxy") or install_env.get(f"{scheme.upper()}_PROXY")
+        )}
+        for proxy in (proxies, {}) if proxies else ({},):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy), _AgyInstallerRedirect())
+            try:
+                with opener.open(_AGY_INSTALL_PS1_URL, timeout=30) as response:
+                    raw = response.read(_AGY_SCRIPT_LIMIT + 1)
+                break
+            except OSError:
+                if not proxy:
+                    raise
+        if len(raw) > _AGY_SCRIPT_LIMIT:
+            return False
+        script = raw.decode("utf-8")
+        if not script.lstrip("\ufeff").strip():
+            return False
+        with tempfile.TemporaryDirectory(prefix="jarvis-agy-cli-") as temp:
+            script_path = Path(temp) / "install.ps1"
+            script_path.write_text(script, encoding="utf-8", newline="")
+            return _run_installer(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                install_env, timeout=180,
+            ) == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 _ACTIVE_OAUTH_PROCS: dict[str, Any] = {}
@@ -363,10 +396,12 @@ def install_agy(
     progress: Callable[[str], None],
 ) -> str:
     refresh_windows_path_env(env)
-    _try_winget("Google.Antigravity", env, timeout=180)
+    if exe := find_agy_exe():
+        return exe
+    progress("正在自动下载安装 Google Antigravity 轻量命令行组件（agy CLI），无需安装完整桌面 IDE…")
+    _install_official_agy_cli(env, progress)
     refresh_windows_path_env(env)
-    exe = find_agy_exe()
-    if exe:
+    if exe := find_agy_exe():
         return exe
 
     if _open_download_page("https://antigravity.google/download"):
@@ -376,7 +411,7 @@ def install_agy(
         )
     else:
         progress(
-            "请访问 antigravity.google/download，在 Antigravity CLI 区域选择 Windows 安装方式。"
+            "请访问官方下载页 antigravity.google/download，在 Antigravity CLI 区域选择 Windows 安装方式。"
             "系统将自动检测并拉起 Google 登录…"
         )
     deadline = time.monotonic() + 300.0

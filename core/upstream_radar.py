@@ -28,6 +28,7 @@ from core.settings import tomllib
 
 
 _INTERVAL = timedelta(days=5)
+_CODEX_ETAG_INTERVAL = timedelta(hours=24)
 _SNOOZE = timedelta(days=7)
 _UTC = timezone.utc
 _RELEASES_URL = "https://api.github.com/repos/openai/codex/releases?per_page=3"
@@ -36,7 +37,7 @@ _MAP_FILE = Path(__file__).with_name("self_capability_map.toml")
 _VERSION = r"v?(\d+\.\d+\.\d+(?:-[\da-z.-]+)?(?:\+[\da-z.-]+)?)"
 _VERSION_TOKEN = re.compile(rf"(?<![\w.]){_VERSION}(?![\w.])", re.I)
 _SECTION = re.compile(rf"^(?:#{{1,6}}\s+)?(?:(?:agy|antigravity cli|version|release)\s+)?\[?{_VERSION}(?=$|[\s\])：:])", re.I)
-_BULLET = re.compile(r"^\s*(?:[-*+•]|\d+\.)\s+(.+)")
+_BULLET = re.compile(r"^\s*(?:[-*+•·]|\d+\.)\s+(.+)")
 _ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _WORDS = re.compile(r"[^\w]+|_")
 _REPO_URL = re.compile(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+")
@@ -90,25 +91,10 @@ def _wake_snoozed(cards: list[dict], now: datetime) -> bool:
     return changed
 
 
-def _pending_cards(cards, logs, now):
-    mutes = _read_json(logs / "radar_mutes.json", {})
-    kept = []
-    for card in cards:
-        raw = radar_filter.card_keys(card)[2]
-        drop = card["status"] in {"pending", "unread"} and (
-            radar_filter.is_maintenance_noise(raw, labels=card.get("labels") or (), author=card.get("author") or "")
-            or (card.get("source_kind") == "upstream_cli" and not card.get("verified_local") and radar_filter.is_internal_defer_fix(raw))
-            or radar_filter.is_muted(card, mutes, now.timestamp())
-        )
-        if not drop:
-            kept.append(card)
-    return kept
-
-
 def _load_inbox(path: Path, now: datetime) -> list[dict]:
     cards = _read_json(path, [])
     woke = _wake_snoozed(cards, now)
-    filtered = _pending_cards(cards, path.parent, now)
+    filtered = radar_filter.pending_cards(cards, path.parent, now)
     if woke or len(filtered) != len(cards):
         _write_json(path, filtered)
     return filtered
@@ -227,15 +213,6 @@ def _bullets(text: str, version: str, source_url: str | None = None):
             yield version, " ".join(bullet[1].split()), source_url
 
 
-def _local_evidence(line: str, help_text: str, changelog_is_local: bool) -> bool:
-    tokens = radar_filter.extract_cli_tokens(line)
-    if re.search(r"\boverwriteResult\b", line, re.I):
-        tokens.add("overwriteResult")
-    if not tokens:
-        return changelog_is_local
-    return all(radar_filter.token_in_help(token, help_text) for token in tokens)
-
-
 def _card(key: str, source: str, shim: dict, now: datetime, **fields) -> dict:
     files = "、".join(shim["files"])
     impact = f"预计改动 {shim['change_scope_zh']} · 风险 {shim['risk_zh']} · 命中模块 {files}。{shim['pain_point_zh']}"
@@ -247,11 +224,22 @@ def _card(key: str, source: str, shim: dict, now: datetime, **fields) -> dict:
     }
 
 
-def _upstream_cards(tool: str, notes, help_text: str, shims: list[dict], now: datetime, *, low_signal=None) -> list[dict]:
+def _semver_tuple(v: str) -> tuple[int, int, int] | None:
+    if match := _VERSION_TOKEN.fullmatch(v):
+        major, minor, patch = re.split(r"[+-]", match[1], maxsplit=1)[0].split(".")
+        return int(major), int(minor), int(patch)
+    return None
+
+
+def _upstream_cards(
+    tool: str, notes, help_text: str, shims: list[dict], now: datetime, *,
+    low_signal=None, installed_version: str | None = None,
+) -> list[dict]:
     matched = {}
+    installed = _semver_tuple(installed_version) if installed_version else None
     for version, line, url in notes:
         haystack = _words(line)
-        verified = _local_evidence(line, help_text, url is None)
+        verified = radar_filter.local_evidence(line, help_text, url is None)
         rejected = radar_filter.is_maintenance_noise(line)
         for shim in shims:
             if shim["upstream"] not in (tool, "both") or not (keywords := _matching_keywords(shim, haystack)):
@@ -275,6 +263,8 @@ def _upstream_cards(tool: str, notes, help_text: str, shims: list[dict], now: da
             summary = f"{tool} {version} 的更新条目涉及 {'、'.join(keywords[:3])}。{shim['replacement_zh']}"
             if not verified:
                 summary += "待核对本机 CLI 支持情况。"
+            if installed and (released := _semver_tuple(version)) and released > installed:
+                summary += f"（上游已发布 {version}，本机 CLI 当前 {installed_version}）"
             matched[key] = score, _card(
                 key, "upstream_cli", shim, now, title_zh=title, summary_zh=summary,
                 raw_ref=f"{tool} {version} · {line[:240]}", raw_snippet=line[:240], tool_or_repo=tool,
@@ -364,14 +354,23 @@ def _codex_notes(state: dict) -> list[tuple[str, str, str]]:
     if _in_backoff(state):
         return []
     try:
-        payload, headers = _request_github(_RELEASES_URL, state, etag=state["etags"].get(_RELEASES_URL))
+        etag = state["etags"].get(_RELEASES_URL) if "cached_codex_notes" in state else None
+        payload, headers = _request_github(_RELEASES_URL, state, etag=etag)
     except (OSError, ValueError, HTTPException):
         return []
+    if payload is None:
+        state["codex_releases_last_checked_utc"] = _stamp(_now())
+        return [tuple(item) for item in state.get("cached_codex_notes", [])
+                if isinstance(item, (list, tuple)) and len(item) == 3]
     if not isinstance(payload, list):
         return []
+    state["codex_releases_last_checked_utc"] = _stamp(_now())
     etag = next((value for key, value in (headers or {}).items() if key.lower() == "etag"), None)
+    state["etags"] = dict(state["etags"])
     if etag:
-        state["etags"] = {**state["etags"], _RELEASES_URL: etag}
+        state["etags"][_RELEASES_URL] = etag
+    else:
+        state["etags"].pop(_RELEASES_URL, None)
     notes = []
     for release in payload[:3]:
         tag = release.get("tag_name") if isinstance(release, dict) else None
@@ -382,39 +381,60 @@ def _codex_notes(state: dict) -> list[tuple[str, str, str]]:
         if re.fullmatch(r"[A-Za-z0-9_.+-]+", tag):
             url += f"/tag/{tag}"
         notes.extend(_bullets(body, version[1], url))
+    notes = notes[:250]
+    state["cached_codex_notes"] = [list(note) for note in notes]
     return notes
 
 
-def _is_due(state: dict, key: str, now: datetime) -> bool:
-    return (last := _date(state.get(key))) is None or now - last >= _INTERVAL
+def _is_due_interval(state: dict, key: str, now: datetime, interval: timedelta = _INTERVAL) -> bool:
+    return (last := _date(state.get(key))) is None or now - last >= interval
 
 
-def _scan_upstream(state: dict, shims: list[dict], now: datetime, include_github: bool, *, low_signal=None) -> tuple[str, list[dict]]:
+def _scan_upstream(
+    state: dict, shims: list[dict], now: datetime, include_github: bool, *, force=False, low_signal=None,
+) -> tuple[str, list[dict]]:
     versions = {}
+    probe_failed = False
     for tool in ("agy", "codex"):
-        output = _run_cli(tool, "--version")
-        if output is not None:
-            version = _VERSION_TOKEN.search(output)
-            if not version:
-                return "failed", []
-            versions[tool] = version[1]
-    if not versions:
-        return "unavailable", []
+        if (output := _run_cli(tool, "--version")) is not None:
+            if version := _VERSION_TOKEN.search(output):
+                versions[tool] = version[1]
+            else:
+                probe_failed = True
     changed = any(state.get(f"last_{tool}_version") != version for tool, version in versions.items())
-    if not changed and not _is_due(state, "source_a_last_success_utc", now):
-        return "not_due", []
+    scan_local = bool(versions) and (force or changed or _is_due_interval(state, "source_a_last_success_utc", now))
+    scan_releases = force or include_github and _is_due_interval(
+        state, "codex_releases_last_checked_utc", now, _CODEX_ETAG_INTERVAL,
+    )
     cards = []
-    if "agy" in versions:
-        changelog, help_text = _run_cli("agy", "changelog"), _run_cli("agy", "--help")
-        if not changelog or not help_text:
-            return "failed", []
-        cards.extend(_upstream_cards("agy", _bullets(changelog, versions["agy"]), help_text, shims, now, low_signal=low_signal))
-    if include_github and (notes := _codex_notes(state)):
-        help_text = _run_cli("codex", "--help") if "codex" in versions else None
-        cards.extend(_upstream_cards("codex", notes, help_text or "", shims, now, low_signal=low_signal))
-    state.update({f"last_{tool}_version": version for tool, version in versions.items()})
-    state["source_a_last_success_utc"] = _stamp(_now())
-    return "success", cards
+    status = "failed" if probe_failed else "not_due" if versions else "unavailable"
+    if scan_local:
+        if "agy" in versions:
+            changelog, help_text = _run_cli("agy", "changelog"), _run_cli("agy", "--help")
+            if changelog and help_text:
+                cards.extend(_upstream_cards(
+                    "agy", _bullets(changelog, versions["agy"]), help_text, shims, now,
+                    low_signal=low_signal, installed_version=versions["agy"],
+                ))
+            else:
+                probe_failed = True
+        if probe_failed:
+            status = "failed"
+        else:
+            state.update({f"last_{tool}_version": version for tool, version in versions.items()})
+            state["source_a_last_success_utc"] = _stamp(_now())
+            status = "success"
+    if scan_releases:
+        notes = _codex_notes(state)
+        if notes:
+            help_text = _run_cli("codex", "--help") if "codex" in versions else None
+            cards.extend(_upstream_cards(
+                "codex", notes, help_text or "", shims, now,
+                low_signal=low_signal, installed_version=versions.get("codex"),
+            ))
+            if not probe_failed:
+                status = "success"
+    return status, cards
 
 
 def _eligible_repo(repo: dict, *, from_search: bool = False) -> bool:
@@ -474,7 +494,7 @@ def _github_candidates(repos: dict, baselines: dict, shims: list[dict], now: dat
 
 
 def _scan_dark_horses(state: dict, shims: list[dict], now: datetime, force: bool, known: set[str]) -> tuple[str, list[dict]]:
-    if not force and not _is_due(state, "source_b_last_success_utc", now):
+    if not force and not _is_due_interval(state, "source_b_last_success_utc", now):
         return "not_due", []
     if _in_backoff(state):
         return "backoff", []
@@ -531,6 +551,7 @@ def _scan_dark_horses(state: dict, shims: list[dict], now: datetime, force: bool
 
 def scan_upstream_radar(
     *, data_dir: Path | str | None = None, scan_github: bool = False, include_github: bool = True,
+    force: bool = False,
 ) -> dict:
     """Probe installed versions, scan due sources and return newly queued cards."""
     logs = _logs(data_dir)
@@ -550,7 +571,7 @@ def scan_upstream_radar(
             }
             shims = tomllib.loads(_MAP_FILE.read_text(encoding="utf-8"))["shims"]
             low_signal = []
-            source_a, new_cards = _scan_upstream(state, shims, now, include_github, low_signal=low_signal)
+            source_a, new_cards = _scan_upstream(state, shims, now, include_github, force=force, low_signal=low_signal)
             radar_filter.record_low_signal(logs / "radar_lowsignal.jsonl", low_signal)
             source_b = "disabled"
             if include_github:
@@ -560,7 +581,7 @@ def scan_upstream_radar(
                 inbox = _read_json(inbox_path, [])
                 now = _now()
                 woke = _wake_snoozed(inbox, now)
-                filtered = _pending_cards(inbox, logs, now)
+                filtered = radar_filter.pending_cards(inbox, logs, now)
                 mutes = _read_json(logs / "radar_mutes.json", {})
                 added = [card for card in new_cards if card["id"] not in known
                          and not radar_filter.is_muted(card, mutes, now.timestamp())]

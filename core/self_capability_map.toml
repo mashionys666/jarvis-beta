@@ -104,3 +104,42 @@ pain_point_zh = "核对技能加载优先级、注册和同步接口，评估能
 replacement_zh = "若原生注册表区分项目和用户技能，可减少重复注册与同步。"
 change_scope_zh = "小"
 risk_zh = "低"
+
+[[shims]]
+id = "headless_exec_protocol"
+upstream = "both"
+domain = "无头 CLI 执行与会话协议"
+files = ["app/runners.py","app/agy_warm_pool.py"]
+keywords = ["codex exec","exec --cloud","stream-json","agy acp","autoReview","conversations clean","developer_instructions"]
+github_query = "agent headless json protocol"
+summary_zh = "跟踪无头执行、事件和会话协议。"
+pain_point_zh = "核对协议兼容性与会话恢复。"
+replacement_zh = "采用稳定协议以简化 CLI 适配。"
+change_scope_zh = "小"
+risk_zh = "中"
+
+[[shims]]
+id = "cli_hooks_and_policy"
+upstream = "both"
+domain = "CLI 钩子与安全策略"
+files = ["core/triage_guard.py","core/isolation_guard.py"]
+keywords = ["hooks.json","PreToolUse","PostToolUse","fail open","permission rules","force_ask"]
+github_query = "agent pretooluse hooks"
+summary_zh = "跟踪工具钩子和权限策略。"
+pain_point_zh = "核对钩子顺序和失败语义。"
+replacement_zh = "评估原生钩子能否补充现有安全门禁。"
+change_scope_zh = "小"
+risk_zh = "中"
+
+[[shims]]
+id = "native_multimodal_tiers"
+upstream = "both"
+domain = "原生多模态与推理档位"
+files = ["app/http_providers.py","app/model_sync.py"]
+keywords = ["multimodal requests","Office document","spreadsheet","model_reasoning_effort","service_tier","rate limits reported by custom model providers"]
+github_query = "multimodal agent office audio"
+summary_zh = "跟踪原生多模态、推理档位和限流信号。"
+pain_point_zh = "核对内容类型和模型档位兼容性。"
+replacement_zh = "兼容上游原生输入与档位参数。"
+change_scope_zh = "小"
+risk_zh = "中"
