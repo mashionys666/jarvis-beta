@@ -732,7 +732,7 @@ def _F(
 SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="core.brain", tier=0,
-        title=("大脑点火", "Brain Ignition"),
+        title=("管家激活", "Butler Activation"),
         summary=("登录 CLI 订阅或填入任一 API Key，启用智能对话。", "Sign in to a CLI subscription or paste any API key to enable chat."),
         guide=(
             (
@@ -827,8 +827,8 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         title=("多脑协奏", "Brain Orchestra"),
         summary=("两个以上模型家族协同、交叉验证。", "Two or more model families cooperating and cross-checking."),
         guide=(
-            ("先完成「大脑点火」。", "再补充第二个模型家族的 API Key（OpenAI / Gemini / 国内模型）。", "点击「探测」确认家族数 ≥ 2。"),
-            ("Complete Brain Ignition first.", "Add an API key for a second model family (OpenAI / Gemini / domestic).", "Press Probe to confirm at least 2 families."),
+            ("先完成「管家激活」。", "再补充第二个模型家族的 API Key（OpenAI / Gemini / 国内模型）。", "点击「探测」确认家族数 ≥ 2。"),
+            ("Complete Butler Activation first.", "Add an API key for a second model family (OpenAI / Gemini / domestic).", "Press Probe to confirm at least 2 families."),
         ),
         fields=(
             _F("OPENAI_API_KEY", "OpenAI API Key", "OpenAI API key", secret=True, required=False, aliases=("OPENAI_BOUNTY_API_KEY",)),

@@ -61,6 +61,8 @@ function adoptLangBundle() {
 
 function applyLang() {
   document.documentElement.lang = CUR_LANG;
+  const title = uiT('topbar.title');
+  if (title) document.title = title;
   document.querySelectorAll('[data-ui]').forEach(el => {
     const v = uiT(el.dataset.ui);
     if (v) el.textContent = (el.dataset.pre || '') + v;
@@ -83,6 +85,7 @@ function applyLang() {
 
 function rerenderOpenPanels() {
   if (activeDrawerKind) openDrawer(activeDrawerKind);
+  if (cfgMask?.classList.contains('open') && CFG_STATE) switchCfgTab(activeCfgTab);
 }
 
 async function toggleCockpitLang() {

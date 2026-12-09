@@ -155,7 +155,7 @@ def _run_pywebview_blocking(
     import webview  # type: ignore[import-not-found]
 
     win = webview.create_window(
-        title if title is not None else f"{get_agent_display_name()} 全息总览舱",
+        title if title is not None else f"{get_agent_display_name()} 后台",
         url,
         width=int(width),
         height=int(height),
@@ -199,7 +199,7 @@ def open_cockpit(
 
     if prefer_webview and has_pywebview():
         if title is None:
-            title = f"{get_agent_display_name()} 全息总览舱"
+            title = f"{get_agent_display_name()} 后台"
         if block_webview:
             _run_pywebview_blocking(target_url, title=title, width=width, height=height)
             return {

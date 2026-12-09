@@ -17,11 +17,12 @@ const IDENTITY_COPY = {
 
 function setCockpitBrand(name) {
   const brand = document.getElementById('brandTitle');
-  const title = name + ' 全息总览舱';
-  if (brand?.textContent === name && document.title === title) return false;
-  if (brand) brand.textContent = name;
-  document.title = title;
-  return true;
+  const changed = brand?.textContent !== name;
+  if (brand && changed) brand.textContent = name;
+  const title = uiT('topbar.title') || (name + (CUR_LANG === 'en' ? ' Console' : ' 后台'));
+  const titleChanged = document.title !== title;
+  if (titleChanged) document.title = title;
+  return changed || titleChanged;
 }
 
 let appliedCockpitBrand = document.getElementById('brandTitle')?.textContent;

@@ -44,7 +44,7 @@ function formatCockpitDate(value) {
     : '';
 }
 
-/* === 1. 原生 HTML5 Canvas 3D 粒子星核 (~760 粒子 + 斐波那契神经网 + 三倾角星尘环 + 鼠标视差与近距排斥) === */
+/* === 1. 原生 HTML5 Canvas 3D 粒子星核 (~760 粒子 + 斐波那契神经网 + 三倾角星尘环 + 四卡片近距外环粒子流水牵引) === */
 const stageEl = document.getElementById('stage');
 const coreCv = document.getElementById('coreCanvas');
 const coreCtx = coreCv?.getContext('2d');
@@ -55,6 +55,12 @@ const STARDUST = [];
 const CORE_DOTS = [];
 const NET_NODES = [];
 const NET_EDGES = [];
+const stageCards = [...document.querySelectorAll('.node-card')];
+const ringStream = {
+  active: 0, tx: 0, ty: 0, hw: 120, hh: 56,
+  angle: 0, ux: 1, uy: 0, dist: 0, holding: false
+};
+const CARD_NEAR_PX = 125;
 let hoverCardId = null;
 let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
 
@@ -112,6 +118,12 @@ let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
         spd: rg.dir * (0.0028 + rnd() * 0.0046),
         sz: 0.75 + rnd() * 1.45,
         phase: rnd() * Math.PI * 2,
+        affinity: rnd(),
+        flowU: rnd(),
+        flowSpd: 0.0068 + rnd() * 0.0068,
+        lane: (rnd() - 0.5) * 2,
+        orbitDir: rg.dir >= 0 ? 1 : -1,
+        wx: 0, wy: 0, hasPos: false, justWrapped: false,
         ox: 0, oy: 0
       });
     }
@@ -144,7 +156,7 @@ stageEl?.addEventListener('mouseleave', () => {
   pointer.active = false; pointer.nx = 0; pointer.ny = 0;
 });
 
-document.querySelectorAll('.node-card').forEach(card => {
+stageCards.forEach(card => {
   card.addEventListener('mouseenter', () => hoverCardId = card.dataset.node);
   card.addEventListener('mouseleave', () => hoverCardId = null);
   card.addEventListener('focus', () => hoverCardId = card.dataset.node);
@@ -162,19 +174,164 @@ function proj3D(x, y, z, ay, ax, cx, cy, scale) {
   return [cx + x1 * scale * persp, cy + y2 * scale * persp, z2];
 }
 
-function applyRepel(p, px, py) {
-  if (pointer.active) {
-    const dx = px - pointer.x, dy = py - pointer.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 1 && dist < 96) {
-      const f = (1 - dist / 96) * 14;
-      p.ox += ((dx / dist) * f - p.ox) * 0.22;
-      p.oy += ((dy / dist) * f - p.oy) * 0.22;
-      return [px + p.ox, py + p.oy];
+function cardTargetBox(card, stageRect) {
+  const r = card.getBoundingClientRect();
+  const left = r.left - stageRect.left, top = r.top - stageRect.top;
+  return {
+    left, top, right: left + r.width, bottom: top + r.height,
+    cx: left + r.width * 0.5, cy: top + r.height * 0.5,
+    hw: r.width * 0.5 + 14, hh: r.height * 0.5 + 12
+  };
+}
+
+function updateRingStream(cx, cy, stageRect) {
+  let goalBox = null, goalStrength = 0;
+  const hovered = hoverCardId && stageCards.find(el => el.dataset.node === hoverCardId);
+  if (hovered) {
+    goalBox = cardTargetBox(hovered, stageRect);
+    goalStrength = 1;
+  } else if (pointer.active) {
+    for (let i = 0; i < stageCards.length; i++) {
+      const box = cardTargetBox(stageCards[i], stageRect);
+      const dx = Math.max(box.left - pointer.x, 0, pointer.x - box.right);
+      const dy = Math.max(box.top - pointer.y, 0, pointer.y - box.bottom);
+      const dist = Math.hypot(dx, dy);
+      if (dist < CARD_NEAR_PX) {
+        const u = 1 - dist / CARD_NEAR_PX;
+        const s = u * u * (3 - 2 * u) * 0.88;
+        if (s > goalStrength) {
+          goalStrength = s;
+          goalBox = box;
+        }
+      }
     }
   }
-  p.ox *= 0.88; p.oy *= 0.88;
-  return [px + p.ox, py + p.oy];
+
+  const wasDormant = ringStream.active < 0.025 && goalStrength > 0.02;
+  if (wasDormant) {
+    for (let i = 0; i < STARDUST.length; i++) {
+      const sd = STARDUST[i];
+      sd.flowU = (sd.phase / (Math.PI * 2)) * 0.28;
+      sd.justWrapped = false;
+    }
+  }
+
+  if (goalBox && goalStrength > 0.01) {
+    const follow = ringStream.active < 0.025 ? 1 : 0.09;
+    ringStream.tx += (goalBox.cx - ringStream.tx) * follow;
+    ringStream.ty += (goalBox.cy - ringStream.ty) * follow;
+    ringStream.hw += (goalBox.hw - ringStream.hw) * follow;
+    ringStream.hh += (goalBox.hh - ringStream.hh) * follow;
+  }
+
+  ringStream.holding = goalStrength > 0.08;
+  const rate = goalStrength > ringStream.active ? 0.058 : 0.042;
+  ringStream.active += (goalStrength - ringStream.active) * rate;
+  const dx = ringStream.tx - cx, dy = ringStream.ty - cy;
+  ringStream.dist = Math.hypot(dx, dy);
+  ringStream.angle = Math.atan2(dy, dx);
+  ringStream.ux = Math.cos(ringStream.angle);
+  ringStream.uy = Math.sin(ringStream.angle);
+}
+
+function roundedCardHaloPoint(theta, hw, hh, pad) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const rx = hw + pad, ry = hh + pad;
+  const norm = Math.pow(Math.pow(Math.abs(c), 2.6) + Math.pow(Math.abs(s), 2.6), 1 / 2.6) || 1;
+  return [ringStream.tx + (c / norm) * rx, ringStream.ty + (s / norm) * ry];
+}
+
+function applyOuterRingStream(sd, px, py, cx, cy, scale) {
+  const att = ringStream.active;
+  if (att <= 0.006) {
+    sd.ox *= 0.88;
+    sd.oy *= 0.88;
+    sd.wx = px + sd.ox;
+    sd.wy = py + sd.oy;
+    return [sd.wx, sd.wy, 0, 1];
+  }
+
+  // 1. Gravitational tidal pull & far-side thinning on the star-ring itself
+  const vx = px - cx, vy = py - cy;
+  const pRad = Math.hypot(vx, vy);
+  const pAng = Math.atan2(vy, vx);
+  const dAng = Math.atan2(Math.sin(pAng - ringStream.angle), Math.cos(pAng - ringStream.angle));
+  const pulledAng = pAng - Math.sin(dAng) * 0.56 * att;
+  const align = Math.cos(pulledAng - ringStream.angle);
+  const stretch = 1 + (align > 0 ? 0.52 * align * align : 0.16 * align) * att;
+  const shift = scale * 0.24 * att * Math.max(0, align);
+  const ringX = cx + Math.cos(pulledAng) * pRad * stretch + ringStream.ux * shift;
+  const ringY = cy + Math.sin(pulledAng) * pRad * stretch + ringStream.uy * shift;
+
+  // 2. Siphon ~72% of ring particles into a continuous river flowing all the way to & around the card
+  const capture = Math.max(0, Math.min(1, (att * 0.94 - sd.affinity * 0.86) / 0.22));
+  if (capture <= 0.005) {
+    sd.ox += ((ringX - px) - sd.ox) * 0.12;
+    sd.oy += ((ringY - py) - sd.oy) * 0.12;
+    sd.wx = px + sd.ox;
+    sd.wy = py + sd.oy;
+    const farDim = align < -0.2 ? 1 - Math.min(0.45, (-align - 0.2) * 0.55 * att) : 1;
+    return [sd.wx, sd.wy, Math.max(0, align) * 0.25 * att, farDim];
+  }
+
+  sd.flowU += sd.flowSpd * (0.45 + 0.78 * att);
+  if (sd.flowU >= 1) {
+    if (ringStream.holding) {
+      sd.flowU -= 1;
+      sd.justWrapped = true;
+    } else {
+      sd.flowU = 0.999;
+    }
+  }
+
+  const u = sd.flowU;
+  const perpX = -ringStream.uy, perpY = ringStream.ux;
+  const peelAng = ringStream.angle + sd.lane * 0.58 + sd.orbitDir * 0.16;
+  const p0x = cx + Math.cos(peelAng) * scale * 1.24;
+  const p0y = cy + Math.sin(peelAng) * scale * 1.16;
+  const entryTheta = ringStream.angle + Math.PI - sd.orbitDir * 0.28 + sd.lane * 0.34;
+  const [p3x, p3y] = roundedCardHaloPoint(entryTheta, ringStream.hw, ringStream.hh, sd.lane * 7);
+
+  let streamX, streamY;
+  if (u < 0.62) {
+    const t = u / 0.62;
+    const mt = 1 - t;
+    const dist = Math.max(scale * 1.4, ringStream.dist);
+    const meander = Math.sin(pulse * 1.3 - t * 5.0 + sd.phase) * 13 * Math.sin(Math.PI * t);
+    const p1x = p0x + ringStream.ux * (dist * 0.34) + perpX * (sd.orbitDir * scale * 0.38 + sd.lane * 26);
+    const p1y = p0y + ringStream.uy * (dist * 0.34) + perpY * (sd.orbitDir * scale * 0.38 + sd.lane * 26);
+    const p2x = p3x - ringStream.ux * (dist * 0.24) + perpX * (sd.lane * 18 + meander);
+    const p2y = p3y - ringStream.uy * (dist * 0.24) + perpY * (sd.lane * 18 + meander);
+    const spread = (1 - 0.42 * Math.sin(Math.PI * t)) * sd.lane * 9;
+    streamX = mt * mt * mt * p0x + 3 * mt * mt * t * p1x + 3 * mt * t * t * p2x + t * t * t * p3x + perpX * spread;
+    streamY = mt * mt * mt * p0y + 3 * mt * mt * t * p1y + 3 * mt * t * t * p2y + t * t * t * p3y + perpY * spread;
+  } else {
+    const s = (u - 0.62) / 0.38;
+    const swirlTheta = entryTheta + sd.orbitDir * s * Math.PI * 1.18;
+    const wavePad = sd.lane * 7 + Math.sin(pulse * 1.5 + sd.phase + s * 4) * 3.5;
+    [streamX, streamY] = roundedCardHaloPoint(swirlTheta, ringStream.hw, ringStream.hh, wavePad);
+  }
+
+  if (sd.justWrapped) {
+    sd.justWrapped = false;
+    sd.ox = (ringX + (p0x - ringX) * capture) - px;
+    sd.oy = (ringY + (p0y - ringY) * capture) - py;
+  }
+
+  const goalOx = (ringX + (streamX - ringX) * capture) - px;
+  const goalOy = (ringY + (streamY - ringY) * capture) - py;
+  const follow = ringStream.holding ? 0.16 : 0.085;
+  sd.ox += (goalOx - sd.ox) * follow;
+  sd.oy += (goalOy - sd.oy) * follow;
+  sd.wx = px + sd.ox;
+  sd.wy = py + sd.oy;
+
+  let fade = 1;
+  if (ringStream.holding && capture > 0.25) {
+    const endFade = Math.min(u / 0.065, (1 - u) / 0.11, 1);
+    fade = 1 - capture * (1 - Math.max(0, endFade));
+  }
+  return [sd.wx, sd.wy, capture * (u < 0.62 ? 0.85 : 1), fade];
 }
 
 let angY = 0, pulse = 0, paraX = 0, paraY = 0, animReq = null, stageFrameDrawn = false;
@@ -183,15 +340,17 @@ function drawStage(animate) {
   if (sw > 0 && sh > 0) {
     stageFrameDrawn = true;
     if (animate) {
-      paraX += (pointer.nx * 0.22 - paraX) * 0.08;
-      paraY += (pointer.ny * 0.16 - paraY) * 0.08;
+      paraX += (pointer.nx * 0.12 - paraX) * 0.045;
+      paraY += (pointer.ny * 0.09 - paraY) * 0.045;
       angY += 0.0065;
       pulse += 0.042;
     }
 
-    const cx = sw * 0.5 + (animate ? pointer.nx * 8 : 0);
-    const cy = sh * 0.48 + (animate ? pointer.ny * 6 : 0);
+    const cx = sw * 0.5 + (animate ? paraX * 22 : 0);
+    const cy = sh * 0.48 + (animate ? paraY * 18 : 0);
     const scale = Math.min(sw, sh) * 0.215;
+    const stageRect = stageEl.getBoundingClientRect();
+    if (animate) updateRingStream(cx, cy, stageRect);
     const ax = 0.34 + Math.sin(pulse * 0.35) * 0.10 + paraY;
     const ay = angY + paraX;
 
@@ -207,20 +366,22 @@ function drawStage(animate) {
     coreCtx.fillStyle = rg;
     coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.6, 0, Math.PI * 2); coreCtx.fill();
 
-    coreCtx.strokeStyle = particleColor('ring', 0.20);
+    coreCtx.save();
+    coreCtx.translate(cx + ringStream.ux * 18 * ringStream.active, cy + ringStream.uy * 18 * ringStream.active);
+    coreCtx.rotate(ringStream.angle);
+    coreCtx.scale(1 + 0.24 * ringStream.active, 1 - 0.06 * ringStream.active);
+    coreCtx.rotate(-ringStream.angle);
+    coreCtx.strokeStyle = particleColor('ring', 0.20 * (1 - 0.35 * ringStream.active));
     coreCtx.lineWidth = 1.1;
-    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.18, angY * 0.7, angY * 0.7 + 1.55); coreCtx.stroke();
-    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.18, angY * 0.7 + 2.8, angY * 0.7 + 4.2); coreCtx.stroke();
-    coreCtx.strokeStyle = particleColor('ring2', 0.22);
-    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.06, -angY * 1.1, -angY * 1.1 + 1.9); coreCtx.stroke();
+    coreCtx.beginPath(); coreCtx.arc(0, 0, scale * 1.18, angY * 0.7, angY * 0.7 + 1.55); coreCtx.stroke();
+    coreCtx.beginPath(); coreCtx.arc(0, 0, scale * 1.18, angY * 0.7 + 2.8, angY * 0.7 + 4.2); coreCtx.stroke();
+    coreCtx.strokeStyle = particleColor('ring2', 0.22 * (1 - 0.30 * ringStream.active));
+    coreCtx.beginPath(); coreCtx.arc(0, 0, scale * 1.06, -angY * 1.1, -angY * 1.1 + 1.9); coreCtx.stroke();
+    coreCtx.restore();
 
     coreCtx.globalCompositeOperation = 'lighter';
 
-    const projectedNet = NET_NODES.map(nd => {
-      const [px, py, pz] = proj3D(nd.x, nd.y, nd.z, ay, ax, cx, cy, scale * 0.88);
-      const [rx, ry] = animate ? applyRepel(nd, px, py) : [px, py];
-      return [rx, ry, pz];
-    });
+    const projectedNet = NET_NODES.map(nd => proj3D(nd.x, nd.y, nd.z, ay, ax, cx, cy, scale * 0.88));
 
     coreCtx.lineWidth = 0.75;
     for (let i = 0; i < NET_EDGES.length; i++) {
@@ -250,10 +411,9 @@ function drawStage(animate) {
       const ciz = Math.cos(cp.iz), siz = Math.sin(cp.iz);
       const xr = lx * ciz - yr * siz, yr2 = lx * siz + yr * ciz;
       const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.7, ax, cx, cy, scale * 0.92);
-      const [rx, ry] = animate ? applyRepel(cp, px, py) : [px, py];
       const alpha = Math.min(0.95, 0.45 + Math.max(0, pz + 0.4) * 0.45);
       coreCtx.fillStyle = particleColor('dot', alpha.toFixed(2));
-      coreCtx.beginPath(); coreCtx.arc(rx, ry, cp.sz, 0, Math.PI * 2); coreCtx.fill();
+      coreCtx.beginPath(); coreCtx.arc(px, py, cp.sz, 0, Math.PI * 2); coreCtx.fill();
     }
 
     for (let i = 0; i < STARDUST.length; i++) {
@@ -265,23 +425,23 @@ function drawStage(animate) {
       const ctzv = Math.cos(sd.tz), stzv = Math.sin(sd.tz);
       const xr = lx * ctzv - yr * stzv, yr2 = lx * stzv + yr * ctzv;
       const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.4, ax * 0.7, cx, cy, scale);
-      const [rx, ry] = animate ? applyRepel(sd, px, py) : [px, py];
+      const [rx, ry, flow, fade] = animate ? applyOuterRingStream(sd, px, py, cx, cy, scale) : [px, py, 0, 1];
       const nz = Math.max(0, Math.min(1, (pz + 1.6) / 3.2));
       const tw = 0.78 + 0.22 * Math.sin(pulse * 1.4 + sd.phase);
-      const alpha = (0.14 + nz * 0.68) * tw;
-      const rad = (0.7 + nz * 1.25) * sd.sz;
-      coreCtx.fillStyle = particleColor(nz > 0.7 ? 'dust-hi' : 'dust-lo', alpha.toFixed(2));
+      const alpha = Math.min(0.98, (0.14 + nz * 0.68) * tw + flow * 0.24) * fade;
+      if (alpha < 0.015) continue;
+      const rad = (0.7 + nz * 1.25) * sd.sz * (1 + 0.18 * flow);
+      coreCtx.fillStyle = particleColor(nz > 0.7 || flow > 0.45 ? 'dust-hi' : 'dust-lo', alpha.toFixed(2));
       coreCtx.beginPath(); coreCtx.arc(rx, ry, rad, 0, Math.PI * 2); coreCtx.fill();
     }
     coreCtx.restore();
 
     // Connect the overview cards to the star core.
     linkCtx.clearRect(0, 0, sw, sh);
-    const stRect = stageEl.getBoundingClientRect();
-    document.querySelectorAll('.node-card').forEach((card, idx) => {
+    stageCards.forEach((card, idx) => {
       const r = card.getBoundingClientRect();
-      const tx = r.left - stRect.left + r.width * 0.5;
-      const ty = r.top - stRect.top + r.height * 0.5;
+      const tx = r.left - stageRect.left + r.width * 0.5;
+      const ty = r.top - stageRect.top + r.height * 0.5;
       const ang = Math.atan2(ty - cy, tx - cx);
       const sx = cx + Math.cos(ang) * (scale * 0.98);
       const sy = cy + Math.sin(ang) * (scale * 0.98);

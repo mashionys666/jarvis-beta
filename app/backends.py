@@ -1548,7 +1548,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     ))
 
             except BrainNotReadyError as exc:
-                append_blackbox(f"大脑未点火引导 [{ch.name}]", "- core.brain 未点亮：已引导用户前往驾驶舱完成「大脑点火」")
+                append_blackbox(f"大脑未点火引导 [{ch.name}]", "- core.brain 未点亮：已引导用户前往驾驶舱完成「管家激活」")
                 self._emit_status("待机 · 大脑未点火", channel=ch.name)
                 on_done(str(exc) or brain_not_ready_message())
             except Exception as exc:

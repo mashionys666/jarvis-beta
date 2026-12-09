@@ -40,15 +40,15 @@ class BrainNotReadyError(RuntimeError):
 
 
 def brain_not_ready_message(lang: str | None = None) -> str:
-    """首次运行大脑未点火的温和引导（打开驾驶舱完成「大脑点火」）。"""
+    """首次运行管家尚未激活时的引导（打开后台完成「管家激活」）。"""
     en = (normalize_lang(lang) if lang else get_lang()) == "en"
     if en:
         return (
-            "Sir, my brain isn't ignited yet. Open the Cockpit (Ctrl+D or the tray menu) and complete Brain Ignition: "
+            "Sir, I'm not activated yet. Open the Console (Ctrl+D or the tray menu) and complete Butler Activation: "
             "sign in to a CLI subscription (agy / codex) or paste any API key. Once it's lit, I'm all yours."
         )
     return (
-        "Sir，我的大脑还没点火。请打开驾驶舱（Ctrl+D 或托盘菜单），完成「大脑点火」："
+        "Sir，管家尚未激活。请打开后台（Ctrl+D 或托盘菜单），完成「管家激活」："
         "登录任一 CLI 订阅（agy / codex），或粘贴任意一个 API Key，点亮后我即刻待命。"
     )
 

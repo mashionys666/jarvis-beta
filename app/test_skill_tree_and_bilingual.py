@@ -843,7 +843,7 @@ class BackendsBilingualTests(IsolatedCase):
 
     def test_unignited_brain_gets_friendly_onboarding(self) -> None:
         self.assertFalse(skill_registry.is_skill_lit("core.brain"))
-        for lang, needle in (("zh-CN", "大脑点火"), ("en", "Brain Ignition")):
+        for lang, needle in (("zh-CN", "管家激活"), ("en", "Butler Activation")):
             with (
                 mock.patch.dict(os.environ, {"JARVIS_LANG": lang}),
                 mock.patch.object(backends._ChannelState, "get_runner", lambda self_, provider: _FailingRunner()),
@@ -857,8 +857,8 @@ class BackendsBilingualTests(IsolatedCase):
             self.assertNotIn("候选模型均执行失败", done)
 
     def test_brain_not_ready_message_is_bilingual(self) -> None:
-        self.assertIn("Brain Ignition", backends.brain_not_ready_message("en"))
-        self.assertIn("大脑点火", backends.brain_not_ready_message("zh-CN"))
+        self.assertIn("Butler Activation", backends.brain_not_ready_message("en"))
+        self.assertIn("管家激活", backends.brain_not_ready_message("zh-CN"))
         self.assertTrue(issubclass(backends.BrainNotReadyError, RuntimeError))
 
     def test_failure_with_lit_brain_still_reports_error(self) -> None:

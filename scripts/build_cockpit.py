@@ -698,7 +698,7 @@ def build_cockpit_html(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{brand_name}</title>
+<title>{U('topbar.title')}</title>
 <style>
 {_read_asset('cockpit_base.css')}{render_custom_cockpit_css(data_dir)}{_read_asset('cockpit_config.css')}
 {_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_blueprint.css')}{_read_asset('cockpit_radar.css')}
@@ -711,6 +711,7 @@ def build_cockpit_html(
     <div class="brand">
       <span class="pulse-dot"></span>
       <span class="brand-title" id="brandTitle">{brand_name}</span>
+      <span class="brand-console-tag" data-ui="topbar.console_tag">{U('topbar.console_tag')}</span>
     </div>
     <div class="kpi-strip">
       <button type="button" class="kpi-pill" id="brainPill" onclick="openDrawer('brain')">

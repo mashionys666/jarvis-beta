@@ -11,6 +11,8 @@ const cfgToast = document.getElementById('cfgToast');
 let CFG_STATE = null;
 let activeCfgTab = 'providers';
 let editingCustom = null;
+let responseStyleSaving = false;
+const expandedBoundAccounts = new Set();
 let draftRoutingSlots = {};
 let toastTimer = null;
 let oauthPollTimer = null;
@@ -473,53 +475,55 @@ function switchCfgTab(tab) {
 }
 
 function renderNetProbeResults(container, checks) {
-  const labels = { ok: "通过", fail: "未通过", warn: "需检查", skipped: "已跳过" };
-  container.innerHTML = checks.map(check => {
-    const status = Object.hasOwn(labels, check.status) ? check.status : "warn";
-    const tools = check.supports_tools === true ? "已声明支持"
-      : check.supports_tools === false ? "已声明不支持" : "未确认";
+  const outcomes = ['ok', 'fail', 'warn', 'skipped'];
+  const cards = checks.map(check => {
+    const status = outcomes.includes(check.status) ? check.status : 'warn';
+    const support = check.supports_tools === true ? 'yes' : check.supports_tools === false ? 'no' : 'unknown';
+    const tools = uiT('accounts.probe_tools', { support: uiT('accounts.probe_tools_' + support) });
     return `<article class="cfg-net-check cfg-net-${status}">
-      <div class="cfg-net-check-title"><strong>${esc(check.label)}</strong><span>${labels[status]}</span></div>
+      <div class="cfg-net-check-title"><strong>${esc(check.label)}</strong><span>${esc(uiT('accounts.probe_' + status))}</span></div>
       <p>${esc(check.message)}</p>
-      ${Object.hasOwn(check, "supports_tools") && status !== "skipped" ? `<p>工具调用 · ${tools}</p>` : ""}
-      ${check.steps?.length ? `<ul>${check.steps.map(step => `<li>${esc(step)}</li>`).join("")}</ul>` : ""}
+      ${Object.hasOwn(check, 'supports_tools') && status !== 'skipped' ? `<p>${esc(tools)}</p>` : ''}
+      ${check.steps?.length ? `<ul>${check.steps.map(step => `<li>${esc(step)}</li>`).join('')}</ul>` : ''}
     </article>`;
-  }).join("");
+  }).join('');
+  container.innerHTML = cards ? `<div class="cfg-net-checks">${cards}</div>` : '';
 }
 
-function mountNetProbe(container, target = "all", label = "运行自检") {
-  if (typeof container === "string") container = document.getElementById(container);
+function mountNetProbe(container, target = 'all', label = uiT('accounts.probe_run')) {
+  if (typeof container === 'string') container = document.getElementById(container);
   if (!container) return;
-  container.innerHTML = `<div class="cfg-net-actions">
-    <button type="button" class="cbtn"></button>
-    <p role="status"></p>
-  </div><div class="cfg-net-results"></div>`;
-  const button = container.querySelector("button");
-  const status = container.querySelector("[role=status]");
-  const results = container.querySelector(".cfg-net-results");
+  if (!container.querySelector('button')) {
+    container.innerHTML = `<div class="cfg-net-actions">
+      <button type="button" class="cbtn"></button>
+      <span class="cfg-inline-status" role="status"></span>
+    </div><div class="cfg-net-results"></div>`;
+  }
+  const button = container.querySelector('button');
+  const status = container.querySelector('[role=status]');
+  const results = container.querySelector('.cfg-net-results');
   button.textContent = label;
   async function runProbe(canUnlock) {
     button.disabled = true;
-    status.textContent = "正在检查，请稍候…";
-    results.replaceChildren();
+    status.textContent = uiT('accounts.probe_running');
     try {
-      const { ok, status: code, data } = await apiCall("/api/config/net-probe", "POST", { target });
+      const { ok, status: code, data } = await apiCall('/api/config/net-probe', 'POST', { target });
       if (code === 401 && canUnlock) {
-        status.textContent = "";
+        status.textContent = '';
         await ensureUnlockedThen(() => runProbe(false));
         return;
       }
-      if (!ok || !Array.isArray(data.checks)) throw new Error("诊断结果不可用");
+      if (!ok || !Array.isArray(data.checks)) throw new Error('Invalid network check response');
       renderNetProbeResults(results, data.checks);
-      status.textContent = "自检完成";
+      status.textContent = uiT('accounts.probe_done');
     } catch (_) {
-      status.textContent = "未能完成自检，请重试。";
+      status.textContent = uiT('accounts.probe_failed');
     } finally {
-      button.textContent = "重新检测";
+      button.textContent = uiT('accounts.probe_rerun');
       button.disabled = false;
     }
   }
-  button.addEventListener("click", () => void runProbe(true));
+  button.addEventListener('click', () => void runProbe(true));
 }
 
 function renderResultBox(id, res) {
@@ -628,6 +632,12 @@ function focusApiKeyForm() {
   document.getElementById('bi_dom_key')?.focus({ preventScroll: true });
 }
 
+function toggleBoundAccountDetail(targetKey) {
+  if (!expandedBoundAccounts.delete(targetKey)) expandedBoundAccounts.add(targetKey);
+  renderAccountConnections();
+  document.querySelector(`[data-bound-toggle="${targetKey}"]`)?.focus({ preventScroll: true });
+}
+
 function renderAccountConnections() {
   const section = document.getElementById('cfgAccountConnections');
   if (!section || !CFG_STATE) return;
@@ -642,10 +652,10 @@ function renderAccountConnections() {
     if (!flow?.message || flow.status === 'idle') return '';
     const tone = { error: 'err', done: 'ok' }[flow.status] || 'info';
     const copyBtn = (flow.status === 'running' && flow.auth_url)
-      ? `<button type="button" class="cbtn" style="padding:3px 9px;font-size:11.5px;" onclick="copyOauthUrl('${esc(flow.auth_url)}')">复制登录链接</button>`
+      ? `<button type="button" class="cbtn" style="padding:3px 9px;font-size:11.5px;" data-oauth-url="${esc(flow.auth_url)}" onclick="copyOauthUrl(this.dataset.oauthUrl)">${esc(uiT('accounts.copy_login'))}</button>`
       : '';
     const cancelBtn = flow.status === 'running'
-      ? `<button type="button" class="cbtn" style="padding:3px 9px;font-size:11.5px;" onclick="triggerOauthAction('cancel_${target}', this)">取消 / 重试</button>`
+      ? `<button type="button" class="cbtn" style="padding:3px 9px;font-size:11.5px;" onclick="triggerOauthAction('cancel_${target}', this)">${esc(uiT('accounts.cancel_retry'))}</button>`
       : '';
     return `<div class="cfg-oauth-status test-res ${tone}" role="status" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       ${flow.status === 'running' ? '<span class="cfg-oauth-spinner" aria-hidden="true"></span>' : ''}
@@ -666,67 +676,86 @@ function renderAccountConnections() {
 
   const connected = accounts.filter(([, , p]) => p?.connected).map(([targetKey, friendlyName, p]) => {
     const flowHtml = statusView(targetKey);
-    return `
-      <details class="cfg-card" ${p.healthy || flowHtml ? 'open' : ''}>
-        <summary style="cursor:pointer">
+    const isRunning = flows[targetKey]?.status === 'running';
+    const isOpen = expandedBoundAccounts.has(targetKey) || Boolean(flowHtml && isRunning);
+    const status = p.healthy ? uiT('accounts.ready_short') : cleanUiTerm(p.badge || uiT('accounts.needs_check'));
+    const drawerId = 'cfgBoundDrawer_' + targetKey;
+    return `<div class="cfg-setting-item">
+      <div class="cfg-setting-bar">
+        <div class="cfg-setting-label">
+          <span class="cfg-account-dot ${p.healthy ? 'ok' : 'warn'}" aria-hidden="true"></span>
           <span class="d-name">${esc(friendlyName)}</span>
-          <span class="tag ${p.healthy ? 'ok' : ''}">${p.healthy ? '已就绪 · 已登录' : esc(p.badge || '待检查')}</span>
-        </summary>
+          <span class="cfg-inline-status">${esc(status)}</span>
+        </div>
+        <button type="button" class="cbtn cfg-detail-toggle" data-bound-toggle="${targetKey}"
+          aria-controls="${drawerId}" aria-expanded="${isOpen}" ${isRunning ? 'disabled' : ''} onclick="toggleBoundAccountDetail('${targetKey}')">
+          ${esc(uiT(isOpen ? 'accounts.details_hide' : 'accounts.details_btn'))} <span aria-hidden="true">${isOpen ? '▴' : '▾'}</span>
+        </button>
+      </div>
+      <div class="cfg-bound-drawer" id="${drawerId}" ${isOpen ? '' : 'hidden'}>
+        <div><span class="tag ${p.healthy ? 'ok' : 'warn'}">${esc(p.healthy ? uiT('accounts.ready_signed_in') : status)}</span></div>
         <div class="d-desc">${esc(cleanUiTerm(p.detail || ''))}</div>
         <div class="mdl-pills">${(p.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
-        <div class="cfg-row" style="margin-top:auto;padding-top:4px;">
-          <div style="display:flex;gap:7px;flex-wrap:wrap;">
-            <button class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)" ${flows[targetKey]?.status === 'running' ? 'disabled' : ''}>切换账号 / 重登</button>
-            ${p.healthy ? `<button class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})">连通测试</button>` : ''}
-            ${targetKey === 'agy' && p.healthy ? '<button class="cbtn" onclick="triggerOauthAction(\'refresh_models\', this)">刷新模型</button>' : ''}
-          </div>
+        <div class="cfg-bound-actions">
+          <button type="button" class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.switch_account'))}</button>
+          <button type="button" class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.test_connection'))}</button>
+          ${targetKey === 'agy' ? `<button type="button" class="cbtn" onclick="triggerOauthAction('refresh_models', this)" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.refresh_models'))}</button>` : ''}
         </div>
         ${flowHtml}
-        <div class="test-res" id="tres_${targetKey}"></div>
-      </details>`;
+        <div class="test-res" id="tres_${targetKey}" role="status"></div>
+      </div>
+    </div>`;
   }).join('');
   const markup = `
-    <div class="cfg-account-actions">
-      ${choices}
-      <div class="cfg-account-choice">
-        <button type="button" class="cbtn" data-ui="accounts.api_key_action" onclick="focusApiKeyForm()">${esc(uiT('accounts.api_key_action'))}</button>
-      </div>
-    </div>
-    ${connected ? `<div class="cfg-connected-accounts">${connected}</div>` : ''}`;
+    ${connected ? `<h3 class="sec-title" data-ui="accounts.bound_title">${esc(uiT('accounts.bound_title'))}</h3>
+    <div class="cfg-settings-list cfg-bound-accounts">${connected}</div>` : ''}
+    ${choices ? `<h3 class="sec-title" data-ui="accounts.connect_title">${esc(uiT('accounts.connect_title'))}</h3>
+    <div class="cfg-account-actions">${choices}</div>` : ''}`;
   if (section.accountMarkup !== markup) {
+    const testResults = accounts.map(([target]) => document.getElementById('tres_' + target));
     section.innerHTML = markup;
     section.accountMarkup = markup;
+    for (const result of testResults) {
+      if (result?.textContent) document.getElementById(result.id)?.replaceWith(result);
+    }
   }
 }
 
 function renderResponseStyle() {
   const current = CFG_STATE.response_style || 'adaptive';
   const choices = ['adaptive', 'concise', 'detailed'].map(style => `
-    <button class="chip-btn" type="button" aria-pressed="${style === current}"
-      onclick="saveResponseStyle('${style}', this)">${esc(uiT('response_style.' + style))}</button>`).join('');
-  return `<section class="cfg-card response-style">
-    <div class="cfg-row">
-      <span class="d-name" id="responseStyleTitle">${esc(uiT('response_style.title'))}</span>
-      <div class="response-style-options" role="group" aria-labelledby="responseStyleTitle">${choices}</div>
+    <option value="${style}" ${style === current ? 'selected' : ''}>${esc(uiT('response_style.' + style))}</option>`).join('');
+  return `<div class="cfg-setting-item">
+    <div class="cfg-setting-bar">
+      <label class="d-name" for="responseStyleSelect" id="responseStyleTitle" data-ui="response_style.title">${esc(uiT('response_style.title'))}</label>
+      <select class="cfg-sel cfg-setting-select" id="responseStyleSelect" onchange="saveResponseStyle(this.value, this)" ${responseStyleSaving ? 'disabled' : ''}>${choices}</select>
     </div>
-  </section>`;
+  </div>`;
 }
 
-async function saveResponseStyle(style, button) {
-  if (style === (CFG_STATE.response_style || 'adaptive')) return;
-  const buttons = [...button.parentElement.querySelectorAll('button')];
-  buttons.forEach(item => { item.disabled = true; });
+async function saveResponseStyle(style, controlEl) {
+  const previous = CFG_STATE.response_style || 'adaptive';
+  if (responseStyleSaving || style === previous) return;
+  responseStyleSaving = true;
+  controlEl.disabled = true;
+  let current = previous;
   try {
     const { ok, data } = await apiCall('/api/config/save', 'POST', { routing_slots: { response_style: style } });
-    if (!ok || !data.state) {
-      showCfgToast(data.error || uiT('response_style.save_failed'), false);
-      return;
-    }
+    if (!ok || !data.state) throw new Error(data.error || uiT('response_style.save_failed'));
     applyNewCfgState(data.state);
-    renderProvidersTab();
+    current = CFG_STATE.response_style || 'adaptive';
     showCfgToast(uiT('response_style.saved'), true);
+  } catch (err) {
+    showCfgToast(err.message || uiT('response_style.save_failed'), false);
   } finally {
-    buttons.forEach(item => { item.disabled = false; });
+    responseStyleSaving = false;
+    controlEl.value = current;
+    controlEl.disabled = false;
+    const mounted = document.getElementById('responseStyleSelect');
+    if (mounted && mounted !== controlEl) {
+      mounted.value = current;
+      mounted.disabled = false;
+    }
   }
 }
 
@@ -839,21 +868,27 @@ function renderProvidersTab() {
     </div>`).join('') : `<div class="d-card"><div class="d-desc">尚未添加第三方 API 渠道。点击右上角「<b>+ 新增 API 渠道</b>」可接入硅基流动、OpenRouter、阿里云百炼、Kimi 或任意兼容接口。</div></div>`;
 
   cfgBody.innerHTML = `
-    ${renderResponseStyle()}
+    <div class="cfg-settings-list">
+      <div class="cfg-setting-item" id="cfgNetProbe">
+        <div class="cfg-setting-bar">
+          <div class="cfg-setting-label">
+            <span class="d-name" data-ui="onboarding.network_probe">${esc(uiT('onboarding.network_probe'))}</span>
+            <span class="cfg-inline-status" id="cfgNetProbeStatus" role="status"></span>
+          </div>
+          <button type="button" class="cbtn" id="cfgNetProbeBtn"></button>
+        </div>
+        <div class="cfg-net-results" id="cfgNetProbeResults"></div>
+      </div>
+      ${renderResponseStyle()}
+    </div>
+    <div id="cfgAccountConnections"></div>
     <div class="cfg-account-guide">
       <p data-ui="accounts.subscription_hint">${esc(uiT('accounts.subscription_hint'))}</p>
       <p data-ui="accounts.network_prerequisite">${esc(uiT('accounts.network_prerequisite'))}</p>
     </div>
-    <details class="cfg-card cfg-net-panel">
-      <summary><b>一键环境与网络体检</b></summary>
-      <div id="cfgNetProbe"></div>
-    </details>
-    <section aria-labelledby="cfgConnectAccountTitle">
-      <h3 class="sec-title" id="cfgConnectAccountTitle" data-ui="accounts.connect_title">${esc(uiT('accounts.connect_title'))}</h3>
-      <div id="cfgAccountConnections"></div>
-    </section>
+    ${!apiReady && editingCustom === null ? `<button type="button" class="cbtn cfg-api-key-action" data-ui="accounts.api_key_action" onclick="focusApiKeyForm()">${esc(uiT('accounts.api_key_action'))}</button>` : ''}
     <details id="cfgApiKeys" class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
-    <summary style="cursor:pointer"><b data-ui="accounts.api_key_form">${esc(uiT('accounts.api_key_form'))}</b>${apiReady ? '<span class="tag ok">已就绪</span>' : ''}</summary>
+    <summary style="cursor:pointer"><b data-ui="accounts.api_key_form">${esc(uiT('accounts.api_key_form'))}</b>${apiReady ? `<span class="tag ok">${esc(uiT('accounts.ready_short'))}</span>` : ''}</summary>
     <div class="cfg-grid-3">
       <div class="cfg-card">
         <div class="cfg-row">
@@ -1138,7 +1173,7 @@ async function deleteCustomProvider(id, name) {
   if (ok && data.state) { applyNewCfgState(data.state); showCfgToast(`已删除 ${name}`, true); renderProvidersTab(); }
 }
 
-/* ---------------- Tab 2: 六档模型分配（严格同步模型真实档位，零虚标） ---------------- */
+/* ---------------- Tab 2: 模型管理 ---------------- */
 function extractAgyBakedEffort(modelName) {
   const m = String(modelName || '').match(/\(\s*(xhigh|high|medium|low)\s*\)\s*$|-(xhigh|high|medium|low)\s*$/i);
   if (!m) return null;
@@ -1160,30 +1195,23 @@ function renderRoutingTab() {
   if (!CFG_STATE) return;
   const catalog = getProviderCatalogForRouting();
   if (!catalog.length) {
-    cfgBody.innerHTML = '<div class="d-card">连接上方任一账号或 API Key 后，系统将自动为您分配六档模型（也可随时微调）。</div>';
+    cfgBody.innerHTML = `<div class="d-card">${esc(uiT('overview.routing_empty'))}</div>`;
     return;
   }
   const catMap = {};
   catalog.forEach(p => catMap[p.id] = p);
 
-  const presetLabels = {
-    system_default: '系统默认自动对齐',
-    default_dual_oauth: '双订阅常规方案',
-    dec08_post_gpt: '停 GPT 后 · 全 Gemini + API 方案',
-    pure_api: '纯 API 独立方案',
-    custom: '自定义手动分配'
-  };
-  const curPresetLbl = presetLabels[CFG_STATE.active_preset] || CFG_STATE.active_preset;
-
-  const renderTierSelector = (slotKey, tierKey, labelTxt, allowNone) => {
+  const curPresetLbl = uiT('model_management.preset_' + CFG_STATE.active_preset) || CFG_STATE.active_preset;
+  const renderTierSelector = (slotKey, tierKey, allowNone) => {
+    const label = uiT('model_management.tier_' + tierKey);
     const slotObj = draftRoutingSlots[slotKey] || {};
     const cur = slotObj[tierKey] || {};
     const curPid = cur.provider_id || (allowNone ? 'none' : '');
     const provModels = (catMap[curPid]?.models || []).slice();
 
     const provOpts = [
-      ...(!catMap[curPid] && curPid !== 'none' ? ['<option value="" selected disabled>未连接 · 请选择</option>'] : []),
-      ...(allowNone ? [`<option value="none" ${curPid==='none'?'selected':''}>— 不设${labelTxt} —</option>`] : []),
+      ...(!catMap[curPid] && curPid !== 'none' ? [`<option value="" selected disabled>${esc(uiT('model_management.provider_missing'))}</option>`] : []),
+      ...(allowNone ? [`<option value="none" ${curPid==='none'?'selected':''}>— ${esc(uiT('model_management.fallback_none', { tier: label }))} —</option>`] : []),
       ...catalog.map(p => `<option value="${esc(p.id)}" ${p.id===curPid?'selected':''}>${esc(p.name)}</option>`)
     ].join('');
 
@@ -1196,16 +1224,16 @@ function renderRoutingTab() {
     const eff = bakedEff || cur.effort || 'medium';
     return `
       <div class="slot-tier-row">
-        <span style="font-size:11.5px;font-weight:700;color:${tierKey==='primary'?'var(--cyan)':'var(--mut)'};">${labelTxt}</span>
+        <span style="font-size:11.5px;font-weight:700;color:${tierKey==='primary'?'var(--cyan)':'var(--mut)'};">${esc(label)}</span>
         <select class="cfg-sel" onchange="onSlotProvChange('${slotKey}','${tierKey}',this.value)">${provOpts}</select>
         <select class="cfg-sel mono" ${disabledAttr} onchange="onSlotModelChange('${slotKey}','${tierKey}',this.value)">${mdlOpts}</select>
         <select class="cfg-sel" ${disabledAttr} onchange="onSlotEffortChange('${slotKey}','${tierKey}',this.value)">
-          <option value="low" ${eff==='low'?'selected':''}>思考: 低</option>
-          <option value="medium" ${eff==='medium'?'selected':''}>思考: 中</option>
-          <option value="high" ${eff==='high'?'selected':''}>思考: 高</option>
-          <option value="xhigh" ${eff==='xhigh'?'selected':''}>思考: 极高</option>
+          <option value="low" ${eff==='low'?'selected':''}>${esc(uiT('model_management.effort_low'))}</option>
+          <option value="medium" ${eff==='medium'?'selected':''}>${esc(uiT('model_management.effort_medium'))}</option>
+          <option value="high" ${eff==='high'?'selected':''}>${esc(uiT('model_management.effort_high'))}</option>
+          <option value="xhigh" ${eff==='xhigh'?'selected':''}>${esc(uiT('model_management.effort_xhigh'))}</option>
         </select>
-        <button class="cbtn" style="padding:5px 7px;" ${disabledAttr} title="手动输入模型 ID" onclick="promptCustomSlotModel('${slotKey}','${tierKey}')">✎</button>
+        <button class="cbtn" style="padding:5px 7px;" ${disabledAttr} title="${esc(uiT('model_management.model_id'))}" aria-label="${esc(uiT('model_management.model_id'))}" onclick="promptCustomSlotModel('${slotKey}','${tierKey}')">✎</button>
       </div>`;
   };
 
@@ -1213,14 +1241,14 @@ function renderRoutingTab() {
     <div class="cfg-card">
       <div class="cfg-row">
         <div>
-          <div class="d-name" style="font-size:14px;color:var(--cyan);">${esc(sd.title)}</div>
-          <div class="d-desc" style="margin-top:2px;">${esc(sd.subtitle)}</div>
+          <div class="d-name" style="font-size:14px;color:var(--cyan);">${esc(uiT('overview.slot_' + sd.slot) || sd.title)}</div>
+          <div class="d-desc" style="margin-top:2px;">${esc(uiT('overview.slot_sub_' + sd.slot) || sd.subtitle)}</div>
         </div>
-        <button class="cbtn ok" onclick="testSlotPrimary('${esc(sd.slot)}', this)">实测本档</button>
+        <button class="cbtn ok" onclick="testSlotPrimary('${esc(sd.slot)}', this)">${esc(uiT('model_management.test_slot'))}</button>
       </div>
-      ${renderTierSelector(sd.slot, 'primary', '主力模型', false)}
-      ${renderTierSelector(sd.slot, 'fallback_1', '备选 1', true)}
-      ${renderTierSelector(sd.slot, 'fallback_2', '备选 2', true)}
+      ${renderTierSelector(sd.slot, 'primary', false)}
+      ${renderTierSelector(sd.slot, 'fallback_1', true)}
+      ${renderTierSelector(sd.slot, 'fallback_2', true)}
       <div class="test-res" id="tres_slot_${esc(sd.slot)}"></div>
     </div>`).join('');
 
@@ -1228,20 +1256,20 @@ function renderRoutingTab() {
     <div class="cfg-card hi" style="margin-bottom:14px;">
       <div class="cfg-row">
         <div>
-          <span style="font-size:12.5px;color:var(--mut);">当前生效方案：</span>
+          <span style="font-size:12.5px;color:var(--mut);">${esc(uiT('model_management.preset_current'))}</span>
           <b style="font-size:13.5px;color:var(--ok);">${esc(curPresetLbl)}</b>
         </div>
         <div style="display:flex;gap:7px;flex-wrap:wrap;">
-          <button class="cbtn" onclick="applyRoutingPreset('default_dual_oauth')">双订阅常规档</button>
-          <button class="cbtn pri" onclick="applyRoutingPreset('dec08_post_gpt')">全 Gemini + API 档</button>
-          <button class="cbtn" onclick="applyRoutingPreset('pure_api')">纯 API 档</button>
-          <button class="cbtn" onclick="applyRoutingPreset('system_default')">恢复系统默认</button>
+          <button class="cbtn" onclick="applyRoutingPreset('default_dual_oauth')">${esc(uiT('model_management.preset_default_dual_oauth'))}</button>
+          <button class="cbtn pri" onclick="applyRoutingPreset('dec08_post_gpt')">${esc(uiT('model_management.preset_dec08_post_gpt'))}</button>
+          <button class="cbtn" onclick="applyRoutingPreset('pure_api')">${esc(uiT('model_management.preset_pure_api'))}</button>
+          <button class="cbtn" onclick="applyRoutingPreset('system_default')">${esc(uiT('model_management.preset_reset'))}</button>
         </div>
       </div>
     </div>
     <div class="cfg-grid-2">${slotCards}</div>
     <div style="display:flex;justify-content:flex-end;gap:10px;padding-top:4px;">
-      <button class="cbtn pri" style="padding:10px 24px;font-size:13.5px;" onclick="saveCustomRoutingSlots(this)">保存六档模型分配（立即同步生效）</button>
+      <button class="cbtn pri" style="padding:10px 24px;font-size:13.5px;" onclick="saveCustomRoutingSlots(this)">${esc(uiT('overview.routing_save'))}</button>
     </div>
   `;
 }
@@ -1289,7 +1317,7 @@ function onSlotEffortChange(slotKey, tierKey, newEff) {
 function promptCustomSlotModel(slotKey, tierKey) {
   const cur = draftRoutingSlots[slotKey]?.[tierKey];
   if (!cur) return;
-  const typed = prompt('请输入该渠道要调用的模型 ID：', cur.model || '');
+  const typed = prompt(uiT('model_management.model_id'), cur.model || '');
   if (typed !== null && typed.trim()) {
     cur.model = typed.trim();
     if (cur.provider_id === 'agy') {
@@ -1309,10 +1337,10 @@ async function applyRoutingPreset(presetName) {
   const { ok, data } = await apiCall('/api/config/routing/save', 'POST', { preset: presetName });
   if (ok && data.state) {
     applyNewCfgState(data.state);
-    showCfgToast(data.message || '预设已应用并生效', true);
+    showCfgToast(uiT('model_management.preset_saved'), true);
     renderRoutingTab();
   } else {
-    showCfgToast(data.error || '切换预设失败', false);
+    showCfgToast(data.error || uiT('model_management.preset_failed'), false);
   }
 }
 async function saveCustomRoutingSlots(btn) {
@@ -1324,10 +1352,10 @@ async function saveCustomRoutingSlots(btn) {
     });
     if (ok && data.state) {
       applyNewCfgState(data.state);
-      showCfgToast(data.message || '六档模型分配已保存并同步更新', true);
+      showCfgToast(uiT('overview.routing_saved'), true);
       renderRoutingTab();
     } else {
-      showCfgToast(data.error || '保存失败', false);
+      showCfgToast(data.error || uiT('overview.routing_save_failed'), false);
     }
   } finally { btn.disabled = false; }
 }

@@ -221,33 +221,33 @@ PROVIDER_TEMPLATES: tuple[dict[str, Any], ...] = (
 BRAIN_SLOT_DEFINITIONS: tuple[dict[str, str], ...] = (
     {
         "slot": "fast",
-        "title": "日常秒回档",
-        "subtitle": "短句问答、日常寒暄与快速响应（遇难题支持自动升档）",
+        "title": "日常沟通",
+        "subtitle": "短句问答、日常交流与快速响应（遇难题支持自动升档）",
     },
     {
         "slot": "research",
-        "title": "调研与多模态档",
-        "subtitle": "看图识屏、查资料、文档理解与常规方案梳理",
+        "title": "细致调研",
+        "subtitle": "看图识屏、资料检索、文档理解与常规方案梳理",
     },
     {
         "slot": "research_deep",
-        "title": "深度分析与报告写作档",
+        "title": "深度分析",
         "subtitle": "长文综述、长篇学术与技术报告精修、严谨方案推演",
     },
     {
         "slot": "workload",
-        "title": "编码工程与重度吞吐档",
-        "subtitle": "业务逻辑编码、批处理脚本、Debug 与超长上下文",
+        "title": "工程编码",
+        "subtitle": "业务逻辑编码、批处理脚本、排错调试与超长上下文",
     },
     {
         "slot": "apex",
-        "title": "顶配王牌档",
-        "subtitle": "仅显式点名 Claude 或极难审稿博弈（Rebuttal）才动用",
+        "title": "复杂工程",
+        "subtitle": "跨模块架构攻坚、复杂系统重构与高难度深度推演",
     },
     {
         "slot": "fallback",
-        "title": "断网 / 游戏静音 / 保底档",
-        "subtitle": "远端服务断联或全屏游戏零打扰时直连纯 HTTPS 兜底",
+        "title": "异常保底",
+        "subtitle": "远端限流、网络异常或全屏免打扰时的直连兜底",
     },
 )
 
