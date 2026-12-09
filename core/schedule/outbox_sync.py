@@ -14,11 +14,17 @@ from core import cron_plans
 from core.bg_tasks import enqueue_bg_notification
 from core.file_store import file_lock, read_json, write_json
 from core.paths import get_data_dir, require_plain_path
+from core.schedule.special_dates_delivery import (
+    delivery_fingerprint, format_special_dates_alerts, record_special_dates_delivery,
+)
+from core.skill_registry import is_skill_lit
+from core.special_dates import collect_due_alerts
 from core.tenant_media import MAX_OUTBOX_CHUNKS, encode_image
 
 if TYPE_CHECKING:
     from app.peer_bridge import PeerRelayClient
 
+SPECIAL_DATES_PLAN_ID = "__special_dates__"
 _ROUTE = "/api/tenant/outbox/"
 _HORIZON = timedelta(hours=24)
 _KEEP_SECONDS = 7 * 86400
@@ -109,6 +115,27 @@ def cancel_plan_outbox(
                          name="JarvisOutboxCancel", daemon=True).start()
 
 
+def cancel_special_dates_outbox(data_dir: Path | None = None) -> None:
+    cancel_plan_outbox(SPECIAL_DATES_PLAN_ID, data_dir=data_dir)
+
+
+def claim_special_dates_alerts(alerts: list[dict], now: datetime, *, data_dir: Path) -> list[dict]:
+    if not alerts:
+        return []
+    path = _path(data_dir)
+    with _lock(path):
+        entries = _items(read_json(path, {})).values()
+        due_key = now.date().isoformat()
+        delegated = {
+            fingerprint for entry in entries
+            if entry["plan_id"] == SPECIAL_DATES_PLAN_ID and entry["due_key"] == due_key
+            for fingerprint in entry["alert_fingerprints"]
+        }
+        return record_special_dates_delivery(
+            [alert for alert in alerts if delivery_fingerprint(alert) not in delegated], now, data_dir=data_dir,
+        )
+
+
 def has_delegated_occurrence(plan_id: str, due_key: str, *, data_dir: Path | None = None) -> bool:
     try:
         items = _items(read_json(_path(_base(data_dir)), {}))
@@ -164,7 +191,17 @@ def sync_outbox_receipts(
                     entry = items.get(item_id)
                     if not entry or any(entry[key] != receipt.get(key) for key in ("plan_id", "due_key")):
                         continue
-                    if entry.get("notice"):
+                    if entry["plan_id"] == SPECIAL_DATES_PLAN_ID:
+                        alerts = collect_due_alerts(date.fromisoformat(entry["due_key"]), data_dir=base)
+                        fingerprints = set(entry["alert_fingerprints"])
+                        fresh = record_special_dates_delivery(
+                            [alert for alert in alerts if delivery_fingerprint(alert) in fingerprints],
+                            now, data_dir=base,
+                        )
+                        if fresh:
+                            enqueue_bg_notification(format_special_dates_alerts(fresh, data_dir=base),
+                                                    data_dir=base, notification_id=item_id)
+                    elif entry.get("notice"):
                         notice = entry["notice"]
                         enqueue_bg_notification(
                             notice["text"], data_dir=base, raw_markdown=notice["raw_markdown"],
@@ -221,6 +258,32 @@ def _reserve(plan: dict, due: datetime, prepared, base: Path, *, today: str) -> 
     return item_id, payload
 
 
+def _reserve_special_dates(due: datetime, base: Path) -> tuple[str, dict] | None:
+    from core.render.wechat_fmt import chunk_wechat_text
+
+    path = _path(base)
+    due_key = due.date().isoformat()
+    with _lock(path):
+        state = read_json(path, {})
+        items = _items(state)
+        if SPECIAL_DATES_PLAN_ID in _cancels(state) or any(
+            entry["plan_id"] == SPECIAL_DATES_PLAN_ID and entry["due_key"] == due_key for entry in items.values()
+        ):
+            return None
+        revision = time.time_ns()
+        alerts = collect_due_alerts(due.date(), data_dir=base)
+        if not alerts:
+            return None
+        chunks = chunk_wechat_text(format_special_dates_alerts(alerts, data_dir=base))
+        if len(chunks) > MAX_OUTBOX_CHUNKS:
+            return None
+        item_id = hashlib.sha256(f"{SPECIAL_DATES_PLAN_ID}\0{due_key}".encode("utf-8")).hexdigest()[:32]
+        entry = {"plan_id": SPECIAL_DATES_PLAN_ID, "due_key": due_key, "due_ts": due.timestamp(), "rev": revision}
+        items[item_id] = {**entry, "alert_fingerprints": [delivery_fingerprint(alert) for alert in alerts]}
+        write_json(path, state)
+    return item_id, {**entry, "item_id": item_id, "chunks": chunks}
+
+
 def _discard_reservation(base: Path, item_id: str, revision: int) -> None:
     path = _path(base)
     with _lock(path):
@@ -258,6 +321,11 @@ def prebake_upcoming_plans(
         reserved_plans = {item["plan_id"] for item in entries.values() if item["due_key"] >= today}
         upcoming = [(due, plan) for plan in cron_plans.list_plans(base)
                     if plan["id"] not in reserved_plans and (due := _next_due(plan, now)) is not None]
+        tomorrow = (now + timedelta(days=1)).replace(hour=8, minute=30, second=0, microsecond=0)
+        until_due = tomorrow.timestamp() - now.timestamp()
+        if (SPECIAL_DATES_PLAN_ID not in reserved_plans and 0 < until_due <= _HORIZON.total_seconds()
+                and not is_skill_lit("cloud.standby") and collect_due_alerts(tomorrow.date(), data_dir=base)):
+            upcoming.append((tomorrow, {"id": SPECIAL_DATES_PLAN_ID}))
     except (OSError, RuntimeError, ValueError):
         return 0
 
@@ -267,8 +335,13 @@ def prebake_upcoming_plans(
             break
         reservation = None
         try:
-            prepared = prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
-            if prepared is None or should_stop() or (reservation := _reserve(plan, due, prepared, base, today=today)) is None:
+            if plan["id"] == SPECIAL_DATES_PLAN_ID:
+                reservation = _reserve_special_dates(due, base)
+            else:
+                prepared = prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
+                if prepared is not None and not should_stop():
+                    reservation = _reserve(plan, due, prepared, base, today=today)
+            if reservation is None:
                 continue
             item_id, body = reservation
             relay.post(_ROUTE + "upsert", body, timeout=8)

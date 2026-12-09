@@ -12,9 +12,11 @@ from time import sleep
 
 from core.bg_tasks import enqueue_bg_notification
 from core.cron_plans import collect_due_plans, update_plan_progress
-from core.i18n import get_lang
+from core.i18n import get_lang, t
 from core.paths import get_data_dir
 from core.schedule import outbox_sync
+from core.schedule.special_dates_delivery import format_special_dates_alerts
+from core.special_dates import collect_due_alerts
 from core.tenant_media import trim_message
 from app.style.delivery import visual_cache_dir
 from app.style.policy import resolve_turn_style_policy
@@ -97,6 +99,21 @@ def prepare_plan_delivery(
     )
 
 
+def tick_special_dates_local(now: datetime, *, data_dir: Path | None = None) -> None:
+    if (now.hour, now.minute) < (8, 35):
+        return
+    from scripts.notify_wechat import send_wechat
+
+    base = Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False)
+    alerts = outbox_sync.claim_special_dates_alerts(collect_due_alerts(now.date(), data_dir=base), now, data_dir=base)
+    if not alerts:
+        return
+    body = format_special_dates_alerts(alerts, data_dir=base)
+    enqueue_bg_notification(body, data_dir=base)
+    if not is_skill_lit("cloud.standby"):
+        send_wechat(t("special_dates.heading", data_dir=base), body)
+
+
 def tick_local_plans(
     orchestrator, should_stop, *, now: datetime | None = None, data_dir: Path | None = None, outbox_client=None,
 ) -> None:
@@ -115,6 +132,10 @@ def tick_local_plans(
         return
     outbox_sync.flush_plan_cancellations(data_dir=base, client=outbox_client)
     tick_due_reminders(notify=True)
+    try:
+        tick_special_dates_local(now, data_dir=base)
+    except (OSError, RuntimeError, ValueError):
+        _LOG.warning("Special dates scheduler tick failed")
     for due in collect_due_plans(now, base):
         if not idle():
             return

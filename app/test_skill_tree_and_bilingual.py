@@ -64,7 +64,7 @@ _EXPECTED_DEPS = {
     "cloud.standby": ["cloud.relay"],
 }
 _PERIPHERAL = ("notify_wechat", "feishu_doc", "feishu_send_or_drive", "worker_ctl", "memory_sync")
-_BASE_TOOLS = ("todo_manage", "timer_remind", "memory_recall", "memory_drawer", "session_ctl", "pc_control", "skill_forge", "capability_scout", "theme_customize", "persona_customize", "local_workspace", "media_craft")
+_BASE_TOOLS = ("todo_manage", "timer_remind", "memory_recall", "memory_drawer", "session_ctl", "pc_control", "skill_forge", "capability_scout", "theme_customize", "persona_customize", "local_workspace", "media_craft", "special_dates")
 
 # Secrets / identities are assembled so that no literal sensitive token lives in this source file.
 _SECRET_A = "sk-test-" + "A1b2C3d4E5f6G7h8"

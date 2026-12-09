@@ -42,8 +42,8 @@ _ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\
 _WORDS = re.compile(r"[^\w]+|_")
 _REPO_URL = re.compile(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+")
 _EXCLUDED = re.compile(
-    r"\b(?:awesome |tutorials?\b|courses?\b|roadmaps?\b|interviews?\b|leetcode\b|"
-    r"cheat ?sheets?\b|prompts?\b|crypto\b|trading bot\b|casino\b)"
+    r"\b(?:awesome |tutorials?\b|courses?\b|roadmaps?\b|interviews?\b|leetcode\b|cheat ?sheets?\b|prompts?\b|"
+    r"crypto\b|trading bot\b|casino\b|free tokens\b|\d+\s+free models\b|templates?\b|boilerplates?\b|starter[- ]kits?\b|curated list\b)"
 )
 _LICENSES = frozenset("""
     0BSD AGPL-3.0 APACHE-1.1 APACHE-2.0 BSD-2-CLAUSE BSD-3-CLAUSE BSL-1.0 CC0-1.0
@@ -253,7 +253,8 @@ def _upstream_cards(
             if adopted and _words(adopted) in haystack:
                 continue
             key = f"upstream:{tool}:{version}:{shim['id']}"
-            score = (verified, len(keywords))
+            newer = bool(installed and (rel_ver := _semver_tuple(version)) and rel_ver > installed)
+            score = radar_filter.upstream_card_score(line, keywords, verified=verified, newer_upstream=newer)
             if key in matched and score <= matched[key][0]:
                 continue
             title = f"官方 {tool} {version} 涉及{shim['domain']}"

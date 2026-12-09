@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 TOOL_DOMAINS = {
-    "desk_schedule": frozenset({"todo_manage", "timer_remind", "plan_schedule"}),
+    "desk_schedule": frozenset({"todo_manage", "timer_remind", "plan_schedule", "special_dates"}),
     "memory_vault": frozenset({"memory_drawer", "memory_recall", "memory_sync"}),
     "workspace_media": frozenset({"local_workspace", "media_craft"}),
     "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
@@ -19,6 +19,8 @@ _PATTERNS = {
     for domain, pattern in {
         "desk_schedule": (
             r"待办|闹钟|提醒|顺延|计时|定时|计划|倒计时|排程|每天|每周|工作日|"
+            r"生日|纪念日|忌日|节日|阴历|农历|阳历|过节|母亲节|父亲节|情人节|七夕|中秋|春节|除夕|"
+            r"\b(?:birthday|anniversary|holiday|lunar|festival)\b|"
             r"\b(?:to-?do|remind(?:er)?|alarm|timer|schedule|daily|weekly|defer|plan)s?\b"
         ),
         "memory_vault": (

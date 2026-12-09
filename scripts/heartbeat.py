@@ -31,6 +31,9 @@ from core.identity import get_agent_display_name, get_owner_title
 from app.config import load_dotenv  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
 from core.settings import get_ssh_key_path  # noqa: E402
+from core.schedule.outbox_sync import claim_special_dates_alerts  # noqa: E402
+from core.schedule.special_dates_delivery import format_special_dates_alerts  # noqa: E402
+from core.special_dates import collect_due_alerts, manage_special_dates  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.mail_watch import get_pending_followups_for_brief, resolve_pending_followups  # noqa: E402
 from scripts.memory_guard import atomic_write_text, run_memory_guard  # noqa: E402
@@ -38,7 +41,7 @@ from scripts.memory_index import sync_index  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 CREATE_NO_WINDOW = 0x08000000
-SYNC_ALLOWLIST = ("dashboard/TODAY.md", "memory/vault", "memory/inbox.md", "memory/reminders.json")
+SYNC_ALLOWLIST = ("dashboard/TODAY.md", "memory/vault", "memory/inbox.md", "memory/reminders.json", "memory/special_dates.json")
 
 TODAY_FILE = get_dashboard_dir() / "TODAY.md"
 LIFE_VAULT = get_vault_dir() / "life.md"
@@ -303,7 +306,8 @@ def _extract_recent_todos(today: date, *, paths: tuple[Path, ...] | None = None)
     return todos[:8]
 
 
-def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = False) -> str:
+def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = False, *,
+                        record_special_dates: bool = False) -> str:
     today = today or date.today()
     todos = _extract_recent_todos(today)
     due_hits = scan_smart_deadlines(today=today, urgent_only=False)
@@ -328,6 +332,14 @@ def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = Fa
             lines.append(f"• {badge} {a.summary}")
             if a.butler_note:
                 lines.append(f"↳ {a.butler_note}")
+
+    base = _dd()
+    alerts = collect_due_alerts(today, data_dir=base)
+    if record_special_dates:
+        now = datetime.combine(today, datetime.now().time())
+        alerts = claim_special_dates_alerts(alerts, now, data_dir=base)
+    if alerts:
+        lines.append("\n" + format_special_dates_alerts(alerts, data_dir=base))
 
     pending_mails = get_pending_followups_for_brief(mark_reminded=mark_mail_reminded)
     if pending_mails:
@@ -546,6 +558,13 @@ def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *,
 
     if touched:
         append_blackbox(f"提醒策略调整 ({mode})", "\n".join(f"- {t}" for t in touched))
+    if mode == "ack" and not local_only:
+        try:
+            result = manage_special_dates("ack", data_dir=_dd(), target=keyword, due_only=True)
+        except ValueError:
+            pass
+        else:
+            touched.append(result["title"])
     return touched
 
 
@@ -558,18 +577,27 @@ def run_heartbeat(stateless: bool = False, urgent_only: bool = False) -> tuple[b
         for alert in gres.get("alerts", []):
             findings.append(f"[记忆超限] {alert}")
 
-    for a in scan_smart_deadlines(today=date.today(), urgent_only=urgent_only):
+    now = datetime.now()
+    for a in scan_smart_deadlines(today=now.date(), urgent_only=urgent_only):
         line = f"[{a.cadence_tag}] {a.summary}"
         if a.butler_note:
             line += f"\n  ↳ {a.butler_note}"
         findings.append(line)
 
-    if not findings:
-        return False, []
-
+    base = _dd()
+    alerts = collect_due_alerts(now.date(), data_dir=base)
+    if urgent_only:
+        alerts = [alert for alert in alerts if not alert["builtin"] and alert["delta"] == 0]
     if not stateless:
-        append_blackbox("Heartbeat 触发提醒", "\n".join(f"- {item}" for item in findings))
-    return True, findings
+        alerts = claim_special_dates_alerts(alerts, now, data_dir=base)
+        log_lines = [f"- {item}" for item in findings]
+        if alerts:
+            log_lines.append(f"- 重要日子与节日提醒共 {len(alerts)} 项")
+        if log_lines:
+            append_blackbox("Heartbeat 触发提醒", "\n".join(log_lines))
+    if alerts:
+        findings.append(format_special_dates_alerts(alerts, data_dir=base))
+    return bool(findings), findings
 
 
 def main() -> int:
@@ -678,7 +706,8 @@ def main() -> int:
         parser.error("--local-todos 需要指定待办动作")
 
     if args.brief:
-        body = build_morning_brief(mark_mail_reminded=bool(args.notify))
+        body = build_morning_brief(mark_mail_reminded=bool(args.notify),
+                                   record_special_dates=bool(args.notify and not args.stateless))
         print(body)
         if args.notify:
             ok, detail = send_wechat(f"{get_agent_display_name()} 每日晨报", body)

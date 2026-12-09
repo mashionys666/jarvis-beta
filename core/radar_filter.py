@@ -31,7 +31,16 @@ _UI_VISUAL = re.compile(
     r"tui\.max_conversation_width|keyboard shortcuts|shortcut guide|copying wrapped prose|leading left margin|"
     r"syntax-highlighting and diff-computation Web Workers|composer text nodes)\b|(?<!\w)/theme\b", re.I,
 )
+_NON_WINDOWS_ONLY = re.compile(
+    r"\bon\s+(?:Unix|macOS|Linux|Googlebooks?)\b|\b(?:Xcode|iTerm2|Googlebook|macOS\s+/dev/tty|bwrap|landlock)\b",
+    re.I,
+)
+_WINDOWS_MENTION = re.compile(r"\b(?:Windows|Win32|PowerShell|cmd\.exe|conhost)\b", re.I)
 _RELEASE_NUMBER = re.compile(r"(?<!\w)(?:v?\d+(?:[.-]\d+)+(?:[-+][\w.-]+)?|\d+)(?!\w)", re.I)
+
+
+def is_non_windows_noise(text: str) -> bool:
+    return bool(_NON_WINDOWS_ONLY.search(text) and not _WINDOWS_MENTION.search(text))
 
 
 def is_internal_defer_fix(text: str) -> bool:
@@ -49,7 +58,7 @@ def is_maintenance_noise(text, *, labels=(), author="") -> bool:
     return bool(
         author.removesuffix("[bot]") in {"dependabot", "renovate"} or author.endswith("[bot]")
         or label_names & {"test", "testing", "ci", "dependencies"}
-        or _PREFIX.match(text) or _TEST_ONLY.search(text) or is_pure_ui_noise(text)
+        or _PREFIX.match(text) or _TEST_ONLY.search(text) or is_pure_ui_noise(text) or is_non_windows_noise(text)
     )
 
 
@@ -73,6 +82,12 @@ def passes_signal_gate(text, matched_keywords, help_text="", *, verified_local_t
         _HEADLESS_SIGNAL.search(text) or verified_local_token or any(token_in_help(token, help_text) for token in extract_cli_tokens(text))
         or bool(_CHANGE.search(text) and not _INTERNAL.match(text.strip()))
     )
+
+
+def upstream_card_score(line: str, keywords: list[str], *, verified: bool, newer_upstream: bool) -> tuple:
+    has_tok = bool(extract_cli_tokens(line))
+    is_feat = bool(_CHANGE.search(line) and not _INTERNAL.match(line.strip()))
+    return (verified or (newer_upstream and has_tok), is_feat, len(keywords), has_tok)
 
 
 def pending_cards(cards, logs, now):

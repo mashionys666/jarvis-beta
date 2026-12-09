@@ -30,6 +30,7 @@ from core.peer_settings import get_relay_settings  # noqa: E402
 from core.settings import get_setting, load_config_toml  # noqa: E402
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
 from core.tool_tree import prune_api_tools_for_turn  # noqa: E402
+from core.special_dates import CALENDARS, COUPLE_MODES, KINDS, RELATIONS, STORE_PATH, manage_special_dates
 from core.file_store import sha256_file  # noqa: E402
 from core.tool_audit import record_tool_call  # noqa: E402
 
@@ -44,6 +45,10 @@ class AtomicTool:
 
 _PLAN_PURPOSE = "长期周期计划与每日动态生成调度（如：每天8点循序渐进讲一个硬件案例、元旦起每天9点提醒背单词、每天13:30生成六级长难句训练，支持设起始日期 start_date、记录阶段进度 progress，以及用户没学会/忙碌时 defer 顺延一天）。凡遇用户制定每日/每周定时提醒或动态生成学习/工作计划，必须调用本工具落盘！"
 _PLAN_PURPOSE_EN = "Schedule daily or weekly study, work and reminders, with a future start_date, current progress and deferral. Call this tool whenever the user schedules a recurring reminder or a plan that generates fresh content."
+
+
+_SPECIAL_DATES_PURPOSE = "记录和管理公历或农历生日、纪念日、忌日与节日。确认某个日期后，本次停催，下一年恢复。"
+_SPECIAL_DATES_PURPOSE_EN = "Manage solar or Chinese lunar birthdays, anniversaries, memorials and holiday reminders. Acknowledge the upcoming occurrence to stop reminders for that year."
 
 
 # 正交原子动作集：数量仅随“能力种类”增长，绝不随“遇到的场景”增长
@@ -110,6 +115,17 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
         command='py -3 scripts/worker_ctl.py [status | start | stop | restart | kill | pause | resume | clear-queue | dispatch --kind <your_skill> [--file "<输入文件>" | --url "<链接>"] | set-quota --codex <N> --neon <M> | approve <ID> | reject <ID> --reason "<原因>" | push-ledger | sync-dlp-hashes]',
     ),
     AtomicTool(
+        name="special_dates",
+        purpose=_SPECIAL_DATES_PURPOSE,
+        command='py -3 core/special_dates.py [add --title "<名称>" --month <1-12> --day <1-31> '
+                '[--calendar solar|lunar] [--kind birthday|anniversary|memorial|custom] '
+                '[--relation self|partner|mother|father|family|friend|work|other] [--year <YYYY>] '
+                '[--leap-month] [--lead-days 7,3,0] [--note "<备注>"] | list | upcoming [--days 45] | '
+                'ack --target "<名称或ID>" | remove --target "<名称或ID>" | '
+                'mute-holiday --holiday "<节日>" [--unmute] | '
+                'set-prefs [--couple-holidays auto|on|off] [--builtins on|off]]',
+    ),
+    AtomicTool(
         name="plan_schedule",
         purpose=_PLAN_PURPOSE,
         command='py -3 scripts/plan_ctl.py [add --title "<标题>" --schedule daily@08:00 --mode <agent_prompt|static_remind> --prompt "<内容>" [--start-date YYYY-MM-DD] [--progress "<进度>"] | list | defer --target "<ID或标题>" [--days 1] | pause/resume/remove --target "<ID或标题>" | update-progress --target "<ID或标题>" --progress "<进度>"]',
@@ -172,6 +188,7 @@ PURPOSE_EN: dict[str, str] = {
     "capability_scout": "Capability-gap self-iteration: when no tool can do what the boss asks, log the gap and research feasibility in the background (same topic within 30 days returns the earlier verdict)",
     "worker_ctl": "One-way absolute control over the isolated Jarvis-Worker twin (numeric status, start/restart, graceful stop or kill, pause/resume, clear queue, quota allocation, dispatch configured pipeline jobs, approve/reject tickets, push ledger; responses pass a strict anti-injection numeric whitelist)",
     "plan_schedule": _PLAN_PURPOSE_EN,
+    "special_dates": _SPECIAL_DATES_PURPOSE_EN,
     "peer_send": "List paired butlers or stage a draft for the specified recipient when explicitly requested. Return the stage output verbatim on the last line for the desktop confirmation preview.",
     "timer_remind": "Minute-level countdowns, fixed-time alarms and recurring reminders (fills the gap of todo_manage handling day-level deadlines only), local and cloud 24h on-time pushes",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
@@ -382,6 +399,26 @@ TOOL_SPECS = {
         {"content": _text("Single-line task description."), "date": _DATE, "keyword": _KEYWORD,
          "tier": _enum("Deadline urgency.", "soft", "hard")},
     ),
+    "special_dates": ToolSpec(
+        "core/special_dates.py", ("重要日子与节日", "Special dates and holidays"),
+        (_SPECIAL_DATES_PURPOSE, _SPECIAL_DATES_PURPOSE_EN),
+        {"add": ("title", "month", "day"), "list": (), "upcoming": (), "ack": ("target",),
+         "remove": ("target",), "mute_holiday": ("holiday",), "set_prefs": ()},
+        {"title": _text("Single-line title.", limit=200), "month": _int("Month.", 1, 12),
+         "day": _int("Day of month.", 1, 31), "calendar": _enum("Calendar, defaults to solar.", *CALENDARS),
+         "kind": _enum("Type of special date.", *KINDS), "relation": _enum("Relationship.", *RELATIONS),
+         "year": _int("Original year, 1900–2100, or 0 if unknown.", 0, 2100),
+         "leap_month": {"type": "boolean", "description": "Use the lunar leap month when available."},
+         "lead_days": {"description": "Up to five lead stages from 0 to 30. Supply 0 for day-of reminders.",
+                       "anyOf": [{"type": "array", "items": _int("Days before the event.", 0, 30)},
+                                 {"type": "string", "maxLength": 120}]},
+         "note": {**_text("Private note.", limit=2000), "minLength": 0},
+         "days": _int("Upcoming date horizon, defaults to 45.", 1, 366), "target": _KEYWORD,
+         "holiday": _text("Built-in holiday ID or name.", limit=200),
+         "muted": {"type": "boolean", "description": "Mute the holiday (true by default) or unmute it."},
+         "builtins_enabled": {"type": "boolean", "description": "Enable built-in holiday reminders."},
+         "couple_holidays": _enum("How romantic holidays are activated.", *COUPLE_MODES)},
+    ),
     "plan_schedule": ToolSpec(
         "scripts/plan_ctl.py",
         ("长期周期计划", "Recurring plans"),
@@ -520,6 +557,10 @@ _OPTIONAL_FIELDS = {
     ("theme_customize", "set"): ("preset", "color"),
     ("todo_manage", "add"): ("date", "tier"),
     ("timer_remind", "list"): ("all",),
+    ("special_dates", "add"): ("calendar", "kind", "relation", "year", "leap_month", "lead_days", "note"),
+    ("special_dates", "upcoming"): ("days",),
+    ("special_dates", "mute_holiday"): ("muted",),
+    ("special_dates", "set_prefs"): ("builtins_enabled", "couple_holidays"),
     ("plan_schedule", "add"): ("start_date", "progress"),
     ("plan_schedule", "defer"): ("days",),
     ("memory_drawer", "record"): ("drawer", "direction", "date"),
@@ -546,11 +587,13 @@ _READ_ACTIONS = {
     ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
     ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
     ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
+    ("special_dates", "list"), ("special_dates", "upcoming"),
     ("plan_schedule", "list"), ("peer_send", "list"), ("peer_ping", "probe"), ("persona_customize", "status"),
 }
 
 _CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
-_TRUSTED_READ_ACTIONS = {("worker_ctl", "status"), ("local_workspace", "list")}
+_TRUSTED_READ_ACTIONS = {("worker_ctl", "status"), ("local_workspace", "list"),
+                         ("special_dates", "list"), ("special_dates", "upcoming")}
 _DEFAULT_ACTIONS = {"peer_ping": "probe", "memory_recall": "query", "notify_wechat": "send", "theme_customize": "set"}
 _ACTION_ALIASES = {"drawers": "list", "recall": "query"}
 _FIELD_ALIASES = {
@@ -684,7 +727,7 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
     action = args.pop("action", _DEFAULT_ACTIONS.get(name))
     if not isinstance(action, str):
         raise ValueError("缺少有效的工具动作。")
-    action = action.replace("-", "_") if name == "local_workspace" else action.replace("_", "-")
+    action = action.replace("-", "_") if name in {"local_workspace", "special_dates"} else action.replace("_", "-")
     action = _ACTION_ALIASES.get(action, action)
     tool = TOOL_SPECS[name]
     if action not in tool.actions:
@@ -698,7 +741,10 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
         raise ValueError("参数与所选动作不匹配。")
     for key, value in args.items():
         schema = tool.fields[key]
-        if schema["type"] == "integer":
+        if name == "special_dates" and key == "lead_days":
+            if not isinstance(value, list) and not (isinstance(value, str) and len(value) <= 120):
+                raise ValueError("lead_days 须为整数列表或逗号分隔的字符串。")
+        elif schema["type"] == "integer":
             if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
                 raise ValueError(f"{key} 超出允许的整数范围。")
         elif schema["type"] == "boolean":
@@ -1035,10 +1081,15 @@ def execute_structured_tool(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
-            if name in {"persona_customize", "peer_ping", "local_workspace", "media_craft"}:
+            if name in {"persona_customize", "peer_ping", "local_workspace", "media_craft", "special_dates"}:
                 started = time.monotonic()
                 if name == "persona_customize":
                     data = customize_persona(action, data_dir=base, **args)
+                elif name == "special_dates":
+                    _data_path(base, STORE_PATH.as_posix())
+                    if not read_only:
+                        _data_path(base, STORE_PATH.with_suffix(".lock").as_posix())
+                    data = manage_special_dates(action, data_dir=base, **args)
                 elif name == "local_workspace":
                     from app.local_workspace import run_local_workspace
 

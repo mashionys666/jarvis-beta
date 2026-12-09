@@ -34,6 +34,11 @@ memory/context_ledger.db*
 memory/.cloud_ecs_turns.json
 memory/.cloud_context_cache.json
 memory/.dream_state.json
+memory/.special_dates_state.json
+memory/.special_dates_state.lock
+memory/special_dates.lock
+memory/.outbox_staged.json
+memory/.outbox_staged.lock
 memory/.deferred_maint.json
 memory/.lineage_seal.bin
 .agent_identity.json*
@@ -69,6 +74,7 @@ logs/ring0_audit.jsonl
 tool_audit.jsonl
 tool_audit.lock
 logs/radar_*.json
+logs/radar_*.jsonl
 logs/radar_*.lock
 logs/skill_*.json
 logs/skill_*.lock
