@@ -692,6 +692,13 @@ def _find_agy_exe() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
+def _codex_npm_command(path: Path, data_dir: Path | str | None) -> list[str] | None:
+    codex_js = path / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    if codex_js.is_file() and (node := find_node_exe(data_dir=data_dir)) and Path(node).is_file():
+        return [node, str(codex_js)]
+    return None
+
+
 def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
     env = refresh_windows_path_env(data_dir=data_dir)
     managed = find_managed_codex_cmd(data_dir)
@@ -707,15 +714,17 @@ def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
     for name in ("codex.cmd", "codex"):
         found = shutil.which(name, path=path)
         if found:
+            shim = Path(found)
+            if shim.suffix.lower() in {".cmd", ".bat"} and shim.is_file():
+                return _codex_npm_command(shim.parent, data_dir) or [found]
             return [found]
     if appdata := os.environ.get("APPDATA"):
         npm_root = Path(appdata) / "npm"
+        if direct := _codex_npm_command(npm_root, data_dir):
+            return direct
         candidate = npm_root / "codex.cmd"
         if candidate.is_file():
             return [str(candidate)]
-        codex_js = npm_root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-        if codex_js.is_file() and (node := find_node_exe(data_dir=data_dir)):
-            return [node, str(codex_js)]
     return managed
 
 

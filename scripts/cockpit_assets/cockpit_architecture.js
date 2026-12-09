@@ -1,9 +1,15 @@
 
 /* === 4. 双语热切换 · 能力矩阵 · 实时架构蓝图 === */
 const BUNDLES = {};
-BUNDLES[DATA.lang || 'zh-CN'] = { skillMatrix: DATA.skillMatrix || [], archGraph: DATA.archGraph || { layers: [], edges: [], stats: {} } };
+BUNDLES[DATA.lang || 'zh-CN'] = {
+  skillMatrix: DATA.skillMatrix || [], skillGuides: DATA.skillGuides || {},
+  archGraph: DATA.archGraph || { layers: [], edges: [], stats: {} }
+};
 if (DATA.altBundle && DATA.altBundle.lang) {
-  BUNDLES[DATA.altBundle.lang] = { skillMatrix: DATA.altBundle.skillMatrix || [], archGraph: DATA.altBundle.archGraph || { layers: [], edges: [], stats: {} } };
+  BUNDLES[DATA.altBundle.lang] = {
+    skillMatrix: DATA.altBundle.skillMatrix || [], skillGuides: DATA.altBundle.skillGuides || {},
+    archGraph: DATA.altBundle.archGraph || { layers: [], edges: [], stats: {} }
+  };
 }
 
 const X_I18N = {
@@ -155,9 +161,88 @@ function skillCardHtml(s) {
       `<div class="sk-actions">${saveBtn}<button class="sk-btn pri" onclick="probeSkill('${sid}')">${esc(uiT('skills.verify_btn'))}</button></div>` +
       `<div id="skRes_${sid}">${skResultHtml(s.id)}</div></div>`;
   }
+  const tutorial = `<button type="button" class="sk-btn sk-guide-launch" onclick="openSkillGuide('${sid}')">${esc(uiT('skills.guide_btn'))}</button>`;
   return `<div class="sk-card ${s.state === 'LIT' ? 'lit' : ''} ${skFocus === s.id ? 'focus' : ''}" id="skCard_${sid}">` +
     `<div class="sk-head" onclick="toggleSkill('${sid}')"><div><div class="sk-name">${esc(s.title)}</div><div class="sk-sub">${esc(s.summary || s.subtitle)}</div></div>` +
-    `<span class="tag ${skStateClass(s.state)}">${esc(stLabel)}</span></div>${body}</div>`;
+    `<span class="tag ${skStateClass(s.state)}">${esc(stLabel)}</span></div>${tutorial}${body}</div>`;
+}
+
+
+function skillGuideHtml(guide, fields) {
+  const steps = guide.steps.map(step => {
+    const shot = step.has_image && step.image_url
+      ? `<button type="button" class="sk-guide-shot" onclick="zoomSkillGuideImage(this.querySelector('img'))">
+          <img src="${esc(step.image_url)}" alt="${esc(step.title)}" onerror="this.closest('button').remove()">
+          <span>${esc(uiT('skills.guide_zoom_hint'))}</span>
+        </button>` : '';
+    const badges = step.fields.map(key => {
+      const field = fields.find(f => f.key === key);
+      return `<span class="sk-guide-field">${field ? esc(field.label) + ' ' : ''}<code>${esc(key)}</code></span>`;
+    }).join('');
+    return `<li><h4>${esc(step.title)}</h4><p>${esc(step.detail)}</p>${shot}
+      <div class="sk-guide-locator"><strong>${esc(uiT('skills.guide_locator_label'))}</strong>📍 ${esc(step.locator)}</div>
+      ${badges ? `<strong class="sk-guide-field-label">${esc(uiT('skills.guide_fields_label'))}</strong><div class="sk-guide-fields">${badges}</div>` : ''}
+    </li>`;
+  }).join('');
+  const links = guide.links.map(link => `<a href="${esc(link.url)}" target="_blank" rel="noopener noreferrer"
+    title="${esc(uiT('skills.guide_open_portal'))}">${esc(link.label)} ↗</a>`).join('');
+  const tips = guide.tips.map(tip => `<li>${esc(tip)}</li>`).join('');
+  return `<h3>${esc(guide.title)}</h3><p>${esc(guide.intro)}</p>
+    <div class="sk-guide-meta"><span>${esc(guide.estimated_time)}</span>${links}</div>
+    <ol class="sk-guide-steps">${steps}</ol>
+    <h4>${esc(uiT('skills.guide_tips_title'))}</h4><ul>${tips}</ul>`;
+}
+
+let skGuideRequest = 0;
+
+async function openSkillGuide(id) {
+  const lang = CUR_LANG;
+  const modal = document.getElementById('skillGuideModal');
+  const content = document.getElementById('skGuideContent');
+  const fields = (DATA.skillMatrix || []).find(skill => skill.id === id)?.fields || [];
+  const guide = BUNDLES[lang]?.skillGuides?.[id] || DATA.skillGuides?.[id];
+  const request = ++skGuideRequest;
+  document.getElementById('skGuideFill').onclick = () => focusSkillConfiguration(id);
+  content.innerHTML = guide ? skillGuideHtml(guide, fields) : '';
+  if (guide && !modal.open) modal.showModal();
+  content.scrollTop = 0;
+
+  if (isLive()) {
+    try {
+      const query = new URLSearchParams({ skill_id: id, lang });
+      const { ok, data } = await apiCall(`/api/skills/guide?${query}`);
+      if (ok && data.guide && request === skGuideRequest && lang === CUR_LANG && (modal.open || !guide)) {
+        const html = skillGuideHtml(data.guide, fields);
+        if (!guide || JSON.stringify(data.guide) !== JSON.stringify(guide)) content.innerHTML = html;
+        if (!modal.open) modal.showModal();
+      }
+    } catch (_) {}
+  }
+}
+
+function zoomSkillGuideImage(image) {
+  if (!image?.naturalWidth) return;
+  const modal = document.getElementById('skillGuideZoomModal');
+  const zoom = document.createElement('img');
+  zoom.alt = image.alt;
+  zoom.onerror = () => { if (modal.open) modal.close(); };
+  zoom.src = image.src;
+  document.getElementById('skGuideZoomImage').replaceChildren(zoom);
+  modal.showModal();
+}
+
+function focusSkillConfiguration(id) {
+  document.getElementById('skillGuideModal').close();
+  const needsRender = !skExpanded.has(id);
+  skExpanded.add(id);
+  let card = document.getElementById('skCard_' + id);
+  if (!card) {
+    openDrawer('kit');
+  } else if (needsRender) {
+    renderSkillsDrawer();
+  }
+  card = document.getElementById('skCard_' + id);
+  card?.querySelector('.sk-inp')?.focus();
 }
 
 function renderSkillsDrawer() {

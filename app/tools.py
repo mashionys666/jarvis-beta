@@ -1078,6 +1078,7 @@ def execute_structured_tool(
             process = subprocess.run(
                 [launcher, *python_args, str(executable), *argv], cwd=str(_ROOT), shell=False, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=100 if name == "notify_wechat" else 30, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
             result = _tool_result("error", "工具执行超时，请先核对操作状态。")

@@ -118,6 +118,17 @@ def _parse_budget_env(
         return default_val
 
 
+def codex_windows_exec_args() -> list[str]:
+    """Disable the Codex startup paths that can open a console on Windows."""
+    if os.name != "nt":
+        return []
+    return [
+        "-c", "features.shell_snapshot=false",
+        "-c", "features.shell_snapshot_v2=false",
+        "-c", "features.unified_exec_tty=false",
+    ]
+
+
 class ButlerPolicy(OrchestraPolicy):
     """Main Butler security & runtime policy bound to ``core.OrchestraEngine``."""
 
@@ -331,6 +342,7 @@ class ButlerPolicy(OrchestraPolicy):
             sandbox_mode,
             "-c",
             f'model_reasoning_effort="{eff}"',
+            *codex_windows_exec_args(),
             "-C",
             str(ROOT_DIR),
             "-m",

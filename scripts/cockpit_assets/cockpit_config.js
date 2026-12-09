@@ -275,13 +275,17 @@ if (brandTitleEl) {
   });
 }
 
+function devVerifyText(text) {
+  return String(text || '').replace(/动态口令[验]证器|\b2[F]A\b/gi, '两步验证');
+}
+
 async function openDevVerifyModal() {
   try {
     const { ok, data } = await apiCall('/api/lineage/status');
     if (ok) {
       devVerifyState.enrolled = Boolean(data.enrolled || data.totp_bound);
       devVerifyState.verified = Boolean(data.verified || data.creator_verified);
-      devVerifyState.statusLabel = data.status_label || (devVerifyState.enrolled ? '已绑定动态口令验证器' : '未绑定动态口令验证器');
+      devVerifyState.statusLabel = devVerifyText(data.status_label);
       devVerifyState.enrollChallenge = data.enroll_challenge || '';
       applyTheme(devVerifyState.verified ? 'sovereign' : 'standard');
     }
@@ -311,7 +315,7 @@ function closeDevVerifyModal() {
 function renderDevVerifyModal() {
   if (!devVerifyBox) return;
   const stBadgeCls = devVerifyState.enrolled ? 'ok' : 'warn';
-  const stBadgeTxt = devVerifyState.statusLabel || (devVerifyState.enrolled ? '已绑定动态口令验证器' : '未绑定动态口令验证器');
+  const stBadgeTxt = devVerifyState.statusLabel || (devVerifyState.enrolled ? '两步验证已启用' : '两步验证未启用');
   const fbHtml = devVerifyState.feedbackMsg
     ? `<div class="test-res ${devVerifyState.feedbackOk ? 'ok' : 'err'}" style="display:block;margin-bottom:10px;">${esc(devVerifyState.feedbackMsg)}</div>`
     : '';
@@ -368,7 +372,7 @@ function renderDevVerifyModal() {
 
   devVerifyBox.innerHTML = `
     <div class="cfg-row" style="margin-bottom:6px;">
-      <div class="auth-title" style="margin:0;">身份校验（2FA）</div>
+      <div class="auth-title" style="margin:0;">身份校验（两步验证）</div>
       <span class="tag ${stBadgeCls}">${esc(stBadgeTxt)}</span>
     </div>
     <div class="auth-sub" style="margin-bottom:12px;">仅用于原作者归属印记与老搭档交流语态共鸣；每个实例的当前使用者（Boss）始终保有最高控制与定制权。</div>
@@ -409,9 +413,9 @@ async function submitDevConfirm() {
   devVerifyState.rebindExpanded = false;
   devVerifyState.enrolled = true;
   devVerifyState.verified = true;
-  devVerifyState.statusLabel = '已绑定动态口令验证器 · 当前会话已校验';
+  devVerifyState.statusLabel = '两步验证已启用 · 当前会话已校验';
   devVerifyState.feedbackOk = true;
-  devVerifyState.feedbackMsg = data.message || '动态口令验证器绑定成功';
+  devVerifyState.feedbackMsg = devVerifyText(data.message) || '两步验证绑定成功';
   applyTheme('sovereign');
   void hydrateLiveOverview();
   renderDevVerifyModal();
@@ -424,7 +428,7 @@ async function submitDevVerify() {
   devVerifyState.feedbackMsg = ok ? (data.message || '开发者身份校验通过') : (data.error || '动态码校验未通过');
   if (ok) {
     devVerifyState.verified = true;
-    devVerifyState.statusLabel = '已绑定动态口令验证器 · 当前会话已校验';
+    devVerifyState.statusLabel = '两步验证已启用 · 当前会话已校验';
     applyTheme('sovereign');
     void hydrateLiveOverview();
   }

@@ -312,6 +312,8 @@ def _sync_to_cloud(action: str, detail: str) -> None:
             cwd=str(ROOT_DIR),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=25,
         )
     except Exception:

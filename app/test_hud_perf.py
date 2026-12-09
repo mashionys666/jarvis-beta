@@ -1,6 +1,7 @@
 """Performance & regression tests for Jarvis HUD layered particle orb and Win32 taskbar helpers."""
 from __future__ import annotations
 
+import gc
 import py_compile
 import sys
 import time
@@ -18,6 +19,9 @@ from app.config import HudSettings  # noqa: E402
 
 
 class TestHudPerfAndOrb(unittest.TestCase):
+    def tearDown(self) -> None:
+        gc.collect()
+
     def test_hud_compiles_cleanly(self) -> None:
         py_compile.compile(str(ROOT / "app" / "jarvis_hud.py"), doraise=True)
 

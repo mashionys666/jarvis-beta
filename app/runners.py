@@ -21,7 +21,7 @@ from app import config
 from app.api_tool_loop import plain_api_reply, run_api_tool_loop
 from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
 from app.game_guard import run_agy_async as _native_run_agy_async
-from app.policy import ButlerPolicy
+from app.policy import ButlerPolicy, codex_windows_exec_args
 from app.router import RouteDecision
 from app.transcript import format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
@@ -130,7 +130,10 @@ def _codex_persona_args(model: str) -> list[str]:
     # characters literal so astral characters never become surrogate escapes.
     text = compile_persona(model_hint=model).text
     instructions = json.dumps(text, ensure_ascii=False).replace("\x7f", r"\u007f")
-    return ["-c", 'personality="none"', "-c", 'service_tier="priority"', "-c", f"developer_instructions={instructions}"]
+    return [
+        "-c", 'personality="none"', "-c", 'service_tier="priority"',
+        "-c", f"developer_instructions={instructions}", *codex_windows_exec_args(),
+    ]
 
 
 class AgyRunner:

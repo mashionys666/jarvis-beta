@@ -21,7 +21,7 @@ from scripts.privacy_scan import is_link, public_files, run_privacy_scan  # noqa
 
 INCLUDE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", "docs", ".agents", ".github")
 INCLUDE_FILES = (".env.example", ".gitignore", ".gitattributes", "AGENTS.md", "requirements.txt",
-                 "jarvis_ctl.py", "打开全息总览.vbs", "启动Jarvis助手.vbs", "一键安装启动_Setup.bat")
+                 "jarvis_ctl.py", "打开全息总览.vbs", "启动Jarvis助手.vbs", "一键安装启动_Setup.bat", "一键安装启动_Setup.vbs")
 EXCLUSION_MANIFEST = ".public-export-excludes"
 BUSINESS_EXCLUSIONS = frozenset(
     line.strip() for line in (ROOT_DIR / EXCLUSION_MANIFEST).read_text(encoding="utf-8").splitlines()
@@ -201,7 +201,8 @@ def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwri
     if init_git:
         try:
             r = subprocess.run(["git", "init", "-b", "main"], cwd=str(target),
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, encoding="utf-8", timeout=60,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             git_ok = r.returncode == 0
         except (OSError, subprocess.SubprocessError):
             git_ok = False

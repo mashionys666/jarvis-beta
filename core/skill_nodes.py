@@ -840,7 +840,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="memory.sync", tier=1,
         title=("记忆同步", "Memory Sync"),
-        summary=("把记忆胶囊通过 Git 同步到你自己的仓库。", "Sync memory capsules to your own Git repository."),
+        summary=("把记忆条目通过 Git 同步到你自己的仓库。", "Sync memory records to your own Git repository."),
         guide=(
             ("创建一个私有 Git 仓库用于存放记忆。", "填入仓库远端地址，或将 MEMORY_SYNC_ENABLED 设为 1。", "点击「探测」检查 git 与远端。"),
             ("Create a private Git repository for your memory.", "Enter the remote URL, or set MEMORY_SYNC_ENABLED to 1.", "Press Probe to check git and the remote."),
@@ -862,7 +862,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         fields=(
             _F("WORKER_CONTROL_TOKEN", "Worker 控制令牌", "Worker control token", secret=True),
             _F("JARVIS_WORKER_ROOT", "Worker 根目录", "Worker root", required=False, aliases=("JARVIS_WORKER_HOME",)),
-            _F("JARVIS_SANDBOX_ROOT", "沙箱目录", "Sandbox root", required=False),
+            _F("JARVIS_SANDBOX_ROOT", "沙盒目录", "Sandbox root", required=False),
         ),
         exposed_tools=("worker_ctl",), configured=_worker_configured, probe=_probe_worker,
     ),

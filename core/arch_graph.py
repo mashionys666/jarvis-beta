@@ -305,7 +305,7 @@ _CARDS: dict[str, tuple[str, str, str, str]] = {
     "shell_bus": ("本地总线 · 移动入口 · 双语引擎", "Auth Bus, Mobile Ingress & Bilingual Engine", "命名管道鉴权总线与双语文案", "Authenticated local bus and locale engine"),
     "brain_slots": ("六档模型槽位", "Six Routing Slots", "实时读取当前生效的主备模型", "Live primary and fallback models"),
     "brain_runners": ("路由与多协议执行器", "Routing & Multi-Protocol Runners", "路由、后端与模型同步", "Routing, backends and model sync"),
-    "mem_capsules": ("记忆条目", "Memory Records", "今日看板、画像、规则与领域档案", "Dashboard, profile, rules and reference records"),
+    "mem_records": ("记忆条目", "Memory Records", "今日看板、画像、规则与领域档案", "Dashboard, profile, rules and reference records"),
     "mem_drawers": ("记忆抽屉与账本", "Drawers & Ledger", "树状抽屉、上下文账本与自净脚本", "Memory tree, context ledger and upkeep scripts"),
     "skills_t0": ("Tier 0 · 本地基石", "Tier 0 · Local Foundation", "克隆即用", "Ready after clone"),
     "skills_t1": ("Tier 1 · 免服务器轻量技能", "Tier 1 · Serverless Skills", "仅需账号或令牌", "Needs only accounts or tokens"),
@@ -386,7 +386,7 @@ _EDGES: list[tuple[str, str, str, str, str]] = [
     ("shell_desktop", "brain_slots", "solid", "提问", "prompts"),
     ("shell_bus", "brain_slots", "solid", "消息", "messages"),
     ("brain_slots", "brain_runners", "solid", "调度", "dispatch"),
-    ("brain_runners", "mem_capsules", "solid", "读写记忆", "memory I/O"),
+    ("brain_runners", "mem_records", "solid", "读写记忆", "memory I/O"),
     ("brain_runners", "mem_drawers", "solid", "检索", "recall"),
     ("brain_runners", "skills_t0", "solid", "调用能力", "invoke"),
     ("ring0_seal", "brain_runners", "solid", "守护", "guard"),
@@ -529,8 +529,8 @@ def _build_layers(
                 path=rel,
             )
         )
-    cards["mem_capsules"] = _card(
-        "mem_capsules", lang, status="ok" if cap_children else "dormant",
+    cards["mem_records"] = _card(
+        "mem_records", lang, status="ok" if cap_children else "dormant",
         badge=str(len(cap_children)), expanded=True, children=cap_children,
     )
 
@@ -714,7 +714,7 @@ def _build_layers(
     layout = {
         "layer_shell": ["shell_desktop", "shell_bus"],
         "layer_brain": ["brain_slots", "brain_runners"],
-        "layer_memory": ["mem_capsules", "mem_drawers"],
+        "layer_memory": ["mem_records", "mem_drawers"],
         "layer_skills": ["skills_t0", "skills_t1", "skills_t2"],
         "layer_ring0": ["ring0_seal", "ring0_evolve"],
         "layer_cloud_worker": ["cloud_relay", "worker_studio"],
@@ -758,7 +758,7 @@ def _public_layers(lang: str, blueprint: dict[str, Any]) -> list[dict[str, Any]]
     groups = (
         ("interaction", "交互入口", "Interaction", (("shell_desktop", "channels"), ("shell_bus", "receive"))),
         ("brain", "理解与选脑", "Brain & routing", (("brain_slots", "brain"), ("brain_runners", "voice"))),
-        ("memory", "记忆与计划", "Memory & planning", (("mem_capsules", "recall"), ("mem_drawers", "planner"))),
+        ("memory", "记忆与计划", "Memory & planning", (("mem_records", "recall"), ("mem_drawers", "planner"))),
         ("skills", "能力与执行", "Skills & execution", (("skills_t0", "skills"), ("skills_t1", "execute"), ("skills_t2", "reply"))),
         ("local", "本地管家", "Local butler", (("local_base", "core"), ("local_reply", "reply"))),
         ("links", "伙伴与工坊", "Peers & studio", (("cloud_relay", "peers"), ("worker_studio", "worker"))),

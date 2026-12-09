@@ -38,6 +38,7 @@ from core.i18n import LOCALES_DIR, get_lang, normalize_lang  # noqa: E402
 from core.settings import tomllib  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir  # noqa: E402
 from core.settings import get_cloud_host, get_worker_root  # noqa: E402
+from core.skill_guides import get_all_skill_guides  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
 from core.user_theme import render_custom_cockpit_css  # noqa: E402
 from core.watergate import (  # noqa: E402
@@ -422,7 +423,7 @@ def _read_safe_memory_tree_snapshot() -> dict[str, Any] | None:
 
 
 _UI_LANGS: tuple[str, ...] = ("zh-CN", "en")
-_PREPARED_BUNDLES = frozenset({"archGraph", "skillMatrix", "altBundle"})
+_PREPARED_BUNDLES = frozenset({"archGraph", "skillMatrix", "skillGuides", "altBundle"})
 _STRICT_PAYLOAD_KEYS = frozenset({"overview", "uiStrings"})
 
 
@@ -435,6 +436,8 @@ def _load_ui_strings() -> dict[str, dict[str, Any]]:
                 data = tomllib.load(fh)
             ck = data.get("cockpit")
             out[lg] = dict(ck) if isinstance(ck, Mapping) else {}
+            guides = {key: value for key, value in data.get("skills", {}).items() if key.startswith("guide_")}
+            out[lg].setdefault("skills", {}).update(guides)
         except (OSError, tomllib.TOMLDecodeError):
             out[lg] = {}
     return out
@@ -489,7 +492,10 @@ def _lang_bundle(
     except Exception:
         traceback.print_exc()
         graph = {"lang": lg, "layers": [], "edges": [], "stats": {}, "error": "unavailable"}
-    return {"lang": lg, "skillMatrix": skills or [], "archGraph": graph}
+    return {
+        "lang": lg, "skillMatrix": skills or [], "archGraph": graph,
+        "skillGuides": get_all_skill_guides(lg, live_server=live_server),
+    }
 
 
 def _worker_path(*parts: str) -> Path:
@@ -628,6 +634,7 @@ def build_cockpit_html(
         "lang": eff_lang,
         "uiStrings": ui_strings,
         "skillMatrix": cur_bundle["skillMatrix"],
+        "skillGuides": cur_bundle["skillGuides"],
         "archGraph": cur_bundle["archGraph"],
         "altBundle": _lang_bundle(alt_lang, data_dir, config_path, env, slots_overview, **bundle_options),
         "scannedAt": now_str,

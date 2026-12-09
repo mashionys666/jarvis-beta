@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -9,6 +10,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
 from app.brain_config import resolve_brain_config_path, resolve_effective_slots_summary
 from app.config import ENV_FILE
@@ -19,9 +21,10 @@ from core.arch_blueprint import get_process_arch_session, update_process_arch_pr
 from core.bootstrap import _instance_flags
 from core.cockpit_overview import cockpit_brand_name, public_slots_overview
 from core.isolation_guard import Ring0IntegrityGuard
-from core.paths import get_data_dir, get_memory_dir
+from core.paths import get_data_dir, get_memory_dir, require_plain_path
 from core.release_integrity import verify_release_manifest
 from core.skill_governance import SkillProposalConflictError, decide_skill_proposal, list_skill_proposals
+from core.skill_guides import MAX_GUIDE_IMAGE_BYTES, get_all_skill_guides, get_skill_guide, resolve_guide_image_path
 from core.theme import resolve_theme
 from core.tool_audit import recent_tool_calls
 
@@ -186,11 +189,18 @@ class CockpitInboxApi:
             ("GET", "/api/radar/inbox"), ("POST", "/api/radar/scan"), ("POST", "/api/radar/decide"),
             ("GET", "/api/skills/proposals"), ("POST", "/api/skills/proposals"),
             ("POST", "/api/skills/proposals/decide"),
+            ("GET", "/api/skills/guide"), ("GET", "/api/skills/guide-image"),
             ("GET", "/api/evolve/status"), ("POST", "/api/evolve/rollback"),
             ("GET", "/api/architecture/prefs"), ("POST", "/api/architecture/prefs"),
         ):
             return False
-        if not request._check_host_and_origin(require_csrf_header=True):
+        if not request._check_host_and_origin(require_csrf_header=path != "/api/skills/guide-image"):
+            return True
+        if path == "/api/skills/guide-image":
+            self._skill_guide_image(request)
+            return True
+        if path == "/api/skills/guide":
+            self._skill_guide(request)
             return True
         if path == "/api/architecture/prefs":
             self._architecture_prefs(request)
@@ -257,6 +267,63 @@ class CockpitInboxApi:
         except (OSError, RuntimeError, ValueError):
             request._send_json(503, {"ok": False, "error": "收件箱暂不可用，请稍后再试"})
         return True
+
+    def _skill_guide(self, request: _CockpitRequestHandler) -> None:
+        query = parse_qs(urlsplit(request.path).query, keep_blank_values=True)
+        lang = query.get("lang", ["zh-CN"])[0]
+        if "skill_id" not in query:
+            request._send_json(200, {"ok": True, "guides": get_all_skill_guides(lang, root_dir=ROOT_DIR)})
+            return
+        guide = get_skill_guide(query["skill_id"][0], lang, root_dir=ROOT_DIR)
+        if guide is None:
+            request._send_json(404, {"ok": False, "error": "未找到技能教程"})
+            return
+        request._send_json(200, {"ok": True, "guide": guide})
+
+    def _skill_guide_image(self, request: _CockpitRequestHandler) -> None:
+        referer = request.headers.get("Referer")
+        if referer:
+            try:
+                source = urlsplit(referer)
+                allowed = f"{source.scheme}://{source.netloc.lower()}" in request._allowed_origins()
+            except ValueError:
+                allowed = False
+            if not allowed:
+                request._send_json(403, {"ok": False, "error": "非法图片请求来源"})
+                return
+        query = parse_qs(urlsplit(request.path).query)
+        try:
+            step = int(query.get("step", [""])[0])
+        except ValueError:
+            request._send_json(400, {"ok": False, "error": "教程步骤必须为整数"})
+            return
+        skill_id = query.get("skill_id", [""])[0]
+        image = resolve_guide_image_path(skill_id, step, root_dir=ROOT_DIR)
+        if image is not None:
+            path, mime = image
+            try:
+                with path.open("rb") as source_file:
+                    info = os.fstat(source_file.fileno())
+                    # Recheck the name and open handle in case the file was replaced.
+                    if (
+                        info.st_nlink == 1 and 1 <= info.st_size <= MAX_GUIDE_IMAGE_BYTES
+                        and os.path.samestat(info, require_plain_path(path).stat())
+                    ):
+                        body = source_file.read(info.st_size)
+                    else:
+                        body = b""
+            except (OSError, ValueError):
+                body = b""
+            if body:
+                request.send_response(200)
+                request.send_header("Content-Type", mime)
+                request.send_header("Content-Length", str(len(body)))
+                request.send_header("X-Content-Type-Options", "nosniff")
+                request.send_header("Cache-Control", "no-cache")
+                request.end_headers()
+                request.wfile.write(body)
+                return
+        request._send_json(404, {"ok": False, "error": "未找到教程截图"})
 
     def _architecture_prefs(self, request: _CockpitRequestHandler) -> None:
         request.server.touch_activity(clear_window_closed=True)

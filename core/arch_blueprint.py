@@ -392,17 +392,17 @@ _TECH = {
         ("app/session_ctl.py", "app/context_ledger.py"), ("app/test_context_ledger.py",),
     ),
     "l1": (
-        "mem_capsules", ("待办、截止日期、计时提醒与周期计划", "To-dos, due dates, timers and recurring plans"),
+        "mem_records", ("待办、截止日期、计时提醒与周期计划", "To-dos, due dates, timers and recurring plans"),
         ("未完成事项与当前启用计划的计数", "Open to-do and enabled plan counts"),
         ("scripts/heartbeat.py", "core/cron_plans.py"), ("app/test_v071_perf_voice_peer_and_plans.py",),
     ),
     "l2a": (
-        "mem_capsules", ("画像、常用规则和可选使用习惯", "Profile, standing rules and optional preferences"),
+        "mem_records", ("画像、常用规则和可选使用习惯", "Profile, standing rules and optional preferences"),
         ("每轮可取用的默认偏好与约束", "Default preferences and constraints available per turn"),
         ("app/config.py", "scripts/memory_guard.py"), ("app/test_memory_tree.py",),
     ),
     "l2b": (
-        "mem_capsules", ("主题索引、主题资料与用户请求", "Topic index, topic notes and user request"),
+        "mem_records", ("主题索引、主题资料与用户请求", "Topic index, topic notes and user request"),
         ("仅取用与当前问题匹配的主题", "Topic material relevant to the current request"),
         ("app/router.py", "scripts/memory_index.py"), ("app/test_memory_tree.py",),
     ),

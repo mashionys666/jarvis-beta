@@ -77,7 +77,8 @@ def check_for_updates(root_dir: Path = ROOT_DIR, *, repo_slug: str | None = None
         if (root_dir / ".git").exists():
             try:
                 proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root_dir, capture_output=True,
-                                      timeout=4, text=True, check=True)
+                                      timeout=4, text=True, check=True, encoding="utf-8",
+                                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
                 head = proc.stdout.strip()
             except (OSError, subprocess.SubprocessError):
                 pass

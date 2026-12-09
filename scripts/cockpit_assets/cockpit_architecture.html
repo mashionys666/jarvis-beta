@@ -1,3 +1,21 @@
+  <dialog class="sk-guide-modal" id="skillGuideModal" aria-labelledby="skGuideTitle" onkeydown="if(event.key==='Escape')event.stopPropagation()">
+    <header class="sk-guide-header">
+      <h2 id="skGuideTitle" data-ui="skills.guide_modal_title">分步配置教程</h2>
+      <form method="dialog">
+        <button type="submit" class="drawer-close" data-ui-label="skills.guide_close" aria-label="关闭">×</button>
+      </form>
+    </header>
+    <div class="sk-guide-content" id="skGuideContent"></div>
+    <footer class="sk-guide-footer">
+      <button type="button" class="sk-btn pri" id="skGuideFill" data-ui="skills.guide_fill_btn">去填写配置</button>
+    </footer>
+  </dialog>
+  <dialog class="sk-zoom-modal" id="skillGuideZoomModal" aria-label="截图" data-ui-label="skills.guide_screenshot" onkeydown="if(event.key==='Escape')event.stopPropagation()">
+    <form method="dialog">
+      <button type="submit" class="drawer-close" data-ui-label="skills.guide_close" aria-label="关闭">×</button>
+    </form>
+    <div id="skGuideZoomImage"></div>
+  </dialog>
   <div class="arch-mask" id="archMask" aria-hidden="true">
     <section class="arch-shell" role="dialog" aria-modal="true" aria-labelledby="archTitle">
       <header class="arch-hd">

@@ -30,6 +30,6 @@ def spawn_updated_cockpit(port: int) -> None:
         [find_python_cli() or sys.executable, str(server_script), "--serve-only", "--port", str(port)],
         cwd=ROOT_DIR, env=environment_for_jarvis_child(),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS) if os.name == "nt" else 0,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         close_fds=True,
     )
