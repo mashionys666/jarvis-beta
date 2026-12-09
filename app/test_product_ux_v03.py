@@ -813,6 +813,14 @@ class Win32HudTests(unittest.TestCase):
         send(hud._taskbar_hwnd, hud_win32.WM_SYSCOMMAND, hud_win32.SC_RESTORE, 0)
         self._pump_until(hud, lambda: hud._visible)
 
+        # Clicking "后台挂起" (withdraw_hud default to_tray=True) removes taskbar icon completely into system tray.
+        hud.withdraw_hud()
+        self._pump_until(hud, lambda: not hud._visible and not hud._minimizing)
+        self.assertFalse(user32.IsWindowVisible(hud._taskbar_hwnd))
+        hud.show_window()
+        self.assertTrue(user32.IsWindowVisible(hud._taskbar_hwnd))
+        self.assertFalse(user32.IsIconic(hud._taskbar_hwnd))
+
     def test_authenticated_quit_exits_hud_loop(self):
         from jarvis_ctl import try_ipc_control_hud
 

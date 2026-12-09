@@ -303,7 +303,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
         if start_hidden:
             self.root.withdraw()
-            self._set_taskbar_minimized(True)
+            self._set_taskbar_minimized(True, hide=True)
             self.root.after(220, _trim_working_set)
         else:
             self.root.after(60, self.show_window)
@@ -506,7 +506,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._taskbar_win, self._taskbar_hwnd = create_taskbar_proxy(self.root, ico_path, self.quit_app)
             self._taskbar_win.title(self.agent_name)
             self._syscmd_hook = Win32SysCmdHook(
-                lambda: self._post_ui(self.withdraw_hud),
+                lambda: self._post_ui(lambda: self.withdraw_hud(to_tray=False)),
                 self._queue_taskbar_restore,
                 lambda: self._syncing_taskbar or self._minimizing,
                 is_visible=lambda: self._visible,
@@ -529,12 +529,12 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         finally:
             self._syncing_taskbar = False
 
-    def _set_taskbar_minimized(self, minimized: bool) -> None:
+    def _set_taskbar_minimized(self, minimized: bool, *, hide: bool = False) -> None:
         if not self._taskbar_hwnd:
             return
         self._syncing_taskbar = True
         try:
-            _USER32.ShowWindow(self._taskbar_hwnd, SW_SHOWMINNOACTIVE if minimized else SW_SHOWNOACTIVATE)
+            _USER32.ShowWindow(self._taskbar_hwnd, 0 if hide else (SW_SHOWMINNOACTIVE if minimized else SW_SHOWNOACTIVATE))
         finally:
             self._syncing_taskbar = False
 
@@ -1413,11 +1413,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._syncing_taskbar = False
         _trim_working_set()
 
-    def withdraw_hud(self) -> None:
+    def withdraw_hud(self, *, to_tray: bool = True) -> None:
         if not self._visible or self._minimizing or self._quitting:
             return
+        self._withdraw_to_tray, self._minimizing = to_tray, True
         self._voice_ui.finish_on_hide()
-        self._minimizing = True
         self._drag_origin = None
         self._surface_click.reset()
         self._stop_anim()
@@ -1445,7 +1445,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self.show_window()
             return
         try:
-            self._set_taskbar_minimized(True)
+            self._set_taskbar_minimized(True, hide=getattr(self, "_withdraw_to_tray", True))
             self.hide_window()
             self.root.attributes("-alpha", 0.96)
         finally:

@@ -25,7 +25,7 @@
     "app/hud_widgets.py": "7d8573a7b01c6487a86ff138703dd50a2ffa2c993ce5b8037e1918ad0a1dcec2",
     "app/hud_win32.py": "fec4517e3cdad954e4c4f8d66422994ce656f1069ac36cb9ed86b22bcdf55de5",
     "app/jarvis.ico": "3120f81bb7092d5fb5b591834a4948f7c9a68d982a1238704793214cc6057b09",
-    "app/jarvis_hud.py": "bf8b2a2ed0dd6fd63226ff1fc614ed89f921857559447161da2a71968503a245",
+    "app/jarvis_hud.py": "8bd4e84aa7238e5b40bd2e552e8fcc5925272cadcc3702073c1051551a4436ad",
     "app/local_workspace.py": "4f7a2055bb9ecd96a7bf897f2d07693b3d3bc5f67353d9358f07ff23246fbce5",
     "app/memory_tree.py": "20a04e303b0f584a015c265fe6e308d2052f742241cb166749f0693f5b5e0e5e",
     "app/memory_tree_parsing.py": "c284e66e5a031c3ade3779ad6c2cca5bfb6f9acd9af566e41f9e26103f57de1d",
@@ -69,7 +69,7 @@
     "app/test_peer_identity_and_federation.py": "5830494251e099382857d07de5e41808a3fc1143300ca65b1912047aa680d070",
     "app/test_persona_addressing.py": "5baa9fcac9bcb42ff8c2d793627e0ce1cd204243edc990e3f1ae7f3f68f868a4",
     "app/test_phase_a_foundation.py": "ff144af3c5a55302f9482e9e38300da62b053385e0461a22dbb0a497e0d7e8ec",
-    "app/test_product_ux_v03.py": "3b2cd59f4f17340cdc0f10af109f4286e8b6d5680560903b18c98d6bd1b4df39",
+    "app/test_product_ux_v03.py": "bce068fef45a9c1ed6a62b543c414151a1c70f53f1ba6462c0cab67746622230",
     "app/test_semantic_and_streaming.py": "8a1aa158c15f5d6485fb3abfb82c7fdc0307818b6c0cb82063c2e9e04bdc6c31",
     "app/test_skill_tree_and_bilingual.py": "a9c96d71b7bcafe3d74f704b11901255697dc81e3f785ec965484b0ee993cd61",
     "app/test_sprint1_modularity.py": "488a6960df5dfa54ba7b6ed3f428f0b4810833a6e64d63db3bb97d9ab4fdcfec",
@@ -248,6 +248,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-09T04:32:24.831733+00:00",
-  "version": "0.8.5-beta"
+  "signed_at": "2026-12-09T05:26:54.851803+00:00",
+  "version": "0.8.6-beta"
 }
