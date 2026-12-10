@@ -28,13 +28,16 @@ from core.identity import (
 )
 from core.paths import get_data_dir, require_plain_path
 from core.state_sync import apply_primary_state_bundle
-from core.peer_crypto import load_relay_box_key, open_from_primary, tenant_credentials_aad
+from core.peer_crypto import (
+    load_relay_box_key, open_from_primary, tenant_credentials_aad, tenant_self_offline_aad,
+)
 from core.peer_protocol import (
     ATTACHMENT_LIMIT, CONTROL_KINDS, CONTROL_TTL, ENVELOPE_TTL, TEXT_LIMIT, diplomatic_badge, matches_diplomatic_target, parse_diplomatic_reply,
     tenant_slot_for_instance, valid_message_id, valid_tenant_slot, validate_envelope, verify_envelope_signature, verify_peer_card,
 )
 from core.triage_guard import extract_trusted_header
 from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_file, decode_images, trim_message, validate_chunks
+from core.watergate import DomesticChatTransport
 from scripts.cloud_peer_outbox import OutboxDispatcher, OutboxRejected
 from scripts.cloud_peer_wecom import (
     OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
@@ -55,6 +58,7 @@ _TENANT_POLICY = {
     "role": "member", "paused": False, "daily_offline_limit": DEFAULT_DAILY_OFFLINE_LIMIT,
     "offline_api_key": "", "offline_base_url": "", "offline_model": "",
 }
+_SELF_OFFLINE_FIELDS = ("offline_api_key", "offline_base_url", "offline_model")
 _LATE_PUSH_PREFIX = "【桌面端完整结果补充】\n"
 _OUTBOX = {"outbox/upsert", "outbox/cancel", "outbox/receipts"}
 _SCHEMA = """
@@ -218,9 +222,15 @@ class PeerHub:
         self.host_data_dir = require_plain_path(Path(host)) if host is not None else get_data_dir(auto_bootstrap=False)
         self.wecom = TenantWeCom() if wecom is None else wecom
         quota = OfflineQuotaGuard(self.data_dir)
-        self.offline = offline or (
-            lambda tenant, text, turns: isolated_offline(self.env, tenant, text, turns, quota_guard=quota)
-        )
+
+        def standby(tenant, text, turns):
+            env = self.env
+            if tenant.get("offline_api_key"):
+                env = {**env, "DOMESTIC_BASE_URL": DomesticChatTransport.DEFAULT_BASE_URL,
+                       "DOMESTIC_MODEL": "deepseek-chat"}
+            return isolated_offline(env, tenant, text, turns, quota_guard=quota)
+
+        self.offline = offline or standby
         self.poll_timeout = max(0, min(poll_timeout, 22))
         self._changed = threading.Condition()
         self._presence: dict[str, dict[str, float]] = {}
@@ -410,7 +420,7 @@ class PeerHub:
 
     def _manage_tenant(self, operation: str, primary: str, data: dict) -> dict:
         if primary != self._primary():
-            raise _Rejected(403, "只有已绑定的主实例可以管理家庭管家的企业微信通道。")
+            raise _Rejected(403, "只有已绑定的主实例可以管理成员的企业微信通道。")
         tenants = self._secondaries()
         default_corp = self.env.get("WECOM_CORP_ID", "").strip()
         if operation == "tenant/info":
@@ -429,7 +439,7 @@ class PeerHub:
             })}
         key = data.get("pubkey_hex")
         if instance_id == primary or not identity_matches_key(instance_id, key):
-            raise _Rejected(400, "请为已配对的家庭管家选择有效的实例身份。")
+            raise _Rejected(400, "请为已配对的成员选择有效的实例身份。")
         expected_slot = tenant_slot_for_instance(instance_id, tenants)
         if slot is not None and slot != expected_slot:
             raise _Rejected(409, "回调路径已变更，请重新选择管家并复制更新后的 URL。")
@@ -448,7 +458,7 @@ class PeerHub:
         except ValueError:
             raise _Rejected(400, "请核对 CorpID、AgentID、Secret、Token、EncodingAESKey 和 UserID。") from None
         if (tenant["wecom_corp_id"], tenant["wecom_agent_id"]) == (default_corp, self.env.get("WECOM_AGENT_ID", "").strip()):
-            raise _Rejected(409, "这个 AgentID 已用于主实例，请给家庭管家创建独立的企业微信应用。")
+            raise _Rejected(409, "这个 AgentID 已用于主实例，请为成员创建独立的企业微信应用。")
         tenant["owner_userid"] = probe_tenant_wecom_app(tenant, owner)
         if not _single_owner(tenant["owner_userid"]):
             raise _Rejected(400, "企业微信返回的成员 UserID 无效。请在向导中手动填写接收人的 UserID。")
@@ -467,6 +477,53 @@ class PeerHub:
             raise _Rejected(409, "该应用或实例已经绑定，请核对 AgentID 和已有回调路径。") from None
         public = tenant_public_metadata(saved)
         return {key: public[key] for key in ("slot", "callback_path", "owner_userid", "agent_name")}
+
+    def _public_self_status(self, record: dict) -> dict:
+        return {
+            "slot": record["slot"],
+            "paused": bool(record.get("paused", False)),
+            "daily_offline_limit": int(record.get("daily_offline_limit", DEFAULT_DAILY_OFFLINE_LIMIT)),
+            "has_offline_api_key": bool(record.get("offline_api_key")),
+            "offline_base_url": record.get("offline_base_url", ""),
+            "offline_model": record.get("offline_model", ""),
+            "relay_box_pubkey_hex": self._box_public,
+        }
+
+    def _self_offline(self, tenant: dict, data: dict) -> dict:
+        action = data.get("action", "status")
+        fields = {"action", "instance_id"}
+        if action == "set":
+            fields.add("sealed_offline")
+        if action not in ("status", "set", "clear") or data.keys() - fields:
+            raise _Rejected(400, "invalid_self_offline_action")
+
+        path = self.data_dir / "memory" / "cloud_tenants.json"
+        with private_json_lock(path):
+            current = self._tenant(tenant["instance_id"])
+            if current is None or current["pubkey_hex"] != tenant["pubkey_hex"]:
+                raise _Rejected(403, "tenant_required")
+            if action == "status":
+                return self._public_self_status(current)
+            updates = dict.fromkeys(_SELF_OFFLINE_FIELDS, "")
+            if action == "set":
+                aad = tenant_self_offline_aad(current["instance_id"], current["pubkey_hex"])
+                payload = open_from_primary(self._box_private, data.get("sealed_offline"), aad=aad)
+                if payload.keys() - updates.keys():
+                    raise _Rejected(400, "invalid_self_offline_fields")
+                updates = {field: str(payload.get(field, "")).strip() for field in updates}
+                updates["offline_api_key"] = updates["offline_api_key"] or current["offline_api_key"]
+                if not updates["offline_api_key"]:
+                    raise _Rejected(400, "请填写有效的离线 API Key。")
+                base_url = updates["offline_base_url"]
+                if base_url and not base_url.startswith(("https://", "http://")):
+                    raise _Rejected(400, "离线接口地址必须以 https:// 或 http:// 开头。")
+                _normalize_policy({**current, **updates})
+
+            records = read_private_json(path, [])
+            target = next(record for record in records if record["instance_id"] == current["instance_id"])
+            target.update(updates)
+            write_private_json(path, records)
+            return self._public_self_status({**current, **updates})
 
     def _admin_slots(self, instance_id: str, data: dict) -> dict:
         with self._changed:
@@ -489,6 +546,7 @@ class PeerHub:
                 raise _Rejected(400, "invalid_slot_action")
             if role != "founder":
                 raise _Rejected(403, "founder_required")
+            # Existing relay admins can still set optional legacy fields. Cockpit sends only pause and quota.
             if set(data) - ({"action", "slot", "instance_id"} | _TENANT_POLICY.keys()):
                 raise _Rejected(400, "invalid_slot_policy")
             slot = data.get("slot")
@@ -909,7 +967,7 @@ class PeerHub:
             except (OSError, sqlite3.Error):
                 handler._send_text(503, "temporarily_unavailable")
             return True
-        tenant_routes = {"poll", "reply", "push", "presence", "lease_renew"} | _OUTBOX
+        tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline"} | _OUTBOX
         diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
                            "pair/create", "pair/claim", "pair/status"} | _TENANT_MANAGEMENT
         if route not in ({_TENANT + op for op in tenant_routes} | {_DIPLOMAT + op for op in diplomat_routes}):
@@ -941,7 +999,7 @@ class PeerHub:
                 raise
             if route.startswith(_TENANT):
                 tenant = self._binding(instance_id) if operation in _OUTBOX else self._tenant(instance_id)
-                if tenant is None:
+                if tenant is None or (operation == "self-offline" and tenant["pubkey_hex"] != key):
                     raise _Rejected(403, "tenant_required")
             if operation in _OUTBOX:
                 self._outbox.start()
@@ -956,6 +1014,8 @@ class PeerHub:
                 result = self._reply(instance_id, data)
             elif operation == "lease_renew":
                 result = self._lease_renew(instance_id, data)
+            elif operation == "self-offline":
+                result = self._self_offline(tenant, data)
             elif operation == "admin/slots":
                 result = self._admin_slots(instance_id, data)
             elif operation == "primary/state-sync":

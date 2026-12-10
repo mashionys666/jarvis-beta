@@ -64,6 +64,10 @@ def tenant_credentials_aad(primary: str, instance_id: str, pubkey_hex: str) -> b
     return canonical_json({"primary": primary, "instance_id": instance_id, "pubkey_hex": pubkey_hex})
 
 
+def tenant_self_offline_aad(instance_id: str, pubkey_hex: str) -> bytes:
+    return canonical_json({"purpose": "tenant_self_offline_v1", "instance_id": instance_id, "pubkey_hex": pubkey_hex})
+
+
 def seal_for_relay(relay_x25519_pub_hex: str, payload: dict, *, aad: bytes) -> dict:
     relay = bytes.fromhex(normalize_relay_box_public_key(relay_x25519_pub_hex))
     private = X25519PrivateKey.generate()

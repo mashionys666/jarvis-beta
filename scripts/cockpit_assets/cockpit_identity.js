@@ -90,7 +90,204 @@ async function identityAction(button, action) {
   }
 }
 
-function mountFamilyWeComWizard(details, peers) {
+function identityElement(tag, className, text) {
+  const element = document.createElement(tag);
+  element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function setIdentityPanelVisible(panel, visible) {
+  panel.hidden = !visible;
+  panel.style.display = visible ? '' : 'none';
+}
+
+function mountHostSlots(panel) {
+  const t = key => uiT(`member_slots.${key}`);
+  let relayUrl = '';
+  let revision = 0;
+
+  function drawSlot(slot) {
+    const row = identityElement('form', 'cfg-setting-item');
+    const name = identityElement('div', 'cfg-setting-label');
+    name.append(
+      identityElement('strong', 'd-name', slot.agent_name),
+      identityElement('span', 'mono', slot.slot),
+      identityElement('span', slot.online ? 'tag ok' : 'tag dim', t(slot.online ? 'online' : 'offline')),
+      identityElement('span', slot.paused ? 'tag warn' : 'tag blue', t(slot.paused ? 'paused' : 'active'))
+    );
+    const byok = identityElement('p', 'cfg-lbl', t(slot.has_offline_api_key ? 'byok_yes' : 'byok_no'));
+    const controls = identityElement('div', 'cfg-row');
+    const label = identityElement('label', 'cfg-lbl', t('quota_label'));
+    const limit = identityElement('input', 'cfg-inp');
+    Object.assign(limit, {
+      type: 'number', name: 'daily_offline_limit', min: '0', max: '500', step: '1', required: true, value: slot.daily_offline_limit
+    });
+    label.append(limit);
+    const save = identityElement('button', 'cbtn pri', t('save'));
+    save.type = 'submit';
+    const pause = identityElement('button', 'cbtn', t(slot.paused ? 'resume_btn' : 'pause_btn'));
+    pause.type = 'button';
+    const actions = identityElement('div', 'cfg-row');
+    actions.append(save, pause);
+    controls.append(label, actions);
+    row.append(name, byok, controls);
+
+    async function update(policy) {
+      const url = relayUrl;
+      save.disabled = pause.disabled = limit.disabled = true;
+      try {
+        const result = await identityRequest('slots/policy', { slot: slot.slot, ...policy });
+        if (!panel.isConnected || url !== relayUrl) return;
+        showCfgToast(t('saved'));
+        if (row.isConnected) {
+          ++revision;
+          const updated = drawSlot(result.slot);
+          if ('paused' in policy) updated.elements.daily_offline_limit.value = limit.value;
+          row.replaceWith(updated);
+        } else {
+          await refresh(url);
+        }
+      } catch (error) {
+        if (row.isConnected) showCfgToast(error.message, false);
+      } finally {
+        save.disabled = pause.disabled = limit.disabled = false;
+      }
+    }
+    row.onsubmit = event => {
+      event.preventDefault();
+      void update({ daily_offline_limit: limit.valueAsNumber });
+    };
+    pause.onclick = () => update({ paused: !slot.paused });
+    return row;
+  }
+
+  async function refresh(url) {
+    const current = ++revision;
+    if (url !== relayUrl || !url) {
+      setIdentityPanelVisible(panel, false);
+      panel.replaceChildren();
+    }
+    relayUrl = url;
+    if (!url || !panel.isConnected) return;
+    try {
+      const result = await identityRequest('slots/list', {});
+      if (current !== revision || !panel.isConnected) return;
+      panel.replaceChildren();
+      setIdentityPanelVisible(panel, result.is_host === true);
+      if (result.is_host !== true) return;
+      const header = identityElement('div', 'cfg-row');
+      const reload = identityElement('button', 'cbtn', t('refresh'));
+      reload.type = 'button';
+      reload.onclick = () => identityAction(reload, () => refresh(relayUrl));
+      header.append(identityElement('h2', 'd-name', t('title')), reload);
+      panel.append(header, identityElement('p', 'cfg-lbl', t('hint')));
+      if (result.slots.length) {
+        const list = identityElement('div', '');
+        for (const slot of result.slots) list.append(drawSlot(slot));
+        panel.append(list);
+      } else {
+        panel.append(identityElement('p', 'cfg-lbl', t('empty')));
+      }
+    } catch (error) {
+      if (current === revision && panel.isConnected) showCfgToast(error.message, false);
+    }
+  }
+
+  return refresh;
+}
+
+function mountSelfOffline(panel) {
+  const t = (key, values) => uiT(`self_offline.${key}`, values);
+  let revision = 0;
+
+  function reset() {
+    panel.replaceChildren(identityElement('h2', 'd-name', t('title')), identityElement('p', 'cfg-lbl', t('hint')));
+  }
+
+  function showStatus(text) {
+    const status = identityElement('p', 'cfg-lbl', text);
+    status.setAttribute('role', 'status');
+    panel.append(status);
+  }
+
+  function draw(result) {
+    reset();
+    if (!result.bound) {
+      showStatus(t('unbound'));
+      return;
+    }
+    showStatus((result.has_offline_api_key ? t('status_byok') : t('status_shared', { limit: result.daily_offline_limit }))
+      + (result.paused ? t('status_paused') : ''));
+
+    const form = identityElement('form', '');
+    function field(labelText, options) {
+      const label = identityElement('label', 'cfg-lbl', labelText);
+      const input = identityElement('input', 'cfg-inp');
+      Object.assign(input, options);
+      label.append(input);
+      form.append(label);
+      return input;
+    }
+    const key = field(t('api_key'), {
+      type: 'password', name: 'offline_api_key', autocomplete: 'new-password', maxLength: 256,
+      required: !result.has_offline_api_key,
+      placeholder: result.has_offline_api_key ? t('api_key_keep') : 'sk-...'
+    });
+    const baseUrl = field(t('base_url'), {
+      type: 'text', name: 'offline_base_url', maxLength: 256, value: result.offline_base_url || '', placeholder: 'https://api.deepseek.com/v1'
+    });
+    const model = field(t('model'), {
+      type: 'text', name: 'offline_model', maxLength: 128, value: result.offline_model || '', placeholder: 'deepseek-chat'
+    });
+    const actions = identityElement('div', 'cfg-row');
+    const save = identityElement('button', 'cbtn pri', t('save'));
+    save.type = 'submit';
+    const clear = identityElement('button', 'cbtn', t('clear'));
+    clear.type = 'button';
+    clear.disabled = !result.has_offline_api_key;
+    actions.append(save, clear);
+    form.append(actions);
+    panel.append(form);
+
+    async function update(payload, message) {
+      save.disabled = clear.disabled = true;
+      try {
+        const next = await identityRequest('self-offline/save', payload);
+        key.value = '';
+        if (!form.isConnected) return;
+        draw(next);
+        showCfgToast(t(message));
+      } catch (error) {
+        if (form.isConnected) showCfgToast(error.message, false);
+      } finally {
+        save.disabled = false;
+        clear.disabled = !result.has_offline_api_key;
+      }
+    }
+    form.onsubmit = event => {
+      event.preventDefault();
+      void update({ offline_api_key: key.value, offline_base_url: baseUrl.value, offline_model: model.value }, 'saved');
+    };
+    clear.onclick = () => update({ clear: true }, 'cleared');
+  }
+
+  return async enabled => {
+    const current = ++revision;
+    setIdentityPanelVisible(panel, enabled);
+    panel.replaceChildren();
+    if (!enabled || !panel.isConnected) return;
+    reset();
+    try {
+      const result = await identityRequest('self-offline/status', {});
+      if (current === revision && panel.isConnected) draw(result);
+    } catch (error) {
+      if (current === revision && panel.isConnected) showStatus(error.message);
+    }
+  };
+}
+
+function mountFamilyWeComWizard(details, peers, onSynced) {
   const t = key => esc(uiT(`family_wecom.${key}`));
   const copyInput = (label, name) => `
     <div class="cfg-row">
@@ -200,6 +397,8 @@ function mountFamilyWeComWizard(details, peers) {
       const credentials = Object.fromEntries(['wecom_agent_id', 'wecom_secret', 'wecom_corp_id',
         'owner_userid', 'wecom_token', 'wecom_aes_key'].map(name => [name, fields[name].value.trim()]));
       const saved = await identityRequest('tenant/upsert', { ...prepared, ...credentials });
+      if (!form.isConnected) return;
+      onSynced();
       if (current !== revision) return;
       fields.callback_url.value = saved.callback_url;
       fields.wecom_secret.value = '';
@@ -266,8 +465,13 @@ async function renderIdentityTab() {
         </form>
       </div>
     </div>
-    <details class="cfg-card" data-wecom-wizard></details>`;
-  const refreshWizard = mountFamilyWeComWizard(section.querySelector('[data-wecom-wizard]'), state.peers);
+    <details class="cfg-card" data-wecom-wizard></details>
+    <div class="cfg-card" data-host-slots hidden style="display:none; margin-top:10px"></div>
+    <div class="cfg-card" data-self-offline hidden style="display:none; margin-top:10px"></div>`;
+  const refreshHostSlots = mountHostSlots(section.querySelector('[data-host-slots]'));
+  const refreshSelfOffline = mountSelfOffline(section.querySelector('[data-self-offline]'));
+  const refreshWizard = mountFamilyWeComWizard(section.querySelector('[data-wecom-wizard]'), state.peers,
+    () => void refreshHostSlots(state.relay_url));
   const updateIdentityPeers = peers => {
     state.peers = peers;
     drawTrustedPeers(peers, copy, section, updateIdentityPeers);
@@ -275,6 +479,11 @@ async function renderIdentityTab() {
   };
   updateIdentityPeers(state.peers);
   const profile = section.querySelector('form[data-peer-profile]');
+  const bridge = profile.elements.tenant_bridge_enabled;
+  const updateSelfOffline = () => refreshSelfOffline(Boolean(state.relay_url) && bridge.checked);
+  bridge.onchange = updateSelfOffline;
+  void refreshHostSlots(state.relay_url);
+  void updateSelfOffline();
   const saveProfile = async () => {
     if (!profile?.isConnected) return;
     const { agent_name, user_title, relay_url, tenant_bridge_enabled } = profile.elements;
@@ -286,7 +495,11 @@ async function renderIdentityTab() {
     });
     if (relay_url.value === relayValue) relay_url.value = saved.state.relay_url;
     const relayChanged = state.relay_url !== saved.state.relay_url;
+    const bridgeChanged = state.tenant_bridge_enabled !== saved.state.tenant_bridge_enabled;
     state.relay_url = saved.state.relay_url;
+    state.tenant_bridge_enabled = saved.state.tenant_bridge_enabled;
+    if (relayChanged) void refreshHostSlots(state.relay_url);
+    if (relayChanged || bridgeChanged) void updateSelfOffline();
     refreshWizard(state.peers, relayChanged);
     applyIdentityBrand(saved.state.agent_name);
   };

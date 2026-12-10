@@ -39,7 +39,7 @@ EXCLUDE_REL_FILES = frozenset({
 EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".pyd", ".db", ".sqlite3", ".bin", ".tmp", ".log", ".lock")
 PRIVATE_PEER_FILES = frozenset({".agent_identity.json", ".peer_settings.json", ".peer_relay_keys.json", ".peer_owner_tasks.json", "peers.json",
                                 "cloud_tenants.json", "diplomat_inbox.json", "offline_turns.json",
-                                "special_dates.json", ".special_dates_state.json"})
+                                "special_dates.json", ".special_dates_state.json", ".state_sync_local.json", ".state_sync_server.json"})
 
 
 def _skip(rel: str) -> bool:

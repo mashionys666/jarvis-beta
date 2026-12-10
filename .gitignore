@@ -39,6 +39,9 @@ memory/.special_dates_state.lock
 memory/special_dates.lock
 memory/.outbox_staged.json
 memory/.outbox_staged.lock
+memory/.state_sync_*.json
+memory/.state_sync_*.lock
+logs/peer_pong_receipts.*
 memory/.style_hints.json
 memory/.style_hints.lock
 memory/.deferred_maint.json

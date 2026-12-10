@@ -15,12 +15,22 @@ from app.peer_bridge import PeerRelayClient, PeerRelayError, probe_peer_status
 from core.identity import (
     ensure_agent_identity, get_identity_data_dir, list_peers, remove_peer, update_agent_profile, validate_display_text,
 )
-from core.peer_crypto import seal_for_relay, tenant_credentials_aad
-from core.peer_protocol import tenant_slot_for_instance
+from core.peer_crypto import seal_for_relay, tenant_credentials_aad, tenant_self_offline_aad
+from core.peer_protocol import tenant_slot_for_instance, valid_tenant_slot
 from core.peer_settings import get_relay_settings, normalize_relay_url, save_relay_settings
+
+_SLOTS_LIST = "/api/identity/slots/list"
+_SLOTS_POLICY = "/api/identity/slots/policy"
+_SELF_OFFLINE_STATUS = "/api/identity/self-offline/status"
+_SELF_OFFLINE_SAVE = "/api/identity/self-offline/save"
+_RELAY_SLOTS = "/api/diplomat/admin/slots"
+_RELAY_SELF_OFFLINE = "/api/tenant/self-offline"
+_OFFLINE_FIELDS = ("offline_api_key", "offline_base_url", "offline_model")
+_OFFLINE_STATUS_FIELDS = ("slot", "paused", "daily_offline_limit", "has_offline_api_key", "offline_base_url", "offline_model")
 
 _TENANT_ROUTES = {"/api/identity/tenant/" + action for action in ("prepare", "upsert", "test-push")}
 _ROUTES = {
+    *(("POST", path) for path in (_SLOTS_LIST, _SLOTS_POLICY, _SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE)),
     *(("POST", path) for path in _TENANT_ROUTES),
     ("POST", "/api/identity/peer/ping"),
     ("GET", "/api/identity/state"), ("POST", "/api/identity"), ("POST", "/api/identity/save"), ("POST", "/api/identity/peer/remove"),
@@ -89,7 +99,7 @@ def generate_wecom_callback_credentials() -> dict[str, str]:
 def _tenant_wizard(path: str, body: dict, data_dir, env_path) -> dict:
     peer = next((item for item in list_peers(data_dir) if item["instance_id"] == body.get("instance_id")), None)
     if peer is None:
-        raise ValueError("请先选择已配对的家庭管家。")
+        raise ValueError("请先选择已配对的成员。")
     client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
     prepare = path.endswith("/prepare")
     if prepare:
@@ -100,7 +110,7 @@ def _tenant_wizard(path: str, body: dict, data_dir, env_path) -> dict:
     relay_key = client.pin_box_key(info.get("relay_box_pubkey_hex"))
     instance_id = peer["instance_id"]
     if not isinstance(info.get("tenants"), list):
-        raise PeerRelayError(0, "中继返回的家庭管家列表无效。")
+        raise PeerRelayError(0, "中继返回的成员列表无效。")
     slot = tenant_slot_for_instance(instance_id, info["tenants"])
     callback_url = f"{client.url}/wecom/tenant/{slot}"
     if prepare:
@@ -126,6 +136,59 @@ def _tenant_wizard(path: str, body: dict, data_dir, env_path) -> dict:
     return {**saved, "callback_url": callback_url}
 
 
+def _slots(path: str, body: dict, data_dir, env_path) -> dict:
+    if path == _SLOTS_LIST:
+        hidden = {"is_host": False, "slots": []}
+        if not get_relay_settings(data_dir, env_path=env_path)[0]:
+            return hidden
+        client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+        try:
+            result = client.post(_RELAY_SLOTS, {"action": "list"}, timeout=10)
+        except PeerRelayError as exc:
+            if exc.status == 403:
+                return hidden
+            raise
+        return {"is_host": True, "slots": result.get("slots", [])} if result.get("caller_role") == "founder" else hidden
+
+    if body.keys() - {"slot", "paused", "daily_offline_limit"} or not valid_tenant_slot(body.get("slot")):
+        raise ValueError("Invalid slot policy")
+    if "paused" in body and type(body["paused"]) is not bool:
+        raise ValueError("Paused must be a boolean")
+    if "daily_offline_limit" in body:
+        limit = body["daily_offline_limit"]
+        if type(limit) is not int or not 0 <= limit <= 500:
+            raise ValueError("Daily offline limit must be an integer between 0 and 500")
+    client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+    return client.post(_RELAY_SLOTS, {"action": "set_policy", **body}, timeout=10)
+
+
+def _self_offline(path: str, body: dict, data_dir, env_path) -> dict:
+    client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+    if path == _SELF_OFFLINE_STATUS:
+        try:
+            result = client.post(_RELAY_SELF_OFFLINE, {"action": "status"}, timeout=10)
+        except PeerRelayError as exc:
+            if exc.status == 403:
+                return {"bound": False}
+            raise
+        if "relay_box_pubkey_hex" in result:
+            client.pin_box_key(result["relay_box_pubkey_hex"])
+    elif body.get("clear") is True and body.keys() == {"clear"}:
+        result = client.post(_RELAY_SELF_OFFLINE, {"action": "clear"}, timeout=10)
+    else:
+        payload = {field: body.get(field, "") for field in _OFFLINE_FIELDS}
+        if body.keys() - payload.keys() or any(not isinstance(value, str) for value in payload.values()):
+            raise ValueError("Invalid offline API settings")
+        identity = ensure_agent_identity(data_dir)
+        status = client.post(_RELAY_SELF_OFFLINE, {"action": "status"}, timeout=10)
+        relay_key = client.pin_box_key(status.get("relay_box_pubkey_hex"))
+        aad = tenant_self_offline_aad(identity["instance_id"], identity["pubkey_hex"])
+        sealed = seal_for_relay(relay_key, payload, aad=aad)
+        result = client.post(_RELAY_SELF_OFFLINE, {"action": "set", "sealed_offline": sealed}, timeout=10)
+    fields = _OFFLINE_STATUS_FIELDS if path == _SELF_OFFLINE_STATUS else (*_OFFLINE_STATUS_FIELDS, "relay_box_pubkey_hex")
+    return {"bound": True, **{field: result[field] for field in fields if field in result}}
+
+
 def handle_identity_api(request, path: str) -> bool:
     method = request.command
     if (method, path) not in _ROUTES:
@@ -142,7 +205,11 @@ def handle_identity_api(request, path: str) -> bool:
     try:
         if method == "GET":
             result = {"state": identity_state(data_dir, env_path=env_path)}
-        elif path == "/api/identity" or path.endswith("/save"):
+        elif path in (_SLOTS_LIST, _SLOTS_POLICY):
+            result = _slots(path, body, data_dir, env_path)
+        elif path in (_SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE):
+            result = _self_offline(path, body, data_dir, env_path)
+        elif path in ("/api/identity", "/api/identity/save"):
             if path == "/api/identity" and body.get("action") != "save_profile":
                 raise ValueError("Unknown identity action")
             result = _save_identity(body, data_dir, env_path)
