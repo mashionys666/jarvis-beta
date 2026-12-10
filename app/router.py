@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import re
 import socket
+import ssl
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from app.brain_config import (
     find_custom_provider,
@@ -22,6 +24,7 @@ from app.brain_config import (
     get_provider_display_tag,
     inspect_agy_status,
     inspect_codex_auth_status,
+    is_direct_provider_id,
     match_custom_provider_in_text,
     resolve_auto_default_slots,
 )
@@ -36,24 +39,60 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 VAULT_DIR = ROOT_DIR / "memory" / "vault"
 VAULT_INDEX = VAULT_DIR / "INDEX.md"
 
-_NET_CACHE: dict[str, float | bool] = {"ts": 0.0, "ok": True}
+_NET_CACHE: dict[str, float | bool | str] = {"ts": 0.0, "ok": True}
 _NET_CACHE_TTL = 45.0
 
 
+def _probe_via_proxy(proxy_url: str, target_host: str, target_port: int = 443, timeout: float = 1.5) -> bool:
+    try:
+        proxy = urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+        socks = proxy.scheme.startswith("socks")
+        if not proxy.hostname or not (socks or proxy.scheme in {"http", "https"}):
+            return False
+        port = proxy.port or (1080 if socks else 443 if proxy.scheme == "https" else 80)
+        with socket.create_connection((proxy.hostname, port), timeout=timeout) as raw:
+            if proxy.scheme == "https":
+                with ssl.create_default_context().wrap_socket(raw, server_hostname=proxy.hostname) as tunnel:
+                    return _proxy_connect(tunnel, target_host, target_port, socks=False)
+            return _proxy_connect(raw, target_host, target_port, socks=socks)
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+def _proxy_connect(connection: socket.socket, host: str, port: int, *, socks: bool) -> bool:
+    with connection.makefile("rb") as stream:
+        if socks:
+            domain = host.encode("idna")
+            connection.sendall(b"\x05\x01\x00")
+            if stream.read(2) != b"\x05\x00":
+                return False
+            connection.sendall(b"\x05\x01\x00\x03" + bytes([len(domain)]) + domain + port.to_bytes(2, "big"))
+            response = stream.read(4)
+            return len(response) == 4 and response[:3] == b"\x05\x00\x00"
+        target = f"{host}:{port}"
+        connection.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: close\r\n\r\n".encode("ascii"))
+        status = stream.readline(1024).split()
+        return len(status) >= 2 and status[0] in (b"HTTP/1.0", b"HTTP/1.1") and status[1] == b"200"
+
+
 def _is_overseas_reachable() -> bool:
+    from app.game_guard import detect_local_proxy_url
+
+    proxy_url = detect_local_proxy_url() or ""
     now = time.monotonic()
-    if (now - float(_NET_CACHE["ts"])) < _NET_CACHE_TTL:
+    if _NET_CACHE.get("proxy") == proxy_url and now - float(_NET_CACHE["ts"]) < _NET_CACHE_TTL:
         return bool(_NET_CACHE["ok"])
-    ok = False
-    for host in ("generativelanguage.googleapis.com", "api.openai.com"):
-        try:
-            with socket.create_connection((host, 443), timeout=1.2):
-                ok = True
-                break
-        except OSError:
-            continue
-    _NET_CACHE["ts"] = now
-    _NET_CACHE["ok"] = ok
+    hosts = ("generativelanguage.googleapis.com", "api.openai.com")
+    ok = bool(proxy_url and any(_probe_via_proxy(proxy_url, host, 443, timeout=1.5) for host in reversed(hosts)))
+    if not ok:
+        for host in hosts:
+            try:
+                with socket.create_connection((host, 443), timeout=1.0 if proxy_url else 1.2):
+                    ok = True
+                    break
+            except OSError:
+                continue
+    _NET_CACHE.update(ts=now, ok=ok, proxy=proxy_url)
     return ok
 
 
@@ -791,10 +830,11 @@ def _target_to_route_node(target: dict | None, reason_label: str) -> RouteDecisi
     prov = str(target.get("provider_id") or target.get("provider") or "").strip()
     if not prov or prov.lower() == "none":
         return None
-    if prov.startswith("custom:"):
+    if prov.startswith("custom:") or (prov != "domestic" and is_direct_provider_id(prov)):
         cprov = find_custom_provider(prov, only_enabled=True)
         if cprov is None:
             return None
+        prov = f"custom:{cprov['id']}"
         eff_model = (
             str(target.get("model") or "").strip()
             or str(cprov.get("default_model") or "").strip()
@@ -1070,10 +1110,16 @@ def _decide_non_audio_route(
             slot = "apex" if cap == "orchestra" else cap
             if cap == "research" and is_deep:
                 slot = "research_deep"
+            config = defaults.get(slot, {})
+            chosen_primary_id = str((config.get("primary") or {}).get("provider_id") or "")
             fallback = defaults.get("fallback", {}).get("primary") or {}
-            if fallback.get("provider_id") == "domestic" and not _is_overseas_reachable():
-                slot = "fallback"
-            route = _slot_to_route(defaults.get(slot, {}), "AUTO·已接入渠道", append_domestic=False)
+            if (fallback.get("provider_id") == "domestic" and not is_direct_provider_id(chosen_primary_id)
+                    and not _is_overseas_reachable()):
+                direct_backup = next((target for key in ("fallback_1", "fallback_2", "backup")
+                                      if (target := config.get(key)) and is_direct_provider_id(target.get("provider_id"))
+                                      and target.get("provider_id") != "domestic"), None)
+                config = {"primary": direct_backup, "fallback_1": fallback} if direct_backup else defaults["fallback"]
+            route = _slot_to_route(config, "AUTO·已接入渠道", append_domestic=False)
             if route is not None:
                 return route
             return RouteDecision("unconfigured", None, "medium", "待接入", "请先在驾驶舱接入供应商。")
@@ -1081,7 +1127,8 @@ def _decide_non_audio_route(
     has_dom, dom_model = _has_domestic_key()
     if mode == "domestic":
         return RouteDecision("domestic", dom_model, "medium", "DeepSeek", "手动指定国内 DeepSeek")
-    if not str(mode or "").startswith("custom:") and has_dom and not _is_overseas_reachable():
+    direct_mode = is_direct_provider_id(str(mode or ""))
+    if has_dom and not direct_mode and not _is_overseas_reachable():
         fb_slot = resolve_configured_slot_route("fallback", "未连海外代理·配置舱保底")
         if fb_slot is not None:
             return fb_slot
@@ -1098,7 +1145,7 @@ def _decide_non_audio_route(
     fb_neon_h = RouteDecision("agy", t["neon_high"], "high", _short_tag(t["neon_high"], "H"), f"兜底：{t['neon_high']}")
 
     # 1. 显式点名家族或自定义渠道模式
-    if str(mode or "").startswith("custom:"):
+    if str(mode or "").startswith("custom:") or direct_mode:
         cprov = find_custom_provider(mode, only_enabled=True)
         if cprov is not None:
             models = cprov.get("models") or []

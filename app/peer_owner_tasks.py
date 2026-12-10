@@ -11,13 +11,15 @@ from pathlib import Path
 from app.doc_extract import AUDIO_EXTS, IMAGE_EXTS, sanitize_attachment_filename
 from app.hud_attachments import get_attachment_cache_dir
 from app.mobile_gateway import _get_wechat_slow_notice_sec, build_wechat_slow_notice
+from core.cloud_task_lease import LEASE_RENEW_INTERVAL_SEC, LEASE_TTL_SEC, MAX_LEASE_RUN_SEC
 from core.identity import (
     ensure_agent_identity, identity_matches_key, private_json_lock, read_private_json,
     verify_identity_payload, write_private_json,
 )
 from core.paths import require_plain_path
 from core.peer_protocol import ATTACHMENT_LIMIT, ATTACHMENT_TYPES, valid_message_id
-from core.tenant_media import MAX_CHUNKS, encode_images
+from core.render.wechat_fmt import chunk_wechat_text
+from core.tenant_media import MAX_CHUNKS, MAX_MESSAGE_BYTES, encode_images
 
 
 class OwnerTasks:
@@ -32,6 +34,7 @@ class OwnerTasks:
         if (not isinstance(task, dict) or task.get("origin") != "owner_wecom"
                 or not valid_message_id(task.get("task_id")) or type(task.get("expires_at")) is not int
                 or task["expires_at"] <= time.time() or not isinstance(task.get("text"), str)
+                or ("lease_epoch" in task and (type(task["lease_epoch"]) is not int or task["lease_epoch"] <= 0))
                 or task.get("instance_id") != ensure_agent_identity(self.data_dir)["instance_id"]):
             return False
         pubkey, relay_id = poll.get("relay_pubkey_hex"), poll.get("relay_id")
@@ -74,16 +77,28 @@ class OwnerTasks:
         return paths
 
     def _reply(self, client, task: dict, reply: str | dict) -> None:
-        body = {"task_id": task["task_id"]}
+        task_id, epoch = task["task_id"], task.get("lease_epoch")
+        body = {"task_id": task_id}
+        if type(epoch) is int and epoch > 0:
+            body["lease_epoch"] = epoch
+        extra, images = [], []
         if isinstance(reply, str):
-            client.post("/api/tenant/reply", {**body, "text": reply[:8000]}, timeout=20)
+            body["text"] = reply[:8000]
+            late = ({"body": body["text"]} if len(body["text"].encode("utf-8")) <= MAX_MESSAGE_BYTES
+                    else {"chunks": chunk_wechat_text(body["text"])})
+        else:
+            chunks, images = reply["chunks"], reply["images"]
+            extra = chunks[MAX_CHUNKS:]
+            body.update(chunks=chunks[:MAX_CHUNKS], images=[] if extra else images)
+            late = {"chunks": chunks, "images": images}
+        timeout = 45 if images else 20
+        try:
+            result = client.post("/api/tenant/reply", body, timeout=timeout)
+        except Exception as exc:
+            if getattr(exc, "status", None) not in (404, 409):
+                raise
+            client.post("/api/tenant/push", {**late, "late_task_id": task_id}, timeout=timeout)
             return
-        chunks, images = reply["chunks"], reply["images"]
-        first = chunks[:MAX_CHUNKS]
-        extra = chunks[MAX_CHUNKS:]
-        result = client.post("/api/tenant/reply", {
-            **body, "chunks": first, "images": [] if extra else images,
-        }, timeout=45 if images else 20)
         if not extra or not result.get("wecom_delivered"):
             return
         for index in range(0, len(extra), MAX_CHUNKS):
@@ -110,14 +125,18 @@ class OwnerTasks:
             return
         if not tenant_bridge or self.orchestrator is None:
             return
-        task_id = task["task_id"]
+        task_id, epoch = task["task_id"], task.get("lease_epoch")
+        renewable = type(epoch) is int and epoch > 0
         with private_json_lock(self.receipts):
             receipts = {key: receipt for key, receipt in read_private_json(self.receipts, {}).items()
                         if receipt["expires_at"] > time.time()}
             previous = receipts.get(task_id)
             if previous is None:
                 attachments = self._attachments(task)
-                receipts[task_id] = {"expires_at": task["expires_at"], "text": None}
+                receipt_expiry = task["expires_at"]
+                if renewable:
+                    receipt_expiry = max(receipt_expiry, time.time() + MAX_LEASE_RUN_SEC + LEASE_TTL_SEC)
+                receipts[task_id] = {"expires_at": receipt_expiry, "text": None}
                 write_private_json(self.receipts, receipts)
         if previous is not None:
             if previous["text"] is not None:
@@ -142,6 +161,14 @@ class OwnerTasks:
         finished_flag = threading.Event()
         slow_timer = None
 
+        def _renew_loop() -> None:
+            while not finished_flag.wait(LEASE_RENEW_INTERVAL_SEC):
+                try:
+                    client.post("/api/tenant/lease_renew", {"task_id": task_id, "lease_epoch": epoch}, timeout=8)
+                except Exception as exc:
+                    if getattr(exc, "status", None) in (403, 404, 409):
+                        return
+
         def completed(text: str) -> None:
             finished_flag.set()
             if slow_timer is not None:
@@ -161,6 +188,8 @@ class OwnerTasks:
             slow_timer = threading.Timer(slow_sec, _push_slow_notice)
             slow_timer.daemon = True
             slow_timer.start()
+        if renewable:
+            threading.Thread(target=_renew_loop, name="JarvisLeaseRenew", daemon=True).start()
         try:
             self.orchestrator.submit(task["text"], completed, completed, attachments=attachments, channel="mobile", **options)
         except Exception:

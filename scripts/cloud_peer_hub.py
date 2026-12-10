@@ -17,19 +17,24 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.cloud_task_lease import (
+    DEFAULT_DAILY_OFFLINE_LIMIT, VALID_TENANT_ROLES, LatePushDeduplicator, OfflineQuotaGuard,
+    SLOT_PAUSED_NOTICE, is_presence_online, last_presence_timestamp,
+)
 from core.identity import (
     canonical_json, ensure_agent_identity, get_identity_data_dir, identity_matches_key, private_json_lock,
     read_private_json, sign_identity_payload, validate_display_text, validate_instance_id,
     verify_peer_http_request, write_private_json,
 )
-from core.paths import require_plain_path
+from core.paths import get_data_dir, require_plain_path
+from core.state_sync import apply_primary_state_bundle
 from core.peer_crypto import load_relay_box_key, open_from_primary, tenant_credentials_aad
 from core.peer_protocol import (
     ATTACHMENT_LIMIT, CONTROL_KINDS, CONTROL_TTL, ENVELOPE_TTL, TEXT_LIMIT, diplomatic_badge, matches_diplomatic_target, parse_diplomatic_reply,
     tenant_slot_for_instance, valid_message_id, valid_tenant_slot, validate_envelope, verify_envelope_signature, verify_peer_card,
 )
 from core.triage_guard import extract_trusted_header
-from core.tenant_media import MAX_BODY_BYTES, decode_file, decode_images, trim_message, validate_chunks
+from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_file, decode_images, trim_message, validate_chunks
 from scripts.cloud_peer_outbox import OutboxDispatcher, OutboxRejected
 from scripts.cloud_peer_wecom import (
     OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
@@ -46,6 +51,11 @@ _DIPLOMAT = "/api/diplomat/"
 _TENANT = "/api/tenant/"
 _WECOM = "/wecom/tenant/"
 _TENANT_MANAGEMENT = {"tenant/info", "tenant/upsert", "tenant/test-push"}
+_TENANT_POLICY = {
+    "role": "member", "paused": False, "daily_offline_limit": DEFAULT_DAILY_OFFLINE_LIMIT,
+    "offline_api_key": "", "offline_base_url": "", "offline_model": "",
+}
+_LATE_PUSH_PREFIX = "【桌面端完整结果补充】\n"
 _OUTBOX = {"outbox/upsert", "outbox/cancel", "outbox/receipts"}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, card TEXT NOT NULL);
@@ -99,7 +109,22 @@ def _normalize_tenant(tenant: dict, *, default_corp: str = "") -> dict:
     record["agent_name"] = validate_display_text(record["agent_name"], 24)
     if not isinstance(record["created_at"], (str, int, float)):
         raise ValueError("Invalid tenant timestamp")
+    record.update(_normalize_policy(tenant))
     return record
+
+
+def _normalize_policy(tenant: dict) -> dict:
+    policy = {key: tenant.get(key, default) for key, default in _TENANT_POLICY.items()}
+    if (not isinstance(policy["role"], str) or policy["role"] not in VALID_TENANT_ROLES
+            or type(policy["paused"]) is not bool or type(policy["daily_offline_limit"]) is not int
+            or not 0 <= policy["daily_offline_limit"] <= 500):
+        raise ValueError("Invalid slot policy")
+    for key, limit in (("offline_api_key", 256), ("offline_base_url", 256), ("offline_model", 128)):
+        value = policy[key]
+        if not isinstance(value, str) or len(value) > limit or (value and not value.isprintable()):
+            raise ValueError("Invalid offline settings")
+        policy[key] = value.strip()
+    return policy
 
 
 def list_tenants(data_dir=None) -> list[dict]:
@@ -126,8 +151,11 @@ def upsert_tenant(tenant, *, data_dir=None, preserve_slot_owner=False) -> dict:
             raise ValueError("Slot already registered with another spelling")
         if previous and preserve_slot_owner and previous["instance_id"] != record["instance_id"]:
             raise WeComSetupError("回调路径已被另一位管家使用，无法绑定这个实例。")
-        if previous and tenant.get("created_at") is None:
-            record["created_at"] = previous["created_at"]
+        if previous:
+            if tenant.get("created_at") is None:
+                record["created_at"] = previous["created_at"]
+            for field in _TENANT_POLICY.keys() - tenant.keys():
+                record[field] = previous[field]
         remaining = [item for item in existing if item["slot"] != record["slot"]]
         app_fields = ("wecom_corp_id", "wecom_agent_id")
         if any(item["instance_id"] == record["instance_id"] or all(item[key] == record[key] for key in app_fields)
@@ -180,14 +208,24 @@ def _body(handler, limit: int) -> bytes:
 
 
 class PeerHub:
-    def __init__(self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=20, task_timeout=120):
+    def __init__(
+        self, data_dir=None, *, env=None, wecom=None, offline=None, poll_timeout=20, task_timeout=120,
+        host_data_dir=None,
+    ):
         self.env = os.environ if env is None else env
         self.data_dir = _storage(data_dir, self.env)
+        host = host_data_dir if host_data_dir is not None else data_dir
+        self.host_data_dir = require_plain_path(Path(host)) if host is not None else get_data_dir(auto_bootstrap=False)
         self.wecom = TenantWeCom() if wecom is None else wecom
-        self.offline = offline or (lambda tenant, text, turns: isolated_offline(self.env, tenant, text, turns))
+        quota = OfflineQuotaGuard(self.data_dir)
+        self.offline = offline or (
+            lambda tenant, text, turns: isolated_offline(self.env, tenant, text, turns, quota_guard=quota)
+        )
         self.poll_timeout = max(0, min(poll_timeout, 22))
         self._changed = threading.Condition()
         self._presence: dict[str, dict[str, float]] = {}
+        self._poll_sem = threading.BoundedSemaphore(24)
+        self._late_push_dedup = LatePushDeduplicator()
         self._init_lock = threading.RLock()
         self._closed = False
         self._thread = None
@@ -198,7 +236,8 @@ class PeerHub:
         self._primary_owner_cache: tuple[str, str, str, float] | None = None
         self._bound_primary = self._primary() if not self._configured_primary() and self._ledger.is_file() else None
         self._owners = OwnerQueue(self.data_dir, self._changed, self.wecom, self.offline, self._binding,
-                                  max(0, min(task_timeout, 120)), ENVELOPE_TTL)
+                                  max(0, min(task_timeout, 120)), ENVELOPE_TTL,
+                                  presence_fn=self._is_instance_online)
         self._outbox = OutboxDispatcher(self._db, self._binding, self.wecom)
 
     def resume_outbox(self) -> None:
@@ -212,6 +251,9 @@ class PeerHub:
         conn = sqlite3.connect(self._ledger, timeout=5)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout = 3000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             if write:
                 conn.execute("PRAGMA secure_delete = ON")
                 conn.execute("BEGIN IMMEDIATE")
@@ -410,14 +452,82 @@ class PeerHub:
         tenant["owner_userid"] = probe_tenant_wecom_app(tenant, owner)
         if not _single_owner(tenant["owner_userid"]):
             raise _Rejected(400, "企业微信返回的成员 UserID 无效。请在向导中手动填写接收人的 UserID。")
+        provided = {**credentials, **data}
+        policy = {key: provided[key] for key in _TENANT_POLICY.keys() & provided.keys()}
+        updates = {key: value for key, value in tenant.items() if key not in _TENANT_POLICY}
         try:
-            saved = upsert_tenant({**tenant, "created_at": None}, data_dir=self.data_dir, preserve_slot_owner=True)
+            with self._changed:
+                saved = upsert_tenant({**updates, **policy, "created_at": None},
+                                      data_dir=self.data_dir, preserve_slot_owner=True)
+                if saved["paused"]:
+                    self._owners.revoke_slot_leases(saved)
         except WeComSetupError:
             raise
         except ValueError:
             raise _Rejected(409, "该应用或实例已经绑定，请核对 AgentID 和已有回调路径。") from None
         public = tenant_public_metadata(saved)
         return {key: public[key] for key in ("slot", "callback_path", "owner_userid", "agent_name")}
+
+    def _admin_slots(self, instance_id: str, data: dict) -> dict:
+        with self._changed:
+            primary = self._primary()
+            tenants = self._secondaries()
+            caller = next((tenant for tenant in tenants if tenant["instance_id"] == instance_id), None)
+            if instance_id == primary:
+                role = "founder"
+            elif caller and caller["role"] == "codev" and not caller["paused"]:
+                role = "codev"
+            else:
+                raise _Rejected(403, "founder_or_codev_required")
+            action = data.get("action")
+            if action == "list":
+                if set(data) - {"action", "instance_id"}:
+                    raise _Rejected(400, "invalid_slot_action")
+                return {"caller_role": role, "primary_id": primary,
+                        "slots": [self._admin_slot(tenant) for tenant in tenants]}
+            if action != "set_policy":
+                raise _Rejected(400, "invalid_slot_action")
+            if role != "founder":
+                raise _Rejected(403, "founder_required")
+            if set(data) - ({"action", "slot", "instance_id"} | _TENANT_POLICY.keys()):
+                raise _Rejected(400, "invalid_slot_policy")
+            slot = data.get("slot")
+            if not valid_tenant_slot(slot):
+                raise _Rejected(400, "invalid_slot")
+            path = self.data_dir / "memory" / "cloud_tenants.json"
+            eligible = next((item for item in tenants if item["slot"] == slot), None)
+            with private_json_lock(path):
+                existing = list_tenants(self.data_dir)
+                target = next((item for item in existing if item["slot"] == slot and eligible
+                               and item["instance_id"] == eligible["instance_id"]), None)
+                if target is None:
+                    raise _Rejected(404, "slot_unavailable")
+                target.update(_normalize_policy({**target, **data}))
+                write_private_json(path, existing)
+            if target["paused"]:
+                self._owners.revoke_slot_leases(target)
+            return {"slot": self._admin_slot(target)}
+
+    def _admin_slot(self, tenant: dict) -> dict:
+        metadata = tenant_public_metadata(tenant)
+        fields = ("slot", "instance_id", "agent_name", "role", "paused", "daily_offline_limit",
+                  "has_offline_api_key", "offline_model")
+        presence = self._presence.get(tenant["instance_id"], {})
+        now = time.time()
+        last = last_presence_timestamp(presence)
+        return {**{key: metadata[key] for key in fields},
+                "online": is_presence_online(presence, now),
+                "age_sec": round(max(0.0, now - last), 1) if last else None,
+                "inflight": int(presence.get("inflight", 0))}
+
+    def _state_sync(self, instance_id: str, data: dict) -> dict:
+        primary = self._primary()
+        if (primary is None or instance_id != primary or self._tenant(instance_id) is not None
+                or any(tenant["instance_id"] == instance_id for tenant in list_tenants(self.data_dir))):
+            raise _Rejected(403, "primary_only")
+        if set(data) == {"check"} and data["check"] is True:
+            return {"primary": True}
+        return apply_primary_state_bundle(self.host_data_dir, data)
 
     def _pair(self, handler, route: str, instance_id: str, card: dict | None, data: dict) -> dict:
         now = time.time()
@@ -482,7 +592,7 @@ class PeerHub:
             peers = {}
             for peer in paired:
                 record = self._presence.get(peer, {})
-                last = max(record.get("poll_started_ts", 0), record.get("poll_ended_ts", 0))
+                last = last_presence_timestamp(record)
                 age = round(max(0.0, now - last), 1) if last else None
                 inflight = int(record.get("inflight", 0))
                 online = inflight > 0 or (age is not None and age <= 45.0)
@@ -490,25 +600,38 @@ class PeerHub:
                 peers[peer] = dict(online=online, status=status, age_sec=age, inflight=inflight)
         return {"peers": peers}
 
+    def _is_instance_online(self, instance_id: str) -> bool:
+        with self._changed:
+            return is_presence_online(self._presence.get(instance_id), time.time())
+
     def _poll(self, instance_id: str, data: dict) -> dict:
         control_only = data.get("control_only", False)
-        if set(data) - {"instance_id", "control_only"} or type(control_only) is not bool:
+        supports_renew = data.get("supports_lease_renew", False)
+        if (set(data) - {"instance_id", "control_only", "supports_lease_renew"}
+                or type(control_only) is not bool or type(supports_renew) is not bool):
             raise _Rejected(400, "invalid_poll")
-        with self._changed:
-            record = self._presence.setdefault(instance_id, {})
-            record["inflight"] = record.get("inflight", 0) + 1
-            record["poll_started_ts"] = time.time()
-            try:
-                return self._poll_wait(instance_id, control_only=control_only)
-            finally:
-                record["inflight"] = max(0, record["inflight"] - 1)
-                record["poll_ended_ts"] = time.time()
+        if not self._poll_sem.acquire(blocking=False):
+            raise _Rejected(503, "server_busy")
+        try:
+            with self._changed:
+                record = self._presence.setdefault(instance_id, {})
+                record["inflight"] = record.get("inflight", 0) + 1
+                record["poll_started_ts"] = time.time()
+                try:
+                    return self._poll_wait(instance_id, control_only=control_only, supports_lease_renew=supports_renew)
+                finally:
+                    record["inflight"] -= 1
+                    record["poll_ended_ts"] = time.time()
+        finally:
+            self._poll_sem.release()
 
-    def _poll_wait(self, instance_id: str, *, control_only: bool) -> dict:
+    def _poll_wait(self, instance_id: str, *, control_only: bool, supports_lease_renew: bool = False) -> dict:
         deadline = time.monotonic() + (0 if control_only else self.poll_timeout)
         while True:
             tenant = self._binding(instance_id) if not control_only else None
-            task = self._owners.lease(tenant, diplomatic_only=self._primary() == instance_id) if tenant else None
+            task = self._owners.lease(
+                tenant, diplomatic_only=self._primary() == instance_id, supports_lease_renew=supports_lease_renew,
+            ) if tenant else None
             with self._db() as conn:
                 now = time.time()
                 if task and task.get("reply_to") and not conn.execute(
@@ -531,9 +654,25 @@ class PeerHub:
                 return result
             self._changed.wait(remaining)
 
+    def _lease_renew(self, instance_id: str, data: dict) -> dict:
+        task_id, epoch = data.get("task_id"), data.get("lease_epoch")
+        if (set(data) - {"task_id", "lease_epoch", "instance_id"} or not valid_message_id(task_id)
+                or type(epoch) is not int or epoch <= 0):
+            raise _Rejected(400, "invalid_lease")
+        with self._changed:
+            self._presence.setdefault(instance_id, {})["renew_ts"] = time.time()
+            tenant = self._tenant(instance_id)
+            renewed = self._owners.renew_lease(tenant, task_id, epoch) if tenant else None
+        if renewed is None:
+            raise _Rejected(409, "lease_expired")
+        return renewed
+
     def _reply(self, instance_id: str, data: dict) -> dict:
         task_id, text = data.get("task_id"), data.get("text")
-        if set(data) - {"task_id", "text", "chunks", "images", "instance_id"} or not valid_message_id(task_id):
+        epoch = data.get("lease_epoch")
+        if (set(data) - {"task_id", "text", "chunks", "images", "instance_id", "lease_epoch"}
+                or not valid_message_id(task_id)
+                or ("lease_epoch" in data and (type(epoch) is not int or epoch <= 0))):
             raise _Rejected(400, "invalid_reply")
         if "chunks" in data:
             chunks = validate_chunks(data["chunks"])
@@ -542,32 +681,69 @@ class PeerHub:
         else:
             raise _Rejected(400, "invalid_reply")
         images = decode_images(data.get("images", []))
-        tenant = self._tenant(instance_id)
-        if not tenant or not self._owners.take_reply(tenant, task_id):
-            raise _Rejected(404, "task_unavailable")
-        return {"wecom_delivered": push_delivery(self.wecom, tenant, chunks, images)}
+        with self._changed:
+            tenant = self._tenant(instance_id)
+            if not tenant:
+                raise _Rejected(404, "task_unavailable")
+            accepted, status = self._owners.take_reply_status(tenant, task_id, epoch)
+            if not accepted:
+                if status == "lease_expired" and epoch is None and self._owners.was_replied(tenant, task_id):
+                    status = "task_unavailable"
+                code = {"task_unavailable": 404, "slot_paused": 403}.get(status, 409)
+                raise _Rejected(code, status)
+        return {"wecom_delivered": self._deliver_to_tenant(tenant, chunks, images)}
+
+    def _deliver_to_tenant(self, tenant: dict, chunks: list, images: list, files=()) -> bool:
+        def current():
+            target = self._tenant(tenant["instance_id"])
+            if target and not target["paused"] and owner_binding(target) == owner_binding(tenant):
+                return target
+            return None
+
+        return push_delivery(self.wecom, tenant, chunks, images, files=files, check=current)
 
     def _push(self, tenant: dict, data: dict) -> dict:
         title, body = data.get("title", ""), data.get("body", "")
-        if set(data) - {"title", "body", "chunks", "image", "file", "instance_id"} or not isinstance(title, str) or not isinstance(body, str):
+        late_id = data.get("late_task_id")
+        if (set(data) - {"title", "body", "chunks", "image", "file", "instance_id", "late_task_id", "images"}
+                or not isinstance(title, str) or not isinstance(body, str)
+                or ("late_task_id" in data and not valid_message_id(late_id))
+                or ("images" in data and (not late_id or "image" in data))):
             raise _Rejected(400, "invalid_tenant_push")
-        images = decode_images([data["image"]] if "image" in data else [], maximum=1)
+        if tenant["paused"]:
+            raise _Rejected(403, "slot_paused")
+        images = (decode_images(data["images"]) if "images" in data
+                  else decode_images([data["image"]] if "image" in data else [], maximum=1))
         files = [decode_file(data["file"])] if "file" in data else []
         if "chunks" in data:
-            chunks = validate_chunks(data["chunks"], allow_empty=bool(images or files))
+            chunks = validate_chunks(data["chunks"], maximum=16 if late_id else MAX_CHUNKS,
+                                     allow_empty=bool(images or files))
         elif body.strip():
             chunks = [trim_message(f"【{title.strip()}】\n{body.strip()}" if title.strip() else body.strip())]
         elif images or files:
             chunks = []
         else:
             raise _Rejected(400, "invalid_tenant_push")
+        if late_id:
+            if not chunks:
+                chunks = [_LATE_PUSH_PREFIX.rstrip()]
+            elif not chunks[0].startswith(_LATE_PUSH_PREFIX):
+                prefixed = _LATE_PUSH_PREFIX + chunks[0]
+                first = trim_message(prefixed)
+                remainder = prefixed[len(first):]
+                chunks = [first, *([remainder] if remainder.strip() else []), *chunks[1:]]
+        instance_id = tenant["instance_id"]
         with self._push_lock:
+            if late_id and not self._late_push_dedup.claim(instance_id, late_id):
+                return {"pushed": False, "deduplicated": True}
             now = time.monotonic()
-            times = [ts for ts in self._push_times.get(tenant["instance_id"], ()) if now - ts < 86400]
+            times = [ts for ts in self._push_times.get(instance_id, ()) if now - ts < 86400]
             if len(times) >= 48 or (len(times) >= 12 and now - times[-12] < 3600):
+                if late_id:
+                    self._late_push_dedup.discard(instance_id, late_id)
                 raise _Rejected(429, "tenant_push_rate_limited")
-            self._push_times[tenant["instance_id"]] = [*times, now]
-        return {"pushed": push_delivery(self.wecom, tenant, chunks, images, files=files)}
+            self._push_times[instance_id] = [*times, now]
+        return {"pushed": self._deliver_to_tenant(tenant, chunks, images, files)}
 
     def _ack(self, instance_id: str, data: dict) -> dict:
         msg_id = data.get("msg_id")
@@ -635,7 +811,7 @@ class PeerHub:
 
     def _push_envelope(self, tenant: dict, envelope: dict, attachment: bytes | None) -> bool:
         current = self._binding(tenant["instance_id"])
-        if not current or owner_binding(current) != owner_binding(tenant):
+        if not current or current.get("paused") or owner_binding(current) != owner_binding(tenant):
             return False
         text = diplomatic_badge(envelope)
         if envelope["kind"] == "CONSULT":
@@ -705,13 +881,22 @@ class PeerHub:
         intent = ""
         if info.get("MsgType", "").lower() in OWNER_TYPES:
             self._ensure()
-            intent = self._owner_intent(tenant, info)
-            if not intent:
-                task_id = self._owners.enqueue(tenant, info)
+            with self._changed:
+                current = self._tenant(tenant["instance_id"])
+                if current and owner_binding(current) == owner_binding(tenant):
+                    tenant = current
+                    if tenant["paused"]:
+                        intent = "paused"
+                    else:
+                        intent = self._owner_intent(tenant, info)
+                        if not intent:
+                            task_id = self._owners.enqueue(tenant, info)
         try:
             handler._send_text(200, "success")
         finally:
             self._owners.start_media(task_id)
+        if intent == "paused":
+            push_owner(self.wecom, tenant, SLOT_PAUSED_NOTICE)
         if intent == "unavailable":
             threading.Thread(target=push_owner, args=(self.wecom, tenant, "没有唯一可回复的协商，请核对对方名称。"),
                              daemon=True).start()
@@ -724,16 +909,18 @@ class PeerHub:
             except (OSError, sqlite3.Error):
                 handler._send_text(503, "temporarily_unavailable")
             return True
-        routes = {*(_TENANT + operation for operation in {"poll", "reply", "push", "presence"} | _OUTBOX), _DIPLOMAT + "inbox", _DIPLOMAT + "ack", _DIPLOMAT + "send",
-                  _DIPLOMAT + "register-self", _DIPLOMAT + "presence", *(_DIPLOMAT + "pair/" + operation for operation in ("create", "claim", "status"))}
-        if route not in routes and route not in {_DIPLOMAT + operation for operation in _TENANT_MANAGEMENT}:
+        tenant_routes = {"poll", "reply", "push", "presence", "lease_renew"} | _OUTBOX
+        diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
+                           "pair/create", "pair/claim", "pair/status"} | _TENANT_MANAGEMENT
+        if route not in ({_TENANT + op for op in tenant_routes} | {_DIPLOMAT + op for op in diplomat_routes}):
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
         try:
             if method != "POST" and not (method == "GET" and operation == "pair/status"):
                 raise _Rejected(405, "method_not_allowed")
-            limit = MAX_BODY_BYTES if operation in {"reply", "push", "outbox/upsert"} else 64 * 1024
-            raw = _body(handler, _SEND_LIMIT if operation == "send" else limit)
+            limits = {"send": _SEND_LIMIT, "primary/state-sync": 512 * 1024,
+                      "reply": MAX_BODY_BYTES, "push": MAX_BODY_BYTES, "outbox/upsert": MAX_BODY_BYTES}
+            raw = _body(handler, limits.get(operation, 64 * 1024))
             try:
                 data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
             except (ValueError, RecursionError):
@@ -742,11 +929,16 @@ class PeerHub:
                 raise
             if not isinstance(data, dict):
                 raise _Rejected(400, "invalid_json_body")
-            if operation == "push" and len(raw) > 16 * 1024 and not data.keys() & {"chunks", "image", "file"}:
+            if operation == "push" and len(raw) > 16 * 1024 and not data.keys() & {"chunks", "image", "images", "file"}:
                 raise _Rejected(413, "body_too_large")
             if operation != "push":
                 self._ensure()
-            instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
+            try:
+                instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
+            except _Rejected as exc:
+                if operation == "primary/state-sync" and exc.status == 403:
+                    raise _Rejected(403, "primary_only") from None
+                raise
             if route.startswith(_TENANT):
                 tenant = self._binding(instance_id) if operation in _OUTBOX else self._tenant(instance_id)
                 if tenant is None:
@@ -762,6 +954,12 @@ class PeerHub:
                 result = self._peer_presence(instance_id, data)
             elif operation == "reply":
                 result = self._reply(instance_id, data)
+            elif operation == "lease_renew":
+                result = self._lease_renew(instance_id, data)
+            elif operation == "admin/slots":
+                result = self._admin_slots(instance_id, data)
+            elif operation == "primary/state-sync":
+                result = self._state_sync(instance_id, data)
             elif operation == "push":
                 result = self._push(tenant, data)
             elif operation == "ack":

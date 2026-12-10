@@ -32,7 +32,7 @@ import ssl
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -42,7 +42,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.identity import get_agent_display_name, get_owner_title
-from core.paths import get_data_dir
+from core.paths import get_data_dir, require_plain_path
 from app.config import load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import atomic_write_text  # noqa: E402
@@ -139,11 +139,15 @@ def load_active_rules(today: datetime | None = None) -> list[tuple[tuple[str, ..
     """从 dashboard/TODAY.md 读取活跃的 ([关键词元组], 规则说明)。"""
     cur_date = (today or datetime.now()).date()
     today_file = _mail_path(TODAY_FILE, _INIT_TODAY_FILE)
-    if not today_file.exists():
+    if not today_file.is_file():
         return [(FALLBACK_KEYWORDS, "账单与扣款变动")]
+    rules = _rules_from_text(today_file.read_text(encoding="utf-8", errors="replace"), cur_date)
+    return rules or [(FALLBACK_KEYWORDS, "账单与扣款变动")]
 
+
+def _rules_from_text(text: str, cur_date: date) -> list[tuple[tuple[str, ...], str]]:
     rules: list[tuple[tuple[str, ...], str]] = []
-    for raw in today_file.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in text.splitlines():
         s = raw.strip()
         if not s or SILENT_TAG_RE.search(s):
             continue
@@ -173,7 +177,7 @@ def load_active_rules(today: datetime | None = None) -> list[tuple[tuple[str, ..
             label = re.sub(r"[`*#]", "", (m.group(3) or "").strip()) or "/".join(kws[:3])
             rules.append((tuple(kws), label[:48]))
 
-    return rules if rules else [(FALLBACK_KEYWORDS, "账单与扣款变动")]
+    return rules
 
 
 def load_active_keywords(today: datetime | None = None) -> tuple[str, ...]:
@@ -342,9 +346,9 @@ def summarize_email_isolated(subject: str, sender: str, body_text: str) -> str:
     return fallback
 
 
-def _load_state() -> dict:
+def _load_state(state_file: Path | None = None) -> dict:
     default = {"seen_ids": [], "pending_followups": []}
-    state_file = _mail_path(STATE_FILE, _INIT_STATE_FILE)
+    state_file = state_file if state_file is not None else _mail_path(STATE_FILE, _INIT_STATE_FILE)
     if not state_file.exists():
         return default
     try:
@@ -372,7 +376,7 @@ def _parse_local_iso(raw: object) -> datetime | None:
         return None
 
 
-def _save_state(state: dict, *, strict: bool = False) -> None:
+def _save_state(state: dict, *, strict: bool = False, state_file: Path | None = None) -> None:
     try:
         seen_trimmed = sorted(set(str(x) for x in state.get("seen_ids", [])))[-600:]
         now = datetime.now()
@@ -381,14 +385,15 @@ def _save_state(state: dict, *, strict: bool = False) -> None:
             if not isinstance(item, dict):
                 continue
             # 保留未闭环项，以及最近 3 天内刚闭环的记录防重复入队
-            if item.get("status") == "pending":
+            if item.get("status", "pending") == "pending" and not item.get("resolved"):
                 kept_pending.append(item)
             else:
-                ts = _parse_local_iso(item.get("notified_at"))
+                ts = _parse_local_iso(item.get("resolved_at")) or _parse_local_iso(item.get("notified_at"))
                 if ts is not None and (now - ts).total_seconds() <= 3 * 86400:
                     kept_pending.append(item)
         payload = {"seen_ids": seen_trimmed, "pending_followups": kept_pending[-25:]}
-        atomic_write_text(_mail_path(STATE_FILE, _INIT_STATE_FILE), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        target = state_file if state_file is not None else _mail_path(STATE_FILE, _INIT_STATE_FILE)
+        atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     except OSError:
         if strict:
             raise
@@ -486,19 +491,55 @@ def resolve_pending_followups(keyword: str = "all", reason: str = "user_ack", *,
     return resolved_titles
 
 
+def reconcile_pending_followups_with_rules(today: datetime | None = None, *, data_dir: Path | None = None) -> int:
+    if data_dir is None:
+        today_file = _mail_path(TODAY_FILE, _INIT_TODAY_FILE)
+        state_file = _mail_path(STATE_FILE, _INIT_STATE_FILE)
+    else:
+        today_file = require_plain_path(data_dir / _INIT_TODAY_FILE.relative_to(ROOT_DIR))
+        state_file = require_plain_path(data_dir / _INIT_STATE_FILE.relative_to(ROOT_DIR))
+    if not today_file.is_file() or not state_file.is_file():
+        return 0
+    try:
+        today_text = today_file.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return 0
+    if not today_text.strip():
+        return 0
+    rules = _rules_from_text(today_text, (today or datetime.now()).date())
+    state = _load_state(state_file)
+    changed = 0
+    fields = ("from", "subject", "snippet", "matched_rule", "sender", "summary", "rule_label")
+    for item in state["pending_followups"]:
+        if item.get("resolved") or item.get("status", "pending") != "pending":
+            continue
+        hay = " ".join(str(item.get(field, "")) for field in fields).lower()
+        keywords = " ".join(str(kw) for kw in (item.get("keywords") or ())).lower()
+        if any(any(kw in hay or kw in keywords for kw in kws) for kws, _ in rules):
+            continue
+        item.update(status="resolved", resolved=True, resolved_reason="rule_removed_or_muted",
+                    resolved_at=datetime.now(timezone.utc).isoformat())
+        changed += 1
+    if changed:
+        _save_state(state, strict=data_dir is not None, state_file=state_file)
+    return changed
+
+
 def get_active_pending_followups(now: datetime | None = None) -> list[dict]:
     """返回当前仍处于 pending（且未在 TODAY.md 同步过）的邮件列表，供云端对话桥与晨报读取。"""
+    reconcile_pending_followups_with_rules(now)
     state = _load_state()
     pending, changed = _refresh_pending_items(state.get("pending_followups", []), now=now)
     if changed:
         state["pending_followups"] = pending
         _save_state(state)
-    return [x for x in pending if x.get("status") == "pending"]
+    return [x for x in pending if x.get("status", "pending") == "pending" and not x.get("resolved")]
 
 
 def get_pending_followups_for_brief(now: datetime | None = None, mark_reminded: bool = False) -> list[dict]:
     """供每日 08:30 晨报折叠展示：提取距提醒 >= 2h 且未满 2 次追问的未闭环关键邮件。"""
     now = now or datetime.now()
+    reconcile_pending_followups_with_rules(now)
     state = _load_state()
     pending, changed = _refresh_pending_items(state.get("pending_followups", []), now=now)
     due: list[dict] = []
@@ -530,6 +571,7 @@ def get_pending_followups_for_brief(now: datetime | None = None, mark_reminded: 
 def process_due_followups(now: datetime | None = None, notify: bool = False) -> list[dict]:
     """日间温柔回访：若关键邮件推送满 3 小时后老板仍未同步进展，像真人助理一样顺嘴问一句（单封限主动单推 1 次）。"""
     now = now or datetime.now()
+    reconcile_pending_followups_with_rules(now)
     state = _load_state()
     pending, changed = _refresh_pending_items(state.get("pending_followups", []), now=now)
 

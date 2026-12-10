@@ -652,6 +652,16 @@ def find_custom_provider(
     return None
 
 
+def is_direct_provider_id(provider_id: str) -> bool:
+    provider_id = (provider_id or "").strip().lower()
+    if provider_id == "domestic":
+        return True
+    if provider_id in {"", "agy", "codex", "openai_api", "gemini_api", "claude_api"}:
+        return False
+    provider = find_custom_provider(provider_id, only_enabled=False)
+    return bool(provider and str(provider.get("use_proxy") or "auto").strip().lower() == "direct")
+
+
 def match_custom_provider_in_text(
     text: str,
     *,

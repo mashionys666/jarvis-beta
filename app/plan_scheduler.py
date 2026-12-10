@@ -117,6 +117,7 @@ def tick_special_dates_local(now: datetime, *, data_dir: Path | None = None) -> 
 def tick_local_plans(
     orchestrator, should_stop, *, now: datetime | None = None, data_dir: Path | None = None, outbox_client=None,
 ) -> None:
+    from core.state_sync import tick_primary_state_sync
     from scripts.notify_wechat import send_wechat, send_wechat_delivery
     from scripts.remind_ctl import tick_due_reminders
 
@@ -130,6 +131,10 @@ def tick_local_plans(
     outbox_sync.sync_outbox_receipts(data_dir=base, now=now, client=outbox_client)
     if not idle():
         return
+    try:
+        tick_primary_state_sync(data_dir=base, client=outbox_client)
+    except Exception:
+        _LOG.warning("Primary state sync scheduler tick failed")
     outbox_sync.flush_plan_cancellations(data_dir=base, client=outbox_client)
     tick_due_reminders(notify=True)
     try:

@@ -93,6 +93,13 @@ META_TTL_RE = re.compile(r"\[20\d{2}-\d{2}-\d{2}\s*\|\s*ttl:[^\]]+\]", re.IGNORE
 SNOOZE_RE = re.compile(r"\[snooze\s*:\s*(20\d{2}-\d{2}-\d{2})\]", re.IGNORECASE)
 TIER_RE = re.compile(r"\[tier\s*:\s*(hard|soft)\]", re.IGNORECASE)
 SILENT_TAG_RE = re.compile(r"\[(x|done|ack|mute)\]", re.IGNORECASE)
+EXPLICIT_DUE_RE = re.compile(r"\[due\s*:\s*(20\d{2}-\d{2}-\d{2})\]", re.IGNORECASE)
+NODUE_TAG_RE = re.compile(r"\[nodue\]", re.IGNORECASE)
+HISTORICAL_DATE_CLAUSE_RE = re.compile(
+    r"(?:已于|已在|曾于|切换于|创建于|更新于|购买于|开通于|注册于|原号)"
+    r"\s*\x60?(?:20\d{2}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?\x60?", re.IGNORECASE,
+)
+VAULT_OBLIGATION_RE = re.compile(r"(?:到期|截止|续费|扣款|还款|交稿|截稿|前提交|前完成|缴费|due|deadline|expire)", re.IGNORECASE)
 MAIL_RULE_RE = re.compile(r"\[mail\s*:", re.IGNORECASE)
 
 HARD_KEYWORDS = (
@@ -185,7 +192,7 @@ def evaluate_cadence(delta: int, tier: str) -> tuple[bool, bool, str, str]:
 
 
 def _is_muted_or_snoozed(line: str, today: date) -> bool:
-    if SILENT_TAG_RE.search(line):
+    if SILENT_TAG_RE.search(line) or NODUE_TAG_RE.search(line):
         return True
     sm = SNOOZE_RE.search(line)
     if sm:
@@ -202,6 +209,7 @@ def _clean_summary(line: str) -> str:
     clean = META_TTL_RE.sub("", line)
     clean = SNOOZE_RE.sub("", clean)
     clean = TIER_RE.sub("", clean)
+    clean = NODUE_TAG_RE.sub("", EXPLICIT_DUE_RE.sub("", clean))
     summary = re.sub(r"[`*#]", "", clean).strip()
     summary = re.sub(r"^(?:[-*]|\d+\.)\s*", "", summary)
     summary = re.sub(r"^\[\s*\]\s*", "", summary)
@@ -248,8 +256,12 @@ def scan_smart_deadlines(today: date | None = None, urgent_only: bool = False) -
             if _is_muted_or_snoozed(line, today):
                 continue
 
-            clean_for_date = SNOOZE_RE.sub("", META_TTL_RE.sub("", line))
-            m = DATE_RE.search(clean_for_date)
+            m = EXPLICIT_DUE_RE.search(line)
+            if not m:
+                clean_for_date = HISTORICAL_DATE_CLAUSE_RE.sub("", SNOOZE_RE.sub("", META_TTL_RE.sub("", line)))
+                if path != today_file and not VAULT_OBLIGATION_RE.search(clean_for_date):
+                    continue
+                m = DATE_RE.search(clean_for_date)
             if not m:
                 continue
             try:
@@ -260,6 +272,8 @@ def scan_smart_deadlines(today: date | None = None, urgent_only: bool = False) -
             delta = (due - today).days
             tier = _infer_tier(line, label)
             hit_morning, hit_intraday, cadence_tag, butler_note = evaluate_cadence(delta, tier)
+            if label == "账单" and tier == "hard" and delta == 14:
+                hit_morning, cadence_tag = True, "D-14"
 
             if urgent_only:
                 if not hit_intraday:

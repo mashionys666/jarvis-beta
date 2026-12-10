@@ -138,8 +138,11 @@ class PeerRelayClient:
     def poll(self, tenant_bridge: bool = False, *, timeout: float = 26, control_only: bool = False) -> dict:
         path = "/api/tenant/poll" if tenant_bridge else "/api/diplomat/inbox"
         try:
-            return self.post(path, {"control_only": True} if control_only else {}, timeout=timeout)
+            payload = {"control_only": True} if control_only else {"supports_lease_renew": True} if tenant_bridge else {}
+            return self.post(path, payload, timeout=timeout)
         except PeerRelayError as exc:
+            if tenant_bridge and not control_only and exc.status == 400 and str(exc) == "invalid_poll":
+                return self.post(path, {}, timeout=timeout)
             if isinstance(exc.__cause__, TimeoutError):
                 return {}  # Older relays can hold an idle poll beyond the new client timeout.
             raise
