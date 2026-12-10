@@ -106,7 +106,7 @@ from core.paths import require_plain_path, safe_project_workspace_dirs  # noqa: 
 from core.skill_registry import is_skill_lit  # noqa: E402
 from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
-from core.triage_guard import extract_trusted_header, extract_unpasted_text  # noqa: E402
+from core.triage_guard import _normalize as _triage_norm, extract_trusted_header, extract_unpasted_text  # noqa: E402
 from app.diplomat_orchestrator import GenerationPlan, finish_generation, finish_peer_tool_proposal, format_pending_diplomat_hint, handle_diplomatic_turn  # noqa: E402
 from core.isolation_guard import (  # noqa: E402
     DEFAULT_RING0_MANIFEST_PATH,
@@ -926,7 +926,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     text, user_utterance, scope_prompt, has_audio_early = wrapper_prefix + transcript, transcript, transcript, False
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
-                tainted_turn = bool(wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != original_user_text.strip()
+                tainted_turn = ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
                 if is_hint_opt_out(control_text) and control_text.strip() == original_user_text.strip():
                     maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
                     return on_done(_l("已关闭小提示。", "Hints are off."))

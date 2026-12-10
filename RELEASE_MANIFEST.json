@@ -6,7 +6,7 @@
     "app/agy_warm_pool.py": "8af2be490a5b162dd05d4d8e6ef87bf497bf5608939f758cbf42da282579d1eb",
     "app/api_evolve_editor.py": "50fbfa6bbc88827146a8b28beac65dd538648cf9e7b58a00b64afb26c58f3c00",
     "app/api_tool_loop.py": "1c15ad7d2f86c847659a8b7b488781d4d8c6937594042aeaaef3d3b4fc4ac0ff",
-    "app/backends.py": "61ab5b2c7d383852945d262a15ff8c89aa25ad40d98a39e25d59907b1012a4af",
+    "app/backends.py": "a986a32655df37bcfd405e27740083fb04ccac605412544c2fa796663e9924b5",
     "app/brain_config.py": "1f0cd3f737db6625476c8b082a89f5995d995d789b0b807e3f3ab06b59c2e171",
     "app/cli_stream.py": "973d425d6d9cef70dc15db373ad013cf13e7b19099ebe659ab7aa9cc8832e848",
     "app/cockpit_window.py": "194f295508a060332ff869785579a9d16d88b53b8972f708cd6a9d409e03bfb3",
@@ -99,7 +99,7 @@
     "app/test_v092_device_anchor_and_update_ux.py": "d0b23c5dd4fe673228c2e5f0136420044b68de7afbaaf3794c656dcd575be232",
     "app/test_v093_cloud_standby_glm_fallback.py": "e920074506ebfd5d00458c1976ab96e046aebf6b8fa4526da24f0086fcdd8dbf",
     "app/test_v094_radar_signal_hardening.py": "c65c3e0205bc19dd79ab1cf38acdd0aad3c53656727e0f715ec1b337b25fe744",
-    "app/test_v095_diplomat_staging_and_confirm.py": "83064cf69e7952e9adb3243a8ff991a9c8c9997980b54793ea380ad2af0176d4",
+    "app/test_v095_diplomat_staging_and_confirm.py": "5c060538bbce8b1c17265ef0d9a3ce1ae40cfa680a25f79040b8d1e299e8d54f",
     "app/test_v1_integration.py": "d01dbbc3c48f490966229cf8fdc010ab09d5182c0b9fa70b9372fa3c2bedfdf0",
     "app/test_voice_input.py": "62f6af9ff8cabc1bde4412f078b6f1ba61c0b3560a0ef607a050242405315f56",
     "app/test_voice_meter.py": "e179db95e335b751e548bd32f390f2599c163eac128d13a48f643d678bebdf50",
@@ -266,6 +266,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-10T10:09:50.778050+00:00",
-  "version": "0.9.6-beta"
+  "signed_at": "2026-12-10T10:27:03.496463+00:00",
+  "version": "0.9.7-beta"
 }
