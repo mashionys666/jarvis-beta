@@ -33,6 +33,7 @@ memory/.api_ledger.db*
 memory/context_ledger.db*
 memory/.cloud_ecs_turns.json
 memory/.cloud_context_cache.json
+memory/.cloud_standby_brain.json*
 memory/.dream_state.json
 memory/.special_dates_state.json
 memory/.special_dates_state.lock

@@ -43,6 +43,7 @@ from app.router import (  # noqa: E402
     parse_new_topic_intent,
     parse_standalone_mode_switch,
 )
+from core import cloud_standby_brain  # noqa: E402
 from core.addressing import persona_pattern  # noqa: E402
 from core.settings import LEGACY_PROXY_NAME  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
@@ -129,13 +130,13 @@ def _load_ecs_turns_locked() -> list[dict]:
         return []
 
 
-def _append_ecs_turn(user_text: str, assistant_text: str, model: str) -> dict:
+def _append_ecs_turn(user_text: str, assistant_text: str, model: str, *, engine: str = "ecs_deepseek") -> dict:
     item = {
         "uid": uuid.uuid4().hex,
         "ts": time.time(),
         "origin": "ecs",
         "channel": "mobile",
-        "engine": "ecs_deepseek",
+        "engine": engine,
         "model": model or "deepseek-chat",
         "user_text": (user_text or "").strip(),
         "assistant_text": (assistant_text or "").strip(),
@@ -256,9 +257,11 @@ def _should_auto_wake_desktop(
     require_desktop: bool = False,
     has_attachments: bool = False,
 ) -> bool:
+    q = extract_trusted_header(_strip_system_wrapper(probe_text))
+    if cloud_standby_brain.parse_cloud_brain_command(q):
+        return False
     if require_desktop:
         return True
-    q = extract_trusted_header(_strip_system_wrapper(probe_text))
     if _SLASH_HIGH_MODE_RE.match(q):
         return True
     if parse_standalone_mode_switch(q) in _HIGH_DESKTOP_MODES:
@@ -312,19 +315,25 @@ def _parse_content_disposition_filename(disp: str) -> str:
 
 
 def _cloud_standby_standalone_switch_reply(target_mode: str, staged_count: int = 0) -> str:
-    tail = f"\n（当前已暂存的 {staged_count} 个附件仍为您保留。）" if staged_count > 0 else ""
-    if target_mode in _HIGH_DESKTOP_MODES:
-        return (
-            f"{get_owner_title()}，您的电脑当前未启动，云端顶班节点仅挂载了轻量 DeepSeek（无 Claude / GPT / Gemini 账号通道）。"
-            f"需要调用高阶模型时请先唤醒电脑端 {get_agent_display_name()}；若直接用云端 DeepSeek 应急，直接发任务即可。{tail}"
-        )
-    return f"{get_owner_title()}，您的电脑当前未启动，云端节点当前正由轻量 DeepSeek 顶班待命，您直接发任务即可。{tail}"
+    load_dotenv()
+    return cloud_standby_brain.standby_switch_hint(
+        high_mode=target_mode in _HIGH_DESKTOP_MODES, owner_title=get_owner_title(),
+        agent_name=get_agent_display_name(), staged_count=staged_count,
+    )
 
 
 def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None) -> str:
-    """当本机电脑关机/休眠时，由云端节点结合 synced 账本上下文调用 DeepSeek 顶班回复（防断片失忆 & 严禁伪造高阶模型身份）。"""
+    """电脑离线时，结合同步上下文由云端顶班模型回复。"""
     raw_query = user_text if raw_user_text is None else raw_user_text
     probe_text = extract_trusted_header(_strip_system_wrapper(raw_query))
+    load_dotenv()
+    cmd = cloud_standby_brain.parse_cloud_brain_command(probe_text)
+    if cmd and cmd[0] == "switch":
+        try:
+            return cloud_standby_brain.set_cloud_brain_preference(cmd[1])["message"]
+        except ValueError as exc:
+            return str(exc)
+
     is_reset_cmd, reset_remainder = parse_new_topic_intent(probe_text)
     if is_reset_cmd:
         _mark_cloud_reset()
@@ -336,50 +345,35 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
             return f"已开启全新云端会话窗口（长期记忆档案仍保留），{get_owner_title()}，请讲新话题。"
         user_text = reset_remainder + user_text[len(raw_query):] if user_text.startswith(raw_query) else reset_remainder
 
+    if cmd or is_model_status_query(probe_text):
+        return cloud_standby_brain.format_cloud_brain_status(
+            cloud_standby_brain.get_cloud_brain_status(), sentinel_online=_SENTINEL.is_online(),
+        )
     standalone_switch = parse_standalone_mode_switch(probe_text)
     if standalone_switch is not None:
         return _cloud_standby_standalone_switch_reply(standalone_switch)
-
-    load_dotenv()
-    model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
-    if is_model_status_query(probe_text):
-        sentinel_tag = (
-            "本机 Wake Sentinel 在线（可启动本机代理客户端与 HUD）"
-            if _SENTINEL.is_online()
-            else "本机 Wake Sentinel 离线"
-        )
-        return (
-            "当前运行端：云端顶班节点（电脑未启动或 HUD 未在线）\n"
-            f"实际大脑：DeepSeek ({model}) | {sentinel_tag}\n"
-            "——DeepSeek"
-        )
 
     explicit_mode = extract_explicit_mode(probe_text)
     requested_high_mode = explicit_mode if explicit_mode in _HIGH_DESKTOP_MODES else None
     requested_label = MODE_LABELS.get(requested_high_mode, "") if requested_high_mode else ""
 
-    api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
-    if not api_key:
-        return f"抱歉，{get_owner_title()}，您的电脑当前未开机，且云端未配置备用推理密钥。"
-    base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-
     sys_prompt = build_cold_start_prompt("", vault_cards=[], guard_alerts=[], include_agents=False)
     sentinel_online = _SENTINEL.is_online()
     if sentinel_online:
         standby_rule = (
-            "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，本机代理客户端与 HUD 尚未启动，你暂时在云端用 DeepSeek 顶班。"
+            "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，本机代理客户端与 HUD 尚未启动，你暂时在云端顶班。"
             f"自然衔接对话，省略【{get_agent_display_name()}】前缀，按电脑已开机的状态回答。如需本机能力，可提示老板发送“启动满血{get_agent_display_name()}”或“拉起满血”。）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
     else:
         standby_rule = (
-            f"\n（当前老板电脑未开机，你正在云端顶班节点使用 DeepSeek 顶班：日常对话直接自然衔接，禁挂【{get_agent_display_name()}】前缀；"
+            f"\n（当前老板电脑未开机，你正在云端顶班节点提供应急服务：日常对话直接自然衔接，禁挂【{get_agent_display_name()}】前缀；"
             "若涉及改本地文件可告知开机后自动同步或调用 heartbeat.py 处理）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
     if requested_high_mode:
         standby_rule += (
-            f"\n【严厉诚实红线：老板本条指定了 {requested_label}，但因电脑未开机，你实际上是云端 DeepSeek 应急节点，绝非 Claude / GPT / Gemini！"
+            f"\n【严厉诚实红线：老板本条指定了 {requested_label}，但因电脑未开机，你实际上是云端应急节点，绝非 Claude / GPT / Gemini！"
             "严禁谎称“已为您切换至 Claude/GPT/Gemini”或冒充其他模型身份；请直接干脆地处理老板的任务正文，外层会自动附带实况说明。】"
         )
     cloud_cache = _load_cloud_context_cache()
@@ -417,50 +411,26 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
             seen_pairs.add((u, a))
             messages.append({"role": "user", "content": u})
             messages.append({"role": "assistant", "content": a})
-    runtime_tail = (
-        f"\n[本轮真实执行引擎（代码注入，严禁虚报为 Hydrogen/Claude/GPT/Gemini）："
-        f"model={model} | tag=DeepSeek | 通道=云端顶班]"
+    messages.append({"role": "user", "content": user_text})
+    clamped, result = cloud_standby_brain.answer_cloud_standby(
+        messages, opener=_DIRECT, owner_title=get_owner_title(), requested_label=requested_label,
     )
-    messages.append({"role": "user", "content": f"{user_text}{runtime_tail}"})
-
-    def _call_ds(msgs: list[dict[str, str]]) -> str:
-        raw_req = urllib.request.Request(
-            f"{base}/chat/completions",
-            data=json.dumps({"model": model, "messages": msgs, "temperature": 0.4}, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            method="POST",
-        )
-        with _DIRECT.open(raw_req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return str(data["choices"][0]["message"]["content"]).strip()
-
-    esc_inline_re = re.compile(r"\[ESCALATE\s*:\s*[a-z_]+\]", re.IGNORECASE)
-    reply = _call_ds(messages)
-    if esc_inline_re.search(reply):
-        cleaned = esc_inline_re.sub("", reply).strip()
-        if cleaned:
-            reply = cleaned
-        else:
-            retry_msgs = [
-                *messages,
-                {"role": "assistant", "content": reply},
-                {"role": "user", "content": "严禁输出 [ESCALATE:...] 内部标记，请立刻用自然中文直接回答上述问题。"},
-            ]
-            reply = esc_inline_re.sub("", _call_ds(retry_msgs)).strip() or f"收到，{get_owner_title()}，请发具体文件或补充要求，我直接为您处理。"
-    if requested_high_mode:
-        reply = f"（注：电脑未启动，云端无法调用 {requested_label}，以下由云端 DeepSeek 先行应急处理：）\n{reply}"
-    clamped = f"{format_wechat_body(reply, max_lines=4)}\n——DeepSeek"
+    if result is None:
+        return clamped
     mem_user = (reset_remainder if is_reset_cmd else raw_query or user_text).strip()
     with _CLOUD_TURN_LOCK:
         _CLOUD_RECENT_TURNS.append((time.monotonic(), mem_user[:1200], clamped))
-    _append_ecs_turn(mem_user, clamped, model)
+    _append_ecs_turn(mem_user, clamped, result.model_id, engine=f"ecs_{result.channel}")
     return clamped
 
 
 def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]) -> str:
-    """电脑未开机时，在云端直接解析多份纯文本/代码/BibTeX/Word(.docx)（及可选PDF）交 DeepSeek 分析；纯图片/不可读二进制据实说明。"""
+    """电脑未开机时，在云端直接解析多份纯文本/代码/BibTeX/Word(.docx)（及可选PDF）交云端模型分析；纯图片/不可读二进制据实说明。"""
     clean_q = (user_text or "").strip()
-    standalone_switch = parse_standalone_mode_switch(extract_trusted_header(_strip_system_wrapper(clean_q)))
+    probe_text = extract_trusted_header(_strip_system_wrapper(clean_q))
+    if cloud_standby_brain.parse_cloud_brain_command(probe_text):
+        return _cloud_deepseek_fallback(clean_q)
+    standalone_switch = parse_standalone_mode_switch(probe_text)
     if standalone_switch is not None:
         return _cloud_standby_standalone_switch_reply(standalone_switch, staged_count=len(staged_items))
 
@@ -495,8 +465,10 @@ def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]
     ans = _cloud_deepseek_fallback(combined_prompt, raw_user_text=clean_q)
     if unparsed_names and unparsed_names not in ans:
         note = f"（另：{unparsed_names} 因电脑未启动暂无法离线解析。）"
-        body = ans[:-len("\n——DeepSeek")].strip() if ans.endswith("\n——DeepSeek") else ans
-        ans = f"{format_wechat_body(body, max_lines=3)}\n{note}\n——DeepSeek"
+        body, separator, tag = ans.rpartition("\n——")
+        if not tag or "\n" in tag:
+            body, separator, tag = ans, "", ""
+        ans = f"{format_wechat_body(body or ans, max_lines=3)}\n{note}{separator}{tag}"
     return ans
 
 
@@ -504,9 +476,9 @@ def _try_forward_to_desktop(raw_body: bytes, token: str, timeout_sec: int = 65, 
     """优先走本机 SSH 反向隧道（127.0.0.1:47292，毫秒级判定开/关机）；冷备兼容 Ngrok。
 
     关键时序与断连防重放策略：
-    1. 先以 1.8s 快速探活 `/health`：PC 关机时 1ms 返回 ConnectionRefused，秒切云端 DeepSeek 顶班。
+    1. 先以 1.8s 快速探活 `/health`：PC 关机时 1ms 返回 ConnectionRefused，切换至云端顶班。
     2. 探活成功后向本机 `/ask` 投递请求；HTTP 读取超时（如微信 255s / 快捷指令 65s）严格大于本机 `mobile_gateway.py`
-       的 `wait_limit`（245s / 50s），避免本机还在算、云端先超时切 DeepSeek 造成双回复。
+       的 `wait_limit`（245s / 50s），避免本机还在算、云端先超时切至顶班模型造成双回复。
     3. 一旦请求已成功发往在线本机，若等待回包中途发生 `RemoteDisconnected` / `IncompleteRead` / 隧道闪断或超时，
        本机 `mobile_gateway.py` 会自动捕获死连接并直推结果到微信，此处返回 `async_handoff` 静默收尾，绝不用云端 DeepSeek 伪造报错或覆盖本机回复。
     """
@@ -991,8 +963,9 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             send_wechat(get_agent_display_name(), ans)
         return
 
-    # 纯模型切换口令：不消耗暂存篮里的附件，允许老板“先传文件 -> 切模型 -> 发分析指令”
-    if parse_standalone_mode_switch(control_text) is not None:
+    # 模型管理口令保留暂存附件，供后续任务使用。
+    if (cloud_standby_brain.parse_cloud_brain_command(control_text)
+            or parse_standalone_mode_switch(control_text) is not None):
         staged_cnt = 0
         with _STAGE_LOCK:
             basket = _WECOM_STAGE.get(user_key)

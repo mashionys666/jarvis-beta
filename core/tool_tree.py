@@ -10,7 +10,7 @@ TOOL_DOMAINS = {
     "workspace_media": frozenset({"local_workspace", "media_craft"}),
     "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
     "peer_diplomat": frozenset({"peer_send", "peer_ping"}),
-    "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize", "persona_customize"}),
+    "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize", "persona_customize", "cloud_standby_ctl"}),
     "evolve_scout": frozenset({"capability_scout", "skill_forge"}),
 }
 
@@ -44,6 +44,7 @@ _PATTERNS = {
         "system_worker": (
             r"截图|截屏|剪贴板|关机|重启|锁屏|音量|进程|工单|工作分身|"
             r"性格|主动建议|少给建议|更直接|\b(?:persona|personality)\b|主题|配色|色系|皮肤|#[a-f0-9]{6}\b|"
+            r"云端.{0,10}(?:模型|大脑|顶班)|(?:切|换).{0,8}云端|\bcloud\s+(?:model|brain|standby)\b|"
             r"\b(?:screenshot|clipboard|shutdown|reboot|volume|worker|theme|colou?r scheme)\b"
         ),
         "evolve_scout": (

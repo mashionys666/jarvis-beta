@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.cloud_standby_brain import get_cloud_brain_status, set_cloud_brain_preference
 from core.cloud_task_lease import (
     DEFAULT_DAILY_OFFLINE_LIMIT, VALID_TENANT_ROLES, LatePushDeduplicator, OfflineQuotaGuard,
     SLOT_PAUSED_NOTICE, is_presence_online, last_presence_timestamp,
@@ -53,6 +54,7 @@ MAX_DEVICE_IDENTITIES_24H = 2
 _DEVICE_ROUTES = {"register-self", "pair/create", "pair/claim"}
 _CALLBACK_LIMIT = 2 * 1024 * 1024
 _SEND_LIMIT = 4 * ((ATTACHMENT_LIMIT + 2) // 3) + 128 * 1024
+_CLOUD_BRAIN_FORBIDDEN = "仅主节点管家有权限查看或切换云端顶班模型。"
 _DIPLOMAT = "/api/diplomat/"
 _TENANT = "/api/tenant/"
 _WECOM = "/wecom/tenant/"
@@ -635,6 +637,20 @@ class PeerHub:
                 "age_sec": round(max(0.0, now - last), 1) if last else None,
                 "inflight": int(presence.get("inflight", 0))}
 
+    def _cloud_brain(self, instance_id: str, data: dict) -> dict:
+        primary = self._primary()
+        if (primary is None or instance_id != primary or self._tenant(instance_id) is not None
+                or any(tenant["instance_id"] == instance_id for tenant in list_tenants(self.data_dir))):
+            raise _Rejected(403, _CLOUD_BRAIN_FORBIDDEN)
+        if data.get("action") == "status":
+            return get_cloud_brain_status(data_dir=self.host_data_dir, env=self.env)
+        if data.get("action") == "switch" and isinstance(data.get("target"), str):
+            try:
+                return set_cloud_brain_preference(data["target"], data_dir=self.host_data_dir, env=self.env)
+            except ValueError as exc:
+                raise _Rejected(400, str(exc)) from None
+        raise _Rejected(400, "invalid_request")
+
     def _state_sync(self, instance_id: str, data: dict) -> dict:
         primary = self._primary()
         if (primary is None or instance_id != primary or self._tenant(instance_id) is not None
@@ -1031,7 +1047,7 @@ class PeerHub:
             return True
         tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline"} | _OUTBOX
         diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
-                           "pair/create", "pair/claim", "pair/status"} | _TENANT_MANAGEMENT
+                           "primary/cloud-brain", "pair/create", "pair/claim", "pair/status"} | _TENANT_MANAGEMENT
         if route not in ({_TENANT + op for op in tenant_routes} | {_DIPLOMAT + op for op in diplomat_routes}):
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
@@ -1056,6 +1072,8 @@ class PeerHub:
             try:
                 instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
             except _Rejected as exc:
+                if operation == "primary/cloud-brain" and exc.status == 403:
+                    raise _Rejected(403, _CLOUD_BRAIN_FORBIDDEN) from None
                 if operation == "primary/state-sync" and exc.status == 403:
                     raise _Rejected(403, "primary_only") from None
                 raise
@@ -1080,6 +1098,8 @@ class PeerHub:
                 result = self._self_offline(tenant, data)
             elif operation == "admin/slots":
                 result = self._admin_slots(instance_id, data)
+            elif operation == "primary/cloud-brain":
+                result = self._cloud_brain(instance_id, data)
             elif operation == "primary/state-sync":
                 result = self._state_sync(instance_id, data)
             elif operation == "push":

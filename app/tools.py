@@ -115,6 +115,12 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
         command='py -3 scripts/worker_ctl.py [status | start | stop | restart | kill | pause | resume | clear-queue | dispatch --kind <your_skill> [--file "<输入文件>" | --url "<链接>"] | set-quota --codex <N> --neon <M> | approve <ID> | reject <ID> --reason "<原因>" | push-ledger | sync-dlp-hashes]',
     ),
     AtomicTool(
+        name="cloud_standby_ctl",
+        purpose="查询或切换云端关机顶班主模型（默认智谱 GLM 优先、失败自动降级 DeepSeek；仅主节点管家可用）",
+        command="py -3 core/cloud_standby_brain.py [status | switch --target glm|glm-5.3|glm-5.3-flash|deepseek]",
+        tier="L2",
+    ),
+    AtomicTool(
         name="special_dates",
         purpose=_SPECIAL_DATES_PURPOSE,
         command='py -3 core/special_dates.py [add --title "<名称>" --month <1-12> --day <1-31> '
@@ -187,6 +193,7 @@ PURPOSE_EN: dict[str, str] = {
     "feishu_send_or_drive": "Send HD images, files or messages natively to the boss's dedicated Feishu bot chat, or archive uploads to Feishu Drive",
     "capability_scout": "Capability-gap self-iteration: when no tool can do what the boss asks, log the gap and research feasibility in the background (same topic within 30 days returns the earlier verdict)",
     "worker_ctl": "One-way absolute control over the isolated Jarvis-Worker twin (numeric status, start/restart, graceful stop or kill, pause/resume, clear queue, quota allocation, dispatch configured pipeline jobs, approve/reject tickets, push ledger; responses pass a strict anti-injection numeric whitelist)",
+    "cloud_standby_ctl": "Inspect or switch the cloud offline standby primary model (GLM with automatic DeepSeek failover; available only to the primary host butler).",
     "plan_schedule": _PLAN_PURPOSE_EN,
     "special_dates": _SPECIAL_DATES_PURPOSE_EN,
     "peer_send": "List paired butlers or stage a draft for the specified recipient when explicitly requested. Return the stage output verbatim on the last line for the desktop confirmation preview.",
@@ -379,6 +386,13 @@ TOOL_SPECS = {
         tier="L2",
     ),
 
+    "cloud_standby_ctl": ToolSpec(
+        "core/cloud_standby_brain.py", ("云端顶班模型", "Cloud standby model"),
+        ("查询或切换云端关机顶班主模型（GLM / DeepSeek），仅主节点管家可用。", PURPOSE_EN["cloud_standby_ctl"]),
+        {"status": (), "switch": ("target",)},
+        {"target": _enum("Target cloud standby model.", "glm", "glm-5.3", "glm-5.3-flash", "deepseek", "deepseek-chat")},
+        tier="L2",
+    ),
     "theme_customize": ToolSpec(
         "scripts/theme_ctl.py",
         ("自定义主题", "Customize theme"),
@@ -587,16 +601,18 @@ _READ_ACTIONS = {
     ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
     ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
     ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
-    ("special_dates", "list"), ("special_dates", "upcoming"),
+    ("special_dates", "list"), ("special_dates", "upcoming"), ("cloud_standby_ctl", "status"),
     ("plan_schedule", "list"), ("peer_send", "list"), ("peer_ping", "probe"), ("persona_customize", "status"),
 }
 
 _CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
 _TRUSTED_READ_ACTIONS = {("worker_ctl", "status"), ("local_workspace", "list"),
                          ("special_dates", "list"), ("special_dates", "upcoming")}
-_DEFAULT_ACTIONS = {"peer_ping": "probe", "memory_recall": "query", "notify_wechat": "send", "theme_customize": "set"}
+_DEFAULT_ACTIONS = {"peer_ping": "probe", "memory_recall": "query", "notify_wechat": "send",
+                    "theme_customize": "set", "cloud_standby_ctl": "status"}
 _ACTION_ALIASES = {"drawers": "list", "recall": "query"}
 _FIELD_ALIASES = {
+    ("cloud_standby_ctl", "switch"): {"model": "target", "provider": "target"},
     ("todo_manage", "add"): {"text": "content", "due": "date"},
     ("timer_remind", "add"): {"text": "content"},
     ("timer_remind", "cancel"): {"keyword": "target"},
@@ -666,10 +682,18 @@ def _available_tools(data_dir: Path | str | None = None) -> set[str]:
     if is_skill_lit("core.brain"):
         exposed.add("plan_schedule")
     try:
+        active = get_data_dir(auto_bootstrap=False).resolve()
+        isolated_env = (Path(data_dir).resolve() / ".env") if data_dir is not None and Path(data_dir).resolve() != active else None
+        relay_url, tenant_bridge = get_relay_settings(data_dir, env_path=isolated_env)
+        if relay_url and not tenant_bridge:
+            exposed.add("cloud_standby_ctl")
+        if tenant_bridge:
+            exposed.add("notify_wechat")
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
         if list_peers(data_dir):
             exposed.update({"peer_send", "peer_ping"})
-        if "notify_wechat" not in exposed and get_relay_settings(data_dir)[1]:
-            exposed.add("notify_wechat")
     except (AttributeError, OSError, ValueError):
         pass
     return exposed
@@ -1081,10 +1105,20 @@ def execute_structured_tool(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
-            if name in {"persona_customize", "peer_ping", "local_workspace", "media_craft", "special_dates"}:
+            if name in {"persona_customize", "peer_ping", "local_workspace", "media_craft", "special_dates", "cloud_standby_ctl"}:
                 started = time.monotonic()
                 if name == "persona_customize":
                     data = customize_persona(action, data_dir=base, **args)
+                elif name == "cloud_standby_ctl":
+                    from app.peer_bridge import PeerRelayError
+                    from core.cloud_standby_brain import manage_cloud_brain_remote
+
+                    try:
+                        data = manage_cloud_brain_remote(action, data_dir=base, **args)
+                    except PeerRelayError as exc:
+                        record_tool_call(base, tool=name, tier="read" if read_only else "write",
+                                         duration_ms=round((time.monotonic() - started) * 1000), ok=False)
+                        return _tool_result("error", str(exc))
                 elif name == "special_dates":
                     _data_path(base, STORE_PATH.as_posix())
                     if not read_only:
