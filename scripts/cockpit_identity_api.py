@@ -227,7 +227,12 @@ def handle_identity_api(request, path: str) -> bool:
             instance_id = body.get("instance_id")
             if not isinstance(instance_id, str):
                 raise ValueError("Expected a peer instance ID")
-            result = {"removed": remove_peer(instance_id, data_dir=data_dir), "peers": list_peers(data_dir)}
+            removed = remove_peer(instance_id, data_dir=data_dir)
+            try:
+                PeerRelayClient(data_dir=data_dir, env_path=env_path).pair_remove(instance_id)
+            except PeerRelayError:
+                pass
+            result = {"removed": removed, "peers": list_peers(data_dir)}
         else:
             client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
             owner_alias = body.get("owner_alias", "")

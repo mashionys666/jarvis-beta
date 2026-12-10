@@ -74,6 +74,7 @@ from app.policy import (  # noqa: E402
 from app import memory_tree, session_ctl  # noqa: E402
 from app.brain_config import CustomApiRunner, _find_codex_cmd, get_brain_config  # noqa: E402,F401
 from app.router import (  # noqa: E402
+    domestic_model_label,
     MODE_LABELS,
     OrchestraBranch,
     RouteDecision,
@@ -101,7 +102,7 @@ from app.style.delivery import finalize_channel_delivery  # noqa: E402
 from app.style.policy import is_hint_opt_out, maybe_consume_hint, resolve_turn_style_policy  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
-from core.identity import get_agent_display_name  # noqa: E402
+from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core.paths import require_plain_path, safe_project_workspace_dirs  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
 from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
@@ -922,7 +923,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     recognized = user_utterance if raw_text.strip() and not voice_without_transcript else ""
                     transcript, attachments = await transcribe_turn_audio(attachments, recognized)
                     if not transcript:
-                        return on_done("Sir，暂时无法转写这条语音。\n可以在微信里长按语音转文字再发送，或在桌面安装离线语音识别后重试。")
+                        return on_done(f"{get_owner_title(self._journal_data_dir())}，暂时无法转写这条语音。\n可以在微信里长按语音转文字再发送，或在桌面安装离线语音识别后重试。")
                     text, user_utterance, scope_prompt, has_audio_early = wrapper_prefix + transcript, transcript, transcript, False
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
@@ -1119,17 +1120,19 @@ class SessionOrchestrator(_OrchestratorExecution):
                     en_ui = get_lang() == "en"
                     if game_active_now:
                         dom_m = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+                        label = domestic_model_label(dom_m)
                         run_env = (
-                            f"Local fullscreen-game mute ({game_reason_now}, direct DeepSeek)"
+                            f"Local fullscreen-game mute ({game_reason_now}, direct {label})"
                             if en_ui
-                            else f"本机全屏游戏静音（{game_reason_now}，直连 DeepSeek）"
+                            else f"本机全屏游戏静音（{game_reason_now}，直连 {label}）"
                         )
-                        next_brain = f"{dom_m} (DeepSeek·{'muted' if en_ui else '静音'})"
+                        next_brain = f"{dom_m} ({label}·{'muted' if en_ui else '静音'})"
                     elif probe.provider == "domestic" and eff_now != "domestic":
+                        label = domestic_model_label(probe.model, probe.tag)
                         run_env = (
-                            "Local offline / overseas unreachable (DeepSeek fallback engaged)"
+                            f"Local offline / overseas unreachable ({label} fallback engaged)"
                             if en_ui
-                            else "本机断梯/海外不可达（DeepSeek 自动兜底）"
+                            else f"本机断梯/海外不可达（{label} 自动兜底）"
                         )
                         next_brain = f"{probe.model or probe.provider} ({probe.tag})"
                     else:
@@ -1410,7 +1413,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                             )
                             full_reply = _strip_escalate_tags(full_reply)
                             if not full_reply:
-                                full_reply = "收到，Sir，请发具体文件或补充要求，我直接为您处理。"
+                                full_reply = f"收到，{get_owner_title(self._journal_data_dir())}，请发具体文件或补充要求，我直接为您处理。"
                 except (Exception, asyncio.CancelledError):
                     if self._ring0_guard is not None:
                         try:

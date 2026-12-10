@@ -225,9 +225,10 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
             c_jarvis.sync_paired_cards()
 
             # Simulate Friday reinstalling into a clean folder where identity was recovered by device anchor,
-            # leaving memory/peers.json missing while ECS pairs already has seen=1.
+            # leaving memory/peers.json and .peers_sync_state.json absent while ECS pairs already has seen=1.
             peers_file = self.friday_dir / "memory" / "peers.json"
             peers_file.unlink(missing_ok=True)
+            (self.friday_dir / "memory" / ".peers_sync_state.json").unlink(missing_ok=True)
             self.assertEqual(list_peers(self.friday_dir), [])
 
             recovered = c_friday.sync_paired_cards()

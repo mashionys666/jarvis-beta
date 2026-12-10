@@ -27,6 +27,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app import game_guard  # noqa: E402
+from app.brain_config import _find_codex_cmd
+from app.http_providers import call_configured_text_brain_sync
+from app.policy import codex_windows_exec_args
 from core.identity import get_agent_display_name
 from core.paths import get_blackbox_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
@@ -191,13 +194,64 @@ def scan_friction_signals(
     return signals[:25], new_hashes
 
 
+def _call_codex_read_only(command: list[str], prompt: str, *, timeout: float, search: bool = False) -> str:
+    env = {name: value for name, value in os.environ.items()
+           if name not in {"OPENAI_API_KEY", "OPENAI_BOUNTY_API_KEY"}}
+    flags = ["--search"] if search else []
+    result = subprocess.run(
+        [*command, *flags, "exec", "--ephemeral", "-s", "read-only", "--skip-git-repo-check",
+         *codex_windows_exec_args(), "-"],
+        input=prompt, capture_output=True, cwd=ROOT_DIR, env=env, encoding="utf-8",
+        errors="replace", timeout=timeout, startupinfo=game_guard.hidden_startupinfo(),
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise RuntimeError("Codex 未返回有效内容。")
+    return result.stdout.strip()
+
+
+def _call_dream_model(prompt: str) -> str:
+    error = None
+    exe = _find_agy_exe()
+    if exe and game_guard.is_agy_auth_tripped()[0]:
+        error = game_guard.AgyAuthCircuitOpenError("Antigravity 授权已过期。")
+    elif exe:
+        fast_model = get_model_tiers(force_refresh=False).get("fast", "Gemini 4 Hydrogen (Low)")
+        try:
+            rc, out, _ = game_guard.run_agy_sync(
+                [exe, "--model", fast_model, "--disable-slash-commands", "--output-format", "json"],
+                input_text=prompt, cwd=ROOT_DIR, timeout=90.0,
+            )
+            response = json.loads(out) if rc == 0 else {}
+            if isinstance(response, dict) and isinstance(response.get("response"), str) and response["response"].strip():
+                return response["response"]
+        except game_guard.GameGuardActiveError:
+            raise
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            error = exc
+    response = call_configured_text_brain_sync(prompt, prefer_tier="fast")
+    if response:
+        return response
+    if command := _find_codex_cmd():
+        return _call_codex_read_only(command, prompt, timeout=90.0)
+    if isinstance(error, (game_guard.AgyOfflineError, game_guard.AgyAuthCircuitOpenError)):
+        raise error
+    raise RuntimeError("Dream 没有可用模型或未收到有效响应。") from error
+
+
+def _parse_dream_rows(response: str, field: str, keys: tuple[str, str], allowed: tuple[str, ...]) -> list[dict]:
+    response = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.strip(), flags=re.IGNORECASE)
+    payload = json.loads(response)
+    items = payload.get(field) if isinstance(payload, dict) and set(payload) == {field} else None
+    if (not isinstance(items, list)
+            or any(not isinstance(row, dict) or set(row) != set(keys)
+                   or any(not isinstance(row[key], str) or not row[key].strip() for key in keys)
+                   or row[keys[0]] not in allowed or len(row[keys[1]].splitlines()) != 1 for row in items)):
+        raise ValueError(f"Dream 模型返回了无效的 {field}。")
+    return items
+
+
 def _call_friction_auditor(signals: list[str]) -> list[dict]:
     """仅在零成本信号扫描命中异常时触发轻量模型归纳改进提案。"""
-    exe = _find_agy_exe()
-    if not exe:
-        raise RuntimeError("未找到 agy.exe，无法运行黑匣子自省审计。")
-
-    fast_model = get_model_tiers(force_refresh=False).get("fast", "Gemini 4 Hydrogen (Low)")
     joined = "\n".join(signals)[:4000]
     prompt = (
         f"你是 {get_agent_display_name()} 的夜间日志自省审计员。下方是从运行黑匣子中按规则筛出的【用户纠偏 / 执行异常 / 重复追问】硬信号。\n"
@@ -208,21 +262,7 @@ def _call_friction_auditor(signals: list[str]) -> list[dict]:
         f"--- 异常信号清单 ---\n{joined}"
     )
 
-    rc, out, err = game_guard.run_agy_sync(
-        [exe, "--model", fast_model, "--disable-slash-commands", "--output-format", "json"],
-        input_text=prompt,
-        cwd=ROOT_DIR,
-        timeout=90.0,
-    )
-    if rc != 0:
-        raise RuntimeError(f"黑匣子自省调用失败: {(err or out)[:240]}")
-
-    outer = json.loads(out.strip())
-    resp_text = str(outer.get("response") or "").strip()
-    resp_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp_text, flags=re.IGNORECASE).strip()
-    parsed = json.loads(resp_text)
-    items = parsed.get("proposals", [])
-    return items if isinstance(items, list) else []
+    return _parse_dream_rows(_call_dream_model(prompt), "proposals", ("kind", "summary"), ("fix", "habit", "skill"))
 
 
 def _stage_audit_proposals(proposals: list[dict], day_str: str, dry_run: bool = False) -> list[str]:
@@ -264,11 +304,6 @@ def _snapshot_vaults() -> str:
 
 
 def _call_flash_extractor(user_utterances: list[str], today_str: str) -> list[dict]:
-    exe = _find_agy_exe()
-    if not exe:
-        raise RuntimeError("未找到 agy.exe，无法运行 Dream 提纯。")
-
-    fast_model = get_model_tiers(force_refresh=False).get("fast", "Gemini 4 Hydrogen (Low)")
     joined = "\n".join(user_utterances)[:5000]
 
     prompt = (
@@ -283,21 +318,7 @@ def _call_flash_extractor(user_utterances: list[str], today_str: str) -> list[di
         f"--- 新增未归档用户原话 ---\n{joined}"
     )
 
-    rc, out, err = game_guard.run_agy_sync(
-        [exe, "--model", fast_model, "--disable-slash-commands", "--output-format", "json"],
-        input_text=prompt,
-        cwd=ROOT_DIR,
-        timeout=90.0,
-    )
-    if rc != 0:
-        raise RuntimeError(f"Dream 提纯调用失败: {(err or out)[:240]}")
-
-    outer = json.loads(out.strip())
-    resp_text = str(outer.get("response") or "").strip()
-    resp_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp_text, flags=re.IGNORECASE).strip()
-    parsed = json.loads(resp_text)
-    items = parsed.get("candidates", [])
-    return items if isinstance(items, list) else []
+    return _parse_dream_rows(_call_dream_model(prompt), "candidates", ("vault", "entry"), ALLOWED_VAULTS)
 
 
 def _stage_to_inbox(candidates: list[dict], today_str: str, dry_run: bool = False) -> list[str]:
@@ -333,8 +354,6 @@ def run_dream(target_date: str | None = None, dry_run: bool = False, lookback_da
     game_on, game_reason = game_guard.is_fullscreen_or_game_active()
     if game_on:
         return {"status": f"DEFERRED_GAME_ACTIVE({game_reason})", "staged": []}
-    if game_guard.is_agy_auth_tripped()[0]:
-        return {"status": "SKIP_AGY_AUTH_EXPIRED", "staged": []}
 
     today = date.today()
     ref_day_str = target_date or today.isoformat()
@@ -392,12 +411,10 @@ def run_dream(target_date: str | None = None, dry_run: bool = False, lookback_da
     tag_day = (scanned_days or audit_days)[-1] if (scanned_days or audit_days) else ref_day_str
     staged: list[str] = []
     try:
-        if utterances:
-            candidates = _call_flash_extractor(utterances, tag_day)
-            staged.extend(_stage_to_inbox(candidates, tag_day, dry_run=dry_run))
-        if friction_signals:
-            proposals = _call_friction_auditor(friction_signals[:25])
-            staged.extend(_stage_audit_proposals(proposals, tag_day, dry_run=dry_run))
+        candidates = _call_flash_extractor(utterances, tag_day) if utterances else []
+        proposals = _call_friction_auditor(friction_signals[:25]) if friction_signals else []
+        staged.extend(_stage_to_inbox(candidates, tag_day, dry_run=dry_run))
+        staged.extend(_stage_audit_proposals(proposals, tag_day, dry_run=dry_run))
     except game_guard.GameGuardActiveError as g_exc:
         return {"status": f"DEFERRED_GAME_ACTIVE({g_exc})", "staged": []}
     except game_guard.AgyOfflineError as off_exc:

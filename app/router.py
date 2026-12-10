@@ -19,6 +19,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from app.brain_config import (
+    domestic_model_label,
     find_custom_provider,
     get_brain_config,
     get_provider_display_tag,
@@ -32,6 +33,7 @@ from app import model_sync
 from app.model_sync import get_model_tiers
 from core import agy_quota
 from core.addressing import strip_address_prefix
+from core.identity import get_owner_title
 from core.i18n import get_lang, normalize_lang
 from core.settings import get_setting
 
@@ -166,6 +168,8 @@ def get_mode_label(mode: str | None, lang: str | None = None) -> str:
     """返回内置或自定义渠道的可读显示名（en 返回英文标签，zh-CN 保持中文）。"""
     m = (mode or "auto").strip()
     labels = MODE_LABELS_EN if _eff_lang(lang) == "en" else MODE_LABELS
+    if m == "domestic":
+        return domestic_model_label(_has_domestic_key()[1])
     if m in labels:
         return labels[m]
     if m.startswith("custom:"):
@@ -751,6 +755,16 @@ def _with_domestic(fallbacks: tuple[RouteDecision, ...]) -> tuple[RouteDecision,
     return fallbacks
 
 
+def _explicit_gemini_tier(text: str, english: str, cjk: str) -> bool:
+    model_context = r"(?:模型|模式|档位?|通道|低档|中档|高档|低配|中配|高配)"
+    return bool(re.search(
+        rf"(?<![a-z0-9_]){english}(?![a-z0-9_])|(?<![\u3400-\u9fff]){cjk}\s*{model_context}|"
+        rf"(?:切换?(?:到|成|回)?|换(?:到|成|回)?|使用|用|启用|指定|锁定|选择|gemini(?:\s*4)?)"
+        rf"\s*{cjk}(?=$|[\s，。,.！!？?：:]|{model_context}|帮我|来看|看一下|回答|处理)",
+        text, re.IGNORECASE,
+    ))
+
+
 def _classify_intent(prompt: str, has_attachments: bool = False) -> tuple[str, bool]:
     """返回 (capability: fast | research | workload | apex | orchestra, is_deep)。"""
     text = prompt.strip()
@@ -917,7 +931,8 @@ def _apply_agy_quota_shift(
     effort = "high" if deep else "medium"
     if agy_quota.is_agy_3p_healthy(snapshot):
         provider = "agy"
-        model = model_sync.DEFAULT_TIERS["opus_high" if deep else "sonnet_med"]
+        tier = "opus_high" if deep else "sonnet_med"
+        model = get_model_tiers(force_refresh=False).get(tier) or model_sync.DEFAULT_TIERS[tier]
     else:
         codex = inspect_codex_auth_status()
         if not codex.get("logged_in"):
@@ -1126,13 +1141,15 @@ def _decide_non_audio_route(
 
     has_dom, dom_model = _has_domestic_key()
     if mode == "domestic":
-        return RouteDecision("domestic", dom_model, "medium", "DeepSeek", "手动指定国内 DeepSeek")
+        label = domestic_model_label(dom_model)
+        return RouteDecision("domestic", dom_model, "medium", label, f"手动指定国内 {label}")
     direct_mode = is_direct_provider_id(str(mode or ""))
     if has_dom and not direct_mode and not _is_overseas_reachable():
         fb_slot = resolve_configured_slot_route("fallback", "未连海外代理·配置舱保底")
         if fb_slot is not None:
             return fb_slot
-        return RouteDecision("domestic", dom_model, "medium", "DeepSeek", "检测到未连海外代理：秒切 DeepSeek 接管")
+        label = domestic_model_label(dom_model)
+        return RouteDecision("domestic", dom_model, "medium", label, f"检测到未连海外代理：秒切 {label} 接管")
 
     t = get_model_tiers(force_refresh=False)
     g_go = t.get("gpt_go", "gpt-6.2-sol")
@@ -1202,9 +1219,9 @@ def _decide_non_audio_route(
             r_eff, suf = "medium", "M"
         return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Claude·{m}", _with_domestic((fb_neon_h, fb_astra_h)))
     if mode == "gemini":
-        has_explicit_hydro = bool(re.search(r"(?<![a-z0-9_])hydrogen(?![a-z0-9_])|氢", clean_prompt, re.IGNORECASE))
-        has_explicit_neon = bool(re.search(r"(?<![a-z0-9_])neon(?![a-z0-9_])|氖", clean_prompt, re.IGNORECASE))
-        has_explicit_carbon = bool(re.search(r"(?<![a-z0-9_])carbon(?![a-z0-9_])|碳", clean_prompt, re.IGNORECASE)) and not has_explicit_neon
+        has_explicit_hydro = _explicit_gemini_tier(clean_prompt, "hydrogen", "氢")
+        has_explicit_neon = _explicit_gemini_tier(clean_prompt, "neon", "氖")
+        has_explicit_carbon = not has_explicit_neon and _explicit_gemini_tier(clean_prompt, "carbon", "碳")
         if req_effort is not None:
             suf = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}[req_effort]
             if has_explicit_hydro:
@@ -1443,16 +1460,16 @@ def format_switch_reply(
     eff_lang = _eff_lang(lang)
     en = eff_lang == "en"
     if target_mode == "auto":
-        return "Back on AUTO smart routing, Sir." if en else "已切回 AUTO 智能调度模式。"
+        return f"Back on AUTO smart routing, {get_owner_title()}." if en else "已切回 AUTO 智能调度模式。"
     lbl = get_mode_label(target_mode, eff_lang)
     if locked_probe is not None and locked_probe.model and is_route_matching_mode(locked_probe, target_mode):
         detail = f" · {locked_probe.model}" if locked_probe.model.lower() != lbl.lower() else ""
     else:
         detail = f" · {effort.upper()}" if effort else ""
     if en:
-        return f"Switched to {lbl}{detail}, Sir."
+        return f"Switched to {lbl}{detail}, {get_owner_title()}."
     return f"已锁定切换至 {lbl}{detail}（本通道后续对话持续生效；发「切回自动」恢复智能调度）。"
 
 
 def format_reset_reply(lang: str | None = None) -> str:
-    return "Consider it wiped, Sir." if _eff_lang(lang) == "en" else "好，翻篇了。"
+    return f"Consider it wiped, {get_owner_title()}." if _eff_lang(lang) == "en" else "好，翻篇了。"

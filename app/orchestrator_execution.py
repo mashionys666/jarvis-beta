@@ -12,11 +12,12 @@ from pathlib import Path
 from app.api_evolve_editor import edit_worktree_via_api, has_configured_api_coding_brain
 from app.brain_config import inspect_agy_status, inspect_codex_auth_status
 from app.orchestrator_helpers import _ChannelState
-from app.router import OrchestraBranch, RouteDecision
+from app.router import OrchestraBranch, RouteDecision, domestic_model_label
 from app.self_evolve_bridge import EvolutionBridge, EvolutionCodingBackendMissingError
 from app.transcript import format_turn
 from app.style.policy import TurnStylePolicy, resolve_turn_style_policy
 from core.agy_quota import mark_agy_bucket_exhausted_429
+from core.identity import get_owner_title
 from core.orchestra import AgentTask
 from core.task_journal import save_task_checkpoint
 
@@ -248,12 +249,14 @@ class _OrchestratorExecution:
                 ]
                 if https_nodes:
                     return tuple(https_nodes)
+            model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+            label = domestic_model_label(model)
             dom_route = _b.RouteDecision(
                 provider="domestic",
-                model=os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat",
+                model=model,
                 effort="medium",
-                tag="DeepSeek·静音",
-                reason=f"全屏游戏零打扰模式 ({game_reason})：零子进程直连 DeepSeek HTTPS",
+                tag=f"{label}·静音",
+                reason=f"全屏游戏零打扰模式 ({game_reason})：零子进程直连 {label} HTTPS",
             )
             if can_use_oai_api:
                 is_deep = primary.effort in ("high", "xhigh")
@@ -417,8 +420,9 @@ class _OrchestratorExecution:
             if style_policy and style_policy.prompt_directive:
                 call_prompt = f"{call_prompt}\n\n{style_policy.prompt_directive}"
             if (is_fallback_hop or game_active) and route.provider == "domestic" and primary.provider != "domestic":
+                label = domestic_model_label(route.model, route.tag)
                 call_prompt = (
-                    f"{call_prompt}\n（系统路由实况：原定高阶通道暂不可用，当前由 DeepSeek 代答；"
+                    f"{call_prompt}\n（系统路由实况：原定高阶通道暂不可用，当前由 {label} 代答；"
                     "请直接完成老板任务正文，严禁谎称自己是 Claude/GPT/Gemini，外层会自动附带实况说明。）"
                 )
             if creator_extra_block and (
@@ -554,7 +558,7 @@ class _OrchestratorExecution:
                         now_ts = _b.time.monotonic()
                         if self._last_auth_warn_ts == 0.0 or (now_ts - self._last_auth_warn_ts) >= 43200.0:
                             self._last_auth_warn_ts = now_ts
-                            reply = f"{reply}\n（顺带提醒，Sir：{_b.AGY_REAUTH_HINT}）"
+                            reply = f"{reply}\n（顺带提醒，{get_owner_title(self._journal_data_dir())}：{_b.AGY_REAUTH_HINT}）"
                 return reply, route
             except asyncio.CancelledError:
                 if _b.time.monotonic() - turn_started > _b.CLI_MIDTASK_THRESHOLD_SEC:

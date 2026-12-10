@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import concurrent.futures
+from functools import lru_cache
 import html
 import json
 import os
@@ -34,7 +36,7 @@ from core.arch_graph import (  # noqa: E402
     list_skills_safe,
 )
 from core.cockpit_overview import cockpit_brand_name, public_slots_overview  # noqa: E402
-from core.i18n import LOCALES_DIR, get_lang, normalize_lang  # noqa: E402
+from core.i18n import LOCALES_DIR, _load as _load_i18n_toml, get_lang, normalize_lang  # noqa: E402
 from core.settings import tomllib  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir  # noqa: E402
 from core.settings import get_cloud_host, get_worker_root  # noqa: E402
@@ -95,13 +97,22 @@ _PLAIN_TERM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 )
 
 
+_PLAIN_TERM_MAP: dict[str, str] = {src.casefold(): dst for src, dst in _PLAIN_TERM_REPLACEMENTS}
+_PLAIN_TERM_RE = re.compile(
+    "|".join(re.escape(src) for src, _ in sorted(_PLAIN_TERM_REPLACEMENTS, key=lambda kv: len(kv[0]), reverse=True)),
+    re.IGNORECASE,
+)
+_LINES_245_RE = re.compile(r"\b\d+\s*/\s*245\s*行")
+_WS_RE = re.compile(r"\s+")
+
+
 def _plain_desc(raw_text: str) -> str:
     txt = str(_strict_scrub(raw_text or "")).strip()
-    for src, dst in _PLAIN_TERM_REPLACEMENTS:
-        txt = re.sub(re.escape(src), dst, txt, flags=re.IGNORECASE)
-    txt = re.sub(r"\b\d+\s*/\s*245\s*行", "读取范围", txt)
-    txt = re.sub(r"\s+", " ", txt).strip()
-    return txt
+    if not txt:
+        return ""
+    txt = _PLAIN_TERM_RE.sub(lambda m: _PLAIN_TERM_MAP[m.group(0).casefold()], txt)
+    txt = _LINES_245_RE.sub("读取范围", txt)
+    return _WS_RE.sub(" ", txt).strip()
 
 
 def _is_file(path: Path) -> bool:
@@ -401,7 +412,14 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
     return stats
 
 
-def _probe_local_port(port: int, *, timeout: float = 0.025) -> bool:
+@lru_cache(maxsize=1)
+def _cached_private_names_pattern():
+    from scripts.privacy_scan import _compile_rule_pack
+
+    return _compile_rule_pack(None)[2]
+
+
+def _probe_local_port(port: int, *, timeout: float = 0.015) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
@@ -428,18 +446,17 @@ _STRICT_PAYLOAD_KEYS = frozenset({"overview", "uiStrings"})
 
 
 def _load_ui_strings() -> dict[str, dict[str, Any]]:
-    """读取 `locales/<lang>/ui.toml` 的 `cockpit` 表，供总览舱双语热切换使用。"""
+    """读取 `locales/<lang>/ui.toml` 的 `cockpit` 表，复用 i18n mtime 缓存供总览舱双语热切换使用。"""
     out: dict[str, dict[str, Any]] = {}
     for lg in _UI_LANGS:
-        try:
-            with (LOCALES_DIR / lg / "ui.toml").open("rb") as fh:
-                data = tomllib.load(fh)
-            ck = data.get("cockpit")
-            out[lg] = dict(ck) if isinstance(ck, Mapping) else {}
-            guides = {key: value for key, value in data.get("skills", {}).items() if key.startswith("guide_")}
-            out[lg].setdefault("skills", {}).update(guides)
-        except (OSError, tomllib.TOMLDecodeError):
-            out[lg] = {}
+        data = _load_i18n_toml(lg, "ui.toml")
+        ck = data.get("cockpit") if isinstance(data, Mapping) else None
+        entry = dict(ck) if isinstance(ck, Mapping) else {}
+        skills_tbl = data.get("skills") if isinstance(data, Mapping) else None
+        if isinstance(skills_tbl, Mapping):
+            guides = {key: value for key, value in skills_tbl.items() if key.startswith("guide_")}
+            entry["skills"] = {**dict(entry.get("skills") or {}), **guides}
+        out[lg] = entry
     return out
 
 
@@ -535,9 +552,7 @@ def build_cockpit_html(
     today_highlights = _parse_today_highlights(dashboard_dir / "TODAY.md")
     today_highlights["todos"].extend(_parse_today_highlights(dashboard_dir / "todos.md")["todos"])
     if not live_server:
-        from scripts.privacy_scan import _compile_rule_pack
-
-        _, _, private_names = _compile_rule_pack(None)
+        private_names = _cached_private_names_pattern()
         if private_names:
             for item in today_highlights["todos"] + today_highlights["deadlines"]:
                 item["text"] = private_names.sub("…", item["text"])
@@ -585,8 +600,12 @@ def build_cockpit_html(
     gem_pct = min(100, int(round((tot_gem / global_gem_cap) * 100))) if global_gem_cap > 0 else 100
 
     has_cloud = bool((get_cloud_host(env_file=env) or "").strip())
-    hud_alive = _probe_local_port(int(env_map.get("JARVIS_IPC_PORT", "47291") or "47291"))
-    mobile_gw_alive = _probe_local_port(int(env_map.get("JARVIS_MOBILE_PORT", "47292") or "47292"))
+    p_ipc = int(env_map.get("JARVIS_IPC_PORT", "47291") or "47291")
+    p_mob = int(env_map.get("JARVIS_MOBILE_PORT", "47292") or "47292")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_probe_local_port, p_ipc)
+        f2 = pool.submit(_probe_local_port, p_mob)
+        hud_alive, mobile_gw_alive = f1.result(), f2.result()
 
     has_wecom = bool(env_map.get("WECOM_CORP_ID") and env_map.get("WECOM_SECRET"))
     has_wecom2 = bool(w_stats["wecom2_live"])

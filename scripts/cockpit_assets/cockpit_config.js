@@ -14,6 +14,8 @@ let editingCustom = null;
 let responseStyleSaving = false;
 const expandedBoundAccounts = new Set();
 let draftRoutingSlots = {};
+let routingDraftDirty = false;
+let routingDraftVersion = 0;
 let toastTimer = null;
 let oauthPollTimer = null;
 let pendingUnlockCallback = null;
@@ -100,7 +102,7 @@ function applyOverviewSnapshot(ov) {
 function applyNewCfgState(newState) {
   if (!newState) return;
   CFG_STATE = newState;
-  syncDraftSlotsFromState();
+  if (!routingDraftDirty) syncDraftSlotsFromState();
   if (isLive() && newState.overview) {
     applyOverviewSnapshot({ ...DATA.overview, ...newState.overview });
     void hydrateLiveOverview();
@@ -1044,12 +1046,13 @@ async function saveBuiltinOai(btn) {
 }
 
 function testBuiltinGem(btn) {
+  const ov = (CFG_STATE?.builtin_providers || []).find(p => p.id === 'watergate_gemini');
   const k = document.getElementById('bi_gem_key')?.value.trim();
   runQuickTest(btn, 'tres_bi_gem', {
     provider_id: 'watergate_gemini',
     base_url: document.getElementById('bi_gem_url')?.value.trim(),
     api_key: k || '__KEEP__',
-    model: 'gemini-2.5-flash'
+    model: ov?.models?.[0] || 'gemini-2.5-flash'
   });
 }
 async function saveBuiltinGem(btn) {
@@ -1219,7 +1222,11 @@ function renderRoutingTab() {
     const disabledAttr = !catMap[curPid] ? 'disabled' : '';
     const mdlOpts = curPid === 'none'
       ? '<option value="">—</option>'
-      : provModels.map(m => `<option value="${esc(m)}" ${m===cur.model?'selected':''}>${esc(m)}</option>`).join('');
+      : [
+          ...(cur.model && !provModels.includes(cur.model)
+            ? [`<option value="${esc(cur.model)}" selected>${esc(cur.model)} (自定义)</option>`] : []),
+          ...provModels.map(m => `<option value="${esc(m)}" ${m===cur.model?'selected':''}>${esc(m)}</option>`)
+        ].join('');
 
     const bakedEff = curPid === 'agy' ? extractAgyBakedEffort(cur.model) : null;
     const eff = bakedEff || cur.effort || 'medium';
@@ -1275,7 +1282,13 @@ function renderRoutingTab() {
   `;
 }
 
+function markRoutingDraftDirty() {
+  routingDraftDirty = true;
+  routingDraftVersion++;
+}
+
 function onSlotProvChange(slotKey, tierKey, newPid) {
+  markRoutingDraftDirty();
   if (!draftRoutingSlots[slotKey]) draftRoutingSlots[slotKey] = {};
   if (newPid === 'none') {
     draftRoutingSlots[slotKey][tierKey] = null;
@@ -1291,6 +1304,7 @@ function onSlotProvChange(slotKey, tierKey, newPid) {
 function onSlotModelChange(slotKey, tierKey, newModel) {
   const item = draftRoutingSlots[slotKey]?.[tierKey];
   if (!item) return;
+  markRoutingDraftDirty();
   item.model = newModel;
   if (item.provider_id === 'agy') {
     const baked = extractAgyBakedEffort(newModel);
@@ -1301,6 +1315,7 @@ function onSlotModelChange(slotKey, tierKey, newModel) {
 function onSlotEffortChange(slotKey, tierKey, newEff) {
   const item = draftRoutingSlots[slotKey]?.[tierKey];
   if (!item) return;
+  markRoutingDraftDirty();
   item.effort = newEff;
   if (item.provider_id === 'agy' && item.model) {
     const effCap = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' }[newEff] || 'Medium';
@@ -1320,6 +1335,7 @@ function promptCustomSlotModel(slotKey, tierKey) {
   if (!cur) return;
   const typed = prompt(uiT('model_management.model_id'), cur.model || '');
   if (typed !== null && typed.trim()) {
+    markRoutingDraftDirty();
     cur.model = typed.trim();
     if (cur.provider_id === 'agy') {
       const baked = extractAgyBakedEffort(cur.model);
@@ -1335,8 +1351,10 @@ function testSlotPrimary(slotKey, btn) {
   runQuickTest(btn, `tres_slot_${slotKey}`, { provider_id: pid, model: pri.model });
 }
 async function applyRoutingPreset(presetName) {
+  const savedVersion = routingDraftVersion;
   const { ok, data } = await apiCall('/api/config/routing/save', 'POST', { preset: presetName });
   if (ok && data.state) {
+    if (routingDraftVersion === savedVersion) routingDraftDirty = false;
     applyNewCfgState(data.state);
     showCfgToast(uiT('model_management.preset_saved'), true);
     renderRoutingTab();
@@ -1345,6 +1363,7 @@ async function applyRoutingPreset(presetName) {
   }
 }
 async function saveCustomRoutingSlots(btn) {
+  const savedVersion = routingDraftVersion;
   btn.disabled = true;
   try {
     const { ok, data } = await apiCall('/api/config/routing/save', 'POST', {
@@ -1352,6 +1371,7 @@ async function saveCustomRoutingSlots(btn) {
       routing_slots: draftRoutingSlots
     });
     if (ok && data.state) {
+      if (routingDraftVersion === savedVersion) routingDraftDirty = false;
       applyNewCfgState(data.state);
       showCfgToast(uiT('overview.routing_saved'), true);
       renderRoutingTab();

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import threading
 import time
@@ -13,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app import brain_config, config, router
+from app.http_providers import _parse_responses_sse_or_json, iter_configured_text_brains
 from app.session_ctl import _is_test_runtime
 from core.addressing import strip_address_prefix
 from core.triage_guard import TriageEnvelope, prepare_triage_envelope, redact_secrets
@@ -149,19 +149,7 @@ def _heuristic(
 
 def _candidate_providers() -> Iterator[dict]:
     config.reload_settings_if_changed()
-    yield dict(protocol="openai", provider_id="domestic", use_proxy="direct",
-               base_url=os.getenv("DOMESTIC_API_BASE") or os.getenv("DOMESTIC_BASE_URL") or "https://api.deepseek.com/v1",
-               api_key=os.getenv("DOMESTIC_API_KEY") or os.getenv("DEEPSEEK_API_KEY"),
-               model=os.getenv("DOMESTIC_MODEL") or "deepseek-chat")
-    for provider in brain_config.get_brain_config().get("custom_providers", []):
-        if provider.get("enabled", True) and provider.get("protocol", "openai") == "openai":
-            yield dict(provider, provider_id="custom:" + provider["id"], model=provider.get("default_model"))
-    yield dict(protocol="openai", provider_id="watergate_openai", use_proxy="auto",
-               base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
-               api_key=os.getenv("OPENAI_API_KEY"), model="gpt-4o-mini")
-    yield dict(protocol="openai", provider_id="watergate_gemini", use_proxy="auto",
-               base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-               api_key=os.getenv("GEMINI_API_KEY"), model="gemini-2.5-flash")
+    yield from iter_configured_text_brains("fast")
 
 
 def _post_json(request, opener, timeout) -> dict:
@@ -208,7 +196,6 @@ def _remote(context: dict, deadline: float) -> SemanticIntent | None:
                 proto, provider["base_url"], provider["api_key"], provider["model"],
                 system_prompt=_SYSTEM, user_text=user_text, max_tokens=72, temperature=0,
             )
-            payload["temperature"] = 0
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
             openers = brain_config.build_smart_openers(url, provider.get("use_proxy", "auto"))
         except (OSError, TypeError, ValueError):
@@ -218,9 +205,16 @@ def _remote(context: dict, deadline: float) -> SemanticIntent | None:
             if remaining <= 0:
                 return None
             try:
-                raw = _post_json(req, opener, remaining)
+                if proto == "openai_responses":
+                    with opener.open(req, timeout=remaining) as response:
+                        headers = getattr(response, "headers", None) or {}
+                        raw = _parse_responses_sse_or_json(
+                            response.read(65536), content_type=str(headers.get("Content-Type") or ""),
+                        )
+                else:
+                    raw = _post_json(req, opener, remaining)
                 return _decode(brain_config.parse_protocol_response(proto, raw), context["last_route_summary"])
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError):
                 continue
     return None
 

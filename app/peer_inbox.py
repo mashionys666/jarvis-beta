@@ -94,35 +94,45 @@ def close_consult(msg_id: str, *, data_dir=None) -> None:
             _save_consults(path, consults)
 
 
-def accept_envelope(envelope: dict, *, data_dir=None, on_card=None) -> bool:
-    """Verify, save and display mail. This code has no access to the model or its tool registry."""
-    data = get_identity_data_dir(data_dir)
-    recipient = ensure_agent_identity(data)["instance_id"]
-    if not isinstance(envelope, dict) or envelope.get("to_id") != recipient:
-        return False
-    peer = next((peer for peer in list_peers(data) if peer["instance_id"] == envelope.get("from_id")), None)
-    if peer is None or not verify_envelope_signature(envelope, peer["pubkey_hex"]):
-        return False
+def accept_envelope_status(envelope: dict, *, data_dir=None, on_card=None) -> str:
+    """Verify and persist diplomatic mail before displaying it."""
     try:
-        raw = validate_envelope(envelope)
-    except (ValueError, TypeError):
-        return False
-    path = data / "inbox" / ".receipts.json"
-    receipt = f"{peer['instance_id']}:{envelope['msg_id']}"
-    with private_json_lock(path):
-        now = time.time()
-        seen = {key: expiry for key, expiry in read_private_json(path, {}).items() if expiry > now}
-        if receipt in seen:
-            return True
-        text = f"{diplomatic_badge(envelope)}\n{envelope['text']}".strip()
-        if raw is not None:
-            attachment = _save_attachment(data / "inbox" / f"from_{peer['short_id']}", envelope, raw)
-            text += f"\n[已存至收件箱 {attachment.name}]"
-        if envelope["kind"] == "CONSULT":
-            _record_consult(envelope, data)
-            text += "\n直接回复「回他：…」即可转达。"
-        if on_card is not None:
-            on_card(text)
-        seen[receipt] = envelope["ts"] + ENVELOPE_TTL
-        write_private_json(path, seen)
-    return True
+        data = get_identity_data_dir(data_dir)
+        recipient = ensure_agent_identity(data)["instance_id"]
+        if not isinstance(envelope, dict) or envelope.get("to_id") != recipient:
+            return "rejected"
+        try:
+            raw = validate_envelope(envelope)
+        except (ValueError, TypeError):
+            return "rejected"
+        peer = next((peer for peer in list_peers(data) if peer["instance_id"] == envelope["from_id"]), None)
+        if peer is None:
+            return "retry"
+        if not verify_envelope_signature(envelope, peer["pubkey_hex"]):
+            return "rejected"
+
+        path = data / "inbox" / ".receipts.json"
+        receipt = f"{peer['instance_id']}:{envelope['msg_id']}"
+        with private_json_lock(path):
+            now = time.time()
+            seen = {key: expiry for key, expiry in read_private_json(path, {}).items() if expiry > now}
+            if receipt in seen:
+                return "accepted"
+            text = f"{diplomatic_badge(envelope)}\n{envelope['text']}".strip()
+            if raw is not None:
+                attachment = _save_attachment(data / "inbox" / f"from_{peer['short_id']}", envelope, raw)
+                text += f"\n[已存至收件箱 {attachment.name}]"
+            if envelope["kind"] == "CONSULT":
+                _record_consult(envelope, data)
+                text += "\n直接回复「回他：…」即可转达。"
+            seen[receipt] = envelope["ts"] + ENVELOPE_TTL
+            write_private_json(path, seen)
+    except OSError:
+        return "retry"
+    if on_card is not None:
+        on_card(text)
+    return "accepted"
+
+
+def accept_envelope(envelope: dict, *, data_dir=None, on_card=None) -> bool:
+    return accept_envelope_status(envelope, data_dir=data_dir, on_card=on_card) == "accepted"

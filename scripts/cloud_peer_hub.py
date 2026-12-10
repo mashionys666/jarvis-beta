@@ -685,6 +685,16 @@ class PeerHub:
         return apply_primary_state_bundle(self.host_data_dir, data)
 
     def _pair(self, handler, route: str, instance_id: str, card: dict | None, data: dict) -> dict:
+        if route == "pair/remove":
+            peer_id = data.get("peer_id")
+            if not validate_instance_id(peer_id) or set(data) - {"peer_id", "instance_id"}:
+                raise _Rejected(400, "invalid_peer_removal")
+            parties = (instance_id, peer_id, peer_id, instance_id)
+            with self._db(write=True) as conn:
+                deleted = conn.execute("DELETE FROM pairs WHERE (owner=? AND peer=?) OR (owner=? AND peer=?)", parties)
+                conn.execute("UPDATE messages SET envelope=NULL WHERE (sender=? AND receiver=?) OR (sender=? AND receiver=?)",
+                             parties)
+                return {"removed": bool(deleted.rowcount)}
         now = time.time()
         if route == "pair/status":
             received = data.get("received", [])
@@ -1074,7 +1084,7 @@ class PeerHub:
             return True
         tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline"} | _OUTBOX
         diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
-                           "primary/cloud-brain", "pair/create", "pair/claim", "pair/status"} | _TENANT_MANAGEMENT
+                           "primary/cloud-brain", "pair/create", "pair/claim", "pair/status", "pair/remove"} | _TENANT_MANAGEMENT
         if route not in ({_TENANT + op for op in tenant_routes} | {_DIPLOMAT + op for op in diplomat_routes}):
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)

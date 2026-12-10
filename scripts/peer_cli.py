@@ -105,7 +105,12 @@ def _peer(args) -> int:
         print("[PEER_CANCEL]")
         return 0
     if args.peer_action == "remove":
-        return _print({"removed": remove_peer(args.instance_id, data_dir=args.data_dir)})
+        removed = remove_peer(args.instance_id, data_dir=args.data_dir)
+        try:
+            PeerRelayClient(data_dir=args.data_dir).pair_remove(args.instance_id)
+        except PeerRelayError:
+            pass
+        return _print({"removed": removed})
     if args.peer_action == "reset-relay-key":
         from core.peer_settings import reset_relay_box_pin
 

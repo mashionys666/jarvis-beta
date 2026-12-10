@@ -125,25 +125,41 @@ def _discover_modules(root: Path | None = None) -> dict[str, dict[str, Any]]:
     global _MODULE_CACHE
     root = ROOT_DIR if root is None else root
     with _MODULE_CACHE_LOCK:
-        files: dict[str, Path] = {}
-        fingerprint = hashlib.blake2b(digest_size=16)
-        candidates = [root / "jarvis_ctl.py"]
+        entries: list[tuple[str, Path, os.stat_result]] = []
+        ctl = root / "jarvis_ctl.py"
+        try:
+            if not ctl.is_symlink():
+                st_ctl = ctl.stat()
+                if stat.S_ISREG(st_ctl.st_mode):
+                    entries.append(("jarvis_ctl.py", ctl, st_ctl))
+        except OSError:
+            pass
         for rel_dir in _SCAN_DIRS:
-            candidates.extend((root / rel_dir).glob("*.py"))
-            if rel_dir in {"core", "app", "scripts"}:
-                candidates.extend((root / rel_dir).glob("*/*.py"))
-        for path in sorted(candidates):
-            rel = path.relative_to(root).as_posix()
-            nested_init = path.name == "__init__.py" and rel.count("/") == 2
-            if (path.name.startswith(("_", "test_")) and not nested_init
-                    or path.parent.name.startswith(("_", ".")) or path.is_symlink()):
-                continue
+            top = root / rel_dir
             try:
-                info = path.stat()
+                top_iter = list(os.scandir(top))
             except OSError:
                 continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
+            for de in top_iter:
+                try:
+                    if de.is_symlink():
+                        continue
+                    if de.is_file(follow_symlinks=False) and de.name.endswith(".py") and not de.name.startswith(("_", "test_")):
+                        entries.append((f"{rel_dir}/{de.name}", Path(de.path), de.stat(follow_symlinks=False)))
+                    elif rel_dir in {"core", "app", "scripts"} and de.is_dir(follow_symlinks=False) and not de.name.startswith(("_", ".")):
+                        for sub in os.scandir(de.path):
+                            if sub.is_symlink() or not sub.is_file(follow_symlinks=False) or not sub.name.endswith(".py"):
+                                continue
+                            nested_init = sub.name == "__init__.py"
+                            if sub.name.startswith(("_", "test_")) and not nested_init:
+                                continue
+                            entries.append((f"{rel_dir}/{de.name}/{sub.name}", Path(sub.path), sub.stat(follow_symlinks=False)))
+                except OSError:
+                    continue
+        entries.sort(key=lambda item: item[0])
+        files: dict[str, Path] = {}
+        fingerprint = hashlib.blake2b(digest_size=16)
+        for rel, path, info in entries:
             files[rel] = path
             fingerprint.update(f"{rel}\0{info.st_mtime_ns}\0{info.st_size}\n".encode("utf-8"))
         signature = fingerprint.hexdigest()

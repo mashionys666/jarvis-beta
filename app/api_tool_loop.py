@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from threading import Lock
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.error import HTTPError
@@ -17,7 +18,9 @@ from core.triage_guard import extract_trusted_header
 
 MAX_ROUNDS = 8
 _TOOL_CACHE_TTL = 30 * 60
-_tools_unavailable_until: dict[tuple[str, str], float] = {}
+_tools_unavailable_until: dict[tuple[str, str, str, str], float] = {}
+_cache_generation = 0
+_cache_lock = Lock()
 _COMPLETION_CLAIM = re.compile(
     r"已(?:经)?\s*(?:(?:为|帮)(?:你|您))?\s*(?:成功\s*)?"
     r"(?:添加|加入|记入|记录|设好|设置|创建|定好|登记|写入|保存|取消|完成|删除)"
@@ -30,6 +33,13 @@ _COMPLETION_CLAIM = re.compile(
 _CORRECTION = "系统核对：你刚才尚未调用任何工具，请实际调用对应工具完成落盘后再回复；若无法调用则如实说明。"
 _UNVERIFIED = "这项操作还没有完成。"
 _NO_REPLY = "这轮没有收到有效回复，请再试一次。"
+
+
+def clear_tool_availability_cache() -> None:
+    global _cache_generation
+    with _cache_lock:
+        _cache_generation += 1
+        _tools_unavailable_until.clear()
 
 
 def plain_api_reply(text: str) -> str:
@@ -185,6 +195,8 @@ async def run_api_tool_loop(
     *,
     endpoint: str,
     protocol: str = "openai",
+    model: str = "",
+    credential_tag: str = "",
     user_text: str = "",
     tainted: bool = False,
     data_dir: Path | None = None,
@@ -193,12 +205,14 @@ async def run_api_tool_loop(
     allow_tools: bool = True,
 ) -> str:
     """Send one HTTP request at a time, then execute only advertised structured calls."""
+    key = (protocol, endpoint.rstrip("/"), (model or "").strip().lower(), credential_tag)
+    with _cache_lock:
+        gen_at_start = _cache_generation
+        expiry = _tools_unavailable_until.get(key, 0)
+        tools_available = allow_tools and expiry <= time.monotonic()
+        if tools_available:
+            _tools_unavailable_until.pop(key, None)
     lang = get_lang(data_dir)
-    key = (protocol, endpoint)
-    expiry = _tools_unavailable_until.get(key, 0)
-    tools_available = allow_tools and expiry <= time.monotonic()
-    if tools_available:
-        _tools_unavailable_until.pop(key, None)
     scope = extract_trusted_header(user_text) if tainted else user_text
     schemas = []
     allowed = set()
@@ -242,7 +256,9 @@ async def run_api_tool_loop(
             except Exception as exc:
                 if round_index or not schemas or not _tools_rejected(exc):
                     raise
-                _tools_unavailable_until[key] = time.monotonic() + _TOOL_CACHE_TTL
+                with _cache_lock:
+                    if _cache_generation == gen_at_start:
+                        _tools_unavailable_until[key] = time.monotonic() + _TOOL_CACHE_TTL
                 tools_available = False
                 schemas = []
                 allowed.clear()

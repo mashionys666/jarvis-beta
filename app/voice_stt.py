@@ -79,7 +79,7 @@ def _mic_error(exc: Exception) -> VoiceError:
 
 
 def load_corrections(data_dir: Path, persona_name: str | None = None) -> dict[str, str]:
-    from core.file_store import file_lock, read_json, write_json
+    from core.file_store import read_json
     from core.identity import get_agent_display_name, list_peer_agent_names
     from core.paths import require_plain_path
 
@@ -95,22 +95,18 @@ def load_corrections(data_dir: Path, persona_name: str | None = None) -> dict[st
     for canonical in names:
         for alias in _NAME_HOMOPHONES.get(canonical, ()):
             seeds.setdefault(alias, canonical)
-    folded_names = {key.casefold() for key in seeds if any(_latin_edge(ch) for ch in key)}
     try:
         path = require_plain_path(Path(data_dir) / "voice_corrections.json")
-        with file_lock(require_plain_path(path.with_suffix(".lock.tmp"))):
-            mapping = read_json(path, {})
-            if not all(key.strip() and isinstance(value, str) for key, value in mapping.items()):
-                raise ValueError
-            # A differently cased spelling already in the file can be a user override.
-            present = {key.casefold() for key in mapping}
-            refreshed = {key: value for key, value in seeds.items() if key.casefold() not in present} | mapping
-            if refreshed != mapping:
-                write_json(path, refreshed)
-            return _VoiceCorrections(refreshed, folded_names)
+        mapping = read_json(path, {})
+        if not all(key.strip() and isinstance(value, str) for key, value in mapping.items()):
+            raise ValueError
     except (OSError, ValueError):
         _LOG.warning("Ignoring unreadable or invalid voice_corrections.json")
-        return {}
+        mapping = {}
+    present = {key.casefold() for key in mapping}
+    merged = {key: value for key, value in seeds.items() if key.casefold() not in present} | mapping
+    folded_names = {key.casefold() for key in merged if any(_latin_edge(ch) for ch in key)}
+    return _VoiceCorrections(merged, folded_names)
 
 
 def normalize_english_time(text: str) -> str:

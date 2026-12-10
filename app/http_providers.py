@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -14,7 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from io import BytesIO
 from itertools import chain
 from pathlib import Path
@@ -484,7 +485,7 @@ def execute_protocol_call_sync(
     protocol = (protocol or "openai").strip().lower()
     use_responses_fallback = (
         protocol == "openai" and tool_request is None
-        and (model or "").strip().lower().startswith(("gpt-5", "gpt-6", "codex"))
+        and (model or "").strip().lower().startswith(("gpt-5", "gpt-6", "codex", "glm-"))
         and "api.openai.com" not in (base_url or "https://api.openai.com").lower()
     )
     protocols = ("openai", "openai_responses") if use_responses_fallback else (protocol,)
@@ -538,6 +539,53 @@ def execute_protocol_call_sync(
                 raise RuntimeError(_bc.scrub_secret(str(exc), api_key)) from exc
 
     raise RuntimeError(_bc.scrub_secret(f"网络不可达 ({last_err})", api_key))
+
+
+def iter_configured_text_brains(prefer_tier: str = "fast") -> Iterator[dict[str, Any]]:
+    from app import brain_config
+
+    config = brain_config.get_brain_config()
+    providers = {
+        provider["id"]: {
+            **provider, "provider_id": f"custom:{provider['id']}",
+            "protocol": provider.get("protocol") or "openai", "use_proxy": provider.get("use_proxy") or "auto",
+            "model": provider.get("default_model") or next(iter(provider.get("models") or ()), ""),
+        }
+        for provider in config.get("custom_providers", []) if provider.get("enabled", True)
+    }
+    for provider_id in ("watergate_gemini", "watergate_openai", "domestic"):
+        providers[provider_id] = _resolve_api_credentials_for_spec(provider_id)
+
+    slot = config.get("routing_slots", {}).get(prefer_tier, {})
+    choices = {}
+    for option in ("primary", "fallback_1", "fallback_2"):
+        target = slot.get(option) or {}
+        provider_id = target.get("provider_id", "").removeprefix("custom:")
+        if provider_id in providers and provider_id not in choices:
+            spec = providers[provider_id]
+            choices[provider_id] = {**spec, "model": target.get("model") or spec["model"],
+                                    "effort": target.get("effort") or "medium"}
+    for provider_id in dict.fromkeys((*choices, *providers)):
+        spec = choices.get(provider_id, providers[provider_id])
+        if all(spec.get(key) for key in ("base_url", "api_key", "model")):
+            yield spec
+
+
+def call_configured_text_brain_sync(
+    prompt: str, *, system_prompt: str = "", prefer_tier: str = "fast", timeout_sec: float = 90.0,
+) -> str:
+    from app import brain_config
+
+    spec = next(iter_configured_text_brains(prefer_tier), None)
+    if spec is None:
+        return ""
+    reply, _ = brain_config.execute_protocol_call_sync(
+        **{key: spec[key] for key in ("protocol", "base_url", "api_key", "model", "use_proxy")},
+        user_text=prompt, system_prompt=system_prompt, effort=spec.get("effort", "medium"), timeout_sec=timeout_sec,
+    )
+    if not isinstance(reply, str) or not reply.strip():
+        raise RuntimeError("配置的 API 大脑未返回有效文本。")
+    return reply.strip()
 
 
 def _encode_image_attachment(path: Path) -> tuple[str, str] | None:
@@ -727,7 +775,8 @@ class CustomApiRunner:
                     return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request))[0]
 
                 return await run_api_tool_loop(
-                    send, payload, endpoint=url, protocol=active_proto,
+                    send, payload, endpoint=url, protocol=active_proto, model=spec["model"],
+                    credential_tag=hashlib.sha256(spec["api_key"].encode("utf-8")).hexdigest()[:12],
                     user_text=prompt if user_text is None else user_text,
                     tainted=tainted or bool(attachments), on_status=on_progress,
                     retry_round=retry_round, allow_tools=allow_tools,
@@ -779,21 +828,29 @@ def _resolve_api_credentials_for_spec(
         return {"provider_id": pid}
 
     if pid == "domestic":
+        ov = (cfg.get("builtin_overrides") or {}).get("domestic") or {}
+        models = ov.get("models") if isinstance(ov.get("models"), list) else []
         raw_key = raw.get("api_key")
         key = (
-            (env_map.get("DOMESTIC_API_KEY") or os.environ.get("DOMESTIC_API_KEY") or "")
+            (env_map.get("DOMESTIC_API_KEY") or os.environ.get("DOMESTIC_API_KEY")
+             or env_map.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or "")
             if _bc.is_masked_or_keep(str(raw_key) if raw_key is not None else None)
             else str(raw_key or "").strip()
         )
         base_url = str(
             raw.get("base_url")
+            or ov.get("base_url")
             or env_map.get("DOMESTIC_BASE_URL")
+            or env_map.get("DOMESTIC_API_BASE")
             or os.environ.get("DOMESTIC_BASE_URL")
+            or os.environ.get("DOMESTIC_API_BASE")
             or "https://api.deepseek.com/v1"
         ).strip()
         model = str(
             raw.get("model")
             or raw.get("default_model")
+            or ov.get("default_model")
+            or (models[0] if models else None)
             or env_map.get("DOMESTIC_MODEL")
             or os.environ.get("DOMESTIC_MODEL")
             or "deepseek-chat"
@@ -809,6 +866,7 @@ def _resolve_api_credentials_for_spec(
 
     if pid in ("watergate_openai", "watergate"):
         ov = (cfg.get("builtin_overrides") or {}).get("watergate_openai") or {}
+        models = ov.get("models") if isinstance(ov.get("models"), list) else []
         raw_key = raw.get("api_key")
         key = (
             (
@@ -830,6 +888,8 @@ def _resolve_api_credentials_for_spec(
         ).strip()
         model = str(
             raw.get("model")
+            or ov.get("default_model")
+            or (models[0] if models else None)
             or env_map.get("OPENAI_API_GO_MODEL")
             or os.environ.get("OPENAI_API_GO_MODEL")
             or "gpt-4.1-mini"
@@ -857,7 +917,7 @@ def _resolve_api_credentials_for_spec(
             or "https://generativelanguage.googleapis.com/v1beta"
         ).strip()
         models = ov.get("models") if isinstance(ov.get("models"), list) else []
-        model = str(raw.get("model") or (models[0] if models else "gemini-2.5-flash")).strip()
+        model = str(raw.get("model") or ov.get("default_model") or (models[0] if models else "gemini-2.5-flash")).strip()
         return {
             "provider_id": "watergate_gemini",
             "protocol": "gemini",

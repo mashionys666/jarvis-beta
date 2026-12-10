@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import NoReturn
 
@@ -18,7 +18,7 @@ from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
 
 AgySessionKey = tuple[str, tuple[str, ...], str, str] | tuple[str, tuple[str, ...], str, str, str]
-PayloadBuilder = Callable[[str | None, set[str]], tuple[str, Collection[str]]]
+PayloadBuilder = Callable[[str | None, Mapping[str, str]], tuple[str, Mapping[str, str]]]
 _LIVE_IDS: set[str] = set()
 _PARKED_IDS: set[str] = set()
 _LIVE_IDS_LOCK = threading.Lock()
@@ -69,7 +69,7 @@ class AgyWarmSession:
         self.generation = generation
         self.turn_count = 0
         self.conversation_id = ""
-        self.loaded_cards: set[str] = set()
+        self.loaded_cards: dict[str, str] = {}
         self.last_used_at = time.monotonic()
         self.idle_timer: asyncio.TimerHandle | None = None
         self._discard = discard

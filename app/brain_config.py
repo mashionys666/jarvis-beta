@@ -625,6 +625,10 @@ def save_brain_config(cfg: Mapping[str, Any], *, config_path: Path | None = None
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, target)
+
+        from app.api_tool_loop import clear_tool_availability_cache
+
+        clear_tool_availability_cache()
         st = target.stat()
         _CACHED_PATH = target
         _CACHED_MTIME_NS = st.st_mtime_ns
@@ -752,16 +756,24 @@ def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
     return managed
 
 
+_CODEX_MODELS_MEMO: tuple[int, int, list[str]] | None = None
+
+
 def inspect_codex_auth_status() -> dict[str, Any]:
     """零密钥泄露检查本机 Codex OAuth 登录状态与缓存模型列表。"""
+    global _CODEX_MODELS_MEMO
     cmd = _find_codex_cmd()
     if not cmd:
         return {"installed": False, "logged_in": False, "auth_mode": "", "models": []}
     auth_file = Path.home() / ".codex" / "auth.json"
     models_cache = Path.home() / ".codex" / "models_cache.json"
     models: list[str] = []
-    if models_cache.is_file():
-        try:
+    try:
+        st = models_cache.stat()
+        ver = (st.st_mtime_ns, st.st_size)
+        if _CODEX_MODELS_MEMO and _CODEX_MODELS_MEMO[:2] == ver:
+            models = list(_CODEX_MODELS_MEMO[2])
+        else:
             mc = json.loads(models_cache.read_text(encoding="utf-8", errors="replace"))
             if isinstance(mc, Mapping) and isinstance(mc.get("models"), list):
                 models = [
@@ -769,8 +781,9 @@ def inspect_codex_auth_status() -> dict[str, Any]:
                     for m in mc["models"]
                     if isinstance(m, Mapping) and m.get("slug")
                 ]
-        except Exception:
-            pass
+            _CODEX_MODELS_MEMO = (*ver, models)
+    except Exception:
+        pass
     if not models and MODEL_CACHE_FILE.is_file():
         try:
             cat = json.loads(MODEL_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
@@ -1064,6 +1077,10 @@ def resolve_auto_default_slots(*, config_path: Path | None = None, env_path: Pat
     return _connected_slots(connected, config_path, env_path or ENV_FILE)
 
 
+def domestic_model_label(model: str | None, tag: str = "") -> str:
+    return "DeepSeek" if "deepseek" in f"{model or ''} {tag}".lower() else (tag or model or "国内备用通道")
+
+
 def get_provider_display_tag(provider_id: str, model: str | None, effort: str = "medium") -> str:
     """为任意内置或自定义渠道生成紧凑状态栏路由徽章（agy 优先读取模型名内嵌真实档位）。"""
     eff_short = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}.get(effort.lower(), "M")
@@ -1092,7 +1109,7 @@ def get_provider_display_tag(provider_id: str, model: str | None, effort: str = 
             return f"Sol·{eff_short}"
         return f"Codex·{eff_short}"
     if provider_id == "domestic":
-        return "DeepSeek"
+        return domestic_model_label(m)
     if provider_id in ("watergate", "watergate_openai"):
         return f"OAI·API·{eff_short}"
     if provider_id == "watergate_gemini":

@@ -7,11 +7,13 @@ import json
 import urllib.request
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from app import brain_config
 from app.api_tool_loop import _assistant, _call_details, _with_tool_results
-from app.http_providers import _resolve_api_credentials_for_spec, build_protocol_request, build_smart_openers
+from app.http_providers import (
+    _parse_responses_sse_or_json, _resolve_api_credentials_for_spec, build_protocol_request, build_smart_openers,
+)
 from app.local_workspace import _confined_path, _operate, _path_input
 from app.self_evolve_bridge import EvolutionCodingBackendMissingError
 from core.paths import require_plain_path
@@ -82,23 +84,20 @@ def _request(spec: dict, goal: str) -> tuple[str, str, dict, dict, str]:
     parsed = urlsplit(base)
     path = parsed.path.rstrip("/")
     model = spec.get("model") or ""
-    protocol = spec.get("protocol") or "openai"
+    protocol = (spec.get("protocol") or "openai").strip().lower()
     if protocol == "openai" and (path.endswith("/responses") or (
         parsed.hostname == "api.openai.com" and model.startswith(("gpt-5", "gpt-6", "o3", "o4"))
     )):
-        protocol = "responses"
+        protocol = "openai_responses"
+    if protocol == "responses":
+        protocol = "openai_responses"
     url, headers, payload = build_protocol_request(
         protocol, base, spec["api_key"], model, system_prompt=_SYSTEM, user_text=goal, max_tokens=8192,
     )
     definitions = _definitions()
-    if protocol == "responses":
-        path = path.removesuffix("/chat/completions")
-        if not path:
-            path = "/v1"
-        url = urlunsplit(parsed._replace(path=path if path.endswith("/responses") else path + "/responses"))
-        payload = {"model": payload["model"], "instructions": _SYSTEM, "input": [{"role": "user", "content": goal}],
-                   "max_output_tokens": 8192, "store": False, "include": ["reasoning.encrypted_content"],
-                   "tools": [{"type": "function", "strict": False, **tool} for tool in definitions]}
+    if protocol == "openai_responses":
+        payload.update(store=False, include=["reasoning.encrypted_content"],
+                       tools=[{"type": "function", "strict": False, **tool} for tool in definitions])
     elif protocol == "gemini":
         payload["tools"] = [{"functionDeclarations": definitions}]
     elif protocol == "anthropic":
@@ -109,7 +108,7 @@ def _request(spec: dict, goal: str) -> tuple[str, str, dict, dict, str]:
     return protocol, url, headers, payload, spec.get("use_proxy") or "auto"
 
 
-def _send(openers, url: str, headers: dict, payload: dict) -> dict:
+def _send(openers, url: str, headers: dict, payload: dict, *, is_responses: bool = False) -> dict:
     request = urllib.request.Request(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers)
     for idx, opener in enumerate(openers):
         try:
@@ -117,10 +116,13 @@ def _send(openers, url: str, headers: dict, payload: dict) -> dict:
                 raw = response.read(2 * 1024 * 1024 + 1)
                 if len(raw) > 2 * 1024 * 1024:
                     raise RuntimeError("自迭代 API 响应超过大小限制。")
+                if is_responses:
+                    response_headers = getattr(response, "headers", None) or {}
+                    return _parse_responses_sse_or_json(raw, content_type=str(response_headers.get("Content-Type") or ""))
                 return json.loads(raw.decode("utf-8"))
         except HTTPError as exc:
             exc.close()
-            raise RuntimeError(f"自迭代 API 请求失败（HTTP {exc.code}）。") from None
+            raise
         except OSError:
             if idx == len(openers) - 1:
                 raise RuntimeError("自迭代 API 请求失败。") from None
@@ -155,32 +157,59 @@ def _tool(worktree: Path, name: str, args: dict | None) -> dict:
 def _advance(protocol: str, response: dict, payload: dict, worktree: Path) -> bool:
     if response.get("error"):
         raise RuntimeError("自迭代 API 返回错误。")
-    if protocol == "responses":
+    if protocol in {"responses", "openai_responses"}:
         items = response.get("output", [])
-        calls = [item for item in items if item.get("type") == "function_call"]
-        if calls:
-            payload["input"].extend(items)
-            for call in calls:
-                _, name, args = _call_details({"function": call}, "openai")
-                payload["input"].append({"type": "function_call_output", "call_id": call["call_id"],
-                                         "output": json.dumps(_tool(worktree, name, args), ensure_ascii=False)})
-        return bool(calls)
+        results = []
+        seen = set()
+        for item in items:
+            if item.get("type") != "function_call":
+                payload["input"].append(item)
+                continue
+            ident, name, args = _call_details(item, "openai_responses")
+            if not ident or ident in seen:
+                continue
+            seen.add(ident)
+            payload["input"].append(item)
+            results.append((ident, _tool(worktree, name, args)))
+        _with_tool_results(payload["input"], results, "openai_responses")
+        return bool(results)
     if protocol == "gemini":
         content = next(iter(response.get("candidates", ())), {}).get("content", {})
         calls = [part["functionCall"] for part in content.get("parts", ()) if "functionCall" in part]
         if calls:
-            results = [{"functionResponse": {
-                "name": call["name"], "response": _tool(worktree, call["name"], call.get("args", {})),
-                **({"id": call["id"]} if "id" in call else {}),
-            }} for call in calls]
-            payload["contents"].extend((content, {"role": "user", "parts": results}))
+            results, parts, seen = [], [], set()
+            for part in content["parts"]:
+                call = part.get("functionCall")
+                if call:
+                    ident = call.get("id")
+                    if ident and ident in seen:
+                        continue
+                    if ident:
+                        seen.add(ident)
+                    results.append({"functionResponse": {
+                        "name": call["name"], "response": _tool(worktree, call["name"], call.get("args", {})),
+                        **({"id": ident} if ident else {}),
+                    }})
+                parts.append(part)
+            payload["contents"].extend(({**content, "parts": parts}, {"role": "user", "parts": results}))
         return bool(calls)
     assistant, calls, _ = _assistant(response, protocol)
-    if calls:
+    if not calls:
+        return False
+    results, unique_items = {}, []
+    for item in assistant["content"] if protocol == "anthropic" else calls:
+        if protocol == "anthropic" and item.get("type") != "tool_use":
+            unique_items.append(item)
+            continue
+        ident, name, args = _call_details(item, protocol)
+        if ident and ident not in results:
+            results[ident] = _tool(worktree, name, args)
+            unique_items.append(item)
+    assistant["content" if protocol == "anthropic" else "tool_calls"] = unique_items
+    if results:
         payload["messages"].append(assistant)
-        details = [_call_details(call, protocol) for call in calls]
-        _with_tool_results(payload["messages"], [(ident, _tool(worktree, name, args)) for ident, name, args in details], protocol)
-    return bool(calls)
+        _with_tool_results(payload["messages"], list(results.items()), protocol)
+    return bool(results)
 
 
 async def edit_worktree_via_api(goal: str, worktree: Path) -> None:
@@ -191,8 +220,22 @@ async def edit_worktree_via_api(goal: str, worktree: Path) -> None:
         raise ValueError("自迭代工作区不存在。")
     protocol, url, headers, payload, proxy = _request(spec, goal)
     openers = build_smart_openers(url, proxy)
-    for _ in range(10):
-        response = await asyncio.to_thread(_send, openers, url, headers, payload)
+    for round_index in range(10):
+        try:
+            response = await asyncio.to_thread(
+                _send, openers, url, headers, payload, is_responses=protocol == "openai_responses",
+            )
+        except HTTPError as exc:
+            if (round_index != 0 or protocol != "openai" or exc.code not in {400, 404, 405, 502}
+                    or "api.openai.com" in spec["base_url"].lower()
+                    or not (spec.get("model") or "").lower().startswith(("gpt-5", "gpt-6", "codex", "glm-"))):
+                raise RuntimeError(f"自迭代 API 请求失败（HTTP {exc.code}）。") from None
+            protocol, url, headers, payload, proxy = _request({**spec, "protocol": "openai_responses"}, goal)
+            openers = build_smart_openers(url, proxy)
+            try:
+                response = await asyncio.to_thread(_send, openers, url, headers, payload, is_responses=True)
+            except HTTPError as retry_exc:
+                raise RuntimeError(f"自迭代 API 请求失败（HTTP {retry_exc.code}）。") from None
         if not await asyncio.to_thread(_advance, protocol, response, payload, root):
             return
     raise RuntimeError("自迭代 API 达到工具轮次上限。")

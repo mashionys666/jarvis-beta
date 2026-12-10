@@ -496,7 +496,7 @@ class MobileGatewayServer:
                             continue
 
                 if not text and not attachments:
-                    self._send_json(400, {"ok": False, "error": "empty_prompt", "reply": "没有收到有效语音或文字内容，Sir。"})
+                    self._send_json(400, {"ok": False, "error": "empty_prompt", "reply": f"没有收到有效语音或文字内容，{get_owner_title()}。"})
                     return
 
                 source = str(body.get("source") or "shortcut").strip().lower()
@@ -586,7 +586,7 @@ class MobileGatewayServer:
                         reply = ""
                         if not slow_notice_sent:
                             if source != "wechat":
-                                reply = "收到，Sir，正在后台深算，算完直接发到您微信。"
+                                reply = f"收到，{get_owner_title()}，正在后台深算，算完直接发到您微信。"
                             elif get_lang() == "en":
                                 reply = "Still working through the details — I'll send the full result once ready."
                             else:

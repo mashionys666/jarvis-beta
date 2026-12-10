@@ -32,7 +32,10 @@ if str(ROOT_DIR) not in sys.path:
 from core.identity import get_agent_display_name, get_owner_title
 from core.addressing import strip_address_prefix
 from core.paths import get_data_dir, get_vault_dir
-from app.game_guard import hidden_startupinfo, run_agy_sync  # noqa: E402
+from app.brain_config import _find_codex_cmd
+from app.game_guard import GameGuardActiveError, hidden_startupinfo, is_agy_auth_tripped, run_agy_sync
+from app.http_providers import call_configured_text_brain_sync
+from scripts.dream_consolidate import _call_codex_read_only
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 from scripts.memory_guard import _refresh_vault_index, atomic_write_text  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
@@ -125,8 +128,26 @@ def _call_research_model(prompt: str) -> str:
     if not exe:
         cand = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
         exe = str(cand) if cand.exists() else None
-    if not exe:
-        raise RuntimeError("未找到本机 agy 调研引擎")
+    error = None
+    if exe and not is_agy_auth_tripped()[0]:
+        try:
+            return _call_agy_research(exe, prompt)
+        except GameGuardActiveError:
+            raise
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            error = exc
+    try:
+        reply = call_configured_text_brain_sync(prompt, prefer_tier="research", timeout_sec=float(RESEARCH_TIMEOUT_SEC))
+        if reply.strip():
+            return reply
+    except (RuntimeError, OSError, ValueError) as exc:
+        error = exc
+    if command := _find_codex_cmd():
+        return _call_codex_read_only(command, prompt, timeout=float(RESEARCH_TIMEOUT_SEC), search=True)
+    raise RuntimeError("调研没有可用模型或未收到有效响应。") from error
+
+
+def _call_agy_research(exe: str, prompt: str) -> str:
     model = "Gemini 4 Carbon (High)"
     try:
         from app.model_sync import get_model_tiers
@@ -154,11 +175,13 @@ def _call_research_model(prompt: str) -> str:
         raise RuntimeError(detail[:200])
     try:
         data = json.loads(out)
+        if not isinstance(data, dict):
+            raise ValueError("agy 调研响应格式无效")
         if data.get("status") == "ERROR":
             raise RuntimeError(str(data.get("error") or "agy status=ERROR")[:200])
         resp_txt = str(data.get("response") or "").strip()
     except json.JSONDecodeError:
-        resp_txt = out
+        resp_txt = out.strip()
     if not resp_txt:
         raise RuntimeError("调研模型返回空响应")
     return resp_txt

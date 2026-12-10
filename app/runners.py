@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from app import config
@@ -22,7 +22,7 @@ from app.api_tool_loop import plain_api_reply, run_api_tool_loop
 from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
 from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy, codex_windows_exec_args
-from app.router import RouteDecision
+from app.router import RouteDecision, domestic_model_label
 from app.transcript import format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
@@ -162,7 +162,7 @@ class AgyRunner:
         self._model_family: str = "gemini"
         self._active_in_ram: bool = False
         self._active_proc: asyncio.subprocess.Process | None = None
-        self._loaded_cards: set[str] = set()
+        self._loaded_cards: dict[str, str] = {}
         self._warm_pool = AgyWarmPool()
         self._enable_warm_pool_in_test = enable_warm_pool_in_test
         self._reset_epoch = 0
@@ -278,8 +278,17 @@ class AgyRunner:
         turn_prompt = f"{prompt}{tail_block}" + (f"\n{detic}" if detic else "")
         epoch = self._reset_epoch
 
-        def build_payload(conv_id: str | None, loaded_cards: set[str]) -> tuple[str, list[str]]:
-            new_cards = [(name, card) for name, card in vault_cards if name not in loaded_cards]
+        new_card_hashes: dict[str, str] = {}
+
+        def build_payload(conv_id: str | None, loaded_cards: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+            nonlocal new_card_hashes
+            new_cards = []
+            new_card_hashes = {}
+            for name, card in vault_cards:
+                digest = hashlib.sha256(card.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+                if loaded_cards.get(name) != digest:
+                    new_cards.append((name, card))
+                    new_card_hashes[name] = digest
             handoff = recent_handoff or (warm_handoff(conv_id) if warm_handoff is not None else "")
             if conv_id is None:
                 payload = _b.build_cold_start_prompt(
@@ -291,7 +300,7 @@ class AgyRunner:
                     turn_prompt, new_cards=new_cards, extra_context=handoff,
                     model_hint=model_hint, include_persona=bool(allowed_dirs),
                 )
-            return str(payload), [name for name, _ in new_cards]
+            return str(payload), new_card_hashes
 
         # 强制通过 isolation_guard 剥离 .env 全部后台机密，仅保留代理与基础系统运行环境
         proxy_env = _b.resolve_working_proxy_env(os.environ)
@@ -313,7 +322,7 @@ class AgyRunner:
         try:
             # Persisted IDs without a matching runtime scope can still seed a cold turn through the ledger.
             conv_id = self._conversation_id if self._conversation_scope == key[1:] else None
-            loaded_cards = self._loaded_cards if conv_id else set()
+            loaded_cards = self._loaded_cards if conv_id else {}
             if self.uses_warm_pool(route):
                 try:
                     answer, conv_id = await self._warm_pool.ask(
@@ -328,9 +337,12 @@ class AgyRunner:
                     if not exc.retry_one_off:
                         raise
                     conv_id = None
-                    loaded_cards = set()
+                    loaded_cards = {}
                 else:
+                    if epoch != self._reset_epoch:
+                        raise asyncio.CancelledError
                     self._remember_conversation(conv_id, key)
+                    self._loaded_cards.update(new_card_hashes)
                     self._active_in_ram = True
                     return answer or "已完成，无额外输出。"
 
@@ -379,7 +391,7 @@ class AgyRunner:
 
     async def _ask_one_off(
         self, exe: str, route: RouteDecision, key: AgySessionKey, child_env: dict[str, str],
-        conv_id: str | None, payload: str, new_cards: list[str], epoch: int,
+        conv_id: str | None, payload: str, new_cards: dict[str, str], epoch: int,
     ) -> str:
         import app.backends as _b
 
@@ -767,12 +779,13 @@ class DomesticOpenAIRunner:
 
         url = _normalize_openai_chat_url(base)
 
+        label = domestic_model_label(model, route.tag)
         # 为纯文本兜底模型内联读取文本/代码/Word(.docx)/可读PDF附件，图片则明确告知
         att_notes: list[str] = []
         for p in attachments or []:
             suf = p.suffix.lower()
             if suf in _b.IMAGE_EXTS:
-                att_notes.append(f"\n[附件图片：{p.name}（当前为纯文本 DeepSeek 兜底通道，暂无法看图，连上海外代理后自动走多模态）]")
+                att_notes.append(f"\n[附件图片：{p.name}（当前为纯文本 {label} 兜底通道，暂无法看图，连上海外代理后自动走多模态）]")
             else:
                 snippet, status = _b.extract_attachment_file(p, max_chars=6000)
                 if status == "ok" and snippet is not None:
@@ -809,7 +822,8 @@ class DomesticOpenAIRunner:
         if max_output_tokens is not None:
             payload["max_tokens"] = max_output_tokens
         reply = await run_api_tool_loop(
-            send, payload, endpoint=url,
+            send, payload, endpoint=url, model=model,
+            credential_tag=hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12],
             user_text=prompt if user_text is None else user_text,
             tainted=tainted or bool(attachments), on_status=on_progress,
             retry_round=retry_round, allow_tools=allow_tools,

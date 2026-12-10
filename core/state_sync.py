@@ -137,10 +137,20 @@ def apply_primary_state_bundle(host_data_dir: Path, payload: dict) -> dict:
         digest = _digest(files)
         if "digest" in payload and payload["digest"] != digest:
             raise ValueError("Invalid primary state digest")
-        if "vault_present" in payload and payload["vault_present"] != sorted(
-            rel for rel in files if _VAULT_PATH.fullmatch(rel)
-        ):
-            raise ValueError("Invalid primary state vault inventory")
+        if rev == state.get("last_rev_ms", 0) and digest != state.get("digest"):
+            raise ValueError("Conflicting primary state snapshot")
+        managed_hashes: dict[str, str] = state.get("managed_vault_hashes") or {}
+        omitted = {}
+        if "vault_present" in payload:
+            vault_present = payload["vault_present"]
+            if vault_present != sorted(rel for rel in files if _VAULT_PATH.fullmatch(rel)):
+                raise ValueError("Invalid primary state vault inventory")
+            present_folded = {rel.casefold() for rel in vault_present}
+            for rel in managed_hashes:
+                if rel.casefold() in present_folded:
+                    continue
+                target = require_plain_path(base / rel) if _VAULT_PATH.fullmatch(rel) and _allowed(rel) else None
+                omitted[rel] = target
 
         staged = {}
         try:
@@ -164,5 +174,13 @@ def apply_primary_state_bundle(host_data_dir: Path, payload: dict) -> dict:
             from scripts.mail_watch import reconcile_pending_followups_with_rules
 
             reconcile_pending_followups_with_rules(data_dir=base)
-        write_private_json(manifest, {"last_rev_ms": rev, "digest": digest})
+        for rel, target in omitted.items():
+            expected_hash = managed_hashes.pop(rel)
+            if target is not None and target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_hash:
+                target.unlink(missing_ok=True)
+        managed_hashes.update({
+            rel: hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for rel, content in files.items() if _VAULT_PATH.fullmatch(rel)
+        })
+        write_private_json(manifest, {"last_rev_ms": rev, "digest": digest, "managed_vault_hashes": managed_hashes})
     return {"applied": len(files), "rev_ms": rev}

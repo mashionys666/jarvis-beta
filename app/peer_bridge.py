@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 import os
@@ -21,10 +22,13 @@ from urllib.parse import urlsplit
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.peer_inbox import accept_envelope
+from app.peer_inbox import accept_envelope, accept_envelope_status
 from core.device_anchor import compute_device_fingerprint_hex
 from core.file_store import file_lock, read_json, write_json
-from core.identity import canonical_json, ensure_agent_identity, get_identity_data_dir, list_peers, sign_peer_http_request, upsert_peer
+from core.identity import (
+    PeerRevokedError, canonical_json, ensure_agent_identity, get_identity_data_dir, is_peers_synced,
+    list_peers, mark_peers_synced, sign_peer_http_request, upsert_peer,
+)
 from core.peer_crypto import open_peer_identity_box
 from core.peer_protocol import (
     CONTROL_KINDS, build_control_envelope, control_aad, make_peer_card, valid_message_id, validate_envelope,
@@ -32,6 +36,7 @@ from core.peer_protocol import (
 )
 from core.peer_settings import get_relay_settings, normalize_relay_url, pin_relay_box_key
 
+_LOG = logging.getLogger(__name__)
 _RESPONSE_LIMIT = 72 * 1024 * 1024
 _CONNECT_HINT = "无法连接中继服务器，请检查地址端口（如 :18443）与网络连通性。"
 _FORBIDDEN_HINT = "中继拒绝访问（HTTP 403）。请核对 relay_url，并同步本机与服务器时钟，确保相差不超过 2 分钟。"
@@ -114,17 +119,24 @@ class PeerRelayClient:
         card = make_peer_card(data_dir=self.data_dir, owner_alias=owner_alias)
         return self.post("/api/diplomat/pair/create", {"card": card, "device_fp": compute_device_fingerprint_hex(self.data_dir)}, timeout=10)
 
-    def _save_card(self, card: dict) -> dict:
+    def pair_remove(self, peer_id: str) -> dict:
+        return self.post("/api/diplomat/pair/remove", {"peer_id": peer_id}, timeout=10)
+
+    def _save_card(self, card: dict, *, claimed: bool = False) -> dict:
         if not verify_peer_card(card):
             raise PeerRelayError(0, "配对返回的身份卡签名无效。")
-        return upsert_peer(*(card[key] for key in ("instance_id", "pubkey_hex", "agent_name", "owner_alias")), data_dir=self.data_dir)
+        return upsert_peer(
+            *(card[key] for key in ("instance_id", "pubkey_hex", "agent_name", "owner_alias")),
+            data_dir=self.data_dir, preserve_empty_alias=True, clear_revoked=claimed, skip_revoked=not claimed,
+        )
 
     def pair_claim(self, code: str, owner_alias: str = "") -> dict:
         card = make_peer_card(data_dir=self.data_dir, owner_alias=owner_alias)
         result = self.post("/api/diplomat/pair/claim", {
             "card": card, "code": code.strip(), "device_fp": compute_device_fingerprint_hex(self.data_dir),
         }, timeout=10)
-        peer = self._save_card(result.get("card"))
+        peer = self._save_card(result.get("card"), claimed=True)
+        mark_peers_synced(self.data_dir)
         try:
             self.post("/api/diplomat/pair/status", {"card": card, "received": [peer["instance_id"]]}, timeout=10)
         except PeerRelayError:
@@ -134,14 +146,21 @@ class PeerRelayClient:
     def sync_paired_cards(self, *, include_seen: bool | None = None) -> list[dict]:
         card = make_peer_card(data_dir=self.data_dir)
         status_path = "/api/diplomat/pair/status"
-        full_sync = (not list_peers(self.data_dir)) if include_seen is None else bool(include_seen)
+        full_sync = (not list_peers(self.data_dir) and not is_peers_synced(self.data_dir)) if include_seen is None else bool(include_seen)
         body: dict[str, Any] = {"card": card}
         if full_sync:
             body["include_seen"] = True
         cards = self.post(status_path, body, timeout=10).get("cards", [])
-        saved = [self._save_card(peer_card) for peer_card in cards]
-        if saved:
-            self.post(status_path, {"card": card, "received": [peer["instance_id"] for peer in saved]}, timeout=10)
+        saved, received = [], []
+        for peer_card in cards:
+            try:
+                saved.append(self._save_card(peer_card))
+            except PeerRevokedError:
+                pass
+            received.append(peer_card["instance_id"])
+        if received:
+            self.post(status_path, {"card": card, "received": received}, timeout=10)
+        mark_peers_synced(self.data_dir)
         return saved
 
     def poll(self, tenant_bridge: bool = False, *, timeout: float = 26, control_only: bool = False) -> dict:
@@ -274,6 +293,7 @@ class PeerBridge:
         self.data_dir = get_identity_data_dir(data_dir)
         self.on_card = on_card
         self._control = _PeerControl(self.data_dir)
+        self._retry_counts: dict[str, int] = {}
         self.owner_tasks = OwnerTasks(orchestrator, self.data_dir, on_exchange)
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -284,13 +304,25 @@ class PeerBridge:
         for envelope in envelopes:
             if not isinstance(envelope, dict) or not valid_message_id(envelope.get("msg_id")):
                 continue
-            if envelope.get("kind") in CONTROL_KINDS:
-                self._control.handle(client, envelope)
-                continue
-            if not accept_envelope(envelope, data_dir=self.data_dir, on_card=self.on_card):
-                client.sync_paired_cards()
-                accept_envelope(envelope, data_dir=self.data_dir, on_card=self.on_card)
-            client.post("/api/diplomat/ack", {"msg_id": envelope["msg_id"]}, timeout=10)
+            msg_id = envelope["msg_id"]
+            try:
+                if isinstance(envelope.get("kind"), str) and envelope["kind"] in CONTROL_KINDS:
+                    self._control.handle(client, envelope)
+                    continue
+                status = accept_envelope_status(envelope, data_dir=self.data_dir, on_card=self.on_card)
+                if status == "retry":
+                    try:
+                        client.sync_paired_cards()
+                    except PeerRelayError:
+                        pass
+                    status = accept_envelope_status(envelope, data_dir=self.data_dir, on_card=self.on_card)
+                if status == "retry":
+                    self._retry_counts[msg_id] = self._retry_counts.get(msg_id, 0) + 1
+                if status in {"accepted", "rejected"} or self._retry_counts.get(msg_id, 0) >= 3:
+                    client.post("/api/diplomat/ack", {"msg_id": msg_id}, timeout=10)
+                    self._retry_counts.pop(msg_id, None)
+            except Exception:
+                _LOG.warning("Could not process diplomatic envelope %s", msg_id, exc_info=True)
         for task in response.get("tasks", []):
             self.owner_tasks.handle(client, response, task, tenant_bridge=tenant_bridge)
 

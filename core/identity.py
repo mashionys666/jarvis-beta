@@ -373,6 +373,28 @@ def _peers_path(data_dir) -> Path:
     return get_identity_data_dir(data_dir) / "memory" / "peers.json"
 
 
+def _peers_sync_path(data_dir) -> Path:
+    return _peers_path(data_dir).with_name(".peers_sync_state.json")
+
+
+def is_peers_synced(data_dir=None) -> bool:
+    return read_private_json(_peers_sync_path(data_dir), {}).get("initial_sync_done") is True
+
+
+def mark_peers_synced(data_dir=None) -> None:
+    path = _peers_path(data_dir)
+    with private_json_lock(path):
+        sync_path = _peers_sync_path(data_dir)
+        state = read_private_json(sync_path, {"revoked": []})
+        if not state.get("initial_sync_done"):
+            state["initial_sync_done"] = True
+            write_private_json(sync_path, state)
+
+
+class PeerRevokedError(ValueError):
+    """A relay card belongs to a peer that was locally removed."""
+
+
 def list_peers(data_dir=None) -> list[dict]:
     return list(read_private_json(_peers_path(data_dir), {}).values())
 
@@ -387,7 +409,9 @@ def list_peer_agent_names(data_dir=None) -> list[str]:
     return names
 
 
-def upsert_peer(instance_id: str, pubkey_hex: str, agent_name: str, owner_alias: str = "", *, data_dir=None) -> dict:
+def upsert_peer(instance_id: str, pubkey_hex: str, agent_name: str, owner_alias: str = "", *,
+                data_dir=None, preserve_empty_alias: bool = False, clear_revoked: bool = False,
+                skip_revoked: bool = False) -> dict:
     if not identity_matches_key(instance_id, pubkey_hex):
         raise ValueError("Peer identity does not match its public key")
     peer = {"instance_id": instance_id, "short_id": instance_id[-7:], "pubkey_hex": bytes.fromhex(pubkey_hex).hex(),
@@ -395,19 +419,34 @@ def upsert_peer(instance_id: str, pubkey_hex: str, agent_name: str, owner_alias:
     path = _peers_path(data_dir)
     with private_json_lock(path):
         peers = read_private_json(path, {})
+        sync_path = _peers_sync_path(data_dir)
+        state = read_private_json(sync_path, {"revoked": []}) if skip_revoked or clear_revoked else {}
+        revoked = state.get("revoked", [])
+        if skip_revoked and instance_id in revoked and not clear_revoked:
+            raise PeerRevokedError(instance_id)
         prior = peers.get(instance_id)
         if prior and prior["pubkey_hex"] != peer["pubkey_hex"]:
             raise ValueError("Existing peer key differs from the supplied key")
-        if prior and not peer["owner_alias"] and prior.get("owner_alias"):
+        if preserve_empty_alias and prior and not peer["owner_alias"] and prior.get("owner_alias"):
             peer["owner_alias"] = prior["owner_alias"]
         peers[instance_id] = peer
         write_private_json(path, peers)
+        if clear_revoked and instance_id in revoked:
+            state["revoked"] = [peer_id for peer_id in revoked if peer_id != instance_id]
+            write_private_json(sync_path, state)
     return peer
 
 
 def remove_peer(instance_id: str, *, data_dir=None) -> bool:
+    if not validate_instance_id(instance_id):
+        return False
     path = _peers_path(data_dir)
     with private_json_lock(path):
+        sync_path = _peers_sync_path(data_dir)
+        state = read_private_json(sync_path, {})
+        revoked = set(state.get("revoked", []))
+        revoked.add(instance_id)
+        write_private_json(sync_path, {"initial_sync_done": True, "revoked": sorted(revoked)})
         peers = read_private_json(path, {})
         if peers.pop(instance_id, None) is None:
             return False

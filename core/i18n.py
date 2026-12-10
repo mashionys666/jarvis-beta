@@ -13,7 +13,7 @@ from core.settings import tomllib
 SUPPORTED_LANGS = ("zh-CN", "en")
 LOCALES_DIR = ROOT_DIR / "locales"
 
-_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_CACHE: dict[tuple[str, str], tuple[int, int, dict[str, Any]]] = {}
 
 
 def normalize_lang(lang: str | None) -> str:
@@ -66,16 +66,17 @@ def set_lang(lang: str, data_dir: Path | None = None) -> str:
 
 def _load(lang: str, filename: str) -> dict[str, Any]:
     key = (lang, filename)
-    if key in _CACHE:
-        return _CACHE[key]
-    data: dict[str, Any] = {}
-    p = LOCALES_DIR / lang / filename
+    cached = _CACHE.get(key)
+    path = LOCALES_DIR / lang / filename
     try:
-        if p.is_file():
-            data = tomllib.loads(p.read_text(encoding="utf-8"))
+        stat = path.stat()
+        version = (stat.st_mtime_ns, stat.st_size)
+        if cached and cached[:2] == version:
+            return cached[2]
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
-        data = {}
-    _CACHE[key] = data
+        return cached[2] if cached else {}
+    _CACHE[key] = (*version, data)
     return data
 
 

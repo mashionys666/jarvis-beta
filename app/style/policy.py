@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
+from core.addressing import persona_pattern, strip_address_prefix
 from core.file_store import file_lock, read_json, write_json
 from core.i18n import get_lang
 from core.paths import get_data_dir, require_plain_path
@@ -31,12 +32,12 @@ _TEACH = re.compile(
 )
 _GUIDE = re.compile(
     r"怎么配|如何配置|怎么绑定|如何绑定|怎么设置|如何设置|你有啥功能|你能干什么|"
-    r"你有什么功能|为什么没收到|排查|(?:如何使用|怎么用)(?:\s*[？?。!！]*$|.{0,12}(?:jarvis|管家|微信|语音|计划))|"
+    r"你有什么功能|为什么没收到|排查|(?:如何使用|怎么用)(?:\s*[？?。!！]*$|.{0,12}(?:管家|秘书|助理|assistant|butler|微信|语音|计划))|"
     r"\b(?:how (?:to|do i) (?:configure|set up|pair|bind|use)|troubleshoot|"
     r"why (?:didn't|did not) i receive|what can you do)\b", re.IGNORECASE,
 )
 _ACTION = re.compile(
-    r"^(?:请|麻烦|劳驾|jarvis[,， ]*)?\s*(?:"
+    r"^(?:请|麻烦|劳驾)?\s*(?:"
     r"(?:帮我|给我|替我)?(?:添加|新增|新建|创建|制[定订]|取消|暂停|恢复|打开|关闭|删除|设置|设个|记[个笔一]|提醒|定[个时]|发给|推送|查询|看看|顺延|安排|重启)|"
     r"(?:从.{1,20})?(?:每天|每周|工作日).{0,30}(?:给我|提醒|推送|发我|生成|讲|教)|"
     r"(?:明天|今早|明早|今晚|今晨|后天|.{0,8}\d+点).{0,12}(?:提醒|发我|叫我)|"
@@ -98,13 +99,15 @@ def resolve_turn_style_policy(
     data_dir: Path | None = None, config_path: Path | None = None,
 ) -> TurnStylePolicy:
     text = user_text.strip()[:4096]
-    if not background_plan and _GUIDE.search(text):
+    if not background_plan and (_GUIDE.search(text) or persona_pattern(
+        r"(?:如何使用|怎么用).{0,12}{agent}(?![a-z0-9_])", data_dir=data_dir,
+    ).search(text)):
         english = get_lang(data_dir) == "en"
         directive = ("[Setup turn] Use numbered 1. / 2. / 3. steps and one way to verify success." if english
                      else "【本轮引导】按 1. / 2. / 3. 分步写清设置或排查，最后给一个可操作的验收点。")
         return TurnStylePolicy("guided_setup", None, 1400, directive, False)
     teaching = bool(_TEACH.search(text))
-    command = bool(_ACTION.search(text))
+    command = bool(_ACTION.search(strip_address_prefix(text, data_dir=data_dir)))
     if background_plan or (text and not command and (teaching or _QUESTION.search(text))):
         preference = _preferred_style(data_dir, config_path)
         if background_plan or teaching or preference == "detailed":
