@@ -532,6 +532,7 @@ class CodexRunner:
         )
         cmd = [
             *base_cmd,
+            "--search",
             "exec",
             "--json",
             "--ephemeral",

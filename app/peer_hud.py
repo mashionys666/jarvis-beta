@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.hud_widgets import hud_text
 from app.peer_bridge import PeerBridge
+from core.bg_tasks import enqueue_bg_notification
 from core.identity import DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE, get_agent_profile
 
 
@@ -56,9 +57,15 @@ class PeerHud:
             name = name[:-1]
         return name + "…"
 
+    def _present_peer_card(self, text: str) -> None:
+        if getattr(self, "_visible", False) and not getattr(self, "_minimizing", False):
+            self._add_bubble("peer", text, self._now_hm())
+        else:
+            enqueue_bg_notification(text)
+
     def _start_peer_bridge(self) -> None:
         self._peer_bridge = PeerBridge(
-            self.orchestrator, on_card=lambda text: self._post_ui(self._add_bubble, "peer", text, self._now_hm()),
+            self.orchestrator, on_card=lambda text: self._post_ui(self._present_peer_card, text),
             on_exchange=lambda question, answer: self._post_ui(self._mirror_mobile_bubbles, question, answer),
         )
         self._peer_bridge.start()

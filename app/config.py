@@ -394,12 +394,30 @@ def preview_reply(text: str, max_lines: int = 8, max_chars: int = 650) -> str:
     return "\n".join(preview).rstrip() or "…"
 
 
+def _unescape_prose_html_entities(text: str) -> str:
+    if "&" not in text:
+        return text
+    entities = (("&gt;", ">"), ("&lt;", "<"), ("&quot;", '"'), ("&#39;", "'"),
+                ("&#x27;", "'"), ("&apos;", "'"), ("&nbsp;", " "), ("&amp;", "&"))
+    parts = []
+    for kind, block in reply_blocks(text.splitlines(keepends=True)):
+        part = "".join(block)
+        if kind == "code":
+            info = block[0][_REPLY_FENCE.match(block[0]).end():]
+            if re.match(r"[ \t]*(?:html|xml)(?=\s|$)", info, re.I):
+                parts.append(part)
+                continue
+        for entity, char in entities:
+            part = part.replace(entity, char)
+        parts.append(part)
+    return "".join(parts)
+
+
 def clamp_boss_view(text: str, max_lines: int = 5) -> str:
     clean = strip_leaked_tool_markup(text)
     if not clean and text.strip():
         return "这轮没有收到有效回复，请再试一次。"
-    if clean != text.strip():
-        text = clean
+    text = _unescape_prose_html_entities(text if clean == text.strip() else clean)
     lines = text.splitlines()
     if any(kind in _DELIVERABLE_BLOCKS for kind, _ in reply_blocks(lines)):
         return text
@@ -422,7 +440,8 @@ def format_wechat_body(text: str, max_lines: int = 5, max_chars: int = 2800) -> 
     if max_chars <= 0:
         return ""
     clean = strip_leaked_tool_markup(text)
-    lines = ((text or "").strip("\r\n") if clean == (text or "").strip() else clean).splitlines()
+    body = (text or "").strip("\r\n") if clean == (text or "").strip() else clean
+    lines = _unescape_prose_html_entities(body).splitlines()
     blocks = list(reply_blocks(lines))
     if any(kind in _DELIVERABLE_BLOCKS for kind, _ in blocks):
         parts: list[str] = []

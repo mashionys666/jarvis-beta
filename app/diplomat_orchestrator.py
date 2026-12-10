@@ -13,7 +13,9 @@ from pathlib import Path
 
 from app.peer_bridge import PeerRelayClient, PeerRelayError, send_diplomatic_envelope
 from app.peer_inbox import close_consult, find_open_consult
-from core.identity import AmbiguousPeerError, get_identity_data_dir, list_peers, peer_name_aliases, resolve_peer_by_name
+from core.identity import (
+    AmbiguousPeerError, get_agent_profile, get_identity_data_dir, list_peers, peer_name_aliases, resolve_peer_by_name,
+)
 from core.paths import require_plain_path
 from core.peer_protocol import (
     ATTACHMENT_LIMIT, ATTACHMENT_TYPES, TEXT_LIMIT, encode_attachment, make_diplomatic_envelope,
@@ -34,6 +36,12 @@ _PURPOSE = re.compile(r"^(?:(?:然后|再|并|顺便)\s*)?(?:(?:让|叫|请|找|
 _RECENT_PAIR = re.compile(r"从.{1,15}到你的回复")
 _RECENT_TWO = re.compile(r"这两条|上面两条|刚才的对话")
 _RECENT_ONE = re.compile(r"上一条|刚才那条")
+_RECENT_MEDIA = re.compile(
+    r"(?:(?:把|将)\s*)?(?:上面|刚才|上一条|刚刚|这|那|该)(?:一)?(?:张|个|份|幅)?\s*(?P<kind>截图|截屏|图片?|照片|文件|附件|文档|表格|报告)"
+    r"|(?:this|that|the\s+(?:above|last|previous))\s+(?P<en_kind>screenshot|screen\s*shot|image|photo|picture|file|attachment|document)",
+    re.I,
+)
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 _PROPOSAL_PREFIX = "[PEER_SEND:"
 
 
@@ -87,8 +95,51 @@ def _require_peer(target: str, *, data_dir=None) -> dict:
         candidates = "、".join(f"{peer['agent_name']}（{peer['short_id']}）" for peer in exc.peers)
         raise ValueError(f"有多位管家符合此称呼，请用身份短号指定：{candidates}。") from exc
     if peer is None:
-        raise ValueError("没有找到这位管家。请在总览舱「身份与互联」使用六位配对码互加。")
+        raise ValueError("没有找到这位管家。请在后台「身份与互联」使用六位配对码互加。")
     return peer
+
+
+def _is_self_target(query: str, *, data_dir=None) -> bool:
+    cleaned = re.sub(r"^[\s.。!?！？，,；;：:]+|[\s.。!?！？，,；;：:]+$", "", query)
+    try:
+        if resolve_peer_by_name(cleaned, data_dir=data_dir) or _match_known_peer_prefix(cleaned, data_dir=data_dir)[0]:
+            return False
+    except AmbiguousPeerError:
+        return False
+
+    if re.fullmatch(
+        r"(?:我(?:自己|本人|们)?|本人|自己|俺|咱(?:们)?)"
+        r"(?:的?\s*(?:微信|企微|手机|电脑|桌面|邮箱|邮件|飞书|钉钉|窗口|这[边里])"
+        r"|(?:来|去)?\s*(?:看看|看一?下|看下|瞧瞧|瞅瞅|参考|学习|研究|保存|留存|收藏|备用|确认|核对|审阅)(?:一?下)?)?"
+        r"[呀啊吧呢嘛哦噢~～]*", cleaned, re.I,
+    ) or re.fullmatch(
+        r"(?:微信|企微|手机|邮箱|飞书|这里|这边|当前(?:窗口|对话|聊天)|聊天框|屏幕上?)[上里内中]?[呀啊吧呢嘛]*",
+        cleaned, re.I,
+    ) or re.fullmatch(
+        r"(?:me|myself|us|here|this\s+chat|my\s+(?:wechat|wecom|phone|email|pc|desktop|screen|inbox))"
+        r"(?:\s+(?:please|now|for\s+review|to\s+see|to\s+check))?", cleaned, re.I,
+    ):
+        return True
+    profile = get_agent_profile(data_dir)
+    local_names = {str(profile.get(field) or "").strip().casefold() for field in ("owner_title", "agent_name")}
+    return cleaned.casefold() in local_names - {""}
+
+
+def _resolve_recent_attachment(session, text: str) -> tuple[Path | None, str]:
+    match = _RECENT_MEDIA.search(text)
+    if not match:
+        return None, text
+    now = time.monotonic()
+    recent = [p for ts, p in (getattr(session, "recent_attachments", None) or ())
+              if now - ts <= 600 and isinstance(p, Path) and p.is_file()]
+    if not recent:
+        return None, text
+    kind = (match.group("kind") or match.group("en_kind") or "").lower()
+    chosen = recent[-1]
+    if any(word in kind for word in ("图", "照片", "屏", "shot", "image", "photo", "picture")):
+        chosen = next((p for p in reversed(recent) if p.suffix.lower() in _IMAGE_SUFFIXES), chosen)
+    cleaned = (text[:match.start()] + text[match.end():]).strip(" ，,。；;：:\t")
+    return chosen, cleaned
 
 
 def _recent_delivery(session, text: str, purpose: str) -> str | None:
@@ -266,14 +317,21 @@ async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] |
     if not query:
         return None
     try:
+        if _is_self_target(query, data_dir=data_dir):
+            return None
         peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
         peer = peer or _require_peer(query, data_dir=data_dir)
     except (OSError, ValueError) as exc:
         return str(exc)
     try:
-        recent = _recent_delivery(session, text, purpose) if kind == "DELIVER" else None
-        relay_url = PeerRelayClient(data_dir=data_dir).url
         paths = attachments or [Path(path) for path in extract_trusted_project_paths(prompt)]
+        recalled_path = None
+        if kind == "DELIVER" and not paths:
+            recalled_path, text = _resolve_recent_attachment(session, text)
+            if recalled_path is not None:
+                paths = [recalled_path]
+        recent = _recent_delivery(session, text, purpose) if kind == "DELIVER" and recalled_path is None else None
+        relay_url = PeerRelayClient(data_dir=data_dir).url
         if len(paths) > 1:
             return "每次可转交一份附件。请选一份或压缩成 ZIP。"
         if generate and recent is None and not paths:

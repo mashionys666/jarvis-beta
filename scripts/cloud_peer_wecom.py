@@ -328,7 +328,7 @@ class OwnerQueue:
             task["expires_at"] = math.ceil(deadline)
             path = self.directory(tenant) / "staging" / (task_id + ".json")
             record = {"task": task, "binding": binding, "deadline": deadline, "seen_until": now + self.replay_ttl,
-                      "media": media, "kind": kind, "ready": media is None}
+                      "media": media, "kind": kind, "ready": media is None, "enqueued_at": now}
             write_private_json(path, record)
             record.update(path=path, lease=0)
             self.pending[task_id] = record
@@ -387,8 +387,14 @@ class OwnerQueue:
             for record in self.pending.values():
                 task = record["task"]
                 if (record["binding"] != binding or directory != record["path"].parents[1]
-                        or not record["ready"] or not record["lease"] <= now < record["deadline"]
                         or (diplomatic_only and not task.get("reply_to"))):
+                    continue
+                if not record["ready"]:
+                    if (record.get("media") and now < record["deadline"]
+                            and now - float(record.get("enqueued_at") or 0) < 12.0):
+                        return None  # Let an earlier media download finish before taking the next owner turn.
+                    continue
+                if not record["lease"] <= now < record["deadline"]:
                     continue
                 record["lease"] = min(now + 30, record["deadline"])
                 name = record.get("attachment_name")

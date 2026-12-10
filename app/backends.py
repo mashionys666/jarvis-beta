@@ -931,6 +931,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                     maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
                     return on_done(_l("已关闭小提示。", "Hints are off."))
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
+                now_att = time.monotonic()
+                ch.recent_attachments = [(ts, p) for ts, p in ch.recent_attachments if now_att - ts <= 600 and p.is_file()]
+                if attachments:
+                    ch.recent_attachments = (ch.recent_attachments + [(now_att, p) for p in attachments if p.is_file()])[-4:]
                 diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments)
                 if isinstance(diplomatic, str):
                     ch.last_active = time.monotonic()

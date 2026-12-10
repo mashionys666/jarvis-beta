@@ -195,6 +195,7 @@ class PeerHub:
         self._relay_dir = self.data_dir / "memory" / "peer_relay"
         self._nonces = {}
         self._push_lock, self._push_times = threading.Lock(), {}
+        self._primary_owner_cache: tuple[str, str, str, float] | None = None
         self._bound_primary = self._primary() if not self._configured_primary() and self._ledger.is_file() else None
         self._owners = OwnerQueue(self.data_dir, self._changed, self.wecom, self.offline, self._binding,
                                   max(0, min(task_timeout, 120)), ENVELOPE_TTL)
@@ -287,10 +288,32 @@ class PeerHub:
         owner = (self.env.get("WECOM_ALLOW_USER") or self.env.get("WECOM_TO_USER") or "").strip()
         agent = self.env.get("WECOM_AGENT_ID", "").strip()
         corp = self.env.get("WECOM_CORP_ID", "").strip()
-        if not (_single_owner(owner) and _AGENT.fullmatch(agent) and corp):
+        secret = self.env.get("WECOM_SECRET", "").strip()
+        if not (_AGENT.fullmatch(agent) and corp):
             return None
-        return {"slot": "primary", "primary": True, "instance_id": instance_id, "owner_userid": owner, "wecom_agent_id": agent,
-                "wecom_corp_id": corp, "wecom_secret": self.env.get("WECOM_SECRET", "").strip()}
+        if not _single_owner(owner):
+            owner = self._resolve_primary_owner(corp, agent, secret)
+        if not _single_owner(owner):
+            return None
+        return {"slot": "primary", "primary": True, "instance_id": instance_id, "owner_userid": owner,
+                "wecom_agent_id": agent, "wecom_corp_id": corp, "wecom_secret": secret}
+
+    def _resolve_primary_owner(self, corp: str, agent: str, secret: str) -> str:
+        cache = self._primary_owner_cache
+        if cache and (corp, agent) == cache[:2] and time.monotonic() < cache[3]:
+            return cache[2]
+        if secret and (isinstance(self.wecom, TenantWeCom) or hasattr(self.wecom, "resolve_primary_owner")):
+            try:
+                resolved = probe_tenant_wecom_app(
+                    {"wecom_corp_id": corp, "wecom_agent_id": agent, "wecom_secret": secret}, "",
+                )
+            except Exception:
+                resolved = ""
+            if isinstance(resolved, str) and _single_owner(resolved):
+                self._primary_owner_cache = (corp, agent, resolved, time.monotonic() + 3600.0)
+                return resolved
+        self._primary_owner_cache = (corp, agent, "", time.monotonic() + 60.0)
+        return ""
 
     def _card(self, instance_id: str) -> dict | None:
         with self._db() as conn:

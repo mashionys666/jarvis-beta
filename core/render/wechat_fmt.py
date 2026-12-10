@@ -23,6 +23,11 @@ _EMPHASIS = re.compile(r"(\*\*|__|~~|\x60+)(.+?)\1")
 _SINGLE_EMPHASIS = re.compile(r"(?<!\w)([*_])([^*_\n]+)\1(?!\w)")
 _BROKEN_LINK = re.compile(r"!?\[([^\]\n]+)\]\([^\s)]*\)?")
 _TEXT_UNIT = re.compile(r"&(?:#[0-9]+|[a-z]+);|.", re.DOTALL)
+_ANCHOR_LIKE = re.compile(r"<(?=/\s*a\b|a\b)", re.IGNORECASE)
+
+
+def _plain_wechat(text: str) -> str:
+    return _ANCHOR_LIKE.sub("＜", text)
 
 
 @dataclass(slots=True)
@@ -41,13 +46,13 @@ def _inline_links(line: str) -> str:
     rendered = []
     start = 0
     for link in MARKDOWN_LINK.finditer(line):
-        rendered.append(escape(_inline(_BROKEN_LINK.sub(r"\1", line[start:link.start()])), quote=False))
+        rendered.append(_plain_wechat(_inline(_BROKEN_LINK.sub(r"\1", line[start:link.start()]))))
         label, target = link.groups()
         label = escape(_inline(label), quote=True)
         url = safe_https_url(target)
         rendered.append(f'<a href="{escape(url, quote=True)}">{label}</a>' if url else label)
         start = link.end()
-    rendered.append(escape(_inline(_BROKEN_LINK.sub(r"\1", line[start:])), quote=False))
+    rendered.append(_plain_wechat(_inline(_BROKEN_LINK.sub(r"\1", line[start:]))))
     return "".join(rendered)
 
 
@@ -60,7 +65,7 @@ def _clean_markdown(text: str, *, structured: bool) -> str:
             fenced = not fenced
             continue
         if fenced:
-            lines.append(escape(line, quote=False))
+            lines.append(_plain_wechat(line))
             continue
         if not line.strip():
             if lines and lines[-1]:
@@ -140,11 +145,11 @@ def render_wechat_delivery(
     raw_text: str, *, policy: TurnStylePolicy, provenance: str = "", disclosure: str = "",
     out_dir: Path | None = None, lang: str = "zh-CN",
 ) -> WeChatDelivery:
-    from app.config import format_wechat_body
+    from app.config import _unescape_prose_html_entities, format_wechat_body
     from app.tool_budget import strip_leaked_tool_markup
 
     images: list[Path] = []
-    clean = strip_leaked_tool_markup(raw_text)
+    clean = _unescape_prose_html_entities(strip_leaked_tool_markup(raw_text))
     if re.search(r"(?im)^\s*\x60{3,}(?:circuit|flowchart|card)\b", clean):
         from core.render.diagram_png import extract_visual_blocks, render_visual_block
 
@@ -160,7 +165,7 @@ def render_wechat_delivery(
     if not structured:
         clean = format_wechat_body(clean, max_lines=policy.max_lines or 4)
     clean = _clean_markdown(clean, structured=structured)
-    tail = "\n".join(escape(value.strip(), quote=False) for value in (disclosure, provenance) if value.strip())
+    tail = "\n".join(_plain_wechat(value.strip()) for value in (disclosure, provenance) if value.strip())
     fallback = ("See the diagram." if lang == "en" else "请看配图。") if images else (
         "Done." if lang == "en" else "已完成。"
     )

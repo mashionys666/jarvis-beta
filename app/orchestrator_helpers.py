@@ -318,6 +318,7 @@ class _ChannelState:
         self.topic_seq = 0
         self.last_topic_key = "topic:0"
         self.recent_dialogue: list[tuple[str, str]] = []
+        self.recent_attachments: list[tuple[float, Path]] = []
         self.active_project_dirs: list[str] = []
         self.pending_evolution: dict | None = None
         self.pending_diplomat: dict | None = None
@@ -330,6 +331,7 @@ class _ChannelState:
         self.last_route = None
         self.last_slot = "fast"
         self.recent_dialogue.clear()
+        self.recent_attachments.clear()
 
     def get_runner(
         self, provider: str

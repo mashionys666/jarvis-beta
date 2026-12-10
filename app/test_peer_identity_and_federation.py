@@ -134,7 +134,7 @@ class IdentityTests(_Sandbox):
             for live, name in [(True, "星桥"), (False, "J.A.R.V.I.S.")]:
                 rendered = build_cockpit.build_cockpit_html(live_server=live, data_dir=self.a, env_path=self.a / ".env",
                                                           config_path=self.a / "brain.json")
-                self.assertIn(f"<title>{name}</title>", rendered)
+                self.assertIn(f"<title>{name} 后台</title>", rendered)
                 self.assertIn(f'id="brandTitle">{name}</span>', rendered)
         for prompt in (config.build_cold_start_prompt("hello", include_agents=False), get_persona_prompt("cold_start_style", "en")):
             self.assertIn(f"【本实例专属身份】你的唯一专属名字是「星桥」（身份证号 {identity['instance_id']}）", prompt)

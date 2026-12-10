@@ -49,7 +49,7 @@ class CockpitTests(LocalFixture):
               mock.patch.object(build_cockpit, "get_worker_root", return_value=None),
               mock.patch.object(build_cockpit, "_probe_local_port", return_value=False)):
             options = dict(data_dir=self.data, env_path=self.data / ".env", config_path=self.data / "brain.json")
-            self.assertIn("<title>J.A.R.V.I.S.</title>", build_cockpit.build_cockpit_html(**options))
+            self.assertIn("<title>J.A.R.V.I.S. 后台</title>", build_cockpit.build_cockpit_html(**options))
             self.assertTrue(parse.called)
             self.assertTrue((root / "build" / ".arch_modules_cache.json").is_file())
             parse.reset_mock()
@@ -81,10 +81,10 @@ class CockpitTests(LocalFixture):
               CockpitHttpServer(("127.0.0.1", 0), data_dir=self.data, env_path=self.data / ".env",
                                 config_path=self.data / "brain.json", enable_auto_shutdown=False) as server):
             first = server.build_live_html("zh-CN")
-            self.assertIn("<title>Friday</title>", first)
+            self.assertIn("<title>Friday 后台</title>", first)
             self.assertIs(first, server.build_live_html("zh-CN"))
             update_agent_profile(agent_name="星桥", data_dir=self.data)
-            self.assertIn("<title>星桥</title>", server.build_live_html("zh-CN"))
+            self.assertIn("<title>星桥 后台</title>", server.build_live_html("zh-CN"))
 
 
 class PeerTests(LocalFixture):
