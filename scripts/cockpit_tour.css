@@ -50,6 +50,34 @@
   font-size: 12.5px; line-height: 1.45;
 }
 .update-bubble[hidden] { display: none !important; }
+.update-bubble.is-updating {
+  border-color: var(--cyan);
+  box-shadow: 0 14px 40px rgba(0,0,0,0.6), 0 0 18px color-mix(in srgb, var(--cyan) 22%, transparent);
+}
+.update-spinner {
+  display: inline-block; width: 14px; height: 14px; box-sizing: border-box; flex-shrink: 0;
+  border: 2px solid color-mix(in srgb, var(--cyan) 28%, transparent);
+  border-top-color: var(--cyan); border-radius: 50%;
+  animation: jarvis-upd-spin 0.75s linear infinite;
+}
+.update-progress {
+  height: 4px; border-radius: 99px; background: var(--bg-deep);
+  overflow: hidden; margin: 8px 0 10px;
+}
+.update-progress-bar {
+  width: 42%; height: 100%; border-radius: 99px;
+  background: linear-gradient(90deg, var(--cyan), var(--pri));
+  animation: jarvis-upd-bar 1.25s ease-in-out infinite;
+}
+.update-bubble.is-done .update-progress-bar { width: 100%; animation: none; }
+@keyframes jarvis-upd-spin { to { transform: rotate(360deg); } }
+@keyframes jarvis-upd-bar {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(240%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-spinner, .update-progress-bar { animation: none; }
+}
 .update-bubble-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .update-bubble-title { font-weight: 700; color: var(--cyan); font-size: 13px; display: flex; align-items: center; gap: 6px; }
 .update-bubble-ver { font-size: 11px; padding: 1px 7px; border-radius: 99px; color: var(--pri); border: 1px solid var(--bd-hi); background: var(--bg-deep); }

@@ -5,9 +5,11 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
+from core.device_anchor import VALID_DEVICE_FP_RE
 from core.identity import private_json_lock, read_private_json, write_private_json
 from core.paths import require_plain_path
 
@@ -59,17 +61,27 @@ class OfflineQuotaGuard:
         limit = 300 if byok else int(tenant.get("daily_offline_limit", DEFAULT_DAILY_OFFLINE_LIMIT))
         if limit <= 0:
             return False, OFFLINE_QUOTA_NOTICE
-        with private_json_lock(path):
+        paths = [path]
+        device_fp = tenant.get("device_fp")
+        if not byok and isinstance(device_fp, str) and VALID_DEVICE_FP_RE.fullmatch(device_fp):
+            device_dir = self.root / "_devices" / f"dev_{device_fp[:24]}"
+            paths.insert(0, require_plain_path(device_dir / "offline_quota.json"))
+        with ExitStack() as locks:
+            # Lock and write the device first so a failed slot write cannot undercount device usage.
+            for quota_path in paths:
+                locks.enter_context(private_json_lock(quota_path))
             today = datetime.now(timezone.utc).date().isoformat()
-            usage = read_private_json(path, {})
-            if usage.get("date") != today:
-                usage = {"date": today}
             key = "byok" if byok else "shared"
-            count = int(usage.get(key, 0))
+            usage = [read_private_json(quota_path, {}) for quota_path in paths]
+            usage = [record if record.get("date") == today else {"date": today} for record in usage]
+            count = max(int(record.get(key, 0)) for record in usage)
             if count >= limit:
+                # Carry forward pre-existing slot usage when a device first appears at the limit.
+                if len(paths) == 2 and int(usage[0].get(key, 0)) < count:
+                    write_private_json(paths[0], {**usage[0], key: count})
                 return False, "该槽位今日独立离线额度已达上限。" if byok else OFFLINE_QUOTA_NOTICE
-            usage[key] = count + 1
-            write_private_json(path, usage)
+            for quota_path, record in zip(paths, usage):
+                write_private_json(quota_path, {**record, key: count + 1})
         return True, ""
 
 

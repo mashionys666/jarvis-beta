@@ -4,14 +4,24 @@ const TOUR_I18N = {
     protect:'您的所有记忆档案、API Key 与模型配置均独立存储于保护区，升级绝不覆盖。',
     backup:'本地代码将自动备份至 build/backup_* 后升级。', apply:'立即无损更新',
     current:'已是最新版本', applied:'更新已完成，正在刷新…', offline:'请通过桌面总览入口打开实时配置舱。', owner:'当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。',
-    new_ver:'✨ 发现新版本', updating:'正在无损更新…', detail:'详情', later:'稍后'
+    new_ver:'✨ 发现新版本', updating:'正在无损更新…', detail:'详情', later:'稍后',
+    updating_title:'正在无损升级…',
+    updating_msg:'正在下载并校验官方签名包，保护区记忆与密钥不受影响（约 5–15 秒）…',
+    restarting_title:'升级完成，正在重连…',
+    restarting_msg:'新版本写入完成，正在等待后台服务重启并自动刷新页面…',
+    retry_apply:'重试更新'
   },
   en: {
     guide:'Guide', replay:'Replay guide', update:'Check for updates', close:'Close',
     protect:'Your memory, API keys and model settings are protected during updates.',
     backup:'Local code changes will be backed up to build/backup_* before updating.',apply:'Apply update',
     current:'Already up to date', applied:'Update complete, reloading…', offline:'Open the live cockpit from the desktop launcher.', owner:'Private author repository. Use the development and public export workflow.',
-    new_ver:'✨ Update available', updating:'Updating…', detail:'Details', later:'Later'
+    new_ver:'✨ Update available', updating:'Updating…', detail:'Details', later:'Later',
+    updating_title:'Applying update…',
+    updating_msg:'Downloading and verifying signed package. Memory and keys stay untouched (5–15s)…',
+    restarting_title:'Update complete, reconnecting…',
+    restarting_msg:'New version installed. Waiting for console restart to reload automatically…',
+    retry_apply:'Retry update'
   }
 };
 const tourCopy = () => TOUR_I18N[CUR_LANG] || TOUR_I18N['zh-CN'];
@@ -92,10 +102,11 @@ function spotlight(target, title, content) {
   heading.focus({ preventScroll: true });
 }
 
-async function tourPost(url, body, next) {
+async function tourPost(url, body, next, onUnauthorized) {
   if (!isLive()) throw new Error(tourCopy().offline);
   const res = await apiCall(url, 'POST', body);
   if (res.status === 401) {
+    if (onUnauthorized) return onUnauthorized();
     await ensureUnlockedThen(() => tourPost(url, body, next));
     return;
   }
@@ -254,7 +265,7 @@ function tourFinish() {
 
 async function showUpdate(){
   const t=tourCopy(), dialog=document.getElementById('releaseDialog');
-  if (!dialog) return;
+  if (!dialog || updateApplying) return;
   dialog.replaceChildren();tourElement('h3',dialog,t.update);
   const info=tourElement('p',dialog,'…');
   tourElement('p',dialog,t.protect);
@@ -266,28 +277,61 @@ async function showUpdate(){
     info.textContent=[badge?.[CUR_LANG==='en'?'badge_en':'badge_zh'],data.is_author_private_repo?t.owner:data.remote_short_sha,
       data.remote_message,data.error,(!data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
       badge?.modified_files?.some(f=>f.endsWith('.py'))?t.backup:''].filter(Boolean).join('\n');
-    if(data.update_available)tourButton(dialog,t.apply,async()=>{
-      dialog.close();await applyCockpitUpdate();
-    });
+    if (data.update_available) {
+      pendingUpdateInfo = data;
+      tourButton(dialog, t.apply, async () => {
+        dialog.close();
+        updateBubbleDismissed = false;
+        await applyCockpitUpdate(data);
+      });
+    }
   }catch(err){info.textContent=err.message;}
 }
 
 let pendingUpdateInfo = null, updateBubbleDismissed = false, updateApplying = false;
+let updateStage = 'idle', updateLastError = '';
 
-async function applyCockpitUpdate() {
+async function waitForRestartAndReload() {
+  await new Promise(resolve => setTimeout(resolve, 900));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      await fetch('/api/update/check', { cache: 'no-store' });
+      break;
+    } catch (_) {
+      if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 600));
+    }
+  }
+  location.reload();
+}
+
+async function applyCockpitUpdate(infoOverride) {
   if (updateApplying) return;
+  pendingUpdateInfo = infoOverride || pendingUpdateInfo || { update_available: true };
+  updateBubbleDismissed = false;
   updateApplying = true;
-  if (pendingUpdateInfo && !updateBubbleDismissed) renderUpdateBubble(pendingUpdateInfo);
+  updateStage = 'downloading';
+  updateLastError = '';
+  renderUpdateBubble(pendingUpdateInfo);
+  let restart;
   try {
     await tourPost('/api/update/apply', {}, () => {
-      updateBubbleDismissed = true;
-      document.getElementById('updateToastBubble')?.remove();
+      updateStage = 'restarting';
+      renderUpdateBubble(pendingUpdateInfo);
       showCfgToast(tourCopy().applied);
-      setTimeout(() => { try { location.reload(); } catch (_) {} }, 1300);
+      restart = waitForRestartAndReload();
+    }, async () => {
+      updateApplying = false;
+      updateStage = 'idle';
+      renderUpdateBubble(pendingUpdateInfo);
+      await ensureUnlockedThen(() => applyCockpitUpdate());
     });
-  } finally {
+    if (restart) await restart;
+  } catch (err) {
     updateApplying = false;
-    if (pendingUpdateInfo && !updateBubbleDismissed) renderUpdateBubble(pendingUpdateInfo);
+    updateStage = 'error';
+    updateLastError = String(err?.message || err);
+    renderUpdateBubble(pendingUpdateInfo);
+    showCfgToast(updateLastError, false);
   }
 }
 
@@ -302,26 +346,48 @@ function renderUpdateBubble(data) {
     box.setAttribute('role', 'status');
     document.body.appendChild(box);
   }
+  const restarting = updateStage === 'restarting';
+  const active = updateStage === 'downloading' || restarting;
+  const failed = updateStage === 'error';
+  box.classList.toggle('is-updating', active);
+  box.classList.toggle('is-done', restarting);
   box.replaceChildren();
   const hd = tourElement('div', box, '', 'update-bubble-hd');
   const titleWrap = tourElement('div', hd, '', 'update-bubble-title');
-  tourElement('span', titleWrap, t.new_ver);
+  let message;
+  let label;
+  if (active) {
+    tourElement('span', titleWrap, '', 'update-spinner').setAttribute('aria-hidden', 'true');
+    tourElement('span', titleWrap, restarting ? t.restarting_title : t.updating_title);
+    message = restarting ? t.restarting_msg : t.updating_msg;
+    label = restarting ? t.applied : t.updating;
+  } else {
+    tourElement('span', titleWrap, t.new_ver);
+    tourButton(hd, '×', () => { updateBubbleDismissed = true; box.remove(); }, 'tour-close')
+      .setAttribute('aria-label', t.close);
+    const firstLine = String(data.remote_message || '').split(/\r?\n/)[0].trim();
+    const summary = firstLine.length > 76 ? firstLine.slice(0, 75) + '…' : firstLine;
+    message = failed ? updateLastError : summary || t.protect;
+    label = failed ? t.retry_apply : t.apply;
+  }
   const verTag = data.remote_version ? ('v' + String(data.remote_version).replace(/^v/i, '')) : (data.remote_short_sha ? ('#' + data.remote_short_sha) : '');
   if (verTag) tourElement('span', titleWrap, verTag, 'update-bubble-ver mono');
-  tourButton(hd, '×', () => { updateBubbleDismissed = true; box.remove(); }, 'tour-close');
-  const firstLine = String(data.remote_message || '').split(/\r?\n/)[0].trim();
-  tourElement('div', box, firstLine ? (firstLine.length > 76 ? firstLine.slice(0, 75) + '…' : firstLine) : t.protect, 'update-bubble-msg');
+  tourElement('div', box, message, 'update-bubble-msg');
+  if (active) {
+    const progress = tourElement('div', box, '', 'update-progress');
+    progress.setAttribute('aria-hidden', 'true');
+    tourElement('div', progress, '', 'update-progress-bar');
+  }
   const actions = tourElement('div', box, '', 'update-bubble-act');
-  tourButton(actions, t.detail, () => showUpdate(), 'cbtn');
-  const applyBtn = tourButton(actions, updateApplying ? t.updating : t.apply, () => applyCockpitUpdate(), 'cbtn pri');
-  if (updateApplying) applyBtn.disabled = true;
+  tourButton(actions, t.detail, showUpdate, 'cbtn').disabled = active;
+  tourButton(actions, label, () => applyCockpitUpdate(), 'cbtn pri').disabled = active;
 }
 
 async function autoCheckCockpitUpdate() {
-  if (!isLive() || updateBubbleDismissed) return;
+  if (!isLive() || updateBubbleDismissed || updateStage !== 'idle') return;
   try {
     const res = await apiCall('/api/update/check');
-    if (res.ok && res.data && !res.data.is_author_private_repo && res.data.update_available) {
+    if (updateStage === 'idle' && res.ok && res.data && !res.data.is_author_private_repo && res.data.update_available) {
       pendingUpdateInfo = res.data;
       renderUpdateBubble(res.data);
     }

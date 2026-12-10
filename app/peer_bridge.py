@@ -22,6 +22,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.peer_inbox import accept_envelope
+from core.device_anchor import compute_device_fingerprint_hex
 from core.file_store import file_lock, read_json, write_json
 from core.identity import canonical_json, ensure_agent_identity, get_identity_data_dir, list_peers, sign_peer_http_request, upsert_peer
 from core.peer_crypto import open_peer_identity_box
@@ -97,7 +98,8 @@ class PeerRelayClient:
             raise PeerRelayError(0, "中继返回无效响应。") from exc
 
     def register_self(self) -> dict:
-        result = self.post("/api/diplomat/register-self", {"card": make_peer_card(data_dir=self.data_dir)}, timeout=10)
+        card = make_peer_card(data_dir=self.data_dir)
+        result = self.post("/api/diplomat/register-self", {"card": card, "device_fp": compute_device_fingerprint_hex(self.data_dir)}, timeout=10)
         if "relay_box_pubkey_hex" in result:
             self.pin_box_key(result["relay_box_pubkey_hex"])
         return result
@@ -109,7 +111,8 @@ class PeerRelayClient:
             raise PeerRelayError(0, str(exc)) from exc
 
     def pair_create(self, owner_alias: str = "") -> dict:
-        return self.post("/api/diplomat/pair/create", {"card": make_peer_card(data_dir=self.data_dir, owner_alias=owner_alias)}, timeout=10)
+        card = make_peer_card(data_dir=self.data_dir, owner_alias=owner_alias)
+        return self.post("/api/diplomat/pair/create", {"card": card, "device_fp": compute_device_fingerprint_hex(self.data_dir)}, timeout=10)
 
     def _save_card(self, card: dict) -> dict:
         if not verify_peer_card(card):
@@ -118,7 +121,9 @@ class PeerRelayClient:
 
     def pair_claim(self, code: str, owner_alias: str = "") -> dict:
         card = make_peer_card(data_dir=self.data_dir, owner_alias=owner_alias)
-        result = self.post("/api/diplomat/pair/claim", {"card": card, "code": code.strip()}, timeout=10)
+        result = self.post("/api/diplomat/pair/claim", {
+            "card": card, "code": code.strip(), "device_fp": compute_device_fingerprint_hex(self.data_dir),
+        }, timeout=10)
         peer = self._save_card(result.get("card"))
         try:
             self.post("/api/diplomat/pair/status", {"card": card, "received": [peer["instance_id"]]}, timeout=10)

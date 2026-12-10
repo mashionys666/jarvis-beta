@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, MutableMapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from core.device_anchor import load_anchored_identity, resolve_identity_anchor_path, save_anchored_identity
 from core.paths import get_data_dir, require_plain_path
 
 DEFAULT_AGENT_NAME = "J.A.R.V.I.S."
@@ -194,9 +195,29 @@ def _read_identity(path: Path) -> dict | None:
     return record
 
 
+def _validated_anchor(anchor: Path | None) -> tuple[dict, Ed25519PrivateKey] | None:
+    record = load_anchored_identity(anchor)
+    if record is None or not identity_matches_key(record.get("instance_id"), record.get("pubkey_hex")):
+        return None
+    try:
+        key = _load_key(record)
+        _public_identity(record)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return record, key
+
+
 def _record_and_key(path: Path) -> tuple[dict, Ed25519PrivateKey]:
+    anchor = resolve_identity_anchor_path(path.parent.parent)
     record = _read_identity(path)
     if record is None:
+        if restored := _validated_anchor(anchor):
+            record, key = restored
+            if record["key_protection"] == "portable" and _needs_dpapi():
+                record.update(_seed_fields(key))
+            write_private_json(path, record)
+            save_anchored_identity(anchor, record)
+            return record, key
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
         key = Ed25519PrivateKey.generate()
@@ -205,11 +226,17 @@ def _record_and_key(path: Path) -> tuple[dict, Ed25519PrivateKey]:
                       agent_name=DEFAULT_AGENT_NAME, owner_title=DEFAULT_OWNER_TITLE, capabilities=[], **_seed_fields(key))
         record["capabilities_sig"] = key.sign(canonical_json(_capability_binding(record))).hex()
         write_private_json(path, record)
+        save_anchored_identity(anchor, record)
     else:
         key = _load_key(record)
         if record["key_protection"] == "portable" and _needs_dpapi():
             record.update(_seed_fields(key))
             write_private_json(path, record)
+            save_anchored_identity(anchor, record)
+        elif anchor is not None:
+            with suppress(OSError, ValueError):
+                if not anchor.is_file():
+                    save_anchored_identity(anchor, record)
     return record, key
 
 
@@ -273,6 +300,7 @@ def update_agent_profile(*, agent_name: str | None = None, owner_title: str | No
             record["capabilities"] = [validate_display_text(value, 96) for value in capabilities]
             record["capabilities_sig"] = key.sign(canonical_json(_capability_binding(record))).hex()
         write_private_json(path, record)
+        save_anchored_identity(resolve_identity_anchor_path(path.parent.parent), record)
         return _public_identity(record)
 
 

@@ -21,6 +21,7 @@ from core.cloud_task_lease import (
     DEFAULT_DAILY_OFFLINE_LIMIT, VALID_TENANT_ROLES, LatePushDeduplicator, OfflineQuotaGuard,
     SLOT_PAUSED_NOTICE, is_presence_online, last_presence_timestamp,
 )
+from core.device_anchor import VALID_DEVICE_FP_RE
 from core.identity import (
     canonical_json, ensure_agent_identity, get_identity_data_dir, identity_matches_key, private_json_lock,
     read_private_json, sign_identity_payload, validate_display_text, validate_instance_id,
@@ -48,6 +49,8 @@ _OWNER = re.compile(r"[^\s|,;\x00-\x1f\x7f]{1,128}")
 _AGENT = re.compile(r"[1-9][0-9]{0,10}")
 _PAIR_TTL = 300
 _PAIR_ATTEMPTS = 5
+MAX_DEVICE_IDENTITIES_24H = 2
+_DEVICE_ROUTES = {"register-self", "pair/create", "pair/claim"}
 _CALLBACK_LIMIT = 2 * 1024 * 1024
 _SEND_LIMIT = 4 * ((ATTACHMENT_LIMIT + 2) // 3) + 128 * 1024
 _DIPLOMAT = "/api/diplomat/"
@@ -75,6 +78,14 @@ CREATE TABLE IF NOT EXISTS messages (
     wecom_binding TEXT, wecom_delivered INTEGER
 );
 CREATE INDEX IF NOT EXISTS message_receiver_idx ON messages(receiver, expires);
+CREATE TABLE IF NOT EXISTS device_identities (
+    device_fp TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    PRIMARY KEY (device_fp, instance_id)
+);
+CREATE INDEX IF NOT EXISTS device_fp_seen_idx ON device_identities(device_fp, first_seen);
 """
 
 
@@ -114,6 +125,10 @@ def _normalize_tenant(tenant: dict, *, default_corp: str = "") -> dict:
     if not isinstance(record["created_at"], (str, int, float)):
         raise ValueError("Invalid tenant timestamp")
     record.update(_normalize_policy(tenant))
+    device_fp = tenant.get("device_fp", "")
+    if not isinstance(device_fp, str) or (device_fp and not VALID_DEVICE_FP_RE.fullmatch(device_fp)):
+        raise ValueError("Invalid device fingerprint")
+    record["device_fp"] = device_fp
     return record
 
 
@@ -160,6 +175,8 @@ def upsert_tenant(tenant, *, data_dir=None, preserve_slot_owner=False) -> dict:
                 record["created_at"] = previous["created_at"]
             for field in _TENANT_POLICY.keys() - tenant.keys():
                 record[field] = previous[field]
+            if "device_fp" not in tenant and record["instance_id"] == previous["instance_id"]:
+                record["device_fp"] = previous["device_fp"]
         remaining = [item for item in existing if item["slot"] != record["slot"]]
         app_fields = ("wecom_corp_id", "wecom_agent_id")
         if any(item["instance_id"] == record["instance_id"] or all(item[key] == record[key] for key in app_fields)
@@ -306,6 +323,7 @@ class PeerHub:
                     with self._db(write=True) as conn:
                         for table in ("invites", "pair_failures", "messages"):
                             conn.execute(f"DELETE FROM {table} WHERE expires <= ?", (now,))
+                        conn.execute("DELETE FROM device_identities WHERE last_seen <= ?", (now - 30 * 86400,))
                         conn.execute("""DELETE FROM cards WHERE id NOT IN (SELECT id FROM primary_binding)
                                         AND id NOT IN (SELECT issuer FROM invites) AND id NOT IN (SELECT owner FROM pairs)""")
                     next_purge = now + 60
@@ -386,8 +404,12 @@ class PeerHub:
         card = data.get("card") if route in {"register-self", "pair/create", "pair/claim", "pair/status"} else None
         if card is not None and (not verify_peer_card(card) or card["instance_id"] != instance_id):
             raise _Rejected(403, "invalid_card")
-        if route in {"register-self", "pair/create", "pair/claim"} and card is None:
-            raise _Rejected(403, "invalid_card")
+        if route in _DEVICE_ROUTES:
+            if card is None:
+                raise _Rejected(403, "invalid_card")
+            device_fp = data.get("device_fp")
+            if device_fp is not None and (not isinstance(device_fp, str) or not VALID_DEVICE_FP_RE.fullmatch(device_fp)):
+                raise _Rejected(400, "invalid_device_fp")
         identity = self._tenant(instance_id) or (None if route == "push" else self._card(instance_id) or card)
         if not identity or not verify_peer_http_request(
             handler.headers, method, handler.path, raw, identity["pubkey_hex"], self._nonces
@@ -395,7 +417,40 @@ class PeerHub:
             raise _Rejected(403, "forbidden")
         return instance_id, identity["pubkey_hex"], card
 
-    def _register(self, handler, instance_id: str, card: dict) -> dict:
+    def _check_and_record_device(
+        self, conn, instance_id: str, device_fp: str | None, *, is_primary_bind: bool = False,
+    ) -> None:
+        if not device_fp:
+            return
+        now = time.time()
+        seen = conn.execute("UPDATE device_identities SET last_seen=? WHERE device_fp=? AND instance_id=?",
+                            (now, device_fp, instance_id))
+        if seen.rowcount:
+            return
+        if not (is_primary_bind or instance_id == self._configured_primary() or self._tenant(instance_id) is not None):
+            count = conn.execute("SELECT COUNT(*) FROM device_identities WHERE device_fp=? AND first_seen>?",
+                                 (device_fp, now - 86400.0)).fetchone()[0]
+            if count >= MAX_DEVICE_IDENTITIES_24H:
+                raise _Rejected(429, "该设备 24 小时内新建身份次数已达上限，请恢复原实例身份或明日再试。")
+        conn.execute("INSERT INTO device_identities VALUES (?, ?, ?, ?)", (device_fp, instance_id, now, now))
+
+    def _remember_tenant_device(self, instance_id: str, device_fp: str | None) -> None:
+        if not device_fp:
+            return
+        tenant = self._tenant(instance_id)
+        if tenant is None or tenant["device_fp"] == device_fp:
+            return
+        path = self.data_dir / "memory" / "cloud_tenants.json"
+        with private_json_lock(path):
+            records = read_private_json(path, [])
+            for record in records:
+                if record["instance_id"] == instance_id and record["slot"] == tenant["slot"]:
+                    if record.get("device_fp") != device_fp:
+                        record["device_fp"] = device_fp
+                        write_private_json(path, records)
+                    break
+
+    def _register(self, handler, instance_id: str, card: dict, device_fp: str | None = None) -> dict:
         configured = self._configured_primary()
         tenant = self._tenant(instance_id)
         with self._db(write=True) as conn:
@@ -411,7 +466,9 @@ class PeerHub:
                 conn.execute("INSERT OR REPLACE INTO primary_binding(singleton, id) VALUES (1, ?)", (instance_id,))
             elif not tenant and not paired:
                 raise _Rejected(403, "primary_registration_denied")
+            self._check_and_record_device(conn, instance_id, device_fp, is_primary_bind=bind)
             self._save_card(conn, card)
+            self._remember_tenant_device(instance_id, device_fp)
         result = {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
         if bind:
             self._bound_primary = instance_id
@@ -452,7 +509,7 @@ class PeerHub:
         if not isinstance(owner, str):
             raise _Rejected(400, "请填写有效的 UserID。")
         try:
-            tenant = _normalize_tenant({**credentials, "slot": expected_slot, "instance_id": instance_id,
+            tenant = _normalize_tenant({**credentials, "device_fp": "", "slot": expected_slot, "instance_id": instance_id,
                                         "pubkey_hex": key, "agent_name": data.get("agent_name"),
                                         "created_at": None, "owner_userid": owner or "pending"}, default_corp=default_corp)
         except ValueError:
@@ -464,7 +521,7 @@ class PeerHub:
             raise _Rejected(400, "企业微信返回的成员 UserID 无效。请在向导中手动填写接收人的 UserID。")
         provided = {**credentials, **data}
         policy = {key: provided[key] for key in _TENANT_POLICY.keys() & provided.keys()}
-        updates = {key: value for key, value in tenant.items() if key not in _TENANT_POLICY}
+        updates = {key: value for key, value in tenant.items() if key not in _TENANT_POLICY and key != "device_fp"}
         try:
             with self._changed:
                 saved = upsert_tenant({**updates, **policy, "created_at": None},
@@ -597,8 +654,10 @@ class PeerHub:
                 conn.executemany("UPDATE pairs SET seen=1 WHERE owner=? AND peer=?", [(instance_id, peer) for peer in received])
                 rows = conn.execute("SELECT card FROM pairs WHERE owner=? AND seen=0", (instance_id,))
                 return {"cards": [json.loads(row["card"]) for row in rows]}
+        device_fp = data.get("device_fp")
         if route == "pair/create":
             with self._db(write=True) as conn:
+                self._check_and_record_device(conn, instance_id, device_fp)
                 self._save_card(conn, card)
                 conn.execute("DELETE FROM invites WHERE expires <= ? OR issuer=?", (now, instance_id))
                 for _ in range(32):
@@ -609,6 +668,7 @@ class PeerHub:
                     raise _Rejected(503, "pair_code_unavailable")
                 expires = int(now + _PAIR_TTL)
                 conn.execute("INSERT INTO invites VALUES (?, ?, ?, ?)", (instance_id, code, expires, canonical_json(card).decode("utf-8")))
+                self._remember_tenant_device(instance_id, device_fp)
             return {"code": code, "expires_at": expires}
         code = data.get("code")
         address = getattr(handler, "client_address", ("",))[0]
@@ -623,11 +683,13 @@ class PeerHub:
             ).fetchone()
             if invite:
                 issuer = invite["issuer"]
+                self._check_and_record_device(conn, instance_id, device_fp)
                 self._save_card(conn, card)
                 conn.executemany("INSERT OR REPLACE INTO pairs VALUES (?, ?, 0, ?)", [
                     (issuer, instance_id, canonical_json(card).decode("utf-8")), (instance_id, issuer, invite["card"]),
                 ])
                 conn.execute("DELETE FROM invites WHERE issuer=?", (issuer,))
+                self._remember_tenant_device(instance_id, device_fp)
                 return {"card": json.loads(invite["card"])}
             conn.executemany("""INSERT INTO pair_failures VALUES (?, 1, ?) ON CONFLICT(actor) DO UPDATE SET
                                 attempts=CASE WHEN expires>? THEN attempts+1 ELSE 1 END,
@@ -1027,7 +1089,7 @@ class PeerHub:
             elif operation == "send":
                 result = self._send(instance_id, key, data)
             elif operation == "register-self":
-                result = self._register(handler, instance_id, card)
+                result = self._register(handler, instance_id, card, data.get("device_fp"))
             elif operation in _TENANT_MANAGEMENT:
                 result = self._manage_tenant(operation, instance_id, data)
             else:
