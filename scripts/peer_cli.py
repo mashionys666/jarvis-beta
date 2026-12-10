@@ -69,6 +69,13 @@ def _identity(args) -> int:
     from scripts.cockpit_identity_api import notify_hud_identity_changed
 
     profile = update_agent_profile(agent_name=args.set_name, owner_title=args.set_title, data_dir=args.data_dir)
+    if args.set_name is not None:
+        from app.peer_bridge import PeerRelayClient, PeerRelayError
+
+        try:
+            PeerRelayClient(data_dir=args.data_dir).register_self()
+        except PeerRelayError:
+            pass
     notify_hud_identity_changed(args.data_dir)
     return _print(profile)
 

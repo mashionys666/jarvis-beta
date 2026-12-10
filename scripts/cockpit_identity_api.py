@@ -86,6 +86,11 @@ def _save_identity(body: dict, data_dir, env_path) -> dict:
         update_agent_profile(**profile, data_dir=data_dir)
     if (relay, bridge) != (old_url, old_bridge):
         save_relay_settings(relay, bridge, data_dir=data_dir)
+    if profile and relay:
+        try:
+            PeerRelayClient(relay, data_dir=data_dir, env_path=env_path).register_self()
+        except PeerRelayError:
+            pass
     notify = ensure_hud_for_bridge if bridge or relay else notify_hud_identity_changed
     return {"state": identity_state(data_dir, env_path=env_path), "hud_notified": notify(data_dir)}
 

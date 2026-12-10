@@ -393,9 +393,21 @@ class PeerHub:
         return json.loads(row["card"]) if row else None
 
     @staticmethod
-    def _save_card(conn, card: dict) -> None:
-        conn.execute("INSERT OR REPLACE INTO cards(id, card) VALUES (?, ?)",
-                     (card["instance_id"], canonical_json(card).decode("utf-8")))
+    def _save_card(conn, card: dict) -> bool:
+        raw_card = canonical_json(card).decode("utf-8")
+        conn.execute("INSERT OR REPLACE INTO cards(id, card) VALUES (?, ?)", (card["instance_id"], raw_card))
+        changed = False
+        for row in conn.execute("SELECT owner, card FROM pairs WHERE peer=?", (card["instance_id"],)).fetchall():
+            try:
+                old = json.loads(row["card"])
+            except ValueError:
+                old = {}
+            alias_changed = bool(card.get("owner_alias")) and card.get("owner_alias") != old.get("owner_alias")
+            if old.get("agent_name") != card.get("agent_name") or alias_changed:
+                conn.execute("UPDATE pairs SET card=?, seen=0 WHERE owner=? AND peer=?",
+                             (raw_card, row["owner"], card["instance_id"]))
+                changed = True
+        return changed
 
     def _authenticate(self, handler, method, route, data, raw) -> tuple[str, str, dict | None]:
         instance_id = handler.headers.get("X-Jarvis-Id", "")
@@ -436,19 +448,28 @@ class PeerHub:
                 raise _Rejected(429, "该设备 24 小时内新建身份次数已达上限，请恢复原实例身份或明日再试。")
         conn.execute("INSERT INTO device_identities VALUES (?, ?, ?, ?)", (device_fp, instance_id, now, now))
 
-    def _remember_tenant_device(self, instance_id: str, device_fp: str | None) -> None:
-        if not device_fp:
-            return
+    def _remember_tenant_device(self, instance_id: str, device_fp: str | None, *, agent_name: str | None = None) -> None:
         tenant = self._tenant(instance_id)
-        if tenant is None or tenant["device_fp"] == device_fp:
+        if tenant is None:
+            return
+        clean_name = str(agent_name or "").strip()
+        need_fp = bool(device_fp and tenant["device_fp"] != device_fp)
+        need_name = bool(clean_name and tenant["agent_name"] != clean_name)
+        if not (need_fp or need_name):
             return
         path = self.data_dir / "memory" / "cloud_tenants.json"
         with private_json_lock(path):
             records = read_private_json(path, [])
             for record in records:
                 if record["instance_id"] == instance_id and record["slot"] == tenant["slot"]:
-                    if record.get("device_fp") != device_fp:
+                    dirty = False
+                    if device_fp and record.get("device_fp") != device_fp:
                         record["device_fp"] = device_fp
+                        dirty = True
+                    if clean_name and record.get("agent_name") != clean_name:
+                        record["agent_name"] = clean_name
+                        dirty = True
+                    if dirty:
                         write_private_json(path, records)
                     break
 
@@ -469,8 +490,11 @@ class PeerHub:
             elif not tenant and not paired:
                 raise _Rejected(403, "primary_registration_denied")
             self._check_and_record_device(conn, instance_id, device_fp, is_primary_bind=bind)
-            self._save_card(conn, card)
-            self._remember_tenant_device(instance_id, device_fp)
+            card_changed = self._save_card(conn, card)
+            self._remember_tenant_device(instance_id, device_fp, agent_name=card.get("agent_name"))
+        if card_changed:
+            with self._changed:
+                self._changed.notify_all()
         result = {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
         if bind:
             self._bound_primary = instance_id

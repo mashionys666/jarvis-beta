@@ -15,7 +15,8 @@ os.environ.setdefault("JARVIS_TEST_MODE", "1")
 from app import api_tool_loop, diplomat_orchestrator, http_providers, tools
 from app.peer_bridge import PeerRelayClient
 from core.addressing import persona_aliases
-from core.identity import ensure_agent_identity, list_peers, resolve_peer_by_name, upsert_peer
+from core.identity import ensure_agent_identity, list_peers, resolve_peer_by_name, update_agent_profile, upsert_peer
+from core import tool_tree
 from core.tool_tree import prune_api_tools_for_turn
 from scripts.cloud_peer_hub import PeerHub
 
@@ -201,6 +202,9 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
                     self.path = path
                     self.rfile = io.BytesIO(raw)
 
+                def _verify_token(self):
+                    return False
+
                 def _send_json(self, code, payload):
                     captured["code"] = code
                     captured["payload"] = payload
@@ -230,6 +234,28 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(recovered), 1)
             self.assertEqual(recovered[0]["instance_id"], self.jarvis_id["instance_id"])
             self.assertEqual(len(list_peers(self.friday_dir)), 1)
+
+            # Live butler rename propagation: Friday renames secretary to an arbitrary custom name ("阿福")
+            # and registers self -> Jarvis automatically syncs "阿福" (preserving local owner_alias) and routes tools dynamically.
+            upsert_peer(
+                self.friday_id["instance_id"], self.friday_id["pubkey_hex"], "星期五", "乐意", data_dir=self.jarvis_dir,
+            )
+            update_agent_profile(agent_name="阿福", data_dir=self.friday_dir)
+            c_friday.register_self()
+            synced = c_jarvis.sync_paired_cards()
+            self.assertEqual(len(synced), 1)
+            self.assertEqual(synced[0]["agent_name"], "阿福")
+            self.assertEqual(synced[0]["owner_alias"], "乐意")
+            self.assertEqual(resolve_peer_by_name("阿福", data_dir=self.jarvis_dir)["instance_id"], self.friday_id["instance_id"])
+
+            # Verify tool_tree has zero static butler names and routes "阿福" purely via dynamic paired aliases.
+            tree_src = Path(tool_tree.__file__).read_text(encoding="utf-8")
+            for static_name in ("星期五", "贾维斯", "friday", "jarvis"):
+                self.assertNotIn(static_name, tree_src.lower())
+            jarvis_schemas = tools.get_api_tool_schemas(
+                "zh-CN", format="openai", data_dir=self.jarvis_dir, user_text="把文件通过微信发给阿福",
+            )
+            self.assertIn("peer_send", {s["function"]["name"] for s in jarvis_schemas})
 
 
 if __name__ == "__main__":

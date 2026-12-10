@@ -398,6 +398,8 @@ def upsert_peer(instance_id: str, pubkey_hex: str, agent_name: str, owner_alias:
         prior = peers.get(instance_id)
         if prior and prior["pubkey_hex"] != peer["pubkey_hex"]:
             raise ValueError("Existing peer key differs from the supplied key")
+        if prior and not peer["owner_alias"] and prior.get("owner_alias"):
+            peer["owner_alias"] = prior["owner_alias"]
         peers[instance_id] = peer
         write_private_json(path, peers)
     return peer

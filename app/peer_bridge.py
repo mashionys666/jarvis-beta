@@ -305,6 +305,7 @@ class PeerBridge:
 
     def _run(self) -> None:
         current_url = ""
+        current_card_sig = ""
         delay = 1
         while not self._stop.is_set():
             self._wake.clear()
@@ -314,13 +315,16 @@ class PeerBridge:
                     continue
                 if not relay_url:
                     current_url = ""
+                    current_card_sig = ""
                     delay = 1
                     self._wake.wait(2)
                     continue
                 client = PeerRelayClient(relay_url, data_dir=self.data_dir)
-                if current_url != relay_url:
+                card_sig = str(make_peer_card(data_dir=self.data_dir).get("sig") or "")
+                if current_url != relay_url or current_card_sig != card_sig:
                     try:
                         client.register_self()
+                        current_card_sig = card_sig
                     except PeerRelayError as exc:
                         if exc.status not in {401, 403}:
                             raise
