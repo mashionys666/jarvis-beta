@@ -25,8 +25,30 @@ from core.triage_guard import extract_trusted_header, extract_trusted_project_pa
 
 _CONFIRM = {"发吧", "确认发送", "发送", "send", "confirm send"}
 _CANCEL = {"取消", "算了", "cancel"}
+_CONFIRM_RE = re.compile(
+    r"^(?:发(?:吧|送|出去(?:吧)?|出(?:吧)?|过去(?:吧)?|给(?:他|她|它|对方)(?:吧)?)?"
+    r"|转给(?:他|她|它|对方)(?:吧)?"
+    r"|确认(?:发送)?|确定(?:发送)?|立即发送|马上发(?:吧|送)?"
+    r"|(?:好(?:的)?|行|可以|没问题|嗯|ok|yes)[，,\s]*(?:发(?:吧|送|出去|过去|给(?:他|她|它|对方))?|确认(?:发送)?)"
+    r"|send(?:\s+it|\s+now)?|confirm(?:\s+send)?)$",
+    re.I,
+)
+_CANCEL_RE = re.compile(
+    r"^(?:取消(?:发送)?|算了|不发了?|别发了?|不用发了?|先不发了?|撤回|作废|cancel|abort|don't\s+send)$",
+    re.I,
+)
+_PRONOUN_TARGET_RE = re.compile(r"^(?:他|她|它|对方|那位管家|这位管家|这个管家|him|her|it|them)$", re.I)
 _CONSULT = re.compile(r"^(?:请)?(?:帮我)?\s*(?:让|请)\s*(?P<target>.+?)\s*(?:帮我)?(?:问问|代问|问)\s*(?P<body>.+)$")
 _TEXT_DELIVERY = re.compile(r"^(?:请|帮我)?\s*(?:转发给|转交给|发送给|发给|转告)\s*(?P<target>[^:：]+)[：:]\s*(?P<body>.+)$")
+_GIVE_MSG_DELIVERY = re.compile(
+    r"^(?:请)?(?:帮我)?\s*(?:给|向|跟|对)\s*(?P<target>.+?)\s*"
+    r"(?:发(?:一?[条个份段])?(?:消息|信息|微信|信|话)|带(?:一?[句个段])?话|留(?:一?[句个条])?(?:言|话)|说(?:一?声|一?下)|讲(?:一?声|一?下))"
+    r"\s*(?:[，,。；;：:\s]+)?(?:(?:就|直|便)?说(?:一声)?[，,：:\s]*)?(?P<body>.+)$"
+)
+_TELL_DELIVERY = re.compile(
+    r"^(?:请)?(?:帮我)?\s*(?:转告|告诉|通知)\s*(?P<target>.+?)\s*(?:一声|一下)?"
+    r"(?:[，,：:\s]+(?:(?:就|直)?说[，,：:\s]*)?|(?:说[，,：:\s]*))(?P<body>.+)$"
+)
 _DELIVERY = re.compile(r"^(?P<body>.*?)\s*(?:转发给|转交给|发送给|发给|传给|转给)\s*(?P<target>.+?)\s*$")
 _EN_DELIVERY = re.compile(r"^(?:please\s+)?send\s+(?P<body>.+?)\s+to\s+(?P<target>.+)$", re.I)
 _GENERATE = re.compile(r"(?:生成|制作|做(?:个|一|份)|写(?:个|一|份)|整理|汇总|总结|绘制|绘图|画(?:个|一|张)|起草|create|generate|draft|summari[sz]e|make\b)", re.I)
@@ -60,16 +82,20 @@ def _target_name(query: str) -> str:
     return re.sub(r"^(?:他|她|对方)的\s*", "", query.strip(" .。!?！？"))
 
 
-def _intent(header: str) -> tuple[str, str, str, bool] | None:
+def _intent(header: str) -> tuple[str, str, str, bool, bool] | None:
     if _NEGATED.search(header):
         return None
     if match := _CONSULT.fullmatch(header):
-        return "CONSULT", _target_name(match["target"]), match["body"].strip(), False
+        return "CONSULT", _target_name(match["target"]), match["body"].strip(), False, False
     if match := _TEXT_DELIVERY.fullmatch(header):
-        return "DELIVER", _target_name(match["target"]), match["body"].strip(), False
+        return "DELIVER", _target_name(match["target"]), match["body"].strip(), False, False
+    if match := (_GIVE_MSG_DELIVERY.fullmatch(header) or _TELL_DELIVERY.fullmatch(header)):
+        body = match["body"].strip(" ，,。；;")
+        if body:
+            return "DELIVER", _target_name(match["target"]), body, bool(_GENERATE.search(body)), True
     if match := _DELIVERY.fullmatch(header) or _EN_DELIVERY.fullmatch(header):
         text = match["body"].strip(" ，,。；;")
-        return "DELIVER", _target_name(match["target"]), text, bool(_GENERATE.search(text))
+        return "DELIVER", _target_name(match["target"]), text, bool(_GENERATE.search(text)), False
     return None
 
 
@@ -108,7 +134,7 @@ def _is_self_target(query: str, *, data_dir=None) -> bool:
         return False
 
     if re.fullmatch(
-        r"(?:我(?:自己|本人|们)?|本人|自己|俺|咱(?:们)?)"
+        r"(?:我(?:自己|本人|们)?|本人|自己|俺|咱(?:们)?|你(?:自己)?|您)"
         r"(?:的?\s*(?:微信|企微|手机|电脑|桌面|邮箱|邮件|飞书|钉钉|窗口|这[边里])"
         r"|(?:来|去)?\s*(?:看看|看一?下|看下|瞧瞧|瞅瞅|参考|学习|研究|保存|留存|收藏|备用|确认|核对|审阅)(?:一?下)?)?"
         r"[呀啊吧呢嘛哦噢~～]*", cleaned, re.I,
@@ -116,7 +142,7 @@ def _is_self_target(query: str, *, data_dir=None) -> bool:
         r"(?:微信|企微|手机|邮箱|飞书|这里|这边|当前(?:窗口|对话|聊天)|聊天框|屏幕上?)[上里内中]?[呀啊吧呢嘛]*",
         cleaned, re.I,
     ) or re.fullmatch(
-        r"(?:me|myself|us|here|this\s+chat|my\s+(?:wechat|wecom|phone|email|pc|desktop|screen|inbox))"
+        r"(?:me|myself|us|you|yourself|here|this\s+chat|my\s+(?:wechat|wecom|phone|email|pc|desktop|screen|inbox))"
         r"(?:\s+(?:please|now|for\s+review|to\s+see|to\s+check))?", cleaned, re.I,
     ):
         return True
@@ -172,6 +198,7 @@ def _stage(session, peer: dict, kind: str, text: str, *, data_dir, relay_url: st
     envelope = make_diplomatic_envelope(peer["instance_id"], kind, text, attachment=attachment, data_dir=data_dir)
     session.pending_diplomat = dict(peer=peer, kind=kind, text=text, file_path=file_path, envelope=envelope, relay_url=relay_url,
                                     expires=time.monotonic() + 600)
+    session.last_diplomat_peer = (time.monotonic(), peer)
     lines = [f"📤 待发件 · 收件管家：{peer['agent_name']}（{peer['short_id']}）"]
     if attachment:
         lines.append(f"附件：{attachment['filename']}")
@@ -204,9 +231,28 @@ def build_peer_tool_proposal(target: str, text: str, *, data_dir=None) -> str:
     return f"{_PROPOSAL_PREFIX}{payload}]"
 
 
+_FOOTER_SIG_RE = re.compile(r"^(?:——|--|—)\s*\S.*$")
+_INLINE_PROPOSAL_RE = re.compile(r"\[PEER_SEND:(\{[^\r\n]*?\})\]")
+
+
 def finish_peer_tool_proposal(session, output: str, *, data_dir=None) -> str | None:
-    marker = output.rstrip().rsplit("\n", 1)[-1]
-    if len(marker) > 6 * TEXT_LIMIT + 512 or not marker.startswith(_PROPOSAL_PREFIX) or not marker.endswith("]"):
+    if _PROPOSAL_PREFIX not in output:
+        return None
+    non_empty = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    while non_empty and _FOOTER_SIG_RE.match(non_empty[-1]):
+        non_empty.pop()
+    marker = ""
+    if non_empty and non_empty[-1].startswith(_PROPOSAL_PREFIX) and non_empty[-1].endswith("]"):
+        marker = non_empty[-1]
+    else:
+        for ln in reversed(non_empty):
+            if ln.startswith(_PROPOSAL_PREFIX) and ln.endswith("]"):
+                marker = ln
+                break
+        if not marker:
+            if m := _INLINE_PROPOSAL_RE.search(output):
+                marker = m.group(0)
+    if not marker or len(marker) > 6 * TEXT_LIMIT + 512:
         return None
     try:
         proposal = json.loads(marker[len(_PROPOSAL_PREFIX):-1])
@@ -216,6 +262,25 @@ def finish_peer_tool_proposal(session, output: str, *, data_dir=None) -> str | N
             or not isinstance(proposal["target"], str) or not 0 < len(proposal["target"]) <= 64):
         return "待发件格式无效，请重新指定联系人和正文。"
     return stage_peer_delivery(session, proposal["target"], proposal["text"], data_dir=data_dir)
+
+
+def _resolve_pronoun_peer(session, *, data_dir=None) -> dict | None:
+    turns = (getattr(session, "recent_dialogue", None) or ())[-2:]
+    if turns:
+        recent_blob = "\n".join(f"{u}\n{a}" for u, a in turns).casefold()
+        matched: list[dict] = []
+        for peer in list_peers(data_dir):
+            aliases = {a.casefold() for a in (*peer_name_aliases(peer), peer.get("short_id", "")) if a and len(a.strip()) >= 2}
+            if any(alias in recent_blob for alias in aliases):
+                matched.append(peer)
+        if len(matched) == 1:
+            return matched[0]
+    last_info = getattr(session, "last_diplomat_peer", None)
+    if isinstance(last_info, tuple) and len(last_info) == 2 and (time.monotonic() - float(last_info[0])) <= 600:
+        cand = last_info[1]
+        if isinstance(cand, dict) and cand.get("instance_id"):
+            return resolve_peer_by_name(cand["instance_id"], data_dir=data_dir)
+    return None
 
 
 def _generation_plan(peer: dict, text: str, data_dir: Path, relay_url: str, *, purpose: str = "") -> GenerationPlan:
@@ -267,12 +332,12 @@ def reply_from_owner_task(task: dict, *, data_dir, relay_url: str) -> None:
 
 async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] | None = None, *, data_dir=None) -> str | GenerationPlan | None:
     header = extract_trusted_header(prompt)
-    command = header.strip(" .。!！").casefold()
+    command = header.strip(" .。!！?？~～").casefold()
     pending = getattr(session, "pending_diplomat", None)
-    if pending and command in _CANCEL:
+    if pending and (command in _CANCEL or _CANCEL_RE.fullmatch(command)):
         session.pending_diplomat = None
         return "待发件已取消。"
-    if pending and command in _CONFIRM:
+    if pending and (command in _CONFIRM or _CONFIRM_RE.fullmatch(command)):
         if pending["expires"] < time.monotonic():
             session.pending_diplomat = None
             return "待发件已过期，请重新发起。"
@@ -313,14 +378,26 @@ async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] |
     intent = _intent(header)
     if intent is None:
         return None
-    kind, query, text, generate = intent
+    kind, query, text, generate, soft_target = intent
     if not query:
         return None
     try:
         if _is_self_target(query, data_dir=data_dir):
             return None
-        peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
-        peer = peer or _require_peer(query, data_dir=data_dir)
+        if _PRONOUN_TARGET_RE.fullmatch(query):
+            peer = _resolve_pronoun_peer(session, data_dir=data_dir)
+            if peer is None:
+                return "请指明要发给哪位已配对管家（例如：发给星期五）。"
+            purpose = ""
+        else:
+            peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
+            if peer is None:
+                try:
+                    peer = _require_peer(query, data_dir=data_dir)
+                except ValueError:
+                    if soft_target and "管家" not in query:
+                        return None
+                    raise
     except (OSError, ValueError) as exc:
         return str(exc)
     try:
@@ -342,7 +419,7 @@ async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] |
             text = f"处理要求：{purpose}\n\n{text}".strip()
         if not paths and (not text or re.fullmatch(r"(?:把|将)?(?:这|该|那)(?:张|个|份|些)?(?:图(?:片)?|文件|附件|资料)?", text)):
             return "请附上要转交的文件，或直接说要转达的正文。"
-        body = text if not paths or kind == "CONSULT" or purpose or recent is not None or _TEXT_DELIVERY.fullmatch(header) else ""
+        body = text if not paths or kind == "CONSULT" or purpose or soft_target or recent is not None or _TEXT_DELIVERY.fullmatch(header) else ""
         return _stage(session, peer, kind, body, data_dir=data_dir, relay_url=relay_url, file_path=paths[0] if paths else None)
     except (OSError, ValueError, PeerRelayError) as exc:
         return f"暂未备好待发件：{exc}"

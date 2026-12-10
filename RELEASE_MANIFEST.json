@@ -12,7 +12,7 @@
     "app/cockpit_window.py": "194f295508a060332ff869785579a9d16d88b53b8972f708cd6a9d409e03bfb3",
     "app/config.py": "eab4042d98edd5445256e4cc51e7c5984e0afb6d650f37e175eaec2b073a1ad9",
     "app/context_ledger.py": "0ef2c1fdfc44900f2bfee0535259bc2ee9c571b602c58263da708b16ebc25800",
-    "app/diplomat_orchestrator.py": "55bbd519aceb5481cefb7704eb32fae03012d7108363d9bc01ece30a128cff11",
+    "app/diplomat_orchestrator.py": "0ddb5c83ee487942ec4b394a7915f705ef89a2a06c993052062a94076ab17992",
     "app/doc_extract.py": "0bbff2ebcbbfaf51bca9d33b9bccb377d5ddc1ca943055563a8d8e7ed2f32e0a",
     "app/eq.py": "58bbbfbc08390756c4ad7f67d47a08474baeb859fbbe1bbfd265b61eb5615ca4",
     "app/game_guard.py": "cd4849f1fa35d9f275cf1ffd012c3c95b8769aec79cd1e611ddfaa72a5996302",
@@ -99,6 +99,7 @@
     "app/test_v092_device_anchor_and_update_ux.py": "d0b23c5dd4fe673228c2e5f0136420044b68de7afbaaf3794c656dcd575be232",
     "app/test_v093_cloud_standby_glm_fallback.py": "e920074506ebfd5d00458c1976ab96e046aebf6b8fa4526da24f0086fcdd8dbf",
     "app/test_v094_radar_signal_hardening.py": "c65c3e0205bc19dd79ab1cf38acdd0aad3c53656727e0f715ec1b337b25fe744",
+    "app/test_v095_diplomat_staging_and_confirm.py": "58845e01fd96594853f3be9444a610ecd7d51d28bf3ba95eef69e4fb1b83d1d8",
     "app/test_v1_integration.py": "d01dbbc3c48f490966229cf8fdc010ab09d5182c0b9fa70b9372fa3c2bedfdf0",
     "app/test_voice_input.py": "62f6af9ff8cabc1bde4412f078b6f1ba61c0b3560a0ef607a050242405315f56",
     "app/test_voice_meter.py": "e179db95e335b751e548bd32f390f2599c163eac128d13a48f643d678bebdf50",
@@ -265,6 +266,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-10T09:44:41.011431+00:00",
-  "version": "0.9.4-beta"
+  "signed_at": "2026-12-10T09:57:15.089156+00:00",
+  "version": "0.9.5-beta"
 }
