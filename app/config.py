@@ -475,6 +475,8 @@ class HudSettings:
     idle_compact_tokens: int = 48000
     hard_context_tokens: int = 140000
     hotkey: str | None = None
+    snip_hotkey: str | None = "ctrl+alt+a"
+    snip_fallback_hotkey: str | None = "ctrl+alt+x"
 
     @classmethod
     def from_env(cls) -> "HudSettings":
@@ -493,6 +495,10 @@ class HudSettings:
         raw_hk = os.environ.get("JARVIS_HOTKEY", "").strip().lower()
         hotkey = raw_hk if raw_hk and raw_hk not in ("none", "off", "win+r") else None
 
+        disabled = ("", "none", "off", "0", "false")
+        raw_snip = os.environ.get("JARVIS_SNIP_HOTKEY", "ctrl+alt+a").strip().lower()
+        raw_snip_fb = os.environ.get("JARVIS_SNIP_FALLBACK_HOTKEY", "ctrl+alt+x").strip().lower()
+
         return cls(
             mode=mode,
             idle_timeout_sec=max(60, int(idle_min * 60)),
@@ -501,4 +507,6 @@ class HudSettings:
             idle_compact_tokens=max(4000, idle_compact_tok),
             hard_context_tokens=max(20000, hard_tok),
             hotkey=hotkey,
+            snip_hotkey=None if raw_snip in disabled else raw_snip,
+            snip_fallback_hotkey=None if raw_snip_fb in disabled else raw_snip_fb,
         )

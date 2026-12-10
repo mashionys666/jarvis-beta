@@ -39,6 +39,8 @@ memory/.special_dates_state.lock
 memory/special_dates.lock
 memory/.outbox_staged.json
 memory/.outbox_staged.lock
+memory/.style_hints.json
+memory/.style_hints.lock
 memory/.deferred_maint.json
 memory/.lineage_seal.bin
 .agent_identity.json*

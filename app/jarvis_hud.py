@@ -22,22 +22,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.backends import IMAGE_EXTS, SessionOrchestrator  # noqa: E402
 from app.config import (  # noqa: E402
-    ATTACH_DIR,
-    IPC_HOST as IPC_HOST,
-    IPC_PORT as IPC_PORT,
-    VALID_MODES,
-    HudSettings,
+    ATTACH_DIR, IPC_HOST as IPC_HOST, IPC_PORT as IPC_PORT, VALID_MODES, HudSettings,
 )
 from app.context_ledger import _is_test_runtime  # noqa: E402
 from app.eq import build_eq_greeting  # noqa: E402
 from app.hud_attachments import DROP_FILE_EXTS, VIDEO_EXTS, prune_attachment_cache, stage_directory_drop  # noqa: E402
 from app.hud_orb import (  # noqa: E402
     ORB_PAL as ORB_PAL,
-    NeuralSphereModel,
-    _ClickGesture,
-    _HudOrbAnimation,
-    _LayeredParticleOrb,
-    _build_orb_glow_photo,
+    NeuralSphereModel, _ClickGesture, _HudOrbAnimation, _LayeredParticleOrb, _build_orb_glow_photo,
     _lerp_hex as _lerp_hex,
     _make_gaussian_kernel as _make_gaussian_kernel,
     dx_dy_kern as dx_dy_kern,
@@ -45,13 +37,9 @@ from app.hud_orb import (  # noqa: E402
 from app.hud_theme import _HudTheme  # noqa: E402
 from app.hud_voice import HudVoice  # noqa: E402
 from app.hud_widgets import (  # noqa: E402
-    HUD_TEXTS,
-    ChatBubble,
-    _HudChatWidgets,
+    HUD_TEXTS, ChatBubble, _HudChatWidgets,
     _INLINE_MD_RE as _INLINE_MD_RE,
-    _Tooltip,
-    _bind_hover,
-    _draw_rounded_rect,
+    _Tooltip, _bind_hover, _draw_rounded_rect,
     _insert_markdown_text as _insert_markdown_text,
     _make_startup_pill,
     _tray_label as _tray_label,
@@ -62,14 +50,8 @@ from app import hud_win32  # noqa: E402
 from app.hud_win32 import (  # noqa: E402
     DRAG_PX as DRAG_PX,
     ERROR_ALREADY_EXISTS as ERROR_ALREADY_EXISTS,
-    LocalWakeServer,
-    SingleInstanceGuard,
-    SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE,
-    Win32DropTarget,
-    Win32SysCmdHook,
-    create_taskbar_proxy,
-    set_hud_window_owner,
+    LocalWakeServer, SingleInstanceGuard, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    Win32DropTarget, Win32SysCmdHook, create_taskbar_proxy, set_hud_window_owner,
     _BITMAPINFO as _BITMAPINFO,
     _BITMAPINFOHEADER as _BITMAPINFOHEADER,
     _BLENDFUNCTION as _BLENDFUNCTION,
@@ -79,29 +61,22 @@ from app.hud_win32 import (  # noqa: E402
     _POINT as _POINT,
     _SHELL32 as _SHELL32,
     _SIZE as _SIZE,
-    _USER32,
-    _Win32TrayIcon,
-    _enable_dpi_awareness,
-    _ensure_win32_sigs,
+    _USER32, _Win32TrayIcon, _enable_dpi_awareness, _ensure_win32_sigs,
     _setup_taskbar_window as _setup_taskbar_window,
     _trim_working_set,
 )
 from app.game_guard import is_fullscreen_or_game_active  # noqa: E402
-from app.hotkey import GlobalHotkeyListener, force_foreground  # noqa: E402
+from app.hotkey import GlobalHotkeyListener, SnipHotkeyManager, force_foreground  # noqa: E402
 from app.mobile_gateway import MobileGatewayServer  # noqa: E402
 from app.peer_hud import PeerHud  # noqa: E402
 from app.screen_context import capture_foreground_context, capture_screen_snapshot  # noqa: E402
+from app.snip_capture import SnipController  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
 from core.bootstrap import is_onboarding_needed  # noqa: E402
-from core.daemons import (  # noqa: E402
-    should_start_memory_sync,
-    should_start_mobile_gateway,
-)
+from core.daemons import should_start_memory_sync, should_start_mobile_gateway  # noqa: E402
 from core.i18n import (  # noqa: E402
-    get_lang,
-    normalize_lang,
-    set_lang,
+    get_lang, normalize_lang, set_lang,
     t as _i18n_t,  # noqa: F401
 )
 from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
@@ -151,6 +126,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._attachments: dict[Path, Path | None] = {}
         self._prior_window_ctx: dict = {}
         self._snap_ctx_map: dict[Path, str] = {}
+        self._snipper = SnipController(self, ATTACH_DIR)
+        self.snip_hotkey: SnipHotkeyManager | None = None
         self._last_route_tag = "AUTO"
         self._ui_lang = get_lang()
         self._lang_poll_mono = 0.0
@@ -279,10 +256,15 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.hotkey: GlobalHotkeyListener | None = None
         if settings.hotkey:
             self.hotkey = GlobalHotkeyListener(
-                callback=lambda: self._post_ui(self.toggle_visibility),
-                candidates=(settings.hotkey,),
+                callback=lambda: self._post_ui(self.toggle_visibility), candidates=(settings.hotkey,),
             )
             self.hotkey.start()
+        if settings.snip_hotkey and not _is_test_runtime():
+            self.snip_hotkey = SnipHotkeyManager(
+                callback=lambda: self._post_ui(self.trigger_snip),
+                primary=settings.snip_hotkey, fallback=settings.snip_fallback_hotkey or "",
+            )
+            self.snip_hotkey.start()
 
         self._tray = _Win32TrayIcon(
             ico_path=ico_path,
@@ -1156,8 +1138,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
                 tmp_tok = Path(tempfile.gettempdir()) / f".jarvis_hud_test_ipc_{os.getpid()}.bin"
                 bus = IpcBusServer(
-                    pipe_name=get_default_pipe_name(f"hud-test-{os.getpid()}"),
-                    token_path=tmp_tok,
+                    pipe_name=get_default_pipe_name(f"hud-test-{os.getpid()}"), token_path=tmp_tok,
                 )
             else:
                 bus = IpcBusServer()
@@ -1168,12 +1149,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 return {"ok": True, "action": act}
 
             bus.register("hud.wake", lambda _p: _on_bus_control({"action": "WAKE"}))
+            bus.register("hud.snip", lambda _p: _on_bus_control({"action": "SNIP"}))
             bus.register("hud.control", _on_bus_control)
             bus.register(
                 "hud.set_lang",
-                lambda p: _on_bus_control(
-                    {"action": f"LANG:{str((p or {}).get('lang') or '').strip()}".rstrip(":")}
-                ),
+                lambda p: _on_bus_control({"action": f"LANG:{str((p or {}).get('lang') or '').strip()}".rstrip(":")}),
             )
             bus.register(
                 "hud.status",
@@ -1252,9 +1232,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def trigger_voice(self) -> None:
         self._voice_ui.toggle()
 
+    def trigger_snip(self) -> None:
+        self._snipper.start_snip()
+
     def _handle_ipc_command(self, cmd: str, *, reload_theme: bool = False) -> None:
         if cmd in ("WAKE", "WAKE_ONBOARDING"):
             self._post_ui(self._wake_with_onboarding_greeting if cmd == "WAKE_ONBOARDING" else self.activate_window)
+        elif cmd == "SNIP":
+            self._post_ui(self.trigger_snip)
         elif cmd == "DECK":
             self._post_ui(self.open_cockpit)
         elif cmd == "RESET":
@@ -1555,6 +1540,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             return
         self._quitting = True
         self._voice_ui.close()
+        if self.snip_hotkey:
+            self.snip_hotkey.stop()
+        self._snipper.close()
         if getattr(self, "_ui_pump_job", None) is not None:
             try:
                 self.root.after_cancel(self._ui_pump_job)
