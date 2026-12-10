@@ -98,6 +98,7 @@
     "app/test_v091_member_quota_and_self_offline_ui.py": "71875da6d3e5878e95250e03886ade0119c799a9e6532c539428facf9fac8986",
     "app/test_v092_device_anchor_and_update_ux.py": "d0b23c5dd4fe673228c2e5f0136420044b68de7afbaaf3794c656dcd575be232",
     "app/test_v093_cloud_standby_glm_fallback.py": "e920074506ebfd5d00458c1976ab96e046aebf6b8fa4526da24f0086fcdd8dbf",
+    "app/test_v094_radar_signal_hardening.py": "c65c3e0205bc19dd79ab1cf38acdd0aad3c53656727e0f715ec1b337b25fe744",
     "app/test_v1_integration.py": "d01dbbc3c48f490966229cf8fdc010ab09d5182c0b9fa70b9372fa3c2bedfdf0",
     "app/test_voice_input.py": "62f6af9ff8cabc1bde4412f078b6f1ba61c0b3560a0ef607a050242405315f56",
     "app/test_voice_meter.py": "e179db95e335b751e548bd32f390f2599c163eac128d13a48f643d678bebdf50",
@@ -137,7 +138,7 @@
     "core/peer_protocol.py": "50086f38f520bba2097593b6f727b733cc8da728c445495139e0a1ab4e5c99b0",
     "core/peer_settings.py": "62564a535b4fa3b342b1fedfd26f30b8257a38e5e762dfb9a91cdc4bd1195af9",
     "core/persona.py": "b0f8305c85a22e5599f6b7bd03a88951fdeb18788328da60292d9601f0ba9a33",
-    "core/radar_filter.py": "8fa4cab51348d628104efa2b6796e10c988d0cdc50e867a56366b2ad71520d19",
+    "core/radar_filter.py": "48278a9ffd27d58d77bb414d89e9de6aa8085343e924d3e94a12015e5f63cd50",
     "core/release_integrity.py": "086be40cd932a45a76c0b316a1077b2c92a53a1b3d06ee0549be3a7015d538f9",
     "core/render/__init__.py": "ecdeee34999a3b34092c17f4982b8e681bb3918bea07541680ae048dfae1b70f",
     "core/render/diagram_png.py": "c3051cd401a78d09e3aa58f2a02eba50372ce689280775b6145eff67c7563d02",
@@ -264,6 +265,6 @@
     "打开全息总览.vbs": "9a68ea3fba0141b7d1f5a3c1be8e0245fdd4bff3b7de9da35d33506bb293fb19"
   },
   "pubkey_fingerprint": "146a1683b1df2572",
-  "signed_at": "2026-12-10T09:32:22.344031+00:00",
-  "version": "0.9.3-beta"
+  "signed_at": "2026-12-10T09:44:41.011431+00:00",
+  "version": "0.9.4-beta"
 }

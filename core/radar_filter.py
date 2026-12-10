@@ -18,13 +18,25 @@ _COMMANDS = re.compile(
     r"|\b(?:agy|codex)(?:\.exe)?\s+(?P<explicit>[a-z][\w-]*)", re.I,
 )
 _TEST_SUFFIX = re.compile(r"[\s\x60]+(?:tests?|spec|mock|fixture)\b", re.I)
-_CHANGE = re.compile(r"\b(?:add|added|adds|support|supports|introduce|introduces|new|enable|deprecate|breaking)\b", re.I)
-_INTERNAL = re.compile(r"^(?:#\d+\s+)?(?:defer|fix|skip|workaround|revert)\b", re.I)
+_CHANGE = re.compile(r"\b(?:add|added|adds|support|supports|introduce|introduces|new|enable|deprecate|deprecated|breaking)\b", re.I)
+_INTERNAL = re.compile(
+    r"^(?:#\d+\s+)?(?:defer(?:red|s)?|fix(?:ed|es)?|skip(?:ped|s)?|workaround|revert(?:ed|s)?)\b",
+    re.I,
+)
 _ESCALATION = re.compile(r"\b(?:breaking|security|removed)\b", re.I)
 _HEADLESS_SIGNAL = re.compile(
     r"\b(?:stream-json|hooks\.json|PreToolUse|PostToolUse|overwriteResult|codex\s+exec|exec\s+--cloud|"
-    r"agy\s+acp|autoReview|conversations\s+clean|developer_instructions|service_tier|"
+    r"conversations\s+clean|developer_instructions|service_tier|"
     r"model_reasoning_effort|usage\s+--json)\b|(?<![\w-])--conversation\b", re.I,
+)
+_ACTIVE_TRANSPORT = re.compile(
+    r"\b(?:stream-json|codex\s+exec|exec\s+--cloud|usage\s+--json|conversations\s+clean)\b|(?<![\w-])--conversation\b",
+    re.I,
+)
+_UNUSED_SURFACE = re.compile(
+    r"\bagy\s+acp\b|(?<![\w-])--remote-agent\b|\bRemote\s+Agent\s+tab\b|\bRemote\s+Control\b"
+    r"|\bagentCapabilities\._meta\b|\bpromptCapabilities\b",
+    re.I,
 )
 _UI_VISUAL = re.compile(
     r"\b(?:Remote Control browser view|color scheme|Seasonal Themes|24-bit truecolor|cursor on light themes|"
@@ -43,8 +55,19 @@ def is_non_windows_noise(text: str) -> bool:
     return bool(_NON_WINDOWS_ONLY.search(text) and not _WINDOWS_MENTION.search(text))
 
 
+def is_unused_surface_noise(text: str) -> bool:
+    return bool(_UNUSED_SURFACE.search(text) and not _ACTIVE_TRANSPORT.search(text))
+
+
+def is_internal_bugfix_noise(text: str) -> bool:
+    s = text.strip()
+    if not _INTERNAL.match(s) or _ESCALATION.search(s):
+        return False
+    return not (_CHANGE.search(s) and _FLAGS.search(s))
+
+
 def is_internal_defer_fix(text: str) -> bool:
-    return bool(_INTERNAL.match(text.strip()) and not _FLAGS.search(text) and not _HEADLESS_SIGNAL.search(text))
+    return bool(is_internal_bugfix_noise(text) or (_INTERNAL.match(text.strip()) and not _FLAGS.search(text) and not _HEADLESS_SIGNAL.search(text)))
 
 
 def is_pure_ui_noise(text: str) -> bool:
@@ -58,7 +81,8 @@ def is_maintenance_noise(text, *, labels=(), author="") -> bool:
     return bool(
         author.removesuffix("[bot]") in {"dependabot", "renovate"} or author.endswith("[bot]")
         or label_names & {"test", "testing", "ci", "dependencies"}
-        or _PREFIX.match(text) or _TEST_ONLY.search(text) or is_pure_ui_noise(text) or is_non_windows_noise(text)
+        or _PREFIX.match(text) or _TEST_ONLY.search(text) or is_pure_ui_noise(text)
+        or is_unused_surface_noise(text) or is_internal_bugfix_noise(text) or is_non_windows_noise(text)
     )
 
 
@@ -76,11 +100,14 @@ def token_in_help(token: str, help_text: str) -> bool:
 
 
 def passes_signal_gate(text, matched_keywords, help_text="", *, verified_local_token=False) -> bool:
-    if is_maintenance_noise(text):
+    if not matched_keywords or is_maintenance_noise(text):
         return False
-    return len(matched_keywords) >= 2 or bool(matched_keywords) and (
-        _HEADLESS_SIGNAL.search(text) or verified_local_token or any(token_in_help(token, help_text) for token in extract_cli_tokens(text))
-        or bool(_CHANGE.search(text) and not _INTERNAL.match(text.strip()))
+    return bool(
+        _HEADLESS_SIGNAL.search(text)
+        or verified_local_token
+        or bool(_FLAGS.search(text))
+        or any(token_in_help(token, help_text) for token in extract_cli_tokens(text))
+        or bool((_CHANGE.search(text) or _ESCALATION.search(text)) and not _INTERNAL.match(text.strip()))
     )
 
 
@@ -95,9 +122,11 @@ def pending_cards(cards, logs, now):
     kept = []
     for card in cards:
         raw = card_keys(card)[2]
+        is_upstream = card.get("source_kind") == "upstream_cli"
+        verified_tok = bool(card.get("verified_local") and extract_cli_tokens(raw))
         drop = card["status"] in {"pending", "unread"} and (
             is_maintenance_noise(raw, labels=card.get("labels") or (), author=card.get("author") or "")
-            or (card.get("source_kind") == "upstream_cli" and not card.get("verified_local") and is_internal_defer_fix(raw))
+            or (is_upstream and not passes_signal_gate(raw, ["existing"], verified_local_token=verified_tok))
             or is_muted(card, mutes, now.timestamp())
         )
         if not drop:
