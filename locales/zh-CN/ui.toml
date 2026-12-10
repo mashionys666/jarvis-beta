@@ -86,6 +86,9 @@ effort_xhigh = "思考：极高"
 model_id = "手动输入模型 ID"
 test_slot = "实测本档"
 
+[cockpit.providers]
+openai_responses = "OpenAI Responses 原生接口 (/v1/responses)"
+
 [cockpit.onboarding]
 network_probe = "一键环境与网络体检"
 brain_title = "第 1 步 · 连接 AI 服务"

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.doc_extract import AUDIO_EXTS, IMAGE_EXTS, sanitize_attachment_filename
 from app.hud_attachments import get_attachment_cache_dir
+from app.mobile_gateway import _get_wechat_slow_notice_sec, build_wechat_slow_notice
 from core.identity import (
     ensure_agent_identity, identity_matches_key, private_json_lock, read_private_json,
     verify_identity_payload, write_private_json,
@@ -138,8 +139,32 @@ class OwnerTasks:
             if self.on_exchange is not None:
                 self.on_exchange(task["text"], text)
 
+        finished_flag = threading.Event()
+        slow_timer = None
+
         def completed(text: str) -> None:
+            finished_flag.set()
+            if slow_timer is not None:
+                slow_timer.cancel()
             threading.Thread(target=finish, args=(text,), name="JarvisOwnerWeChatReply", daemon=True).start()
 
+        def _push_slow_notice() -> None:
+            if finished_flag.is_set():
+                return
+            try:
+                client.post("/api/tenant/push", {"body": build_wechat_slow_notice(self.data_dir)}, timeout=10)
+            except Exception:
+                pass
+
         options = {"voice_without_transcript": True} if task.get("voice_without_transcript") else {}
-        self.orchestrator.submit(task["text"], completed, completed, attachments=attachments, channel="mobile", **options)
+        if (slow_sec := _get_wechat_slow_notice_sec()) > 0:
+            slow_timer = threading.Timer(slow_sec, _push_slow_notice)
+            slow_timer.daemon = True
+            slow_timer.start()
+        try:
+            self.orchestrator.submit(task["text"], completed, completed, attachments=attachments, channel="mobile", **options)
+        except Exception:
+            finished_flag.set()
+            if slow_timer is not None:
+                slow_timer.cancel()
+            raise

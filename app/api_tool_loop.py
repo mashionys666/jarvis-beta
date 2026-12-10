@@ -1,4 +1,4 @@
-"""Bounded function calling for OpenAI-compatible and Anthropic HTTP channels."""
+"""Bounded function calling for OpenAI Chat, Responses, and Anthropic HTTP channels."""
 
 from __future__ import annotations
 
@@ -57,6 +57,19 @@ def _tools_rejected(exc: Exception) -> bool:
     )
 
 
+def _extract_output_text_from_items(items: object) -> str:
+    if not isinstance(items, list):
+        return ""
+    return "".join(
+        block["text"]
+        for item in items
+        if isinstance(item, Mapping) and item.get("type") == "message" and isinstance(item.get("content"), list)
+        for block in item["content"]
+        if isinstance(block, Mapping) and block.get("type") in {"output_text", "text"}
+        and isinstance(block.get("text"), str)
+    ).strip()
+
+
 def _assistant(response: Mapping | str, protocol: str) -> tuple[dict, list[dict], str]:
     if isinstance(response, str):
         return {"role": "assistant", "content": response}, [], response
@@ -71,6 +84,14 @@ def _assistant(response: Mapping | str, protocol: str) -> tuple[dict, list[dict]
 
     choices = response.get("choices") or []
     message = ((choices[0].get("message") or {}) if choices else {})
+    if protocol == "openai_responses":
+        items = [item for item in response.get("output") or [] if isinstance(item, dict)]
+        calls = [item for item in items if item.get("type") == "function_call"]
+        reply = response.get("output_text") or _extract_output_text_from_items(items) or message.get("content") or ""
+        if not items and reply:
+            items = [{"role": "assistant", "content": reply}]
+        return {"output": items}, calls, str(reply)
+
     assistant = {
         key: message[key] for key in ("content", "reasoning_content", "tool_calls") if key in message
     }
@@ -85,6 +106,9 @@ def _call_details(call: dict, protocol: str) -> tuple[str, str, dict | None]:
     ident = str(call.get("id") or "")
     if protocol == "anthropic":
         name, args = call.get("name"), call.get("input")
+    elif protocol == "openai_responses":
+        ident = str(call.get("call_id") or "")
+        name, args = call.get("name"), call.get("arguments")
     else:
         fn = call.get("function") or {}
         name, args = fn.get("name"), fn.get("arguments")
@@ -103,11 +127,27 @@ def _with_tool_results(messages: list[dict], results: list[tuple[str, dict]], pr
              "content": json.dumps(result, ensure_ascii=False)}
             for ident, result in results
         ]})
+    elif protocol == "openai_responses":
+        messages.extend(
+            {"type": "function_call_output", "call_id": ident, "output": json.dumps(result, ensure_ascii=False)}
+            for ident, result in results
+        )
     else:
         messages.extend(
             {"role": "tool", "tool_call_id": ident, "content": json.dumps(result, ensure_ascii=False)}
             for ident, result in results
         )
+
+
+def _compact_responses_input(items: list[dict]) -> list[dict]:
+    names = {item.get("call_id"): item.get("name") for item in items if item.get("type") == "function_call"}
+    outputs = [i for i, item in enumerate(items) if item.get("type") == "function_call_output"]
+    compacted = list(items)
+    for i in outputs[:-3]:
+        item = items[i]
+        name = names.get(item.get("call_id")) or "工具"
+        compacted[i] = {**item, "output": f"[已归档早期工具输出: {name}]"}
+    return compacted
 
 
 async def run_api_tool_loop(
@@ -133,13 +173,19 @@ async def run_api_tool_loop(
     scope = extract_trusted_header(user_text) if tainted else user_text
     schemas = []
     allowed = set()
-    messages = list(payload["messages"])
+    responses = protocol == "openai_responses"
+    messages_field = "input" if responses else "messages"
+    messages = list(payload[messages_field])
+    compact = _compact_responses_input if responses else micro_compact_messages
+    usage_field = "output_tokens" if responses or protocol == "anthropic" else "completion_tokens"
     corrected = False
     executed = {}
     confirmed_write = False
     latest_confirmation = ""
     last_status_at = float("-inf")
-    limit_field = next((key for key in ("max_completion_tokens", "max_tokens") if key in payload), None)
+    limit_field = next(
+        (key for key in ("max_completion_tokens", "max_tokens", "max_output_tokens") if key in payload), None,
+    )
     remaining = payload.get(limit_field)
     for round_index in range(MAX_ROUNDS):
         if remaining is not None and remaining < 16:
@@ -149,9 +195,9 @@ async def run_api_tool_loop(
                 lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=round_index + retry_round,
             )
             allowed = {
-                schema["name"] if protocol == "anthropic" else schema["function"]["name"] for schema in schemas
+                schema["name"] if responses or protocol == "anthropic" else schema["function"]["name"] for schema in schemas
             }
-        request = {**payload, "messages": micro_compact_messages(messages)}
+        request = {**payload, messages_field: compact(messages)}
         if remaining is not None:
             request[limit_field] = remaining
         if schemas:
@@ -172,13 +218,14 @@ async def run_api_tool_loop(
             if remaining is not None and isinstance(response, Mapping):
                 usage = response.get("usage")
                 if isinstance(usage, Mapping):
-                    used = usage.get("output_tokens" if protocol == "anthropic" else "completion_tokens")
+                    used = usage.get(usage_field)
                     if type(used) is int and used > 0:
                         remaining -= used
         except Exception:
             if not executed:
                 raise
             break
+        assistant_items = assistant.get("output", [assistant]) if responses else [assistant]
         clean = strip_leaked_tool_markup(reply)
         if not calls or not schemas:
             if latest_confirmation:
@@ -186,7 +233,8 @@ async def run_api_tool_loop(
             if not confirmed_write and (_COMPLETION_CLAIM.search(clean) or (reply.strip() and not clean)):
                 if not tools_available or corrected or round_index:
                     return latest_confirmation or _UNVERIFIED
-                messages.extend((assistant, {"role": "user", "content": _CORRECTION}))
+                messages.extend(assistant_items)
+                messages.append({"role": "user", "content": _CORRECTION})
                 corrected = True
                 continue
             return clean or latest_confirmation or _NO_REPLY
@@ -195,7 +243,7 @@ async def run_api_tool_loop(
         ids = [ident for ident, _, _ in details]
         if len(ids) > 16 or any(not ident for ident in ids) or len(set(ids)) != len(ids):
             break
-        messages.append(assistant)
+        messages.extend(assistant_items)
         results = []
         fresh = False
         for ident, name, args in details:

@@ -15,11 +15,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from io import BytesIO
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from app.api_tool_loop import plain_api_reply, run_api_tool_loop
+from app.api_tool_loop import _extract_output_text_from_items, plain_api_reply, run_api_tool_loop
 from app.config import ENV_FILE
+
+
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
 
 
 # Resolve compatibility hooks at call time so patches to app.brain_config
@@ -72,10 +77,20 @@ def _normalize_openai_chat_url(base_url: str) -> str:
     return f"{b}/chat/completions"
 
 
+def _normalize_openai_responses_url(base_url: str) -> str:
+    b = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+    if b.endswith("/responses"):
+        return b
+    if b.endswith("/chat/completions"):
+        return b.removesuffix("/chat/completions") + "/responses"
+    if not urllib.parse.urlsplit(b).path:
+        return f"{b}/v1/responses"
+    return f"{b}/responses"
+
+
 def _normalize_openai_models_url(base_url: str) -> str:
     b = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
-    if b.endswith("/chat/completions"):
-        b = b[: -len("/chat/completions")]
+    b = b.removesuffix("/chat/completions").removesuffix("/responses")
     if b.endswith("/models"):
         return b
     parsed = urllib.parse.urlsplit(b)
@@ -147,7 +162,7 @@ def build_protocol_request(
     temperature: float = 0.3,
     effort: str = "medium",
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """构造三大标准协议（`openai` / `anthropic` / `gemini`）的 `(url, headers, payload)`。"""
+    """构造指定协议的 `(url, headers, payload)`。"""
     import app.brain_config as _bc
 
     proto = (protocol or "openai").strip().lower()
@@ -223,6 +238,43 @@ def build_protocol_request(
             payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
         return url, headers, payload
 
+    if proto == "openai_responses":
+        url = _bc._normalize_openai_responses_url(base_url)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "codex-cli/0.171.0",
+        }
+        input_items: list[dict[str, Any]] = []
+        for u_txt, a_txt in history:
+            if u_txt:
+                input_items.append({"role": "user", "content": [{"type": "input_text", "text": u_txt}]})
+            if a_txt:
+                input_items.append({"role": "assistant", "content": [{"type": "output_text", "text": a_txt}]})
+        u_blocks = [{"type": "input_text", "text": user_text or "请查看附带的图片。"}]
+        u_blocks.extend(
+            {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"} for mime, b64 in image_parts
+        )
+        input_items.append({"role": "user", "content": u_blocks})
+        eff_model = eff_model or "gpt-6.2-sol"
+        payload = {
+            "model": eff_model,
+            "input": input_items,
+            "max_output_tokens": max(64, int(max_tokens)),
+            "stream": True,
+        }
+        if system_prompt.strip():
+            payload["instructions"] = system_prompt.strip()
+        if eff_model.lower().startswith(_REASONING_MODEL_PREFIXES):
+            norm_effort = (effort or "").strip().lower()
+            if norm_effort == "xhigh":
+                norm_effort = "high"
+            if norm_effort not in {"low", "medium", "high"}:
+                norm_effort = "medium"
+            payload["reasoning"] = {"effort": norm_effort}
+        return url, headers, payload
+
     # Default: OpenAI-compatible /chat/completions
     url = _bc._normalize_openai_chat_url(base_url)
     headers = {
@@ -256,7 +308,7 @@ def build_protocol_request(
     oai_messages.append({"role": "user", "content": u_content})
 
     low_m = eff_model.lower()
-    is_reasoning_model = low_m.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+    is_reasoning_model = low_m.startswith(_REASONING_MODEL_PREFIXES)
     payload = {
         "model": eff_model or "gpt-4.1-mini",
         "messages": oai_messages,
@@ -269,9 +321,89 @@ def build_protocol_request(
     return url, headers, payload
 
 
+def _parse_responses_sse_or_json(
+    raw: bytes | BinaryIO, *, content_type: str = "",
+) -> dict[str, Any]:
+    """Read Responses events a line at a time and retain native output items for tool calls."""
+    stream = BytesIO(raw) if isinstance(raw, bytes) else raw
+    readline = getattr(stream, "readline", None)
+    first = readline() if readline else None
+    if not isinstance(first, bytes):
+        stream = BytesIO(stream.read())
+        first = stream.readline()
+    lines = (
+        line.decode("utf-8-sig", errors="replace")
+        for line in chain((first,), iter(stream.readline, b""))
+    )
+    first_line = next((line for line in lines if line.strip()), "")
+    lines = chain((first_line,), lines)
+    if "text/event-stream" not in content_type.lower() and not first_line.startswith(("event:", "data:", ":")):
+        data = json.loads("".join(lines))
+        if not isinstance(data, dict):
+            raise RuntimeError("响应 JSON 非对象格式")
+        if not data.get("output_text"):
+            data["output_text"] = _extract_output_text_from_items(data.get("output"))
+        return data
+
+    deltas: list[str] = []
+    output_items: list[dict] = []
+    data = {}
+    event_type = ""
+    for line in lines:
+        if line.startswith("event:"):
+            event_type = line[6:].strip()
+        elif not line.strip():
+            event_type = ""
+        elif line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            if not payload:
+                continue
+            event = json.loads(payload)
+            if not isinstance(event, Mapping):
+                continue
+            kind = event.get("type") or event_type
+            if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                deltas.append(event["delta"])
+            elif kind == "response.output_item.done" and isinstance(event.get("item"), dict):
+                output_items.append(event["item"])
+            elif kind in {"response.failed", "error"}:
+                response = event.get("response")
+                error = response.get("error") if isinstance(response, Mapping) else event.get("error")
+                message = error.get("message") if isinstance(error, Mapping) else error
+                raise RuntimeError(message or event.get("message") or "Responses API request failed")
+            elif kind == "response.completed":
+                response = event.get("response")
+                if isinstance(response, Mapping):
+                    data = dict(response)
+                break
+    if data.get("output"):
+        output_items = data["output"]
+    elif output_items:
+        data["output"] = output_items
+    data["output_text"] = (
+        "".join(deltas).strip() if deltas else
+        _extract_output_text_from_items(output_items) or data.get("output_text") or ""
+    )
+    return data
+
+
 def parse_protocol_response(protocol: str, resp_data: Mapping[str, Any]) -> str:
-    """从三大协议响应 JSON 中提取纯净文本回复。"""
+    """从指定协议的响应中提取纯净文本回复。"""
     proto = (protocol or "openai").strip().lower()
+    if proto == "openai_responses":
+        error = resp_data.get("error")
+        if error:
+            message = error.get("message") if isinstance(error, Mapping) else error
+            raise RuntimeError(message or "Responses API request failed")
+        output_text = resp_data.get("output_text")
+        if isinstance(output_text, str) and output_text.strip():
+            return output_text.strip()
+        item_text = _extract_output_text_from_items(resp_data.get("output"))
+        if item_text:
+            return item_text
+
     if proto == "anthropic":
         blocks = resp_data.get("content")
         if isinstance(blocks, list):
@@ -349,48 +481,61 @@ def execute_protocol_call_sync(
 
     if not api_key or not api_key.strip():
         raise RuntimeError("未配置 API Key。")
-    url, headers, payload = tool_request or _bc.build_protocol_request(
-        protocol=protocol,
-        base_url=base_url,
-        api_key=api_key,
-        model=model,
-        system_prompt=system_prompt,
-        history=history,
-        user_text=user_text,
-        image_parts=image_parts,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        effort=effort,
+    protocol = (protocol or "openai").strip().lower()
+    use_responses_fallback = (
+        protocol == "openai" and tool_request is None
+        and (model or "").strip().lower().startswith(("gpt-5", "gpt-6", "codex"))
+        and "api.openai.com" not in (base_url or "https://api.openai.com").lower()
     )
-    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    protocols = ("openai", "openai_responses") if use_responses_fallback else (protocol,)
     openers = _bc.build_smart_openers(base_url, use_proxy)
-
     t0 = time.perf_counter()
     last_err: Exception | None = None
-    for idx, opener in enumerate(openers):
-        req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-        attempt_timeout = min(timeout_sec, 12.0) if (idx == 0 and len(openers) > 1) else timeout_sec
-        try:
-            with opener.open(req, timeout=attempt_timeout) as resp:
-                raw_text = resp.read().decode("utf-8", errors="replace")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            data = json.loads(raw_text)
-            if not isinstance(data, Mapping):
-                raise RuntimeError("响应 JSON 非对象格式")
-            reply = data if tool_request is not None else _bc.parse_protocol_response(protocol, data)
-            return reply, elapsed_ms
-        except urllib.error.HTTPError as he:
+    for active_protocol in protocols:
+        url, headers, payload = tool_request or _bc.build_protocol_request(
+            protocol=active_protocol,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            system_prompt=system_prompt,
+            history=history,
+            user_text=user_text,
+            image_parts=image_parts,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            effort=effort,
+        )
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        for idx, opener in enumerate(openers):
+            req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+            attempt_timeout = min(timeout_sec, 12.0) if (idx == 0 and len(openers) > 1) else timeout_sec
             try:
-                err_body = he.read(4096).decode("utf-8", errors="replace")
-            except Exception:
-                err_body = str(he)
-            clean_err = _bc.scrub_secret(err_body, api_key)
-            raise RuntimeError(f"HTTP {he.code}: {clean_err}") from he
-        except (urllib.error.URLError, TimeoutError, OSError) as net_exc:
-            last_err = net_exc
-            continue
-        except Exception as exc:
-            raise RuntimeError(_bc.scrub_secret(str(exc), api_key)) from exc
+                with opener.open(req, timeout=attempt_timeout) as resp:
+                    if active_protocol == "openai_responses":
+                        response_headers = getattr(resp, "headers", None) or {}
+                        content_type = str(response_headers.get("Content-Type") or "")
+                        data = _parse_responses_sse_or_json(resp, content_type=content_type)
+                    else:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if not isinstance(data, Mapping):
+                    raise RuntimeError("响应 JSON 非对象格式")
+                reply = data if tool_request is not None else _bc.parse_protocol_response(active_protocol, data)
+                return reply, elapsed_ms
+            except urllib.error.HTTPError as he:
+                if use_responses_fallback and active_protocol == "openai" and he.code in {400, 404, 405, 502, 504}:
+                    he.close()
+                    break
+                try:
+                    err_body = he.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = str(he)
+                clean_err = _bc.scrub_secret(err_body, api_key)
+                raise RuntimeError(f"HTTP {he.code}: {clean_err}") from he
+            except (urllib.error.URLError, OSError) as net_exc:
+                last_err = net_exc
+            except Exception as exc:
+                raise RuntimeError(_bc.scrub_secret(str(exc), api_key)) from exc
 
     raise RuntimeError(_bc.scrub_secret(f"网络不可达 ({last_err})", api_key))
 
@@ -422,7 +567,7 @@ def _encode_image_attachment(path: Path) -> tuple[str, str] | None:
 
 
 class CustomApiRunner:
-    """支持 OpenAI / Anthropic / Gemini 全协议、多模态看图与文档提取的通用 API 运行器。"""
+    """支持多协议 HTTP、原图与文档提取的通用 API 运行器。"""
 
     def __init__(self, provider_id: str, *, config_path: Path | None = None) -> None:
         self.provider_id = provider_id
@@ -571,7 +716,7 @@ class CustomApiRunner:
             effort=str(getattr(route, "effort", "medium") or "medium"),
             timeout_sec=110.0,
         )
-        if spec["protocol"] in {"openai", "anthropic"}:
+        if spec["protocol"] in {"openai", "openai_responses", "anthropic"}:
             request_fields = {key: value for key, value in inference.items()
                               if key not in {"use_proxy", "timeout_sec"}}
             url, headers, payload = _bc.build_protocol_request(**request_fields)
@@ -913,9 +1058,10 @@ def test_provider_connectivity(
             model=eff_model,
             user_text="Reply with OK only.",
             use_proxy=use_proxy,
-            max_tokens=16,
+            max_tokens=128 if protocol == "openai_responses" or eff_model.lower().startswith(_REASONING_MODEL_PREFIXES) else 16,
             temperature=0.0,
-            timeout_sec=20.0,
+            effort="low",
+            timeout_sec=35.0,
         )
         ms = int(round(elapsed_ms))
         prev = (reply or "OK").strip()[:60]

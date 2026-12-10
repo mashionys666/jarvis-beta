@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hmac
 import ipaddress
+import math
 import json
 import mimetypes
 import os
@@ -36,7 +37,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.i18n import get_lang  # noqa: E402
-from core.identity import get_agent_display_name  # noqa: E402
+from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_setting, get_ssh_key_path, resolve_writable_env_file  # noqa: E402
 from core.peer_settings import get_relay_settings  # noqa: E402
 from core.tenant_media import encode_images  # noqa: E402
@@ -47,11 +48,27 @@ from scripts.notify_wechat import send_wechat  # noqa: E402
 
 MOBILE_PORT = 47292
 WECHAT_SYNC_WAIT_SEC = 150.0
+WECHAT_SLOW_NOTICE_SEC = 11.0
 MOBILE_SYNC_WAIT_SEC = 50.0  # iPhone 快捷指令同步等待上限；超时自动无感转微信交付结果，绝不丢单
 MAX_ASK_BODY_BYTES = 36 * 1024 * 1024  # 支持多附件批量 Base64 透传（兼容 25MB 原始附件膨胀后 <=36MB）
 OUTBOX_DIR = ROOT_DIR / "app" / ".outbox"
 OUTBOX_MANIFEST = OUTBOX_DIR / "manifest.json"
 _OUTBOX_LOCK = threading.Lock()
+
+
+def _get_wechat_slow_notice_sec() -> float:
+    try:
+        seconds = float(os.environ.get("JARVIS_WECHAT_SLOW_NOTICE_SEC", ""))
+    except ValueError:
+        return WECHAT_SLOW_NOTICE_SEC
+    return seconds if math.isfinite(seconds) else WECHAT_SLOW_NOTICE_SEC
+
+
+def build_wechat_slow_notice(data_dir: Path | None = None) -> str:
+    owner = get_owner_title(data_dir)
+    if get_lang(data_dir) == "en":
+        return f"One moment, {owner} — this takes a deeper look. I'll send the full answer right over once ready."
+    return f"稍等，{owner}，这个问题稍复杂，正在深入核对处理，整理好马上发您。"
 
 
 def stage_outbox_file(src_path: Path, ttl_hours: int = 24) -> str:
@@ -547,11 +564,33 @@ class MobileGatewayServer:
                     **voice_options,
                 )
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
-                if not done_evt.wait(timeout=wait_limit):
+                slow_notice_sent = False
+                slow_sec = _get_wechat_slow_notice_sec() if source == "wechat" else 0.0
+                if 0 < slow_sec < wait_limit:
+                    done_evt.wait(timeout=slow_sec)
+                    if not done_evt.is_set():
+                        slow_notice_sent = True
+                        threading.Thread(
+                            target=send_wechat,
+                            args=(get_agent_display_name(), build_wechat_slow_notice()),
+                            daemon=True,
+                        ).start()
+                        done_evt.wait(timeout=max(0.1, wait_limit - slow_sec))
+                else:
+                    done_evt.wait(timeout=wait_limit)
+                if not done_evt.is_set():
                     with handoff_lock:
                         if not done_evt.is_set():
                             handed_off = True
                     if handed_off:
+                        reply = ""
+                        if not slow_notice_sent:
+                            if source != "wechat":
+                                reply = "收到，Sir，正在后台深算，算完直接发到您微信。"
+                            elif get_lang() == "en":
+                                reply = "Still working through the details — I'll send the full result once ready."
+                            else:
+                                reply = "还在整理细节，弄完直接发给您。"
                         append_blackbox("移动长任务转微信异步交付", f"- source: `{source}` | from: `{client_ip}`")
                         try:
                             self._send_json(
@@ -559,11 +598,7 @@ class MobileGatewayServer:
                                 {
                                     "ok": True,
                                     "async_handoff": True,
-                                    "reply": (
-                                        "Still working through the details — I'll send the full result once ready."
-                                        if get_lang() == "en" else
-                                        "还在整理细节，弄完直接发给您。"
-                                    ) if source == "wechat" else "收到，Sir，正在后台深算，算完直接发到您微信。",
+                                    "reply": reply,
                                 },
                             )
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:

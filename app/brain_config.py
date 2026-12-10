@@ -3,7 +3,7 @@
 核心职责：
 1. 管理 `app/.brain_config.json`（原子写入 + `<0.05ms` mtime 热重载缓存，改完下一轮对话零重启生效）；
 2. 统一管理 5 大内置渠道（`agy` / `codex` / `watergate_openai` / `watergate_gemini` / `domestic`）
-   与无限个自定义第三方 API 渠道（支持 `openai` / `anthropic` / `gemini` 三大原生协议）；
+   与无限个自定义第三方 API 渠道（支持 `openai` / `openai_responses` / `anthropic` / `gemini` 协议）；
 3. 提供安全 `.env` 键值原子更新器（100% 保留原有注释、空行与无关配置）及 API Key 严密脱敏；
 4. 提供 `CustomApiRunner`（支持多模态 Base64 看图、文档附件提取、按域名分流代理）与实测连通器。
 """
@@ -55,6 +55,7 @@ from app.http_providers import (  # noqa: E402
     _normalize_gemini_models_url as _normalize_gemini_models_url,
     _normalize_openai_chat_url as _normalize_openai_chat_url,
     _normalize_openai_models_url as _normalize_openai_models_url,
+    _normalize_openai_responses_url as _normalize_openai_responses_url,
     _resolve_api_credentials_for_spec as _resolve_api_credentials_for_spec,
     build_protocol_request as build_protocol_request,
     build_smart_openers as build_smart_openers,
@@ -216,6 +217,16 @@ PROVIDER_TEMPLATES: tuple[dict[str, Any], ...] = (
         "use_proxy": "auto",
         "models": [],
     },
+    {
+        "template_id": "openai_responses_relay",
+        "id": "custom_responses_relay",
+        "name": "OpenAI Responses 中转 (Sub2API/Codex)",
+        "aliases": ["sub2api", "responses", "codex中转"],
+        "protocol": "openai_responses",
+        "base_url": "https://",
+        "use_proxy": "auto",
+        "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+    },
 )
 
 BRAIN_SLOT_DEFINITIONS: tuple[dict[str, str], ...] = (
@@ -252,7 +263,7 @@ BRAIN_SLOT_DEFINITIONS: tuple[dict[str, str], ...] = (
 )
 
 VALID_SLOT_NAMES: frozenset[str] = frozenset(d["slot"] for d in BRAIN_SLOT_DEFINITIONS)
-VALID_PROTOCOLS: frozenset[str] = frozenset({"openai", "anthropic", "gemini"})
+VALID_PROTOCOLS: frozenset[str] = frozenset({"openai", "openai_responses", "anthropic", "gemini"})
 VALID_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
 VALID_PROXY_MODES: frozenset[str] = frozenset({"auto", "direct", "proxy"})
 
@@ -665,7 +676,10 @@ def match_custom_provider_in_text(
             tokens.add(raw_name)
             for part in re.split(r"[\s/()（）·\-]+", raw_name):
                 p = part.strip()
-                if len(p) >= 2 and p not in ("api", "custom", "official", "官方", "渠道", "中转"):
+                if len(p) >= 2 and p not in (
+                    "api", "custom", "official", "官方", "渠道", "中转",
+                    "claude", "gemini", "gpt", "openai", "anthropic", "google", "codex", "deepseek", "responses",
+                ):
                     tokens.add(p)
         for al in item.get("aliases") or []:
             al_s = str(al).strip().lower()

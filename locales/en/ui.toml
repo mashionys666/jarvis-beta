@@ -86,6 +86,9 @@ effort_xhigh = "Reasoning · Extra high"
 model_id = "Enter model ID"
 test_slot = "Test slot"
 
+[cockpit.providers]
+openai_responses = "OpenAI Responses (/v1/responses)"
+
 [cockpit.onboarding]
 network_probe = "Run an environment and network check"
 brain_title = "Step 1 · Connect an AI service"

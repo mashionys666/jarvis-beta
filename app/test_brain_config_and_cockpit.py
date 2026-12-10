@@ -111,7 +111,7 @@ class TestBrainConfigAndProtocols(unittest.TestCase):
         self.assertEqual(bc.get_provider_display_tag("agy", "claude-sonnet-5-5-medium", "high"), "Sonnet·M")
 
     def test_safe_dotenv_update_preserves_comments_and_other_vars(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             env_p = Path(td) / ".env"
             original = (
                 "# Top comment line\n"
@@ -221,7 +221,7 @@ class TestBrainConfigAndProtocols(unittest.TestCase):
         )
 
     def test_hot_reload_routing_and_natural_wechat_switching(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             cfg_p = Path(td) / ".brain_config.json"
             with (
                 mock.patch.object(bc, "BRAIN_CONFIG_FILE", cfg_p),
@@ -290,7 +290,7 @@ class TestBrainConfigAndProtocols(unittest.TestCase):
                     self.assertNotEqual(fb.provider, "codex")
 
     def test_custom_api_runner_vision_and_turn_memory(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             cfg_p = Path(td) / ".brain_config.json"
             img_p = Path(td) / "chart.png"
             # Minimal 1x1 PNG header bytes
@@ -333,7 +333,7 @@ class TestBrainConfigAndProtocols(unittest.TestCase):
 
 class TestCockpitAuthAndMicroServer(unittest.TestCase):
     def test_auth_pbkdf2_and_bruteforce_lockout(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             auth_p = Path(td) / ".cockpit_auth.json"
             mgr = CockpitAuthManager(auth_p, max_failed_attempts=5, lockout_sec=60.0)
             self.assertFalse(mgr.is_initialized())
@@ -383,7 +383,7 @@ class TestCockpitAuthAndMicroServer(unittest.TestCase):
             assert m is not None
             node_exe = shutil.which("node")
             if node_exe:
-                with tempfile.TemporaryDirectory() as td:
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                     js_file = Path(td) / "cockpit.js"
                     js_file.write_text(m.group(1), encoding="utf-8")
                     proc = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
@@ -408,7 +408,7 @@ class TestCockpitAuthAndMicroServer(unittest.TestCase):
         up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         up_thread.start()
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             auth_p = td_path / ".cockpit_auth.json"
             cfg_p = td_path / ".brain_config.json"

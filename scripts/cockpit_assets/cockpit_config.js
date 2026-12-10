@@ -796,6 +796,7 @@ function renderProvidersTab() {
             <label class="cfg-lbl">接口协议格式</label>
             <select class="cfg-sel" id="ec_protocol">
               <option value="openai" ${ec.protocol==='openai'?'selected':''}>OpenAI 兼容 (/chat/completions)</option>
+              <option value="openai_responses" ${ec.protocol==='openai_responses'?'selected':''}>${esc(uiT('providers.openai_responses'))}</option>
               <option value="anthropic" ${ec.protocol==='anthropic'?'selected':''}>Anthropic Claude 原生 (/v1/messages)</option>
               <option value="gemini" ${ec.protocol==='gemini'?'selected':''}>Google Gemini 原生 (:generateContent)</option>
             </select>
@@ -849,7 +850,7 @@ function renderProvidersTab() {
       <div class="cfg-row">
         <div style="display:flex;align-items:center;gap:7px;">
           <span class="d-name">${esc(cp.name)}</span>
-          <span class="tag blue">${esc(cp.protocol.toUpperCase())}</span>
+          <span class="tag blue">${esc(cp.protocol === 'openai_responses' ? 'OpenAI Responses' : cp.protocol.toUpperCase())}</span>
         </div>
         <span class="tag ${cp.enabled ? 'ok' : 'warn'}">${cp.enabled ? '已启用' : '已停用'}</span>
       </div>
