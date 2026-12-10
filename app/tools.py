@@ -139,8 +139,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="peer_send",
-        purpose="查看已配对管家，或按老板明确要求为指定管家准备待发正文。将 stage 输出原样作为回复最后一行，由桌面生成确认预览。",
-        command='py -3 scripts/peer_cli.py [list | stage --target "<管家名称或短号>" --text "<正文>"]',
+        purpose="查看已配对管家，准备待发消息草稿（stage），或在已有待发草稿且老板表达确认/取消时执行发送（confirm）或撤销（cancel）。将工具输出的标记原样保留在回复末尾交桌面处理。",
+        command='py -3 scripts/peer_cli.py [list | stage --target "<管家名称或短号>" --text "<正文>" | confirm | cancel]',
         tier="L2",
     ),
     AtomicTool(
@@ -196,7 +196,7 @@ PURPOSE_EN: dict[str, str] = {
     "cloud_standby_ctl": "Inspect or switch the cloud offline standby primary model (GLM with automatic DeepSeek failover; available only to the primary host butler).",
     "plan_schedule": _PLAN_PURPOSE_EN,
     "special_dates": _SPECIAL_DATES_PURPOSE_EN,
-    "peer_send": "List paired butlers or stage a draft for the specified recipient when explicitly requested. Return the stage output verbatim on the last line for the desktop confirmation preview.",
+    "peer_send": "List paired butlers, stage a draft for a recipient, or confirm/cancel the active pending draft when the user approves or aborts in conversation. Keep the emitted marker verbatim on the last line.",
     "timer_remind": "Minute-level countdowns, fixed-time alarms and recurring reminders (fills the gap of todo_manage handling day-level deadlines only), local and cloud 24h on-time pushes",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
     "skill_forge": "Propose proven day-to-day workflows for the boss to review, record hits on mounted skills, and save pitfalls for existing skills",
@@ -450,8 +450,8 @@ TOOL_SPECS = {
     "peer_send": ToolSpec(
         "scripts/peer_cli.py",
         ("管家互联", "Paired butlers"),
-        ("查询已配对管家，或按用户明确指示准备待发消息，交由桌面确认。", PURPOSE_EN["peer_send"]),
-        {"list": (), "stage": ("target", "text")},
+        ("查询已配对管家、准备待发消息草稿，或在已有待发草稿时按用户对话意图确认发送（confirm）或取消（cancel）。", PURPOSE_EN["peer_send"]),
+        {"list": (), "stage": ("target", "text"), "confirm": (), "cancel": ()},
         {"target": _KEYWORD, "text": _text("Message body to preview before sending.", limit=6000)},
         tier="L2",
     ),
@@ -1069,11 +1069,14 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
             "confirmation_required", f"{summary}。5 分钟内回复「确认 {code}」。",
             confirmation_required=True, confirmation_code=code, pending=True, summary=summary,
         )
-    if name == "peer_send" and action == "stage":
+    if name == "peer_send" and action in {"stage", "confirm", "cancel"}:
         marker = source.strip()
-        if marker.startswith("[PEER_SEND:") and marker.endswith("]") and "\n" not in marker:
+        if (
+            (marker.startswith("[PEER_SEND:") and marker.endswith("]"))
+            or marker in {"[PEER_CONFIRM]", "[PEER_CANCEL]"}
+        ) and "\n" not in marker:
             return _tool_result("confirmation_required", marker)
-        return _tool_result("error", "未能准备待发件。", output=output)
+        return _tool_result("error", "未能处理待发件指令。", output=output)
     return _tool_result(
         "success", "工具已执行。", output=output, returncode=process.returncode,
         tainted=read_only and (name, action) not in _TRUSTED_READ_ACTIONS,

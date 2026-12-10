@@ -1,4 +1,4 @@
-"""Regression suite for v0.9.5 diplomatic staging, model-footer PEER_SEND & pronoun confirmation."""
+"""Regression suite for v0.9.6 memory-continuous & LLM-tool-driven diplomatic drafts (zero hardcoded regex soup)."""
 
 from __future__ import annotations
 
@@ -10,11 +10,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from app import diplomat_orchestrator as diplomat
+from app import tools
 from core.identity import ensure_agent_identity, upsert_peer
 from core.peer_settings import save_relay_settings
 
 
-class DiplomatStagingAndConfirmTests(unittest.TestCase):
+class DiplomatMemoryAndToolConfirmTests(unittest.TestCase):
     def setUp(self) -> None:
         self.data_dir = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
         self.peer_dir = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
@@ -24,78 +25,92 @@ class DiplomatStagingAndConfirmTests(unittest.TestCase):
             friday["instance_id"], friday["pubkey_hex"], "星期五", "乐意", data_dir=self.data_dir
         )
         save_relay_settings("http://127.0.0.1:18443", False, data_dir=self.data_dir)
-        self.session = SimpleNamespace(pending_diplomat=None, recent_dialogue=[], recent_attachments=[])
+        self.ledger = mock.Mock()
+        self.session = SimpleNamespace(name="desktop", pending_diplomat=None, recent_dialogue=[], recent_attachments=[])
 
-    def test_exact_screenshot_flow_give_msg_then_send_to_it(self) -> None:
-        """Reproduces the exact screenshot: '给星期五发条消息，就说在测试' -> '发给它'."""
-        preview = asyncio.run(
-            diplomat.handle_diplomatic_turn(self.session, "给星期五发条消息，就说在测试", data_dir=self.data_dir)
+    def test_llm_tool_stage_above_model_footer_then_conversational_confirm_via_llm_tool(self) -> None:
+        """
+        End-to-end conversational flow without hardcoded regex enumeration:
+        1. LLM stages via peer_send(stage) with trailing '——Gemini 4 Hydrogen (Medium)' footer -> parsed & staged cleanly.
+        2. User replies '发给它' (or '改成明天见再看' etc.) -> regex pre-interceptor does NOT hijack with '没有找到这位管家';
+           instead returns None so LLM receives format_pending_diplomat_hint() + full conversation memory.
+        3. LLM calls peer_send(confirm) -> emits [PEER_CONFIRM] -> sends envelope & clears pending draft!
+        """
+        stage_res = tools.execute_structured_tool(
+            "peer_send", {"action": "stage", "target": "星期五", "text": "在测试"}, data_dir=self.data_dir
         )
-        self.assertIsInstance(preview, str)
-        self.assertIn("📤 待发件", preview)
-        self.assertIn("星期五", preview)
-        self.assertIn("正文：在测试", preview)
-        self.assertIsNotNone(self.session.pending_diplomat)
-        self.assertEqual(self.session.pending_diplomat["text"], "在测试")
-
-        with mock.patch.object(diplomat, "send_diplomatic_envelope", return_value={"wecom_delivered": True}) as send_mock:
-            sent = asyncio.run(
-                diplomat.handle_diplomatic_turn(self.session, "发给它", data_dir=self.data_dir)
-            )
-        send_mock.assert_called_once()
-        self.assertIn("已通过加密专线发往「星期五", sent)
-        self.assertIsNone(self.session.pending_diplomat)
-
-    def test_finish_peer_tool_proposal_parses_above_model_signature_footer(self) -> None:
-        """Reproduces '[PEER_SEND:...]\n——Gemini 4 Hydrogen (Medium)' leaking raw onto screen."""
-        llm_output = (
-            f"已备好发给「星期五」（{self.friday['short_id']}）的消息草稿，正文为「在测试」，确认后即可发出。\n"
-            f'[PEER_SEND:{{"target":"{self.friday["short_id"]}","text":"在测试"}}]\n'
+        self.assertEqual(stage_res["status"], "confirmation_required")
+        llm_turn1_output = (
+            f"已备好发给「星期五」（{self.friday['short_id']}）的消息草稿。\n"
+            f"{stage_res['message']}\n"
             "——Gemini 4 Hydrogen (Medium)"
         )
-        staged = diplomat.finish_peer_tool_proposal(self.session, llm_output, data_dir=self.data_dir)
-        self.assertIsNotNone(staged)
-        self.assertNotIn("[PEER_SEND:", staged)
-        self.assertIn("📤 待发件 · 收件管家：星期五", staged)
+        staged_card = diplomat.finish_peer_tool_proposal(self.session, llm_turn1_output, data_dir=self.data_dir)
+        self.assertIsNotNone(staged_card)
+        self.assertNotIn("[PEER_SEND:", staged_card)
+        self.assertIn("📤 待发件 · 收件管家：星期五", staged_card)
         self.assertIsNotNone(self.session.pending_diplomat)
 
-        # Confirming with diverse natural phrases ('发出去', '好的，发吧', '发给他') must all match
-        for phrase in ("发给它", "发给他", "发给她", "发出去", "好的，发吧", "确认", "send it"):
-            with self.subTest(phrase=phrase):
-                diplomat.finish_peer_tool_proposal(self.session, llm_output, data_dir=self.data_dir)
-                with mock.patch.object(diplomat, "send_diplomatic_envelope", return_value={"wecom_delivered": False}):
-                    res = asyncio.run(diplomat.handle_diplomatic_turn(self.session, phrase, data_dir=self.data_dir))
-                self.assertIn("已通过加密专线发往", res)
-                self.assertIsNone(self.session.pending_diplomat)
+        # Regex pre-interceptor MUST NOT hijack conversational replies ('发给它', '改成晚上见再发给它') into '没有找到这位管家'!
+        for natural_followup in ("发给它", "改成晚上八点见再发给它", "先别发给它，我再想想"):
+            with self.subTest(followup=natural_followup):
+                pre = asyncio.run(
+                    diplomat.handle_diplomatic_turn(
+                        self.session, natural_followup, data_dir=self.data_dir, ledger=self.ledger
+                    )
+                )
+                self.assertIsNone(pre, "Pre-interceptor must yield conversational follow-ups to the LLM!")
 
-    def test_natural_variants_and_non_peer_daily_chat_safety(self) -> None:
-        for text, expected_body in (
-            ("跟星期五说一声今晚晚点回", "今晚晚点回"),
-            ("帮我给星期五带句话，让她更新一下后台", "让她更新一下后台"),
-            ("转告星期五，就说云端已升级", "云端已升级"),
-        ):
-            with self.subTest(text=text):
-                res = asyncio.run(diplomat.handle_diplomatic_turn(self.session, text, data_dir=self.data_dir))
-                self.assertIn(f"正文：{expected_body}", res)
+        # Live pending draft state is injected into the LLM's context
+        hint = diplomat.format_pending_diplomat_hint(self.session)
+        self.assertIn("星期五", hint)
+        self.assertIn("在测试", hint)
+        self.assertIn("peer_send confirm", hint)
 
-        # Daily non-peer conversation ('跟你说一下我的计划' or '给张三发封邮件说改好了') must NOT hijack into '没有找到这位管家'
-        self.session.pending_diplomat = None
-        self.assertIsNone(
-            asyncio.run(diplomat.handle_diplomatic_turn(self.session, "跟你说一下我的计划", data_dir=self.data_dir))
+        # LLM understands '发给它' and invokes peer_send(action='confirm') (blocked if tainted!)
+        blocked = tools.execute_structured_tool(
+            "peer_send", {"action": "confirm"}, tainted=True, data_dir=self.data_dir
         )
-        self.assertIsNone(
-            asyncio.run(diplomat.handle_diplomatic_turn(self.session, "告诉导师一声论文初稿改好了", data_dir=self.data_dir))
+        self.assertEqual(blocked["status"], "blocked")
+
+        confirm_res = tools.execute_structured_tool(
+            "peer_send", {"action": "confirm"}, tainted=False, data_dir=self.data_dir
         )
+        self.assertEqual(confirm_res["status"], "confirmation_required")
+        self.assertEqual(confirm_res["message"], "[PEER_CONFIRM]")
 
-    def test_pronoun_delivery_without_pending_resolves_recent_peer_or_guides_cleanly(self) -> None:
-        fresh = SimpleNamespace(pending_diplomat=None, recent_dialogue=[], recent_attachments=[])
-        msg = asyncio.run(diplomat.handle_diplomatic_turn(fresh, "把测试结果发给它", data_dir=self.data_dir))
-        self.assertEqual(msg, "请指明要发给哪位已配对管家（例如：发给星期五）。")
+        with mock.patch.object(diplomat, "send_diplomatic_envelope", return_value={"wecom_delivered": True}) as send_mock:
+            final_reply = diplomat.finish_peer_tool_proposal(
+                self.session, f"好的，马上发出。\n{confirm_res['message']}\n——Gemini 4 Hydrogen (Medium)", data_dir=self.data_dir
+            )
+        send_mock.assert_called_once()
+        self.assertIn("已通过加密专线发往「星期五", final_reply)
+        self.assertIsNone(self.session.pending_diplomat)
 
-        fresh.recent_dialogue.append(("星期五在不在线", "星期五当前在线。"))
-        staged = asyncio.run(diplomat.handle_diplomatic_turn(fresh, "把测试结果发给它", data_dir=self.data_dir))
-        self.assertIn("📤 待发件 · 收件管家：星期五", staged)
-        self.assertEqual(fresh.pending_diplomat["text"], "把测试结果")
+    def test_pronoun_without_pending_defers_to_llm_instead_of_false_unpaired_error(self) -> None:
+        """'把刚才那段发给它' without pending draft yields None to the LLM (which remembers who '它' is!) rather than '没有找到这位管家'."""
+        res = asyncio.run(
+            diplomat.handle_diplomatic_turn(self.session, "把刚才那段发给它", data_dir=self.data_dir, ledger=self.ledger)
+        )
+        self.assertIsNone(res)
+
+    def test_fast_confirm_and_cancel_persist_to_dialogue_and_context_ledger(self) -> None:
+        staged = asyncio.run(
+            diplomat.handle_diplomatic_turn(
+                self.session, "发给星期五：今晚七点开会", data_dir=self.data_dir, ledger=self.ledger
+            )
+        )
+        self.assertIn("📤 待发件", staged)
+        self.assertEqual(len(self.session.recent_dialogue), 1)
+        self.assertEqual(self.ledger.append_turn.call_count, 1)
+
+        with mock.patch.object(diplomat, "send_diplomatic_envelope", return_value={"wecom_delivered": False}):
+            sent = asyncio.run(
+                diplomat.handle_diplomatic_turn(self.session, "发吧", data_dir=self.data_dir, ledger=self.ledger)
+            )
+        self.assertIn("已通过加密专线发往", sent)
+        self.assertEqual(len(self.session.recent_dialogue), 2)
+        self.assertEqual(self.ledger.append_turn.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -107,7 +107,7 @@ from core.skill_registry import is_skill_lit  # noqa: E402
 from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
 from core.triage_guard import extract_trusted_header, extract_unpasted_text  # noqa: E402
-from app.diplomat_orchestrator import GenerationPlan, finish_generation, finish_peer_tool_proposal, handle_diplomatic_turn  # noqa: E402
+from app.diplomat_orchestrator import GenerationPlan, finish_generation, finish_peer_tool_proposal, format_pending_diplomat_hint, handle_diplomatic_turn  # noqa: E402
 from core.isolation_guard import (  # noqa: E402
     DEFAULT_RING0_MANIFEST_PATH,
     Ring0IntegrityGuard,
@@ -935,11 +935,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                 ch.recent_attachments = [(ts, p) for ts, p in ch.recent_attachments if now_att - ts <= 600 and p.is_file()]
                 if attachments:
                     ch.recent_attachments = (ch.recent_attachments + [(now_att, p) for p in attachments if p.is_file()])[-4:]
-                diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments)
+                diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments, ledger_fn=lambda: None if is_fullscreen_or_game_active()[0] else self._ensure_ledger())
                 if isinstance(diplomatic, str):
                     ch.last_active = time.monotonic()
-                    on_done(diplomatic)
-                    return
+                    return on_done(diplomatic)
                 if isinstance(diplomatic, GenerationPlan):
                     scope_prompt = control_text = diplomatic.request
                     user_utterance = diplomatic.prompt
@@ -1327,8 +1326,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                     unlit_hint = build_unlit_skill_hint(user_utterance or text)
                 except Exception:
                     unlit_hint = ""
-                if unlit_hint:
-                    drawer_prefetch_ctx = f"{drawer_prefetch_ctx}\n{unlit_hint}".strip()
+                if extra_hint := "\n".join(filter(None, (unlit_hint, format_pending_diplomat_hint(ch)))):
+                    drawer_prefetch_ctx = f"{drawer_prefetch_ctx}\n{extra_hint}".strip()
 
                 core_snap = {} if game_active else _snapshot_core_files(self._ring0_guard)
 
@@ -1448,8 +1447,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                         "请在本机桌面用 /evolve 描述修改，审计通过后即可确认合入。"
                     )
 
-                if not (tainted_turn or touched_core or diplomatic) and (staged := finish_peer_tool_proposal(ch, full_reply)):
-                    return on_done(staged)
+                if not (tainted_turn or touched_core or diplomatic) and (staged := await asyncio.to_thread(finish_peer_tool_proposal, ch, full_reply)):
+                    full_reply = staged
 
                 disclosure_line = ""
                 if explicit_requested_mode and not is_route_matching_mode(actual_route, explicit_requested_mode):

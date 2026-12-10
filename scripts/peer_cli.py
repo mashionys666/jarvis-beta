@@ -21,7 +21,7 @@ def register_peer_commands(sub) -> None:
     identity.set_defaults(peer_handler=_identity)
 
     peers = sub.add_parser("peer", help="Pair and manage trusted butlers").add_subparsers(dest="peer_action", required=True)
-    _register_peer_actions(peers, ("list", "stage", "pair-create", "pair-claim", "remove", "reset-relay-key"))
+    _register_peer_actions(peers, ("list", "stage", "confirm", "cancel", "pair-create", "pair-claim", "remove", "reset-relay-key"))
 
     tenants = sub.add_parser("tenant", help="Manage the private WeCom tenant registry").add_subparsers(dest="tenant_action", required=True)
     for action in ("add", "list", "remove"):
@@ -91,6 +91,12 @@ def _peer(args) -> int:
 
         print(build_peer_tool_proposal(args.target, args.text, data_dir=args.data_dir))
         return 0
+    if args.peer_action == "confirm":
+        print("[PEER_CONFIRM]")
+        return 0
+    if args.peer_action == "cancel":
+        print("[PEER_CANCEL]")
+        return 0
     if args.peer_action == "remove":
         return _print({"removed": remove_peer(args.instance_id, data_dir=args.data_dir)})
     if args.peer_action == "reset-relay-key":
@@ -127,9 +133,9 @@ def _tenant(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="List paired butlers or propose a local draft")
+    parser = argparse.ArgumentParser(description="List paired butlers or propose/confirm a local draft")
     commands = parser.add_subparsers(dest="peer_action", required=True)
-    _register_peer_actions(commands, ("list", "stage"), local_only=True)
+    _register_peer_actions(commands, ("list", "stage", "confirm", "cancel"), local_only=True)
     args = parser.parse_args(argv)
     try:
         return args.peer_handler(args)

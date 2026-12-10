@@ -25,30 +25,9 @@ from core.triage_guard import extract_trusted_header, extract_trusted_project_pa
 
 _CONFIRM = {"发吧", "确认发送", "发送", "send", "confirm send"}
 _CANCEL = {"取消", "算了", "cancel"}
-_CONFIRM_RE = re.compile(
-    r"^(?:发(?:吧|送|出去(?:吧)?|出(?:吧)?|过去(?:吧)?|给(?:他|她|它|对方)(?:吧)?)?"
-    r"|转给(?:他|她|它|对方)(?:吧)?"
-    r"|确认(?:发送)?|确定(?:发送)?|立即发送|马上发(?:吧|送)?"
-    r"|(?:好(?:的)?|行|可以|没问题|嗯|ok|yes)[，,\s]*(?:发(?:吧|送|出去|过去|给(?:他|她|它|对方))?|确认(?:发送)?)"
-    r"|send(?:\s+it|\s+now)?|confirm(?:\s+send)?)$",
-    re.I,
-)
-_CANCEL_RE = re.compile(
-    r"^(?:取消(?:发送)?|算了|不发了?|别发了?|不用发了?|先不发了?|撤回|作废|cancel|abort|don't\s+send)$",
-    re.I,
-)
-_PRONOUN_TARGET_RE = re.compile(r"^(?:他|她|它|对方|那位管家|这位管家|这个管家|him|her|it|them)$", re.I)
+_PRONOUN_QUERY = frozenset({"他", "她", "它", "对方", "him", "her", "it", "them"})
 _CONSULT = re.compile(r"^(?:请)?(?:帮我)?\s*(?:让|请)\s*(?P<target>.+?)\s*(?:帮我)?(?:问问|代问|问)\s*(?P<body>.+)$")
 _TEXT_DELIVERY = re.compile(r"^(?:请|帮我)?\s*(?:转发给|转交给|发送给|发给|转告)\s*(?P<target>[^:：]+)[：:]\s*(?P<body>.+)$")
-_GIVE_MSG_DELIVERY = re.compile(
-    r"^(?:请)?(?:帮我)?\s*(?:给|向|跟|对)\s*(?P<target>.+?)\s*"
-    r"(?:发(?:一?[条个份段])?(?:消息|信息|微信|信|话)|带(?:一?[句个段])?话|留(?:一?[句个条])?(?:言|话)|说(?:一?声|一?下)|讲(?:一?声|一?下))"
-    r"\s*(?:[，,。；;：:\s]+)?(?:(?:就|直|便)?说(?:一声)?[，,：:\s]*)?(?P<body>.+)$"
-)
-_TELL_DELIVERY = re.compile(
-    r"^(?:请)?(?:帮我)?\s*(?:转告|告诉|通知)\s*(?P<target>.+?)\s*(?:一声|一下)?"
-    r"(?:[，,：:\s]+(?:(?:就|直)?说[，,：:\s]*)?|(?:说[，,：:\s]*))(?P<body>.+)$"
-)
 _DELIVERY = re.compile(r"^(?P<body>.*?)\s*(?:转发给|转交给|发送给|发给|传给|转给)\s*(?P<target>.+?)\s*$")
 _EN_DELIVERY = re.compile(r"^(?:please\s+)?send\s+(?P<body>.+?)\s+to\s+(?P<target>.+)$", re.I)
 _GENERATE = re.compile(r"(?:生成|制作|做(?:个|一|份)|写(?:个|一|份)|整理|汇总|总结|绘制|绘图|画(?:个|一|张)|起草|create|generate|draft|summari[sz]e|make\b)", re.I)
@@ -82,20 +61,16 @@ def _target_name(query: str) -> str:
     return re.sub(r"^(?:他|她|对方)的\s*", "", query.strip(" .。!?！？"))
 
 
-def _intent(header: str) -> tuple[str, str, str, bool, bool] | None:
+def _intent(header: str) -> tuple[str, str, str, bool] | None:
     if _NEGATED.search(header):
         return None
     if match := _CONSULT.fullmatch(header):
-        return "CONSULT", _target_name(match["target"]), match["body"].strip(), False, False
+        return "CONSULT", _target_name(match["target"]), match["body"].strip(), False
     if match := _TEXT_DELIVERY.fullmatch(header):
-        return "DELIVER", _target_name(match["target"]), match["body"].strip(), False, False
-    if match := (_GIVE_MSG_DELIVERY.fullmatch(header) or _TELL_DELIVERY.fullmatch(header)):
-        body = match["body"].strip(" ，,。；;")
-        if body:
-            return "DELIVER", _target_name(match["target"]), body, bool(_GENERATE.search(body)), True
+        return "DELIVER", _target_name(match["target"]), match["body"].strip(), False
     if match := _DELIVERY.fullmatch(header) or _EN_DELIVERY.fullmatch(header):
         text = match["body"].strip(" ，,。；;")
-        return "DELIVER", _target_name(match["target"]), text, bool(_GENERATE.search(text)), False
+        return "DELIVER", _target_name(match["target"]), text, bool(_GENERATE.search(text))
     return None
 
 
@@ -233,25 +208,81 @@ def build_peer_tool_proposal(target: str, text: str, *, data_dir=None) -> str:
 
 _FOOTER_SIG_RE = re.compile(r"^(?:——|--|—)\s*\S.*$")
 _INLINE_PROPOSAL_RE = re.compile(r"\[PEER_SEND:(\{[^\r\n]*?\})\]")
+_CONFIRM_MARKER = "[PEER_CONFIRM]"
+_CANCEL_MARKER = "[PEER_CANCEL]"
+
+
+def format_pending_diplomat_hint(session) -> str:
+    pending = getattr(session, "pending_diplomat", None)
+    if not isinstance(pending, dict):
+        return ""
+    if float(pending.get("expires") or 0.0) < time.monotonic():
+        session.pending_diplomat = None
+        return ""
+    peer = pending.get("peer") or {}
+    att = pending.get("file_path")
+    att_note = f"，附件：《{Path(att).name}》" if att else ""
+    body_note = f"，正文：「{str(pending.get('text') or '')[:200]}」" if pending.get("text") else ""
+    return (
+        f"[当前会话待发管家草稿：收件管家「{peer.get('agent_name', '')} ({peer.get('short_id', '')})」{att_note}{body_note}。\n"
+        "若用户本轮表达确认发出（如“发给它/发过去/好/确认”），请调用 peer_send confirm（或在回复末行保留 [PEER_CONFIRM]）；"
+        "若要求修改内容，请按新内容调用 peer_send stage 更新草稿；若放弃发送则调用 peer_send cancel（保留 [PEER_CANCEL]）。]"
+    )
+
+
+def confirm_pending_diplomat_sync(session, *, data_dir=None) -> str:
+    pending = getattr(session, "pending_diplomat", None)
+    if not isinstance(pending, dict):
+        return "当前没有待确认的发件草稿。"
+    if pending["expires"] < time.monotonic():
+        session.pending_diplomat = None
+        return "待发件已过期，请重新发起。"
+    peer = pending["peer"]
+    current = resolve_peer_by_name(peer["instance_id"], data_dir=data_dir)
+    if current is None or current["pubkey_hex"] != peer["pubkey_hex"]:
+        session.pending_diplomat = None
+        return "收件管家已移除，请重新配对。"
+    try:
+        client = PeerRelayClient(data_dir=data_dir)
+        if client.url != pending["relay_url"]:
+            session.pending_diplomat = None
+            return "中继地址已变更，请重新预览待发件。"
+        result = send_diplomatic_envelope(pending["envelope"], data_dir=data_dir, relay_url=client.url)
+    except PeerRelayError as exc:
+        return f"待发件仍保留，发送未确认：{exc}"
+    session.pending_diplomat = None
+    destination = f"「{peer['agent_name']} · {peer['short_id']}」"
+    if result.get("wecom_delivered") is True:
+        return f"已通过加密专线发往{destination}。对方微信已送达，桌面端上线后同步。"
+    return f"已通过加密专线发往{destination}的桌面收件箱。"
 
 
 def finish_peer_tool_proposal(session, output: str, *, data_dir=None) -> str | None:
-    if _PROPOSAL_PREFIX not in output:
+    has_send = _PROPOSAL_PREFIX in output
+    has_confirm = _CONFIRM_MARKER in output
+    has_cancel = _CANCEL_MARKER in output
+    if not (has_send or has_confirm or has_cancel):
         return None
     non_empty = [ln.strip() for ln in output.splitlines() if ln.strip()]
     while non_empty and _FOOTER_SIG_RE.match(non_empty[-1]):
         non_empty.pop()
-    marker = ""
-    if non_empty and non_empty[-1].startswith(_PROPOSAL_PREFIX) and non_empty[-1].endswith("]"):
-        marker = non_empty[-1]
+    for ln in reversed(non_empty):
+        if ln == _CONFIRM_MARKER:
+            return confirm_pending_diplomat_sync(session, data_dir=data_dir)
+        if ln == _CANCEL_MARKER:
+            session.pending_diplomat = None
+            return "待发件已取消。"
+        if ln.startswith(_PROPOSAL_PREFIX) and ln.endswith("]"):
+            marker = ln
+            break
     else:
-        for ln in reversed(non_empty):
-            if ln.startswith(_PROPOSAL_PREFIX) and ln.endswith("]"):
-                marker = ln
-                break
-        if not marker:
-            if m := _INLINE_PROPOSAL_RE.search(output):
-                marker = m.group(0)
+        if has_confirm:
+            return confirm_pending_diplomat_sync(session, data_dir=data_dir)
+        if has_cancel:
+            session.pending_diplomat = None
+            return "待发件已取消。"
+        m = _INLINE_PROPOSAL_RE.search(output)
+        marker = m.group(0) if m else ""
     if not marker or len(marker) > 6 * TEXT_LIMIT + 512:
         return None
     try:
@@ -264,23 +295,28 @@ def finish_peer_tool_proposal(session, output: str, *, data_dir=None) -> str | N
     return stage_peer_delivery(session, proposal["target"], proposal["text"], data_dir=data_dir)
 
 
-def _resolve_pronoun_peer(session, *, data_dir=None) -> dict | None:
-    turns = (getattr(session, "recent_dialogue", None) or ())[-2:]
-    if turns:
-        recent_blob = "\n".join(f"{u}\n{a}" for u, a in turns).casefold()
-        matched: list[dict] = []
-        for peer in list_peers(data_dir):
-            aliases = {a.casefold() for a in (*peer_name_aliases(peer), peer.get("short_id", "")) if a and len(a.strip()) >= 2}
-            if any(alias in recent_blob for alias in aliases):
-                matched.append(peer)
-        if len(matched) == 1:
-            return matched[0]
-    last_info = getattr(session, "last_diplomat_peer", None)
-    if isinstance(last_info, tuple) and len(last_info) == 2 and (time.monotonic() - float(last_info[0])) <= 600:
-        cand = last_info[1]
-        if isinstance(cand, dict) and cand.get("instance_id"):
-            return resolve_peer_by_name(cand["instance_id"], data_dir=data_dir)
-    return None
+def _record_diplomatic_memory(session, user_text: str, reply_text: str, ledger=None, ledger_fn=None) -> str:
+    dialogue = getattr(session, "recent_dialogue", None)
+    if isinstance(dialogue, list):
+        dialogue.append((user_text, reply_text))
+        del dialogue[:-3]
+    try:
+        active_ledger = ledger if ledger is not None else (ledger_fn() if callable(ledger_fn) else None)
+    except Exception:
+        active_ledger = None
+    if active_ledger is not None:
+        try:
+            active_ledger.append_turn(
+                origin="local",
+                channel=str(getattr(session, "name", "desktop") or "desktop"),
+                engine="diplomat",
+                model="diplomat",
+                user_text=user_text,
+                assistant_text=reply_text,
+            )
+        except Exception:
+            pass
+    return reply_text
 
 
 def _generation_plan(peer: dict, text: str, data_dir: Path, relay_url: str, *, purpose: str = "") -> GenerationPlan:
@@ -330,76 +366,57 @@ def reply_from_owner_task(task: dict, *, data_dir, relay_url: str) -> None:
             close_consult(reply_to, data_dir=data_dir)
 
 
-async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] | None = None, *, data_dir=None) -> str | GenerationPlan | None:
+async def handle_diplomatic_turn(
+    session, prompt: str, attachments: list[Path] | None = None, *, data_dir=None, ledger=None, ledger_fn=None
+) -> str | GenerationPlan | None:
+    def _mem(reply_txt: str) -> str:
+        return _record_diplomatic_memory(session, header, reply_txt, ledger=ledger, ledger_fn=ledger_fn)
+
     header = extract_trusted_header(prompt)
-    command = header.strip(" .。!！?？~～").casefold()
+    command = header.strip(" .。!！").casefold()
     pending = getattr(session, "pending_diplomat", None)
-    if pending and (command in _CANCEL or _CANCEL_RE.fullmatch(command)):
+    has_active_pending = isinstance(pending, dict) and float(pending.get("expires") or 0.0) >= time.monotonic()
+    if pending and command in _CANCEL:
         session.pending_diplomat = None
-        return "待发件已取消。"
-    if pending and (command in _CONFIRM or _CONFIRM_RE.fullmatch(command)):
-        if pending["expires"] < time.monotonic():
-            session.pending_diplomat = None
-            return "待发件已过期，请重新发起。"
-        peer = pending["peer"]
-        current = resolve_peer_by_name(peer["instance_id"], data_dir=data_dir)
-        if current is None or current["pubkey_hex"] != peer["pubkey_hex"]:
-            session.pending_diplomat = None
-            return "收件管家已移除，请重新配对。"
-        try:
-            client = PeerRelayClient(data_dir=data_dir)
-            if client.url != pending["relay_url"]:
-                session.pending_diplomat = None
-                return "中继地址已变更，请重新预览待发件。"
-            result = await asyncio.to_thread(send_diplomatic_envelope, pending["envelope"], data_dir=data_dir, relay_url=client.url)
-        except PeerRelayError as exc:
-            return f"待发件仍保留，发送未确认：{exc}"
-        session.pending_diplomat = None
-        destination = f"「{peer['agent_name']} · {peer['short_id']}」"
-        if result.get("wecom_delivered") is True:
-            return f"已通过加密专线发往{destination}。对方微信已送达，桌面端上线后同步。"
-        return f"已通过加密专线发往{destination}的桌面收件箱。"
+        return _mem("待发件已取消。")
+    if pending and command in _CONFIRM:
+        reply_txt = await asyncio.to_thread(confirm_pending_diplomat_sync, session, data_dir=data_dir)
+        return _mem(reply_txt)
 
     if reply := parse_diplomatic_reply(header):
         try:
             consult = find_open_consult(reply[0], data_dir=data_dir)
             if not consult:
-                return "当前没有匹配的待回复代问。"
+                return _mem("当前没有匹配的待回复代问。")
             await asyncio.to_thread(_send_consult_reply, consult["from_id"], consult["msg_id"], reply[1], data_dir=data_dir)
         except PeerRelayError as exc:
             if exc.status == 409:
                 close_consult(consult["msg_id"], data_dir=data_dir)
-                return "这条代问已结案。"
-            return f"回信未送达：{exc}"
+                return _mem("这条代问已结案。")
+            return _mem(f"回信未送达：{exc}")
         except ValueError as exc:
-            return f"回信未送达：{exc}"
-        return f"已向「{consult['from_name']} · {consult['from_id'][-7:]}」转达回信。"
+            return _mem(f"回信未送达：{exc}")
+        return _mem(f"已向「{consult['from_name']} · {consult['from_id'][-7:]}」转达回信。")
 
     intent = _intent(header)
     if intent is None:
         return None
-    kind, query, text, generate, soft_target = intent
-    if not query:
+    kind, query, text, generate = intent
+    if not query or query.casefold() in _PRONOUN_QUERY:
         return None
     try:
         if _is_self_target(query, data_dir=data_dir):
             return None
-        if _PRONOUN_TARGET_RE.fullmatch(query):
-            peer = _resolve_pronoun_peer(session, data_dir=data_dir)
-            if peer is None:
-                return "请指明要发给哪位已配对管家（例如：发给星期五）。"
-            purpose = ""
-        else:
-            peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
-            if peer is None:
-                try:
-                    peer = _require_peer(query, data_dir=data_dir)
-                except ValueError:
-                    if soft_target and "管家" not in query:
-                        return None
-                    raise
+        peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
+        if peer is None:
+            try:
+                peer = _require_peer(query, data_dir=data_dir)
+            except ValueError as exc:
+                if has_active_pending and "没有找到这位管家" in str(exc):
+                    return None
+                raise
     except (OSError, ValueError) as exc:
-        return str(exc)
+        return _mem(str(exc))
     try:
         paths = attachments or [Path(path) for path in extract_trusted_project_paths(prompt)]
         recalled_path = None
@@ -410,7 +427,7 @@ async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] |
         recent = _recent_delivery(session, text, purpose) if kind == "DELIVER" and recalled_path is None else None
         relay_url = PeerRelayClient(data_dir=data_dir).url
         if len(paths) > 1:
-            return "每次可转交一份附件。请选一份或压缩成 ZIP。"
+            return _mem("每次可转交一份附件。请选一份或压缩成 ZIP。")
         if generate and recent is None and not paths:
             return _generation_plan(peer, text, get_identity_data_dir(data_dir), relay_url, purpose=purpose)
         if recent is not None:
@@ -418,8 +435,9 @@ async def handle_diplomatic_turn(session, prompt: str, attachments: list[Path] |
         elif purpose:
             text = f"处理要求：{purpose}\n\n{text}".strip()
         if not paths and (not text or re.fullmatch(r"(?:把|将)?(?:这|该|那)(?:张|个|份|些)?(?:图(?:片)?|文件|附件|资料)?", text)):
-            return "请附上要转交的文件，或直接说要转达的正文。"
-        body = text if not paths or kind == "CONSULT" or purpose or soft_target or recent is not None or _TEXT_DELIVERY.fullmatch(header) else ""
-        return _stage(session, peer, kind, body, data_dir=data_dir, relay_url=relay_url, file_path=paths[0] if paths else None)
+            return _mem("请附上要转交的文件，或直接说要转达的正文。")
+        body = text if not paths or kind == "CONSULT" or purpose or recent is not None or _TEXT_DELIVERY.fullmatch(header) else ""
+        staged_txt = _stage(session, peer, kind, body, data_dir=data_dir, relay_url=relay_url, file_path=paths[0] if paths else None)
+        return _mem(staged_txt)
     except (OSError, ValueError, PeerRelayError) as exc:
-        return f"暂未备好待发件：{exc}"
+        return _mem(f"暂未备好待发件：{exc}")
