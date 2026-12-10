@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -277,6 +278,12 @@ def render_tool_schema(
         return "\n".join(lines)
     exposed = _available_tools()
     disabled = _disabled_tools()
+    has_py_launcher = bool(shutil.which("py"))
+    cli_py = "py -3"
+    if not has_py_launcher:
+        resolved_py = find_python_cli()
+        if resolved_py:
+            cli_py = f'"{resolved_py}" -3' if Path(resolved_py).stem.lower() == "py" else f'"{resolved_py}"'
     lines = ["[Available atomic tools (compose them yourself from the boss's intent)]" if en else "【可用原子工具（由你根据口语意图自主组合编排）】"]
     pruned = False
     for t in ATOMIC_TOOLS:
@@ -289,6 +296,8 @@ def render_tool_schema(
         command = t.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.session_ctl", "app/session_ctl.py")
         command = re.sub(r"(?<=py -3 )((?:app|scripts|core)/[a-z_]+\.py)\b",
                          lambda match: f'"{(_ROOT / match[1]).resolve()}"', command)
+        if cli_py != "py -3":
+            command = re.sub(r"\bpy -3\b", lambda _: cli_py, command)
         lines.append(f"- {t.name}: {purpose} -> `{command}`")
     if pruned:
         if en:
@@ -703,6 +712,21 @@ def _api_tool_names(data_dir: Path | str | None = None) -> set[str]:
     return (TOOL_SPECS.keys() & (BASE_LOCAL_TOOLS | _available_tools(data_dir))) - _disabled_tools(data_dir)
 
 
+def _paired_peer_aliases(data_dir: Path | str | None = None) -> tuple[str, ...]:
+    try:
+        from core.identity import peer_name_aliases
+
+        peers = list_peers(data_dir)
+        return tuple(dict.fromkeys(
+            alias
+            for peer in peers if isinstance(peer, dict)
+            for alias in (*peer_name_aliases(peer), str(peer.get("short_id") or "").strip())
+            if alias
+        ))
+    except (AttributeError, OSError, ValueError):
+        return ()
+
+
 def get_api_tool_schemas(
     lang: str | None = None, *, format: str = "openai", data_dir: Path | str | None = None,
     user_text: str = "", retry_round: int = 0,
@@ -712,7 +736,10 @@ def get_api_tool_schemas(
         raise ValueError("Unsupported tool schema format")
     en = _eff_lang(lang) == "en"
     schemas = []
-    exposed = prune_api_tools_for_turn(user_text, _api_tool_names(data_dir), retry_round=retry_round)
+    exposed = prune_api_tools_for_turn(
+        user_text, _api_tool_names(data_dir), retry_round=retry_round,
+        peer_names=_paired_peer_aliases(data_dir),
+    )
     for name in sorted(exposed):
         tool = TOOL_SPECS[name]
         actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}
@@ -724,8 +751,9 @@ def get_api_tool_schemas(
             "type": "object",
             "properties": {"action": _enum(action_desc, *actions), **deepcopy(tool.fields)},
             "required": [] if name in _DEFAULT_ACTIONS else ["action"],
-            "additionalProperties": False,
         }
+        if format != "gemini":
+            params["additionalProperties"] = False
         definition = {"name": name, "description": tool.description[int(en)], "parameters": params}
         if format == "openai":
             schemas.append({"type": "function", "function": definition})

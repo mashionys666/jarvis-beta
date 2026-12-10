@@ -716,20 +716,36 @@ class CustomApiRunner:
             effort=str(getattr(route, "effort", "medium") or "medium"),
             timeout_sec=110.0,
         )
-        if spec["protocol"] in {"openai", "openai_responses", "anthropic"}:
-            request_fields = {key: value for key, value in inference.items()
-                              if key not in {"use_proxy", "timeout_sec"}}
-            url, headers, payload = _bc.build_protocol_request(**request_fields)
+        if spec["protocol"] in {"openai", "openai_responses", "anthropic", "gemini"}:
+            async def _run_loop_for_proto(active_proto: str) -> str:
+                proto_inf = {**inference, "protocol": active_proto}
+                request_fields = {key: value for key, value in proto_inf.items()
+                                  if key not in {"use_proxy", "timeout_sec"}}
+                url, headers, payload = _bc.build_protocol_request(**request_fields)
 
-            def send(request: dict) -> str | Mapping:
-                return _bc.execute_protocol_call_sync(**inference, tool_request=(url, headers, request))[0]
+                def send(request: dict) -> str | Mapping:
+                    return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request))[0]
 
-            clean_reply = await run_api_tool_loop(
-                send, payload, endpoint=url, protocol=spec["protocol"],
-                user_text=prompt if user_text is None else user_text,
-                tainted=tainted or bool(attachments), on_status=on_progress,
-                retry_round=retry_round, allow_tools=allow_tools,
-            )
+                return await run_api_tool_loop(
+                    send, payload, endpoint=url, protocol=active_proto,
+                    user_text=prompt if user_text is None else user_text,
+                    tainted=tainted or bool(attachments), on_status=on_progress,
+                    retry_round=retry_round, allow_tools=allow_tools,
+                )
+
+            try:
+                clean_reply = await _run_loop_for_proto(spec["protocol"])
+            except Exception as exc:
+                low_model = (spec["model"] or "").strip().lower()
+                can_upgrade_responses = (
+                    spec["protocol"] == "openai"
+                    and low_model.startswith(("gpt-5", "gpt-6", "codex", "glm-"))
+                    and "api.openai.com" not in (spec["base_url"] or "https://api.openai.com").lower()
+                    and bool(re.search(r"\bHTTP\s+(?:400|404|405|502|504)\b", str(exc)))
+                )
+                if not can_upgrade_responses:
+                    raise
+                clean_reply = await _run_loop_for_proto("openai_responses")
         else:
             reply, _ms = await asyncio.to_thread(_bc.execute_protocol_call_sync, **inference)
             clean_reply = plain_api_reply(str(reply))

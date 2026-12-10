@@ -30,7 +30,7 @@ from core.file_store import atomic_write_text
 from core.persona import compile_persona, resolve_backend_detic
 from core.i18n import get_lang
 from core.isolation_guard import Ring0IntegrityGuard
-from core.paths import ROOT_DIR, get_dashboard_dir, get_data_dir, get_memory_dir, require_plain_path, safe_project_workspace_dirs
+from core.paths import ROOT_DIR, find_python_cli, get_dashboard_dir, get_data_dir, get_memory_dir, require_plain_path, safe_project_workspace_dirs
 from core.settings import get_setting
 from core.skill_governance import compute_scope_skill_index_hash, ensure_butler_runtime_isolated
 from core.toolchain import refresh_windows_path_env
@@ -134,6 +134,18 @@ def _codex_persona_args(model: str) -> list[str]:
         "-c", 'personality="none"', "-c", 'service_tier="priority"',
         "-c", f"developer_instructions={instructions}", *codex_windows_exec_args(),
     ]
+
+
+def _prepend_python_dir_to_env(env: dict[str, str]) -> None:
+    try:
+        py_cli = find_python_cli()
+        if py_cli:
+            py_dir = str(Path(py_cli).resolve().parent)
+            if Path(py_dir).is_dir():
+                cur_path = env.get("PATH") or ""
+                env["PATH"] = f"{py_dir}{os.pathsep}{cur_path}" if cur_path else py_dir
+    except Exception:
+        pass
 
 
 class AgyRunner:
@@ -285,6 +297,7 @@ class AgyRunner:
         proxy_env = _b.resolve_working_proxy_env(os.environ)
         child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
         child_env["JARVIS_DATA_DIR"] = str(data_dir)
+        _prepend_python_dir_to_env(child_env)
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
         if active_guard is not None:
@@ -541,6 +554,10 @@ class CodexRunner:
             "workspace-write",
             "-c",
             effort_cfg,
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            'shell_environment_policy.inherit="all"',
             *_codex_persona_args(route.model or "codex"),
             "-C",
             str(cwd),
@@ -550,6 +567,9 @@ class CodexRunner:
         if route.model:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
+        data_dir = get_data_dir(auto_bootstrap=False)
+        if data_dir.exists() and not data_dir.is_relative_to(cwd):
+            extra_dirs.append(str(data_dir))
         if not project_dirs and _b.THESIS_DIR.exists():
             extra_dirs.append(str(_b.THESIS_DIR))
         for p in attachments:
@@ -570,7 +590,8 @@ class CodexRunner:
         # 强制通过 isolation_guard 剥离 .env 全部后台机密，并在 WinJobProcessGuard 进程树围栏内执行
         proxy_env = _b.resolve_working_proxy_env(os.environ)
         child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
-        child_env["JARVIS_DATA_DIR"] = str(get_data_dir(auto_bootstrap=False))
+        child_env["JARVIS_DATA_DIR"] = str(data_dir)
+        _prepend_python_dir_to_env(child_env)
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
         if active_guard is not None:

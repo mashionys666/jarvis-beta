@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import re
 
 TOOL_DOMAINS = {
@@ -37,9 +38,12 @@ _PATTERNS = {
             r"\b(?:wechat|wecom|weixin|feishu|lark|push notification)\b"
         ),
         "peer_diplomat": (
-            r"在不在线|是否在线|在线状态|加密握手|配对管家|管家之间|(?:发|转告|告诉|回复).{0,14}(?:管家|贾维斯|星期五)|"
-            r"(?:管家|分身|星期五).{0,12}(?:传话|通信|配对|发消息|发条消息)|(?:发|转)(?:给(?:他|她|它|对方)|过去|出去)|"
-            r"\b(?:peer|paired butler|another butler|other butler|handshake|is\s+.{1,40}\s+online)\b"
+            r"在不在线|是否在线|在线状态|加密握手|配对管家|管家之间|待发件|当前会话待发管家草稿|"
+            r"(?:给|向|对|跟|和|找|让|替|帮我给)\s*[^\s，,。！？:：]{1,16}?\s*(?:发(?:一?[条个份段句])?(?:消息|信息|信|话)|传(?:个|句)?话|带(?:个|句)?话|转告|转达|说一声)|"
+            r"(?:发|转告|告诉|回复|转发|转交|传给|发给).{0,16}(?:管家|贾维斯|jarvis|j\.a\.r\.v\.i\.s|星期五|friday)|"
+            r"(?:管家|分身|贾维斯|jarvis|j\.a\.r\.v\.i\.s|星期五|friday).{0,14}(?:传话|通信|配对|发消息|发条消息|发个消息|在线)|"
+            r"(?:发|转)(?:给(?:他|她|它|对方)|过去|出去)|(?:^|[，,。\s])(?:发吧|确认发(?:送|出)?|取消发(?:送)?)(?:$|[，,。！!\s])|"
+            r"\b(?:peer|paired butler|another butler|other butler|handshake|is\s+.{1,40}\s+online|confirm\s+send)\b"
         ),
         "system_worker": (
             r"截图|截屏|剪贴板|关机|重启|锁屏|音量|进程|工单|工作分身|"
@@ -66,7 +70,7 @@ _SCOPE = 4096
 
 
 def prune_api_tools_for_turn(
-    user_text: str, exposed_names: set[str], *, retry_round: int = 0,
+    user_text: str, exposed_names: set[str], *, retry_round: int = 0, peer_names: Iterable[str] = (),
 ) -> set[str]:
     """Preserve the full advertised set when the request has no clear scope."""
     if not user_text or not user_text.strip() or retry_round > 0 or len(user_text) > _SCOPE:
@@ -74,6 +78,14 @@ def prune_api_tools_for_turn(
     if _SESSION.search(user_text):
         return set(exposed_names)
     domains = {domain for domain, pattern in _PATTERNS.items() if pattern.search(user_text)}
+    if "peer_diplomat" not in domains and peer_names:
+        low_text = user_text.casefold()
+        compact_text = low_text.replace(".", "")
+        for alias in peer_names:
+            norm = str(alias or "").strip().casefold()
+            if len(norm) >= 2 and (norm in low_text or norm.replace(".", "") in compact_text):
+                domains.add("peer_diplomat")
+                break
     if "peer_diplomat" in domains:
         domains.add("desk_schedule")
     if not domains and _EXPLAIN.search(user_text):

@@ -131,10 +131,14 @@ class PeerRelayClient:
             pass  # The signed card is saved. A later poll can acknowledge it again.
         return peer
 
-    def sync_paired_cards(self) -> list[dict]:
+    def sync_paired_cards(self, *, include_seen: bool | None = None) -> list[dict]:
         card = make_peer_card(data_dir=self.data_dir)
         status_path = "/api/diplomat/pair/status"
-        cards = self.post(status_path, {"card": card}, timeout=10).get("cards", [])
+        full_sync = (not list_peers(self.data_dir)) if include_seen is None else bool(include_seen)
+        body: dict[str, Any] = {"card": card}
+        if full_sync:
+            body["include_seen"] = True
+        cards = self.post(status_path, body, timeout=10).get("cards", [])
         saved = [self._save_card(peer_card) for peer_card in cards]
         if saved:
             self.post(status_path, {"card": card, "received": [peer["instance_id"] for peer in saved]}, timeout=10)

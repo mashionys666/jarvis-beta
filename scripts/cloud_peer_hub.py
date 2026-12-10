@@ -664,11 +664,14 @@ class PeerHub:
         now = time.time()
         if route == "pair/status":
             received = data.get("received", [])
-            if not isinstance(received, list) or len(received) > 256 or not all(map(validate_instance_id, received)):
+            include_seen = data.get("include_seen", False)
+            if (not isinstance(received, list) or len(received) > 256
+                    or not all(map(validate_instance_id, received)) or type(include_seen) is not bool):
                 raise _Rejected(400, "invalid_received_cards")
             with self._db(write=True) as conn:
                 conn.executemany("UPDATE pairs SET seen=1 WHERE owner=? AND peer=?", [(instance_id, peer) for peer in received])
-                rows = conn.execute("SELECT card FROM pairs WHERE owner=? AND seen=0", (instance_id,))
+                query = "SELECT card FROM pairs WHERE owner=?" + ("" if include_seen else " AND seen=0")
+                rows = conn.execute(query, (instance_id,))
                 return {"cards": [json.loads(row["card"]) for row in rows]}
         device_fp = data.get("device_fp")
         if route == "pair/create":

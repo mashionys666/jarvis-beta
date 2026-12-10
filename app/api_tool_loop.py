@@ -52,9 +52,11 @@ def _tools_rejected(exc: Exception) -> bool:
         match = re.match(r"HTTP\s+(\d{3})\b", message)
         if match:
             status = int(match[1])
-    return status in (400, 422, 501) and bool(
-        re.search(r"\b(?:tools|tool_choice)\b", message, re.IGNORECASE)
-    )
+    if status in (400, 422, 501) and re.search(
+        r"\b(?:tools|tool_choice|functionDeclarations|function_declarations)\b", message, re.IGNORECASE
+    ):
+        return True
+    return False
 
 
 def _extract_output_text_from_items(items: object) -> str:
@@ -82,6 +84,23 @@ def _assistant(response: Mapping | str, protocol: str) -> tuple[dict, list[dict]
         reply = "".join(block.get("text") or "" for block in blocks if block.get("type") == "text")
         return {"role": "assistant", "content": blocks}, calls, reply
 
+    if protocol == "gemini":
+        candidates = response.get("candidates") or []
+        first = candidates[0] if candidates and isinstance(candidates[0], Mapping) else {}
+        content = first.get("content") if isinstance(first.get("content"), Mapping) else {}
+        parts = [part for part in (content.get("parts") or []) if isinstance(part, Mapping)]
+        calls = []
+        for idx, part in enumerate(parts):
+            fc = part.get("functionCall")
+            if isinstance(fc, Mapping) and fc.get("name"):
+                calls.append({"id": str(fc.get("id") or f"gem_call_{idx}"), "name": fc["name"], "args": fc.get("args") or {}})
+        reply = "".join(
+            str(part.get("text") or "")
+            for part in parts
+            if not part.get("thought") and isinstance(part.get("text"), str)
+        )
+        return {"role": "model", "parts": parts or ([{"text": reply}] if reply else [])}, calls, reply
+
     choices = response.get("choices") or []
     message = ((choices[0].get("message") or {}) if choices else {})
     if protocol == "openai_responses":
@@ -106,6 +125,8 @@ def _call_details(call: dict, protocol: str) -> tuple[str, str, dict | None]:
     ident = str(call.get("id") or "")
     if protocol == "anthropic":
         name, args = call.get("name"), call.get("input")
+    elif protocol == "gemini":
+        name, args = call.get("name"), call.get("args")
     elif protocol == "openai_responses":
         ident = str(call.get("call_id") or "")
         name, args = call.get("name"), call.get("arguments")
@@ -120,11 +141,19 @@ def _call_details(call: dict, protocol: str) -> tuple[str, str, dict | None]:
     return ident, str(name or ""), args if isinstance(args, dict) else None
 
 
-def _with_tool_results(messages: list[dict], results: list[tuple[str, dict]], protocol: str) -> None:
+def _with_tool_results(
+    messages: list[dict], results: list[tuple[str, dict]], protocol: str, *, call_names: Mapping[str, str] | None = None,
+) -> None:
     if protocol == "anthropic":
         messages.append({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": ident, "is_error": not result.get("ok"),
              "content": json.dumps(result, ensure_ascii=False)}
+            for ident, result in results
+        ]})
+    elif protocol == "gemini":
+        names = call_names or {}
+        messages.append({"role": "user", "parts": [
+            {"functionResponse": {"name": names.get(ident) or ident, "response": result}}
             for ident, result in results
         ]})
     elif protocol == "openai_responses":
@@ -174,10 +203,11 @@ async def run_api_tool_loop(
     schemas = []
     allowed = set()
     responses = protocol == "openai_responses"
-    messages_field = "input" if responses else "messages"
+    is_gemini = protocol == "gemini"
+    messages_field = "input" if responses else ("contents" if is_gemini else "messages")
     messages = list(payload[messages_field])
-    compact = _compact_responses_input if responses else micro_compact_messages
-    usage_field = "output_tokens" if responses or protocol == "anthropic" else "completion_tokens"
+    compact = _compact_responses_input if responses else (lambda items: items) if is_gemini else micro_compact_messages
+    usage_field = "candidatesTokenCount" if is_gemini else ("output_tokens" if responses or protocol == "anthropic" else "completion_tokens")
     corrected = False
     executed = {}
     confirmed_write = False
@@ -195,13 +225,17 @@ async def run_api_tool_loop(
                 lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=round_index + retry_round,
             )
             allowed = {
-                schema["name"] if responses or protocol == "anthropic" else schema["function"]["name"] for schema in schemas
+                schema["name"] if responses or protocol in {"anthropic", "gemini"} else schema["function"]["name"]
+                for schema in schemas
             }
         request = {**payload, messages_field: compact(messages)}
         if remaining is not None:
-            request[limit_field] = remaining
+            if is_gemini and isinstance(request.get("generationConfig"), Mapping):
+                request["generationConfig"] = {**request["generationConfig"], "maxOutputTokens": remaining}
+            elif limit_field:
+                request[limit_field] = remaining
         if schemas:
-            request["tools"] = schemas
+            request["tools"] = [{"functionDeclarations": schemas}] if is_gemini else schemas
         try:
             try:
                 response = await asyncio.to_thread(send, request)
@@ -216,7 +250,7 @@ async def run_api_tool_loop(
                 response = await asyncio.to_thread(send, fallback_request)
             assistant, calls, reply = _assistant(response, protocol)
             if remaining is not None and isinstance(response, Mapping):
-                usage = response.get("usage")
+                usage = response.get("usageMetadata") if is_gemini else response.get("usage")
                 if isinstance(usage, Mapping):
                     used = usage.get(usage_field)
                     if type(used) is int and used > 0:
@@ -293,7 +327,7 @@ async def run_api_tool_loop(
             results.append((ident, result))
         if not fresh:
             break
-        _with_tool_results(messages, results, protocol)
+        _with_tool_results(messages, results, protocol, call_names={ident: name for ident, name, _ in details})
 
     if latest_confirmation:
         return strip_leaked_tool_markup(latest_confirmation) or _UNVERIFIED

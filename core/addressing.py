@@ -9,9 +9,10 @@ from core.identity import DEFAULT_AGENT_NAME, get_agent_display_name
 
 
 def persona_aliases(name: str) -> tuple[str, ...]:
-    if name == DEFAULT_AGENT_NAME:
-        return (name, name.rstrip("."), "Jarvis", "贾维斯")
-    return (name,)
+    norm = (name or "").strip()
+    if norm == DEFAULT_AGENT_NAME or norm.strip(".").casefold() in {"jarvis", "j.a.r.v.i.s"} or norm == "贾维斯":
+        return tuple(dict.fromkeys((norm, norm.rstrip("."), DEFAULT_AGENT_NAME, "J.A.R.V.I.S", "Jarvis", "贾维斯")))
+    return (norm,) if norm else ()
 
 
 @lru_cache(maxsize=128)
