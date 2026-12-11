@@ -1,96 +1,196 @@
-"""Measure 20 real desktop orb resize transitions and report P95 frame spacing."""
+"""Measure the real Windows HUD with external integrations disabled.
+
+Run from the repository root with python -m scripts.hud_orb_perf_bench.
+"""
 from __future__ import annotations
 
+import argparse
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes
+import json
 import math
 from pathlib import Path
+import statistics
 import sys
+import tempfile
 import time
 import tkinter as tk
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from app.hud_motion import HudAnimation
-from app.hud_orb import _LayeredParticleOrb
-from app.hud_orb_mode import OrbFrame, OrbTransition
-from app.hud_orb_surface import ORB_PIXELS, OrbSurface
-from app.hud_theme import HUD_THEMES
-from app.hud_win32 import _enable_dpi_awareness
-from app.hud_win32_guard import clamp_to_visible_workarea
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-def main() -> int:
-    if sys.platform != "win32":
-        print("Skipped: the layered orb benchmark requires Windows and a display.")
-        return 0
-    _enable_dpi_awareness()
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        print(f"Skipped: no Tk display is available ({exc}).")
-        return 0
-    root.withdraw()
-    overlay = None
-    surface = None
-    try:
-        from ctypes import windll
+class ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD), ("page_faults", wintypes.DWORD),
+        ("peak_working_set", ctypes.c_size_t), ("working_set", ctypes.c_size_t),
+        ("quota_peak_paged_pool", ctypes.c_size_t), ("quota_paged_pool", ctypes.c_size_t),
+        ("quota_peak_nonpaged_pool", ctypes.c_size_t), ("quota_nonpaged_pool", ctypes.c_size_t),
+        ("pagefile_usage", ctypes.c_size_t), ("peak_pagefile_usage", ctypes.c_size_t),
+    ]
 
-        if not windll.user32.GetForegroundWindow():
-            print("No foreground HWND is available. Measuring layered window calls in this desktop session.")
-        root.update_idletasks()
-        noop = lambda *_args: None
-        overlay = _LayeredParticleOrb(root, 368, noop, noop, noop, noop, noop)
-        surface = OrbSurface(overlay, noop, noop)
-        intervals = []
-        last_frame = None
-        count = 0
-        callback_errors = []
 
-        def report_callback_exception(_kind, value, _traceback):
-            callback_errors.append(value)
+def rss_mib() -> float:
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    query = ctypes.windll.psapi.GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if not query(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        raise OSError("GetProcessMemoryInfo failed")
+    return counters.working_set / (1024 * 1024)
+
+
+def pump_until(root, predicate, *, timeout=3.0):
+    """Use Tk's normal scheduler, including transition and frame callbacks."""
+    deadline = time.perf_counter() + timeout
+
+    def poll():
+        if predicate() or time.perf_counter() >= deadline:
             root.quit()
+        else:
+            root.after(8, poll)
 
-        root.report_callback_exception = report_callback_exception
-        x, y = clamp_to_visible_workarea(root.winfo_screenwidth() - 420, 40, 368, 368)
-        full = OrbFrame(x, y, 368, 0.96)
-        orb = OrbFrame(x + 128, y + 128, ORB_PIXELS, 0.0)
+    root.after(0, poll)
+    root.mainloop()
+    if not predicate():
+        raise RuntimeError("Timed out waiting for HUD mode")
 
-        def paint(frame):
-            nonlocal last_frame
-            now = time.perf_counter()
-            if last_frame is not None:
-                intervals.append((now - last_frame) * 1000)
-            last_frame = now
-            surface.present(frame.x, frame.y, frame.size, now % 100, HUD_THEMES["standard"], 1, .4, badge=True)
 
-        def settled(_state):
-            nonlocal count, last_frame
-            count += 1
-            last_frame = None
-            if count == 20:
-                root.quit()
-            else:
-                growing = count % 2
-                root.after(0, mode.move, not growing, full if growing else orb)
+def p95(times):
+    return round(sorted(times)[math.ceil(0.95 * len(times)) - 1] * 1000, 1)
 
-        mode = OrbTransition(HudAnimation(root), paint, settled)
-        mode.move(True, orb, origin=full)
-        watchdog = root.after(20000, root.quit)
-        root.mainloop()
-        root.after_cancel(watchdog)
-        if callback_errors:
-            raise callback_errors[0]
-        if count != 20:
-            raise RuntimeError(f"Timed out after {count} resizes")
-        ordered = sorted(intervals)
-        p95 = ordered[math.ceil(len(ordered) * .95) - 1]
-        print(f"{count} resizes, {len(ordered)} frame intervals, P95 {p95:.2f} ms")
+
+def measure(hud, cycles, idle_seconds):
+    mode = hud._orb_mode
+    mode.low_power.enabled = False
+    pump_until(hud.root, lambda: hud._visible and hud._orb_overlay is not None and hud._orb_overlay._shown)
+    overlay = hud._orb_overlay
+    user = ctypes.windll.user32
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.IsWindowVisible.restype = wintypes.BOOL
+    orb_hwnd = overlay._hwnd
+
+    timings = {"enter": [], "exit": []}
+    frame_times = []
+    paint = mode._transition.paint
+
+    def sample_frame(frame):
+        frame_times.append(time.perf_counter())
+        paint(frame)
+
+    for _ in range(cycles):
+        for label, state in (("enter", "orb"), ("exit", "full")):
+            started = time.perf_counter()
+            frame_times.append(None)
+            with patch.object(mode._transition, "paint", sample_frame):
+                mode.toggle()
+                pump_until(hud.root, lambda: mode._transition.state == state)
+            timings[label].append(time.perf_counter() - started)
+            if not user.IsWindowVisible(orb_hwnd):
+                raise RuntimeError(f"The layered HWND is hidden after {label}")
+
+    mode.toggle()
+    pump_until(hud.root, lambda: mode._transition.state == "orb")
+    frames = 0
+    render = overlay.render_and_blit
+
+    def counted_render(*args, **kwargs):
+        nonlocal frames
+        frames += 1
+        return render(*args, **kwargs)
+
+    memory = []
+    elapsed = time.perf_counter()
+    cpu = time.process_time()
+
+    def sample():
+        memory.append(rss_mib())
+        if time.perf_counter() - elapsed >= idle_seconds:
+            hud.root.quit()
+        else:
+            hud.root.after(1000, sample)
+
+    with patch.object(overlay, "render_and_blit", counted_render):
+        hud.root.after(0, sample)
+        hud.root.mainloop()
+    cpu = time.process_time() - cpu
+    elapsed = time.perf_counter() - elapsed
+    if mode._transition.state != "orb" or not user.IsWindowVisible(orb_hwnd):
+        raise RuntimeError("Floating orb became hidden during idle sampling")
+
+    orb_size = overlay.size
+    position = mode.position
+    hud_hwnd = hud._get_hwnd()
+    for pinned in (True, False):
+        if mode.pinned != pinned:
+            mode.toggle()
+            pump_until(hud.root, lambda: mode._transition.state == "full")
+        mode.low_power.suspend()
+        if user.IsWindowVisible(orb_hwnd) or user.IsWindowVisible(hud_hwnd) or overlay._buf is not None:
+            raise RuntimeError("Suspended HUD still owns drawing buffers or visible windows")
+        hud.toggle_visibility()
+        target = "orb" if pinned else "full"
+        pump_until(hud.root, lambda: mode._transition.state == target and user.IsWindowVisible(orb_hwnd))
+        if pinned and mode.position != position:
+            raise RuntimeError("Suspension changed the floating orb position")
+
+    return {
+        "cycles": cycles,
+        "orb_size_px": orb_size,
+        "p95_enter_ms": p95(timings["enter"]),
+        "p95_exit_ms": p95(timings["exit"]),
+        "p95_transition_frame_ms": p95([b - a for a, b in zip(frame_times, frame_times[1:]) if a and b]),
+        "idle_seconds": round(elapsed, 2),
+        "idle_fps": round(frames / elapsed, 2),
+        "rss_median_mib": round(statistics.median(memory), 2),
+        "rss_peak_mib": round(max(memory), 2),
+        "cpu_one_core_pct": round(100 * cpu / elapsed, 2),
+        "native_suspend_resume": True,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cycles", type=int, default=20)
+    parser.add_argument("--idle-seconds", type=float, default=30)
+    args = parser.parse_args()
+    if args.cycles < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
+        parser.error("cycles and idle-seconds must be positive")
+    if sys.platform != "win32":
+        print("Skipped: Windows desktop required")
         return 0
-    finally:
-        if surface is not None:
-            surface.close()
-        if overlay is not None:
-            overlay.destroy()
-        root.destroy()
+    from app import hud_orb_mode, jarvis_hud
+
+    jarvis_hud._enable_dpi_awareness()
+    try:
+        probe = tk.Tk()
+        probe.withdraw()
+        probe.destroy()
+    except tk.TclError as exc:
+        print(f"Skipped: no accessible Windows display ({exc})")
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="hud-orb-perf-") as tmp, ExitStack() as setup:
+        setup.enter_context(patch.object(hud_orb_mode, "get_data_dir", return_value=Path(tmp)))
+        setup.enter_context(patch.object(hud_orb_mode, "_pending_path", return_value=Path(tmp) / "pending.json"))
+        setup.enter_context(patch.object(jarvis_hud.LocalWakeServer, "start", return_value=False))
+        setup.enter_context(patch.object(jarvis_hud.JarvisHUD, "_start_peer_bridge"))
+        setup.enter_context(patch.object(jarvis_hud, "should_start_mobile_gateway", return_value=False))
+        setup.enter_context(patch.object(jarvis_hud, "should_start_memory_sync", return_value=False))
+        setup.enter_context(patch.object(jarvis_hud, "maybe_trigger_background_radar_check"))
+        setup.enter_context(patch.object(jarvis_hud._Win32TrayIcon, "start"))
+        hud = jarvis_hud.JarvisHUD(jarvis_hud.HudSettings(snip_hotkey=None), start_hidden=True)
+        try:
+            hud.root.after(0, hud.show_window)
+            print(json.dumps(measure(hud, args.cycles, args.idle_seconds), indent=2))
+        finally:
+            hud.quit_app()
+    return 0
 
 
 if __name__ == "__main__":

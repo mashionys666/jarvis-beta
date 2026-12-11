@@ -311,6 +311,18 @@ tray_orb_recover = "找回悬浮球"
 tray_orb_toggle = "展开 / 收为悬浮球"
 tray_orb_dnd = "免打扰"
 
+orb_expand = "展开"
+orb_unpin = "取消置顶"
+orb_size = "大小"
+orb_size_s = "小"
+orb_size_m = "中"
+orb_size_l = "大"
+low_power_auto = "低功耗自动挂起"
+low_power_suspend = "立即挂起"
+low_power_suspended_game = "已挂起（游戏或全屏）"
+low_power_suspended_cpu = "已挂起（高负载）"
+low_power_suspended_manual = "已挂起"
+
 [hud_status_voice]
 addressed = "{title}，{body}"
 wait = "稍等，这可能要花一点时间。"

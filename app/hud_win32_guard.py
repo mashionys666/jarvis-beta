@@ -49,6 +49,8 @@ def _user32():
     user.GetForegroundWindow.restype = wintypes.HWND
     user.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     user.GetCursorPos.restype = wintypes.BOOL
+    user.WindowFromPoint.argtypes = [wintypes.POINT]
+    user.WindowFromPoint.restype = wintypes.HWND
     user.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user.GetAsyncKeyState.restype = ctypes.c_short
     if hasattr(user, "GetDpiForSystem"):
@@ -72,11 +74,12 @@ def set_noactivate(hwnd: int) -> None:
             user.SetWindowLongW(hwnd, _GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
 
 
-def fullscreen_busy() -> bool:
+def fullscreen_busy(*, exclusive_only=False) -> bool:
     if sys.platform != "win32":
         return False
     state = ctypes.c_int()
-    return ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in _BUSY_STATES
+    busy_states = {3, 4} if exclusive_only else _BUSY_STATES
+    return ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in busy_states
 
 
 def clamp_to_rect(x, y, w, h, workarea):
@@ -140,6 +143,11 @@ def cursor_position() -> tuple[int, int] | None:
     user = _user32()
     point = wintypes.POINT()
     return (point.x, point.y) if user is not None and user.GetCursorPos(ctypes.byref(point)) else None
+
+
+def window_at(point) -> int | None:
+    user = _user32()
+    return user.WindowFromPoint(wintypes.POINT(*point)) if user is not None else None
 
 
 def left_button_down() -> bool:

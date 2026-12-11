@@ -44,7 +44,75 @@ function formatCockpitDate(value) {
     : '';
 }
 
-/* === 1. 原生 HTML5 Canvas 3D 粒子星核 (~760 粒子 + 斐波那契神经网 + 三倾角星尘环 + 四卡片近距外环粒子流水牵引) === */
+const MOTION = {
+  "orbitSpeed": 0.5,
+  "orbitRadiansPerSecond": 0.39,
+  "orbitTiltRadiansPerSecond": 0.882,
+  "dustRadiansPerSecond": 0.27,
+  "dustSpeedSpread": 0.072,
+  "coreSpeed": 0.5,
+  "coreRadiansPerSecond": 1.32,
+  "coreSpeedSpread": 0.36,
+  "linkSpeed": 0.5,
+  "linkCyclesPerSecond": {"idle": 0.7056, "hover": 1.386},
+  "reducedSpeed": 0.5,
+  "reducedAmplitude": 0.5,
+  "breathSeconds": 5.75,
+  "breathAmplitude": {"glow": 0.15, "edges": 0.08, "ring": 0.035, "dust": 0.10},
+  "breathLag": {"glow": 0, "edges": 0.15, "ring": 0.30, "dust": 0.45},
+  "mobilityMin": 0.35,
+  "haloThreshold": 0.74,
+  "tidalPull": 1.35,
+  "engageBlend": 0.058,
+  "releaseBlend": 0.042,
+  "pullFrequency": 9,
+  "returnFrequency": 3.25,
+  "returnDamping": 0.77,
+  "angularSpeedLimit": 2.8,
+  "parkingSpeedLimit": 500,
+  "haloBreathPx": 2,
+  "jitterPx": 1.2
+};
+
+const TAU = Math.PI * 2;
+const FRAME_SECONDS = 1 / 60;
+
+function breathPhase(time, layer, reduced = false) {
+  const speed = reduced ? MOTION.reducedSpeed : 1;
+  const amplitude = MOTION.breathAmplitude[layer] * (reduced ? MOTION.reducedAmplitude : 1);
+  const phase = time * speed / MOTION.breathSeconds - MOTION.breathLag[layer];
+  return 1 + amplitude * Math.sin(TAU * phase);
+}
+
+function tidalOffset(slot, mobility, att, direction) {
+  return att * mobility * MOTION.tidalPull * Math.sin(direction - slot);
+}
+
+function settleFactors(dt, returning) {
+  const frequency = returning ? MOTION.returnFrequency : MOTION.pullFrequency;
+  const decay = frequency * (returning ? MOTION.returnDamping : 1);
+  const oscillation = returning ? Math.sqrt(frequency * frequency - decay * decay) : 0;
+  const envelope = Math.exp(-decay * dt);
+  return {
+    decay, stiffness: frequency * frequency,
+    cosine: envelope * (returning ? Math.cos(oscillation * dt) : 1),
+    sine: envelope * (returning ? Math.sin(oscillation * dt) / oscillation : dt)
+  };
+}
+
+// Integrate the damped spring analytically. The renderer supplies a reusable output.
+function springStep(state, goal, dt, factors, speedLimit, out = {}) {
+  const error = state.value - goal;
+  const speed = state.speed;
+  const next = goal + factors.cosine * error + factors.sine * (speed + factors.decay * error);
+  const velocity = factors.cosine * speed - factors.sine * (factors.decay * speed + factors.stiffness * error);
+  const maxStep = speedLimit * dt;
+  out.value = state.value + Math.max(-maxStep, Math.min(maxStep, next - state.value));
+  out.speed = Math.max(-speedLimit, Math.min(speedLimit, velocity));
+  return out;
+}
+
+/* === 1. Canvas 3D 星核、神经网、呼吸星尘环及四卡片潮汐 === */
 const stageEl = document.getElementById('stage');
 const coreCv = document.getElementById('coreCanvas');
 const coreCtx = coreCv?.getContext('2d');
@@ -58,9 +126,10 @@ const NET_EDGES = [];
 const stageCards = [...document.querySelectorAll('.node-card')];
 const ringStream = {
   active: 0, tx: 0, ty: 0, hw: 120, hh: 56,
-  angle: 0, ux: 1, uy: 0, dist: 0, holding: false
+  angle: 0, still: 0, holding: false
 };
 const CARD_NEAR_PX = 125;
+const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
 let hoverCardId = null;
 let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
 
@@ -68,14 +137,14 @@ let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
   let seed = 1337;
   const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
 
-  // 110 颗内核高频聚能粒子
+  // 110 颗内核粒子
   for (let i = 0; i < 110; i++) {
     CORE_DOTS.push({
       theta: rnd() * Math.PI * 2,
       r: 0.14 + rnd() * 0.28,
       ix: (rnd() - 0.5) * 2.2,
       iz: (rnd() - 0.5) * 2.0,
-      spd: (rnd() > 0.5 ? 1 : -1) * (0.014 + rnd() * 0.022),
+      spd: (rnd() > 0.5 ? 1 : -1) * (MOTION.coreRadiansPerSecond + rnd() * MOTION.coreSpeedSpread),
       sz: 0.9 + rnd() * 1.4,
       ox: 0, oy: 0
     });
@@ -88,7 +157,7 @@ let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
     const y = 1 - (i / (N - 1)) * 2;
     const r = Math.sqrt(Math.max(0, 1 - y * y));
     const th = phi * i;
-    NET_NODES.push({ x: Math.cos(th) * r, y, z: Math.sin(th) * r, ox: 0, oy: 0 });
+    NET_NODES.push({ x: Math.cos(th) * r, y, z: Math.sin(th) * r, px: 0, py: 0, pz: 0, ox: 0, oy: 0 });
   }
   for (let i = 0; i < N; i++) {
     const a = NET_NODES[i];
@@ -110,24 +179,27 @@ let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
   ];
   for (const rg of rings) {
     for (let i = 0; i < rg.count; i++) {
+      const slot = TAU * (i + rnd()) / rg.count;
+      const radius = rg.rMin + rnd() * (rg.rMax - rg.rMin);
+      const tiltX = rg.tx + (rnd() - 0.5) * 0.14;
+      const tiltZ = rg.tz + (rnd() - 0.5) * 0.14;
+      const mobility = MOTION.mobilityMin + rnd() * (1 - MOTION.mobilityMin);
+      const parks = mobility >= MOTION.haloThreshold;
       STARDUST.push({
-        theta: rnd() * Math.PI * 2,
-        r: rg.rMin + rnd() * (rg.rMax - rg.rMin),
-        tx: rg.tx + (rnd() - 0.5) * 0.14,
-        tz: rg.tz + (rnd() - 0.5) * 0.14,
-        spd: rg.dir * (0.0028 + rnd() * 0.0046),
+        slot, mobility, radius, spin: 0,
+        sinX: Math.sin(tiltX), cosX: Math.cos(tiltX),
+        sinZ: Math.sin(tiltZ), cosZ: Math.cos(tiltZ),
+        spd: rg.dir * (MOTION.dustRadiansPerSecond + rnd() * MOTION.dustSpeedSpread),
         sz: 0.75 + rnd() * 1.45,
-        phase: rnd() * Math.PI * 2,
-        affinity: rnd(),
-        flowU: rnd(),
-        flowSpd: 0.0068 + rnd() * 0.0068,
-        lane: (rnd() - 0.5) * 2,
-        orbitDir: rg.dir >= 0 ? 1 : -1,
-        wx: 0, wy: 0, hasPos: false, justWrapped: false,
-        ox: 0, oy: 0
+        phase: rnd() * TAU,
+        offset: {value: 0, speed: 0},
+        parking: parks ? {u: 0, x: {value: 0, speed: 0}, y: {value: 0, speed: 0}} : null,
+        wx: 0, wy: 0, ox: 0, oy: 0
       });
     }
   }
+  const parkers = STARDUST.filter(sd => sd.parking).sort((a, b) => a.slot - b.slot);
+  parkers.forEach((sd, i) => { sd.parking.u = (i + 0.5) / parkers.length; });
 })();
 
 let sw = 0, sh = 0, dpr = 1;
@@ -163,15 +235,22 @@ stageCards.forEach(card => {
   card.addEventListener('blur', () => hoverCardId = null);
 });
 
-function proj3D(x, y, z, ay, ax, cx, cy, scale) {
-  const cyv = Math.cos(ay), syv = Math.sin(ay);
-  const cxv = Math.cos(ax), sxv = Math.sin(ax);
+function setProjection(view, ay, ax, cx, cy, scale) {
+  view.cyv = Math.cos(ay); view.syv = Math.sin(ay);
+  view.cxv = Math.cos(ax); view.sxv = Math.sin(ax);
+  view.cx = cx; view.cy = cy; view.scale = scale;
+}
+
+function proj3D(out, x, y, z, view) {
+  const {cyv, syv, cxv, sxv, cx, cy, scale} = view;
   const x1 = x * cyv + z * syv;
   const z1 = -x * syv + z * cyv;
   const y2 = y * cxv - z1 * sxv;
   const z2 = y * sxv + z1 * cxv;
   const persp = 2.9 / (2.9 - z2 * 0.62);
-  return [cx + x1 * scale * persp, cy + y2 * scale * persp, z2];
+  out.px = cx + x1 * scale * persp;
+  out.py = cy + y2 * scale * persp;
+  out.pz = z2;
 }
 
 function cardTargetBox(card, stageRect) {
@@ -184,7 +263,7 @@ function cardTargetBox(card, stageRect) {
   };
 }
 
-function updateRingStream(cx, cy, stageRect) {
+function updateRingStream(cx, cy, stageRect, frames) {
   let goalBox = null, goalStrength = 0;
   const hovered = hoverCardId && stageCards.find(el => el.dataset.node === hoverCardId);
   if (hovered) {
@@ -207,194 +286,121 @@ function updateRingStream(cx, cy, stageRect) {
     }
   }
 
-  const wasDormant = ringStream.active < 0.025 && goalStrength > 0.02;
-  if (wasDormant) {
-    for (let i = 0; i < STARDUST.length; i++) {
-      const sd = STARDUST[i];
-      sd.flowU = (sd.phase / (Math.PI * 2)) * 0.28;
-      sd.justWrapped = false;
-    }
-  }
-
   if (goalBox && goalStrength > 0.01) {
-    const follow = ringStream.active < 0.025 ? 1 : 0.09;
+    const follow = ringStream.active < 0.025 ? 1 : 1 - Math.pow(0.91, frames);
     ringStream.tx += (goalBox.cx - ringStream.tx) * follow;
     ringStream.ty += (goalBox.cy - ringStream.ty) * follow;
     ringStream.hw += (goalBox.hw - ringStream.hw) * follow;
     ringStream.hh += (goalBox.hh - ringStream.hh) * follow;
   }
 
-  ringStream.holding = goalStrength > 0.08;
-  const rate = goalStrength > ringStream.active ? 0.058 : 0.042;
-  ringStream.active += (goalStrength - ringStream.active) * rate;
-  const dx = ringStream.tx - cx, dy = ringStream.ty - cy;
-  ringStream.dist = Math.hypot(dx, dy);
-  ringStream.angle = Math.atan2(dy, dx);
-  ringStream.ux = Math.cos(ringStream.angle);
-  ringStream.uy = Math.sin(ringStream.angle);
+  ringStream.holding = goalStrength > 0.01;
+  const rate = goalStrength > ringStream.active ? MOTION.engageBlend : MOTION.releaseBlend;
+  ringStream.active += (goalStrength - ringStream.active) * (1 - Math.pow(1 - rate, frames));
+  ringStream.still += (Number(ringStream.holding) - ringStream.still) * (1 - Math.pow(0.88, frames));
+  ringStream.angle = Math.atan2(ringStream.ty - cy, ringStream.tx - cx);
 }
 
-function roundedCardHaloPoint(theta, hw, hh, pad) {
-  const c = Math.cos(theta), s = Math.sin(theta);
-  const rx = hw + pad, ry = hh + pad;
-  const norm = Math.pow(Math.pow(Math.abs(c), 2.6) + Math.pow(Math.abs(s), 2.6), 1 / 2.6) || 1;
-  return [ringStream.tx + (c / norm) * rx, ringStream.ty + (s / norm) * ry];
+function setHaloShape(halo, hw, hh) {
+  halo.radius = Math.min(26, hw, hh);
+  halo.flatX = hw - halo.radius;
+  halo.flatY = hh - halo.radius;
+  halo.corner = halo.radius * Math.PI / 2;
+  halo.quadrant = halo.flatX + halo.corner + halo.flatY;
 }
 
-function applyOuterRingStream(sd, px, py, cx, cy, scale) {
-  const att = ringStream.active;
-  if (att <= 0.006) {
-    sd.ox *= 0.88;
-    sd.oy *= 0.88;
-    sd.wx = px + sd.ox;
-    sd.wy = py + sd.oy;
-    return [sd.wx, sd.wy, 0, 1];
-  }
-
-  // 1. Gravitational tidal pull & far-side thinning on the star-ring itself
-  const vx = px - cx, vy = py - cy;
-  const pRad = Math.hypot(vx, vy);
-  const pAng = Math.atan2(vy, vx);
-  const dAng = Math.atan2(Math.sin(pAng - ringStream.angle), Math.cos(pAng - ringStream.angle));
-  const pulledAng = pAng - Math.sin(dAng) * 0.56 * att;
-  const align = Math.cos(pulledAng - ringStream.angle);
-  const stretch = 1 + (align > 0 ? 0.52 * align * align : 0.16 * align) * att;
-  const shift = scale * 0.24 * att * Math.max(0, align);
-  const ringX = cx + Math.cos(pulledAng) * pRad * stretch + ringStream.ux * shift;
-  const ringY = cy + Math.sin(pulledAng) * pRad * stretch + ringStream.uy * shift;
-
-  // 2. Siphon ~72% of ring particles into a continuous river flowing all the way to & around the card
-  const capture = Math.max(0, Math.min(1, (att * 0.94 - sd.affinity * 0.86) / 0.22));
-  if (capture <= 0.005) {
-    sd.ox += ((ringX - px) - sd.ox) * 0.12;
-    sd.oy += ((ringY - py) - sd.oy) * 0.12;
-    sd.wx = px + sd.ox;
-    sd.wy = py + sd.oy;
-    const farDim = align < -0.2 ? 1 - Math.min(0.45, (-align - 0.2) * 0.55 * att) : 1;
-    return [sd.wx, sd.wy, Math.max(0, align) * 0.25 * att, farDim];
-  }
-
-  sd.flowU += sd.flowSpd * (0.45 + 0.78 * att);
-  if (sd.flowU >= 1) {
-    if (ringStream.holding) {
-      sd.flowU -= 1;
-      sd.justWrapped = true;
-    } else {
-      sd.flowU = 0.999;
-    }
-  }
-
-  const u = sd.flowU;
-  const perpX = -ringStream.uy, perpY = ringStream.ux;
-  const peelAng = ringStream.angle + sd.lane * 0.58 + sd.orbitDir * 0.16;
-  const p0x = cx + Math.cos(peelAng) * scale * 1.24;
-  const p0y = cy + Math.sin(peelAng) * scale * 1.16;
-  const entryTheta = ringStream.angle + Math.PI - sd.orbitDir * 0.28 + sd.lane * 0.34;
-  const [p3x, p3y] = roundedCardHaloPoint(entryTheta, ringStream.hw, ringStream.hh, sd.lane * 7);
-
-  let streamX, streamY;
-  if (u < 0.62) {
-    const t = u / 0.62;
-    const mt = 1 - t;
-    const dist = Math.max(scale * 1.4, ringStream.dist);
-    const meander = Math.sin(pulse * 1.3 - t * 5.0 + sd.phase) * 13 * Math.sin(Math.PI * t);
-    const p1x = p0x + ringStream.ux * (dist * 0.34) + perpX * (sd.orbitDir * scale * 0.38 + sd.lane * 26);
-    const p1y = p0y + ringStream.uy * (dist * 0.34) + perpY * (sd.orbitDir * scale * 0.38 + sd.lane * 26);
-    const p2x = p3x - ringStream.ux * (dist * 0.24) + perpX * (sd.lane * 18 + meander);
-    const p2y = p3y - ringStream.uy * (dist * 0.24) + perpY * (sd.lane * 18 + meander);
-    const spread = (1 - 0.42 * Math.sin(Math.PI * t)) * sd.lane * 9;
-    streamX = mt * mt * mt * p0x + 3 * mt * mt * t * p1x + 3 * mt * t * t * p2x + t * t * t * p3x + perpX * spread;
-    streamY = mt * mt * mt * p0y + 3 * mt * mt * t * p1y + 3 * mt * t * t * p2y + t * t * t * p3y + perpY * spread;
+function roundedCardHaloPoint(out, u, halo, pad) {
+  const quarter = Math.floor(u * 4);
+  const progress = u * 4 - quarter;
+  const distance = (quarter % 2 === 0 ? progress : 1 - progress) * halo.quadrant;
+  let x, y;
+  if (distance < halo.flatX) {
+    x = distance;
+    y = halo.flatY + halo.radius + pad;
+  } else if (distance < halo.flatX + halo.corner) {
+    const angle = (distance - halo.flatX) / halo.radius;
+    x = halo.flatX + Math.sin(angle) * (halo.radius + pad);
+    y = halo.flatY + Math.cos(angle) * (halo.radius + pad);
   } else {
-    const s = (u - 0.62) / 0.38;
-    const swirlTheta = entryTheta + sd.orbitDir * s * Math.PI * 1.18;
-    const wavePad = sd.lane * 7 + Math.sin(pulse * 1.5 + sd.phase + s * 4) * 3.5;
-    [streamX, streamY] = roundedCardHaloPoint(swirlTheta, ringStream.hw, ringStream.hh, wavePad);
+    x = halo.flatX + halo.radius + pad;
+    y = halo.quadrant - distance;
   }
-
-  if (sd.justWrapped) {
-    sd.justWrapped = false;
-    sd.ox = (ringX + (p0x - ringX) * capture) - px;
-    sd.oy = (ringY + (p0y - ringY) * capture) - py;
-  }
-
-  const goalOx = (ringX + (streamX - ringX) * capture) - px;
-  const goalOy = (ringY + (streamY - ringY) * capture) - py;
-  const follow = ringStream.holding ? 0.16 : 0.085;
-  sd.ox += (goalOx - sd.ox) * follow;
-  sd.oy += (goalOy - sd.oy) * follow;
-  sd.wx = px + sd.ox;
-  sd.wy = py + sd.oy;
-
-  let fade = 1;
-  if (ringStream.holding && capture > 0.25) {
-    const endFade = Math.min(u / 0.065, (1 - u) / 0.11, 1);
-    fade = 1 - capture * (1 - Math.max(0, endFade));
-  }
-  return [sd.wx, sd.wy, capture * (u < 0.62 ? 0.85 : 1), fade];
+  out.x = ringStream.tx + (quarter < 2 ? x : -x);
+  out.y = ringStream.ty + (quarter === 0 || quarter === 3 ? y : -y);
 }
 
-let angY = 0, pulse = 0, paraX = 0, paraY = 0, animReq = null, stageFrameDrawn = false;
+const stageView = {}, projectedDot = {}, haloShape = {}, haloPoint = {};
+let angY = 0, orbitTime = 0, ringTime = 0, breathTime = 0, paraX = 0, paraY = 0;
+let linkTime = 0, animReq = null, lastStageTime = null, stageFrameDrawn = false;
 
-function drawStage(animate) {
+function drawStage(animate, dt = FRAME_SECONDS) {
   if (sw > 0 && sh > 0) {
     stageFrameDrawn = true;
+    const reduced = Boolean(reducedMotion?.matches);
+    const speed = reduced ? MOTION.reducedSpeed : 1;
+    const motionDt = animate ? dt * speed : 0;
+    const frames = motionDt / FRAME_SECONDS;
     if (animate) {
-      paraX += (pointer.nx * 0.12 - paraX) * 0.045;
-      paraY += (pointer.ny * 0.09 - paraY) * 0.045;
-      angY += 0.0065;
-      pulse += 0.042;
+      const parallax = 1 - Math.pow(0.955, frames);
+      paraX += (pointer.nx * 0.12 - paraX) * parallax;
+      paraY += (pointer.ny * 0.09 - paraY) * parallax;
+      angY += MOTION.orbitRadiansPerSecond * MOTION.orbitSpeed * motionDt;
+      orbitTime += MOTION.orbitSpeed * motionDt;
+      breathTime += dt;
+      linkTime += MOTION.linkSpeed * motionDt;
     }
 
-    const cx = sw * 0.5 + (animate ? paraX * 22 : 0);
-    const cy = sh * 0.48 + (animate ? paraY * 18 : 0);
+    const centerX = sw * 0.5, centerY = sh * 0.48;
+    const cx = centerX + paraX * 22;
+    const cy = centerY + paraY * 18;
     const scale = Math.min(sw, sh) * 0.215;
     const stageRect = stageEl.getBoundingClientRect();
-    if (animate) updateRingStream(cx, cy, stageRect);
-    const ax = 0.34 + Math.sin(pulse * 0.35) * 0.10 + paraY;
+    if (animate) updateRingStream(centerX, centerY, stageRect, frames);
+    const ringDt = motionDt * (1 - ringStream.still) * MOTION.orbitSpeed;
+    ringTime += ringDt;
+    const ax = 0.34 + Math.sin(orbitTime * MOTION.orbitTiltRadiansPerSecond) * 0.10 + paraY;
     const ay = angY + paraX;
+    const glowBreath = breathPhase(breathTime, 'glow', reduced);
+    const edgeBreath = breathPhase(breathTime, 'edges', reduced);
+    const ringBreath = breathPhase(breathTime, 'ring', reduced);
+    const dustBreath = breathPhase(breathTime, 'dust', reduced);
 
     coreCtx.clearRect(0, 0, sw, sh);
     coreCtx.save();
 
-    const breath = 1 + Math.sin(pulse * 1.1) * 0.045;
-    const rg = coreCtx.createRadialGradient(cx, cy, 2, cx, cy, scale * 1.55 * breath);
-    rg.addColorStop(0, particleColor('g0', 0.40));
-    rg.addColorStop(0.23, particleColor('g1', 0.23));
-    rg.addColorStop(0.58, particleColor('g2', 0.09));
+    const rg = coreCtx.createRadialGradient(cx, cy, 2, cx, cy, scale * 1.55);
+    rg.addColorStop(0, particleColor('g0', 0.40 * glowBreath));
+    rg.addColorStop(0.23, particleColor('g1', 0.23 * glowBreath));
+    rg.addColorStop(0.58, particleColor('g2', 0.09 * glowBreath));
     rg.addColorStop(1, particleColor('g2', 0));
     coreCtx.fillStyle = rg;
-    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.6, 0, Math.PI * 2); coreCtx.fill();
+    coreCtx.beginPath(); coreCtx.arc(cx, cy, scale * 1.6, 0, TAU); coreCtx.fill();
 
-    coreCtx.save();
-    coreCtx.translate(cx + ringStream.ux * 18 * ringStream.active, cy + ringStream.uy * 18 * ringStream.active);
-    coreCtx.rotate(ringStream.angle);
-    coreCtx.scale(1 + 0.24 * ringStream.active, 1 - 0.06 * ringStream.active);
-    coreCtx.rotate(-ringStream.angle);
-    coreCtx.strokeStyle = particleColor('ring', 0.20 * (1 - 0.35 * ringStream.active));
+    coreCtx.strokeStyle = particleColor('ring', 0.20);
     coreCtx.lineWidth = 1.1;
-    coreCtx.beginPath(); coreCtx.arc(0, 0, scale * 1.18, angY * 0.7, angY * 0.7 + 1.55); coreCtx.stroke();
-    coreCtx.beginPath(); coreCtx.arc(0, 0, scale * 1.18, angY * 0.7 + 2.8, angY * 0.7 + 4.2); coreCtx.stroke();
-    coreCtx.strokeStyle = particleColor('ring2', 0.22 * (1 - 0.30 * ringStream.active));
-    coreCtx.beginPath(); coreCtx.arc(0, 0, scale * 1.06, -angY * 1.1, -angY * 1.1 + 1.9); coreCtx.stroke();
-    coreCtx.restore();
+    const ringRadius = scale * ringBreath;
+    const ringAngle = ringTime * MOTION.orbitRadiansPerSecond;
+    coreCtx.beginPath(); coreCtx.arc(centerX, centerY, ringRadius * 1.18, ringAngle * 0.7, ringAngle * 0.7 + 1.55); coreCtx.stroke();
+    coreCtx.beginPath(); coreCtx.arc(centerX, centerY, ringRadius * 1.18, ringAngle * 0.7 + 2.8, ringAngle * 0.7 + 4.2); coreCtx.stroke();
+    coreCtx.strokeStyle = particleColor('ring2', 0.22);
+    coreCtx.beginPath(); coreCtx.arc(centerX, centerY, ringRadius * 1.06, -ringAngle * 1.1, -ringAngle * 1.1 + 1.9); coreCtx.stroke();
 
     coreCtx.globalCompositeOperation = 'lighter';
 
-    const projectedNet = NET_NODES.map(nd => proj3D(nd.x, nd.y, nd.z, ay, ax, cx, cy, scale * 0.88));
+    setProjection(stageView, ay, ax, cx, cy, scale * 0.88);
+    for (const nd of NET_NODES) proj3D(nd, nd.x, nd.y, nd.z, stageView);
 
     coreCtx.lineWidth = 0.75;
     for (let i = 0; i < NET_EDGES.length; i++) {
       const [a, b] = NET_EDGES[i];
-      const pa = projectedNet[a], pb = projectedNet[b];
-      const mz = (pa[2] + pb[2]) * 0.5;
-      const alpha = 0.04 + Math.max(0, (mz + 1) * 0.5) * 0.18;
+      const pa = NET_NODES[a], pb = NET_NODES[b];
+      const mz = (pa.pz + pb.pz) * 0.5;
+      const alpha = (0.04 + Math.max(0, (mz + 1) * 0.5) * 0.18) * edgeBreath;
       coreCtx.strokeStyle = particleColor('edge', alpha.toFixed(3));
-      coreCtx.beginPath(); coreCtx.moveTo(pa[0], pa[1]); coreCtx.lineTo(pb[0], pb[1]); coreCtx.stroke();
+      coreCtx.beginPath(); coreCtx.moveTo(pa.px, pa.py); coreCtx.lineTo(pb.px, pb.py); coreCtx.stroke();
     }
 
-    for (let i = 0; i < projectedNet.length; i++) {
-      const [px, py, pz] = projectedNet[i];
+    for (const {px, py, pz} of NET_NODES) {
       const nz = Math.max(0, Math.min(1, (pz + 1) * 0.5));
       const rad = 0.9 + nz * 2.0;
       const alpha = 0.18 + nz * 0.65;
@@ -402,37 +408,75 @@ function drawStage(animate) {
       coreCtx.beginPath(); coreCtx.arc(px, py, rad, 0, Math.PI * 2); coreCtx.fill();
     }
 
+    setProjection(stageView, ay * 0.7, ax, cx, cy, scale * 0.92);
     for (let i = 0; i < CORE_DOTS.length; i++) {
       const cp = CORE_DOTS[i];
-      if (animate) cp.theta += cp.spd;
+      cp.theta += cp.spd * MOTION.coreSpeed * motionDt;
       const lx = Math.cos(cp.theta) * cp.r, lz = Math.sin(cp.theta) * cp.r;
       const cix = Math.cos(cp.ix), six = Math.sin(cp.ix);
       const yr = -lz * six, zr = lz * cix;
       const ciz = Math.cos(cp.iz), siz = Math.sin(cp.iz);
       const xr = lx * ciz - yr * siz, yr2 = lx * siz + yr * ciz;
-      const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.7, ax, cx, cy, scale * 0.92);
+      proj3D(projectedDot, xr, yr2, zr, stageView);
+      const {px, py, pz} = projectedDot;
       const alpha = Math.min(0.95, 0.45 + Math.max(0, pz + 0.4) * 0.45);
       coreCtx.fillStyle = particleColor('dot', alpha.toFixed(2));
       coreCtx.beginPath(); coreCtx.arc(px, py, cp.sz, 0, Math.PI * 2); coreCtx.fill();
     }
 
-    for (let i = 0; i < STARDUST.length; i++) {
-      const sd = STARDUST[i];
-      if (animate) sd.theta += sd.spd;
-      const lx = Math.cos(sd.theta) * sd.r, lz = Math.sin(sd.theta) * sd.r;
-      const ctxv = Math.cos(sd.tx), stxv = Math.sin(sd.tx);
-      const yr = -lz * stxv, zr = lz * ctxv;
-      const ctzv = Math.cos(sd.tz), stzv = Math.sin(sd.tz);
-      const xr = lx * ctzv - yr * stzv, yr2 = lx * stzv + yr * ctzv;
-      const [px, py, pz] = proj3D(xr, yr2, zr, ay * 0.4, ax * 0.7, cx, cy, scale);
-      const [rx, ry, flow, fade] = animate ? applyOuterRingStream(sd, px, py, cx, cy, scale) : [px, py, 0, 1];
+    setProjection(stageView, ringAngle * 0.4, (0.34 + Math.sin(ringTime * MOTION.orbitTiltRadiansPerSecond) * 0.10) * 0.7,
+      centerX, centerY, scale);
+    const att = ringStream.holding ? ringStream.active : 0;
+    const spring = settleFactors(motionDt, !ringStream.holding);
+    const amplitude = reduced ? MOTION.reducedAmplitude : 1;
+    const jitter = MOTION.jitterPx * amplitude;
+    const jitterTime = breathTime * speed * 1.15;
+    const haloBreath = MOTION.haloBreathPx * (ringBreath - 1) / MOTION.breathAmplitude.ring;
+    const dock = att * att;
+    if (dock > 0) setHaloShape(haloShape, ringStream.hw, ringStream.hh);
+    for (const sd of STARDUST) {
+      sd.spin += sd.spd * ringDt;
+      const theta = sd.slot + sd.spin;
+      const lx = Math.cos(theta) * sd.radius, lz = Math.sin(theta) * sd.radius;
+      const yr = -lz * sd.sinX, zr = lz * sd.cosX;
+      proj3D(projectedDot, lx * sd.cosZ - yr * sd.sinZ, lx * sd.sinZ + yr * sd.cosZ, zr, stageView);
+      const {px, py, pz} = projectedDot;
+      const dx = px - centerX, dy = py - centerY;
+      const slot = Math.atan2(dy, dx);
+      const goal = att > 0 ? tidalOffset(slot, sd.mobility, att, ringStream.angle) : 0;
+      if (animate) springStep(sd.offset, goal, motionDt, spring, MOTION.angularSpeedLimit, sd.offset);
+
+      const angle = slot + sd.offset.value;
+      const radius = Math.hypot(dx, dy) * ringBreath;
+      const ringX = centerX + Math.cos(angle) * radius;
+      const ringY = centerY + Math.sin(angle) * radius;
+      let x = ringX, y = ringY;
+      if (sd.parking) {
+        const parking = sd.parking;
+        // At full attraction each selected particle settles at its own perimeter slot.
+        if (animate) {
+          let goalX = 0, goalY = 0;
+          if (dock > 0) {
+            roundedCardHaloPoint(haloPoint, parking.u, haloShape, haloBreath + 2.5 * Math.sin(sd.phase));
+            goalX = (haloPoint.x - ringX) * dock;
+            goalY = (haloPoint.y - ringY) * dock;
+          }
+          springStep(parking.x, goalX, motionDt, spring, MOTION.parkingSpeedLimit, parking.x);
+          springStep(parking.y, goalY, motionDt, spring, MOTION.parkingSpeedLimit, parking.y);
+        }
+        x += parking.x.value;
+        y += parking.y.value;
+      }
+
+      sd.ox = x - centerX - dx * ringBreath;
+      sd.oy = y - centerY - dy * ringBreath;
+      sd.wx = x + jitter * Math.cos(jitterTime + sd.phase);
+      sd.wy = y + jitter * Math.sin(jitterTime + sd.phase);
       const nz = Math.max(0, Math.min(1, (pz + 1.6) / 3.2));
-      const tw = 0.78 + 0.22 * Math.sin(pulse * 1.4 + sd.phase);
-      const alpha = Math.min(0.98, (0.14 + nz * 0.68) * tw + flow * 0.24) * fade;
-      if (alpha < 0.015) continue;
-      const rad = (0.7 + nz * 1.25) * sd.sz * (1 + 0.18 * flow);
-      coreCtx.fillStyle = particleColor(nz > 0.7 || flow > 0.45 ? 'dust-hi' : 'dust-lo', alpha.toFixed(2));
-      coreCtx.beginPath(); coreCtx.arc(rx, ry, rad, 0, Math.PI * 2); coreCtx.fill();
+      const alpha = (0.14 + nz * 0.68) * dustBreath;
+      const rad = (0.7 + nz * 1.25) * sd.sz;
+      coreCtx.fillStyle = particleColor(nz > 0.7 ? 'dust-hi' : 'dust-lo', alpha.toFixed(2));
+      coreCtx.beginPath(); coreCtx.arc(sd.wx, sd.wy, rad, 0, TAU); coreCtx.fill();
     }
     coreCtx.restore();
 
@@ -449,24 +493,26 @@ function drawStage(animate) {
       const ey = ty - Math.sin(ang) * 26;
       const hi = hoverCardId === card.dataset.node;
 
-      linkCtx.strokeStyle = particleColor('ring', hi ? 0.35 : 0.08);
+      linkCtx.strokeStyle = particleColor('ring', (hi ? 0.35 : 0.08) * edgeBreath);
       linkCtx.lineWidth = hi ? 1.6 : 1.0;
       linkCtx.setLineDash([4, 6]);
       linkCtx.beginPath(); linkCtx.moveTo(sx, sy); linkCtx.lineTo(ex, ey); linkCtx.stroke();
       linkCtx.setLineDash([]);
 
-      const t = (pulse * (hi ? 0.55 : 0.28) + idx * 0.21) % 1;
+      const t = (linkTime * (hi ? MOTION.linkCyclesPerSecond.hover : MOTION.linkCyclesPerSecond.idle) + idx * 0.21) % 1;
       const px = sx + (ex - sx) * t, py = sy + (ey - sy) * t;
-      linkCtx.fillStyle = particleColor('ring2', hi ? 0.85 : 0.30);
+      linkCtx.fillStyle = particleColor('ring2', (hi ? 0.85 : 0.30) * edgeBreath);
       linkCtx.beginPath(); linkCtx.arc(px, py, hi ? 2.8 : 2.0, 0, Math.PI * 2); linkCtx.fill();
     });
   }
 }
 
-function renderFrame() {
+function renderFrame(timestamp) {
   animReq = null;
   if (document.hidden || !DATA.overview?.any_provider_connected) return;
-  drawStage(true);
+  const dt = lastStageTime === null ? FRAME_SECONDS : Math.min(0.05, (timestamp - lastStageTime) / 1000);
+  lastStageTime = timestamp;
+  drawStage(true, dt);
   animReq = requestAnimationFrame(renderFrame);
 }
 
@@ -476,6 +522,7 @@ function syncStageAnimation(redraw = false) {
     if (animReq === null) animReq = requestAnimationFrame(renderFrame);
     return;
   }
+  lastStageTime = null;
   if (animReq !== null) {
     cancelAnimationFrame(animReq);
     animReq = null;
@@ -487,6 +534,7 @@ function syncStageAnimation(redraw = false) {
 window.syncStageAnimation = syncStageAnimation;
 document.addEventListener('visibilitychange', () => syncStageAnimation());
 window.addEventListener('resize', resizeStage);
+reducedMotion?.addEventListener?.('change', () => syncStageAnimation(true));
 resizeStage();
 
 /* === 2. Overview and details === */

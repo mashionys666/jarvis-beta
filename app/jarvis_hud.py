@@ -45,7 +45,6 @@ from app.hud_widgets import (  # noqa: E402
     _insert_markdown_text as _insert_markdown_text,
     _make_startup_pill,
     _tray_label as _tray_label,
-    build_tray_menu_items as build_tray_menu_items,
     hud_text,
 )
 from app import hud_win32  # noqa: E402
@@ -54,6 +53,7 @@ from app.hud_win32 import (  # noqa: E402
     ERROR_ALREADY_EXISTS as ERROR_ALREADY_EXISTS,
     LocalWakeServer, SingleInstanceGuard, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
     Win32DropTarget, Win32SysCmdHook, create_taskbar_proxy, set_hud_window_owner,
+    build_tray_menu_items as build_tray_menu_items,
     _BITMAPINFO as _BITMAPINFO,
     _BITMAPINFOHEADER as _BITMAPINFOHEADER,
     _BLENDFUNCTION as _BLENDFUNCTION,
@@ -281,6 +281,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_dnd=lambda: self._post_ui(self._orb_mode.toggle_dnd),
             dnd_checked=lambda: self._orb_mode.dnd,
             on_display_change=lambda: self._post_ui(self._orb_mode.display_changed),
+            on_low_power=lambda: self._post_ui(self._orb_mode.toggle_low_power),
+            on_suspend=lambda: self._post_ui(self._orb_mode.low_power.suspend),
+            low_power_checked=lambda: self._orb_mode.low_power.enabled,
+            on_orb_size=lambda size: self._post_ui(self._orb_mode.set_size, size),
+            orb_size=lambda: self._orb_mode.size,
+            on_expand_orb=lambda: self._post_ui(self._orb_mode.expand_from_menu),
+            on_unpin_orb=lambda: self._post_ui(self._orb_mode.expand_from_menu),
         )
         self._tray.start()
         self._reload_hud_config()
@@ -373,11 +380,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 fn(*args)
             except Exception:
                 pass
-        self._poll_language_change()
+        if not self._orb_mode.suspended:
+            self._poll_language_change()
         self._orb_mode.tick()
         if not self._quitting:
             final_pending = getattr(self, "_voice_ui", None) and self._voice_ui.pending
-            self._ui_pump_job = self.root.after(12 if final_pending else 80, self._drain_ui_queue)
+            delay = 250 if self._orb_mode.suspended else 12 if final_pending else 80
+            self._ui_pump_job = self.root.after(delay, self._drain_ui_queue)
 
     def _poll_language_change(self) -> None:
         """轻量检测语言和实例配置变化。"""
@@ -592,6 +601,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         c.create_text(17, 17, text=glyph, fill=fg, font=("Segoe UI Semibold", 10))
 
     def _set_toggle_hover(self, hovered: bool) -> None:
+        if self._orb_mode.suspended is True:
+            return
         initial = self._toggle_hover_amount
 
         def paint(progress):
@@ -613,6 +624,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._set_ctrl_expanded(not self._ctrl_expanded)
 
     def _draw_status_badge(self) -> None:
+        if getattr(getattr(self, "_orb_mode", None), "suspended", False) is True:
+            return
         c = self.status_canvas
         c.delete("all")
         t = self.THEME
@@ -986,7 +999,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def _handle_ipc_command(self, cmd: str, *, reload_theme: bool = False) -> None:
         if cmd in ("WAKE", "WAKE_ONBOARDING"):
-            self._post_ui(self._wake_with_onboarding_greeting if cmd == "WAKE_ONBOARDING" else self.activate_window)
+            wake = self._wake_with_onboarding_greeting if cmd == "WAKE_ONBOARDING" else self.activate_window
+            self._post_ui(self._orb_mode.wake_or, wake)
         elif cmd == "SNIP":
             self._post_ui(self.trigger_snip)
         elif cmd == "DECK":
@@ -1082,6 +1096,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._draw_status_badge()
 
     def activate_window(self) -> None:
+        if self._orb_mode.suspended is True:
+            return
         self._pending_taskbar_restore = False
         if self._orb_mode.expand(activate=True):
             return
@@ -1099,6 +1115,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.input_text.focus_force()
 
     def show_window(self) -> None:
+        if self._orb_mode.suspended is True:
+            return
         if self._orb_mode.expand(activate=True):
             return
         self._prepare_full_window(activate=True, alpha=FULL_ALPHA)
@@ -1190,6 +1208,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._orb_mode.cancel_fade()
 
     def toggle_visibility(self) -> None:
+        if self._orb_mode.low_power.wake():
+            return
         if self._orb_mode.expand(activate=True):
             return
         if self._visible and not self._minimizing:

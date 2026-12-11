@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.config import IPC_HOST, IPC_PORT
-from app.hud_widgets import build_tray_menu_items, hud_text
+from app.hud_widgets import build_tray_menu_items as _base_tray_menu_items, hud_text
 from core.i18n import get_lang
 
 
@@ -462,6 +462,23 @@ def _icon_from_image(image):
 _WM_TRAY_REFRESH_ICON = 0x8000
 
 
+_ORB_SIZE_COMMANDS = {1014: "s", 1015: "m", 1016: "l"}
+
+
+def build_tray_menu_items(lang: str | None = None, *, orb: bool = False, low_power: bool = False):
+    items = _base_tray_menu_items(lang, orb=orb)
+    extra = []
+    if orb:
+        extra.extend((command, hud_text(key, lang)) for command, key in (
+            (1012, "orb_expand"), (1013, "orb_size"), (1017, "orb_unpin"),
+        ))
+    if low_power:
+        extra.extend((command, hud_text(key, lang)) for command, key in (
+            (1010, "low_power_auto"), (1011, "low_power_suspend"),
+        ))
+    return items[:-2] + extra + items[-2:]
+
+
 class _Win32TrayIcon:
     """Windows tray icon with a left-click toggle and a right-click menu."""
 
@@ -482,10 +499,19 @@ class _Win32TrayIcon:
         on_dnd=None,
         dnd_checked=None,
         on_display_change=None,
+        on_low_power=None,
+        on_suspend=None,
+        low_power_checked=None,
+        on_orb_size=None,
+        orb_size=None,
+        on_expand_orb=None,
+        on_unpin_orb=None,
     ) -> None:
         self._ico_path = ico_path
         self._image = image
-        self._tooltip = (hud_text("tray_tooltip") if tooltip is None else tooltip)[:120]
+        self._base_tooltip = (hud_text("tray_tooltip") if tooltip is None else tooltip)[:120]
+        self._tooltip = self._base_tooltip
+        self._suspended_tooltip = None
         self._callbacks = {
             1001: on_toggle,
             1002: on_cockpit,
@@ -496,8 +522,18 @@ class _Win32TrayIcon:
             1007: on_recover_orb,
             1008: on_toggle_orb,
             1009: on_dnd,
+            1010: on_low_power,
+            1011: on_suspend,
+            1012: on_expand_orb,
+            1017: on_unpin_orb,
         }
+        if on_orb_size is not None:
+            self._callbacks.update({
+                cmd: lambda size=size: on_orb_size(size) for cmd, size in _ORB_SIZE_COMMANDS.items()
+            })
         self._dnd_checked = dnd_checked
+        self._low_power_checked = low_power_checked
+        self._orb_size = orb_size
         self._on_display_change = on_display_change
         self._hwnd: int | None = None
         self._nid: _NOTIFYICONDATAW | None = None
@@ -522,11 +558,23 @@ class _Win32TrayIcon:
         except ImportError:
             return False
 
+        def item(cmd_id, label):
+            toggle = cmd_id in (1009, 1010) or cmd_id in _ORB_SIZE_COMMANDS
+            return pystray.MenuItem(
+                label, lambda _icon, _item: self._callbacks[cmd_id](),
+                default=cmd_id == 1001, radio=cmd_id in _ORB_SIZE_COMMANDS,
+                checked=(lambda _item: self._checked(cmd_id)) if toggle else None,
+            )
+
         def items():
-            for cmd_id, label in build_tray_menu_items(get_lang()):
-                if cmd_id:
-                    yield pystray.MenuItem(label, self._callbacks[cmd_id], default=cmd_id == 1001)
-                else:
+            lang = get_lang()
+            for cmd_id, label in self._menu_items(lang):
+                if cmd_id == 1013 and self._orb_size is not None:
+                    submenu = pystray.Menu(lambda: [item(cmd, name) for cmd, name in self._size_items(get_lang())])
+                    yield pystray.MenuItem(label, submenu)
+                elif self._callbacks.get(cmd_id) is not None:
+                    yield item(cmd_id, label)
+                elif not cmd_id:
                     yield pystray.Menu.SEPARATOR
 
         def setup(tray):
@@ -545,7 +593,16 @@ class _Win32TrayIcon:
 
     def set_tooltip(self, text: str) -> None:
         """热更新托盘提示文案（NIM_MODIFY），语言切换后即时生效。"""
-        self._tooltip = (text or "")[:120]
+        self._base_tooltip = (text or "")[:120]
+        self._apply_tooltip()
+
+    def set_suspended_tooltip(self, text: str | None) -> None:
+        if text != self._suspended_tooltip:
+            self._suspended_tooltip = text
+            self._apply_tooltip()
+
+    def _apply_tooltip(self) -> None:
+        self._tooltip = (self._suspended_tooltip or self._base_tooltip)[:120]
         if self._pystray_icon is not None:
             self._pystray_icon.title = self._tooltip
             self._pystray_icon.update_menu()
@@ -594,6 +651,22 @@ class _Win32TrayIcon:
 
     _menu_user32 = staticmethod(lambda: _USER32)
 
+    def _menu_items(self, lang):
+        return build_tray_menu_items(
+            lang, orb=self._callbacks.get(1007) is not None, low_power=self._callbacks.get(1010) is not None,
+        )
+
+    @staticmethod
+    def _size_items(lang):
+        return [(cmd, hud_text("orb_size_" + size, lang)) for cmd, size in _ORB_SIZE_COMMANDS.items()]
+
+    def _checked(self, cmd):
+        if cmd == 1009 and self._dnd_checked:
+            return bool(self._dnd_checked())
+        if cmd == 1010 and self._low_power_checked:
+            return bool(self._low_power_checked())
+        return bool(cmd in _ORB_SIZE_COMMANDS and self._orb_size and self._orb_size() == _ORB_SIZE_COMMANDS[cmd])
+
     def _show_menu(self, hwnd: int) -> None:
         user32 = self._menu_user32()
         hmenu = user32.CreatePopupMenu()
@@ -603,12 +676,19 @@ class _Win32TrayIcon:
             mf_string = 0x0000
             mf_sep = 0x0800
             # 每次右键都实时读取当前语言，实现免重启热切换
-            actions = build_tray_menu_items(get_lang(), orb=self._callbacks.get(1007) is not None)
-            for cmd_id, label in actions:
+            lang = get_lang()
+            for cmd_id, label in self._menu_items(lang):
                 if cmd_id == 0:
                     user32.AppendMenuW(hmenu, mf_sep, 0, None)
-                else:
-                    checked = cmd_id == 1009 and self._dnd_checked and self._dnd_checked()
+                elif cmd_id == 1013 and self._orb_size is not None:
+                    submenu = user32.CreatePopupMenu()
+                    if submenu:
+                        for size_cmd, name in self._size_items(lang):
+                            user32.AppendMenuW(submenu, 0x0008 if self._checked(size_cmd) else 0, size_cmd, name)
+                        if not user32.AppendMenuW(hmenu, 0x0010, submenu, label):
+                            user32.DestroyMenu(submenu)
+                elif cmd_id < 1010 or self._callbacks.get(cmd_id) is not None:
+                    checked = self._checked(cmd_id)
                     user32.AppendMenuW(hmenu, mf_string | (0x0008 if checked else 0), cmd_id, label)
             pt = _POINT()
             user32.GetCursorPos(ctypes.byref(pt))

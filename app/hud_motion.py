@@ -1,6 +1,8 @@
 """Shared timing and color interpolation for HUD transitions."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
 import time
 import tkinter as tk
 
@@ -13,6 +15,78 @@ def ease_out_cubic(t: float) -> float:
 
 def lerp(start: float, end: float, progress: float) -> float:
     return start + (end - start) * progress
+
+
+ORB_IDLE_FPS = 24
+ORB_ACTIVE_FPS = 30
+ORB_IDLE_PERIOD = 5.5
+ORB_ACTIVE_PERIOD = 2.2
+ORB_IDLE_SPEED = 0.7
+ORB_ACTIVE_SPEED = 2.2
+
+
+@dataclass(frozen=True)
+class OrbRenderStyle:
+    amount: float
+    activity: float
+    phase: float
+    unread_tint: float
+    inner_scale: float = 1.0
+
+    @property
+    def breath(self) -> float:
+        return 1.0 + 0.04 * math.sin(self.phase)
+
+    @property
+    def core_brightness(self) -> float:
+        return (1.0 + 0.15 * math.sin(self.phase)) * (1.0 + 0.35 * self.activity)
+
+
+class OrbMotion:
+    """Keep rotation and breathing phase continuous across activity changes."""
+
+    def __init__(self, now, angle_y, angle_x, pulse_phase, *, busy=False, listening=False, voice_blend=None):
+        self.now = self.changed = now
+        self.angle_y, self.angle_x = angle_y, angle_x
+        self.pulse_phase = pulse_phase
+        self.phase = pulse_phase * 1.15
+        self.activity = self._from_activity = float(busy or listening)
+        self.target = busy or listening
+        self.voice = self._from_voice = float(listening) if voice_blend is None else voice_blend
+        self._voice_target = listening
+        self._voice_changed = now
+        self.unread_tint = self._from_unread = 0.0
+        self._unread_target = False
+        self._unread_changed = now
+
+    @staticmethod
+    def _blend(start, target, elapsed):
+        progress = min(1.0, max(0.0, elapsed / (0.65 if target else 0.8)))
+        return lerp(start, float(target), progress * progress * (3.0 - 2.0 * progress))
+
+    def step(self, now, *, busy, listening, unread=False):
+        elapsed = min(0.10, max(0.0, now - self.now))
+        self.now = now
+        self.activity = self._blend(self._from_activity, self.target, now - self.changed)
+        self.voice = self._blend(self._from_voice, self._voice_target, now - self._voice_changed)
+        if (busy or listening) != self.target:
+            self._from_activity, self.target, self.changed = self.activity, busy or listening, now
+        if listening != self._voice_target:
+            self._from_voice, self._voice_target, self._voice_changed = self.voice, listening, now
+        self.unread_tint = self._blend(self._from_unread, self._unread_target, now - self._unread_changed)
+        if unread != self._unread_target:
+            self._from_unread, self._unread_target, self._unread_changed = self.unread_tint, unread, now
+        frames = elapsed / 0.042
+        speed = ORB_IDLE_SPEED * lerp(1.0, ORB_ACTIVE_SPEED, self.activity)
+        self.angle_y += 0.015 * speed * frames
+        self.pulse_phase += 0.048 * speed * frames
+        self.phase += math.tau * elapsed * lerp(1 / ORB_IDLE_PERIOD, 1 / ORB_ACTIVE_PERIOD, self.activity)
+        target_x = 0.34 + 0.12 * math.sin(self.pulse_phase * 0.38)
+        self.angle_x = lerp(self.angle_x, target_x, min(1.0, elapsed / 0.65))
+        return speed * frames
+
+    def style(self, amount, *, inner_scale=1.0):
+        return OrbRenderStyle(amount, self.activity, self.phase, self.unread_tint, inner_scale)
 
 
 def mix_color(widget: tk.Misc, start: str, end: str, progress: float) -> str:

@@ -128,10 +128,17 @@ def _build_orb_glow_photo(size: int, mode: str, theme: str | dict = "standard"):
         return None
 
 
+MAX_LAYERED_PARTICLES = 1024
+
+
 class NeuralSphereModel:
     """三层 3D 体积粒子拓扑：内核高频粒子 + 中层神经网 + 外层三倾角星尘粒子环。"""
 
-    def __init__(self, n_nodes: int = 52) -> None:
+    def __init__(self, n_nodes: int = 52, *, layered: bool = False) -> None:
+        self._layered = layered
+        if layered:
+            self._init_layered_topology()
+            return
         self.nodes: list[tuple[float, float, float]] = []
         phi = math.pi * (3.0 - math.sqrt(5.0))
         for i in range(n_nodes):
@@ -190,6 +197,80 @@ class NeuralSphereModel:
                     rng.uniform(0.7, 1.55),
                     rng.uniform(0.0, math.tau),
                 ])
+
+    def _init_layered_topology(self) -> None:
+        import numpy as np
+
+        rng = np.random.default_rng(1337)
+        n_core, n_net, n_dust, n_sparks = 90, 120, 270, 10
+        if n_core + n_net + n_dust + n_sparks > MAX_LAYERED_PARTICLES:
+            raise ValueError("Layered particle count exceeds the renderer limit")
+
+        # 1. 内核 90 颗高频聚能粒子
+        self._core_theta = rng.uniform(0.0, math.tau, n_core).astype(np.float32)
+        self._core_r = rng.uniform(0.14, 0.30, n_core).astype(np.float32)
+        self._core_ix = rng.uniform(-1.1, 1.1, n_core).astype(np.float32)
+        self._core_iz = rng.uniform(-1.0, 1.0, n_core).astype(np.float32)
+        self._core_spd = (rng.choice([-1.0, 1.0], n_core) * rng.uniform(0.015, 0.028, n_core)).astype(np.float32)
+        self._core_sz = rng.uniform(0.85, 1.45, n_core).astype(np.float32)
+        self._core_ox = np.zeros(n_core, dtype=np.float32)
+        self._core_oy = np.zeros(n_core, dtype=np.float32)
+
+        # 2. 中层 120 颗斐波那契球面神经网 + 近邻边 + 10 道突触脉冲火花
+        phi = math.pi * (3.0 - math.sqrt(5.0))
+        idx = np.arange(n_net, dtype=np.float32)
+        ny = 1.0 - (idx / float(n_net - 1)) * 2.0
+        nr = np.sqrt(np.maximum(0.0, 1.0 - ny * ny))
+        nth = phi * idx
+        self._net_xyz = np.stack([np.cos(nth) * nr, ny, np.sin(nth) * nr], axis=1).astype(np.float32)
+        self._net_ox = np.zeros(n_net, dtype=np.float32)
+        self._net_oy = np.zeros(n_net, dtype=np.float32)
+
+        edges: list[tuple[int, int]] = []
+        for i in range(n_net):
+            ax, ay, az = self._net_xyz[i]
+            near: list[tuple[float, int]] = []
+            for j in range(i + 1, n_net):
+                bx, by, bz = self._net_xyz[j]
+                d = math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
+                if d < 0.48:
+                    near.append((d, j))
+            near.sort()
+            for _d, j in near[:2]:
+                edges.append((i, j))
+        self._edge_a = np.array([e[0] for e in edges], dtype=np.int32)
+        self._edge_b = np.array([e[1] for e in edges], dtype=np.int32)
+
+        py_rng = random.Random(42)
+        self._sparks: list[list[float]] = [
+            [float(py_rng.randrange(len(edges))), py_rng.random(), py_rng.uniform(0.032, 0.068)]
+            for _ in range(n_sparks)
+        ]
+
+        # 3. 外层 270 颗三倾角星尘粒子环
+        rings = (
+            (120, 0.42, -0.26, 1.14, 1.54, 1.0),
+            (90, -0.58, 0.34, 1.20, 1.58, -0.82),
+            (60, 1.05, 0.16, 1.22, 1.56, 0.64),
+        )
+        thetas, rs, txs, tzs, spds, szs, phases = [], [], [], [], [], [], []
+        for cnt, tx, tz, r_min, r_max, dmul in rings:
+            thetas.append(rng.uniform(0.0, math.tau, cnt))
+            rs.append(rng.uniform(r_min, r_max, cnt))
+            txs.append(tx + rng.uniform(-0.07, 0.07, cnt))
+            tzs.append(tz + rng.uniform(-0.07, 0.07, cnt))
+            spds.append(dmul * rng.uniform(0.0045, 0.0095, cnt))
+            szs.append(rng.uniform(0.75, 1.45, cnt))
+            phases.append(rng.uniform(0.0, math.tau, cnt))
+        self._dust_theta = np.concatenate(thetas).astype(np.float32)
+        self._dust_r = np.concatenate(rs).astype(np.float32)
+        self._dust_tx = np.concatenate(txs).astype(np.float32)
+        self._dust_tz = np.concatenate(tzs).astype(np.float32)
+        self._dust_spd = np.concatenate(spds).astype(np.float32)
+        self._dust_sz = np.concatenate(szs).astype(np.float32)
+        self._dust_phase = np.concatenate(phases).astype(np.float32)
+        self._dust_ox = np.zeros(n_dust, dtype=np.float32)
+        self._dust_oy = np.zeros(n_dust, dtype=np.float32)
 
     def project(
         self,
@@ -289,6 +370,16 @@ class NeuralSphereModel:
                 sp[0] = float((int(sp[0]) + random.randint(1, 7)) % n_edges)
 
     def step_all(self, spark_mult: float = 1.0, core_mult: float = 1.0, dust_mult: float = 1.0) -> None:
+        if self._layered:
+            n_edges = len(self._edge_a)
+            for sp in self._sparks:
+                sp[1] += sp[2] * spark_mult
+                if sp[1] >= 1.0:
+                    sp[1] -= 1.0
+                    sp[0] = float((int(sp[0]) + random.randint(1, 9)) % n_edges)
+            self._core_theta = (self._core_theta + self._core_spd * core_mult) % math.tau
+            self._dust_theta = (self._dust_theta + self._dust_spd * dust_mult) % math.tau
+            return
         self.step_sparks(speed_mult=spark_mult)
         for cp in self.core_particles:
             cp[0] = (cp[0] + cp[4] * core_mult) % math.tau
@@ -337,7 +428,6 @@ class _LayeredParticleOrb:
 
         _ensure_win32_sigs()
         self.size = int(size)
-        self._rsize = self.size
         self._parent = parent_root
         self._on_drag_start = on_drag_start
         self._on_drag_move = on_drag_move
@@ -383,12 +473,14 @@ class _LayeredParticleOrb:
 
         # 按需分配的缓冲与 GDI 句柄（隐藏即释放）
         self._buf = None
+        self._compact_buffers = False
         self._bg_cached = None
-        self._bg_cache_key: tuple[int, bool, float] | None = None
+        self._bg_cache_key: tuple[int | float, ...] | None = None
         self._out_bgra = None
         self._tmp_a = None
         self._tmp_m = None
         self._base_glow = None
+        self._edge_fade = None
         self._core_bloom = None
         self._hit_alpha = None
         self._kerns = None
@@ -404,7 +496,11 @@ class _LayeredParticleOrb:
             self.set_theme(theme)
         else:
             self.set_palette(palette)
-        self._init_topology()
+        self.model = NeuralSphereModel(layered=True)
+
+    @property
+    def _rsize(self) -> int:
+        return self.size
 
     def set_palette(self, palette: tuple[str, ...]) -> None:
         name = "sovereign" if palette == ORB_PAL["sovereign"] else "standard"
@@ -423,92 +519,28 @@ class _LayeredParticleOrb:
         self._colors = np.array([bgr(self.THEME[key]) for key in _ORB_PALETTE_KEYS], dtype=np.float32)
         self._voice_colors = np.array([bgr(self.THEME[key]) for key in _ORB_VOICE_KEYS], dtype=np.float32)
         self._hit_color = np.array(bgr(self.THEME["orb_hit"]), dtype=np.float32)
+        accent = np.array(bgr(self.THEME["accent"]), dtype=np.float32)
+        self._unread_color = accent * 0.72 + accent.mean() * 0.28
         self._bg_cache_key = None
 
-    def _init_topology(self) -> None:
-        import numpy as np
-
-        rng = np.random.default_rng(1337)
-
-        # 1. 内核 90 颗高频聚能粒子
-        n_core = 90
-        self._core_theta = rng.uniform(0.0, math.tau, n_core).astype(np.float32)
-        self._core_r = rng.uniform(0.14, 0.30, n_core).astype(np.float32)
-        self._core_ix = rng.uniform(-1.1, 1.1, n_core).astype(np.float32)
-        self._core_iz = rng.uniform(-1.0, 1.0, n_core).astype(np.float32)
-        self._core_spd = (rng.choice([-1.0, 1.0], n_core) * rng.uniform(0.015, 0.028, n_core)).astype(np.float32)
-        self._core_sz = rng.uniform(0.85, 1.45, n_core).astype(np.float32)
-        self._core_ox = np.zeros(n_core, dtype=np.float32)
-        self._core_oy = np.zeros(n_core, dtype=np.float32)
-
-        # 2. 中层 120 颗斐波那契球面神经网 + 近邻边 + 10 道突触脉冲火花
-        n_net = 120
-        phi = math.pi * (3.0 - math.sqrt(5.0))
-        idx = np.arange(n_net, dtype=np.float32)
-        ny = 1.0 - (idx / float(n_net - 1)) * 2.0
-        nr = np.sqrt(np.maximum(0.0, 1.0 - ny * ny))
-        nth = phi * idx
-        self._net_xyz = np.stack([np.cos(nth) * nr, ny, np.sin(nth) * nr], axis=1).astype(np.float32)
-        self._net_ox = np.zeros(n_net, dtype=np.float32)
-        self._net_oy = np.zeros(n_net, dtype=np.float32)
-
-        edges: list[tuple[int, int]] = []
-        for i in range(n_net):
-            ax, ay, az = self._net_xyz[i]
-            near: list[tuple[float, int]] = []
-            for j in range(i + 1, n_net):
-                bx, by, bz = self._net_xyz[j]
-                d = math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
-                if d < 0.48:
-                    near.append((d, j))
-            near.sort()
-            for _d, j in near[:2]:
-                edges.append((i, j))
-        self._edge_a = np.array([e[0] for e in edges], dtype=np.int32)
-        self._edge_b = np.array([e[1] for e in edges], dtype=np.int32)
-
-        py_rng = random.Random(42)
-        self._sparks: list[list[float]] = [
-            [float(py_rng.randrange(len(edges))), py_rng.random(), py_rng.uniform(0.032, 0.068)]
-            for _ in range(10)
-        ]
-
-        # 3. 外层 270 颗三倾角星尘粒子环
-        rings = (
-            (120, 0.42, -0.26, 1.14, 1.54, 1.0),
-            (90, -0.58, 0.34, 1.20, 1.58, -0.82),
-            (60, 1.05, 0.16, 1.22, 1.56, 0.64),
-        )
-        thetas, rs, txs, tzs, spds, szs, phases = [], [], [], [], [], [], []
-        for cnt, tx, tz, r_min, r_max, dmul in rings:
-            thetas.append(rng.uniform(0.0, math.tau, cnt))
-            rs.append(rng.uniform(r_min, r_max, cnt))
-            txs.append(tx + rng.uniform(-0.07, 0.07, cnt))
-            tzs.append(tz + rng.uniform(-0.07, 0.07, cnt))
-            spds.append(dmul * rng.uniform(0.0045, 0.0095, cnt))
-            szs.append(rng.uniform(0.75, 1.45, cnt))
-            phases.append(rng.uniform(0.0, math.tau, cnt))
-        n_dust = 270
-        self._dust_theta = np.concatenate(thetas).astype(np.float32)
-        self._dust_r = np.concatenate(rs).astype(np.float32)
-        self._dust_tx = np.concatenate(txs).astype(np.float32)
-        self._dust_tz = np.concatenate(tzs).astype(np.float32)
-        self._dust_spd = np.concatenate(spds).astype(np.float32)
-        self._dust_sz = np.concatenate(szs).astype(np.float32)
-        self._dust_phase = np.concatenate(phases).astype(np.float32)
-        self._dust_ox = np.zeros(n_dust, dtype=np.float32)
-        self._dust_oy = np.zeros(n_dust, dtype=np.float32)
-
-    def _ensure_buffers(self) -> None:
-        if self._buf is not None and self._hdc_mem is not None:
+    def _ensure_buffers(self, *, compact=False) -> None:
+        if self._buf is not None and compact == self._compact_buffers:
             return
+        self._compact_buffers = compact
         import numpy as np
         from PIL import Image, ImageDraw
 
         s = self.size
-        self._buf = np.zeros((s, s, 4), dtype=np.float32)
-        self._bg_cached = np.zeros((s, s, 4), dtype=np.float32)
+        if compact:
+            # Contiguous color planes avoid broadcasting across interleaved pixels.
+            self._buf = np.zeros((4, s, s), dtype=np.float32).transpose(1, 2, 0)
+            self._bg_cached = self._buf.copy(order="K")
+        else:
+            self._buf = np.zeros((s, s, 4), dtype=np.float32)
+            self._bg_cached = np.zeros((s, s, 4), dtype=np.float32)
         self._bg_cache_key = None
+        if self._hdc_mem is not None:
+            return
         self._out_bgra = np.zeros((s, s, 4), dtype=np.uint8)
         self._tmp_a = np.zeros((s, s), dtype=np.float32)
         self._tmp_m = np.zeros((s, s), dtype=np.float32)
@@ -542,6 +574,9 @@ class _LayeredParticleOrb:
         bmi.bmiHeader.biCompression = 0
         bits = ctypes.c_void_p()
         self._hbmp = _GDI32.CreateDIBSection(self._hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not (self._hdc_screen and self._hdc_mem and self._hbmp and bits):
+            self.release_buffers()
+            raise OSError("Could not allocate layered particle bitmap")
         self._bits = bits
         self._old_bmp = _GDI32.SelectObject(self._hdc_mem, self._hbmp)
 
@@ -572,6 +607,7 @@ class _LayeredParticleOrb:
         self._tmp_a = None
         self._tmp_m = None
         self._base_glow = None
+        self._edge_fade = None
         self._core_bloom = None
         self._hit_alpha = None
         self._kerns = None
@@ -728,24 +764,23 @@ class _LayeredParticleOrb:
         ok = (xi >= pad) & (xi < s - pad) & (yi >= pad) & (yi < s - pad)
         if not np.any(ok):
             return
-        xs = xi[ok, None] + dx[None, :]
-        ys = yi[ok, None] + dy[None, :]
-        w = bgr_a[ok, None, :] * kflat[None, :, None]
-        np.add.at(buf, (ys.ravel(), xs.ravel()), w.reshape(-1, 4))
+        colors = bgr_a[ok]
+        if self._compact_buffers:
+            centers = yi[ok] * s + xi[ok]
+            indices = (centers[:, None] + (dy * s + dx)).ravel()
+            for channel in range(4):
+                weights = (colors[:, channel, None] * kflat).ravel()
+                np.add.at(buf[..., channel].ravel(), indices, weights)
+        else:
+            xs = xi[ok, None] + dx[None, :]
+            ys = yi[ok, None] + dy[None, :]
+            w = colors[:, None, :] * kflat[None, :, None]
+            np.add.at(buf, (ys.ravel(), xs.ravel()), w.reshape(-1, 4))
 
     def step_particles(self, active: bool) -> None:
-        sp_m = 2.1 if active else 0.9
-        n_edges = len(self._edge_a)
-        if n_edges:
-            for sp in self._sparks:
-                sp[1] += sp[2] * sp_m
-                if sp[1] >= 1.0:
-                    sp[1] -= 1.0
-                    sp[0] = float((int(sp[0]) + random.randint(1, 9)) % n_edges)
-        cm = 1.85 if active else 0.85
-        dm = 1.65 if active else 0.85
-        self._core_theta = (self._core_theta + self._core_spd * cm) % math.tau
-        self._dust_theta = (self._dust_theta + self._dust_spd * dm) % math.tau
+        self.model.step_all(
+            2.1 if active else 0.9, 1.85 if active else 0.85, 1.65 if active else 0.85,
+        )
 
     def render_and_blit(
         self,
@@ -755,10 +790,14 @@ class _LayeredParticleOrb:
         busy: bool,
         voice_blend: float,
         tightness: float,
+        *,
+        compact=None,
+        decorate=None,
     ) -> None:
         import numpy as np
 
-        self._ensure_buffers()
+        self._ensure_buffers(compact=compact is not None)
+        model = self.model
         buf = self._buf
         s = self.size
         cx = cy = s * 0.5
@@ -772,37 +811,68 @@ class _LayeredParticleOrb:
         c_back, c_front, c_hot, c_halo, c_mid = self._colors + (self._voice_colors - self._colors) * vb
 
         breath = 1.0 + math.sin(pulse_phase * 1.15) * (0.085 if busy else 0.04)
+        activity = float(busy)
+        core_gain = 1.0
+        if compact is not None:
+            amount = compact.amount
+            activity += (compact.activity - activity) * amount
+            breath += (compact.breath - breath) * amount
+            core_gain += (compact.core_brightness - 1.0) * amount
+            if compact.unread_tint:
+                c_halo += (self._unread_color - c_halo) * (0.15 * amount * compact.unread_tint)
         scale = s * 0.245 * (0.93 + 0.07 * tightness) * breath
+        inner_scale = ring_scale = scale
+        if compact is not None:
+            inner_scale = scale * compact.inner_scale
+            ring_scale = 0.5 * (inner_scale + scale)
+            scale *= 1.0 + 0.06 * amount
 
         # Quantize the halo so consecutive frames can reuse the same background.
         halo_mix = 0.18 + 0.17 * math.sin(pulse_phase * 1.1)
         cache_key = (int(round(vb * 20.0)), bool(busy), round(halo_mix, 2))
+        if compact is not None:
+            cache_key = (cache_key[0], round(halo_mix * 40), round(activity * 50),
+                         round(core_gain * 40), round(amount * 50), round(compact.unread_tint * 20))
         if self._bg_cache_key != cache_key:
-            glow_boost = 1.25 if busy else 1.0
+            glow_boost = 1.0 + 0.25 * activity
             bg = self._bg_cached
-            bg.fill(0.0)
-            halo = c_halo + (c_mid - c_halo) * halo_mix
-            np.multiply(self._base_glow[..., None], halo * (0.28 * glow_boost), out=bg[..., :3])
-            bg[..., :3] += self._core_bloom[..., None] * (c_hot * (0.34 * glow_boost))
-            np.multiply(self._base_glow, 0.34 * glow_boost, out=bg[..., 3])
-            bg[..., 3] += self._core_bloom * 0.42
+            halo = (c_halo + (c_mid - c_halo) * halo_mix) * (0.28 * glow_boost)
+            core = c_hot * (0.34 * glow_boost * core_gain)
+            alpha = bg[..., 3]
+            np.multiply(self._base_glow, 0.34 * glow_boost, out=alpha)
+            alpha += self._core_bloom * (0.42 * core_gain)
             # Add the hit disk behind the halo so low-opacity gaps accept mouse input.
-            extra_alpha = self._hit_alpha * (1.0 - np.clip(bg[..., 3], 0.0, 1.0))
-            bg[..., :3] += extra_alpha[..., None] * self._hit_color
-            bg[..., 3] += extra_alpha
+            if compact is None:
+                np.multiply(self._base_glow[..., None], halo, out=bg[..., :3])
+                bg[..., :3] += self._core_bloom[..., None] * core
+                extra_alpha = self._hit_alpha * (1.0 - np.clip(alpha, 0.0, 1.0))
+                bg[..., :3] += extra_alpha[..., None] * self._hit_color
+            else:
+                extra_alpha, scratch = self._tmp_a, self._tmp_m
+                np.clip(alpha, 0.0, 1.0, out=extra_alpha)
+                np.subtract(1.0, extra_alpha, out=extra_alpha)
+                np.multiply(self._hit_alpha, extra_alpha, out=extra_alpha)
+                for channel, (hue, bloom, hit) in enumerate(zip(halo, core, self._hit_color)):
+                    plane = bg[..., channel]
+                    np.multiply(self._base_glow, hue, out=plane)
+                    np.multiply(self._core_bloom, bloom, out=scratch)
+                    plane += scratch
+                    np.multiply(extra_alpha, hit, out=scratch)
+                    plane += scratch
+            alpha += extra_alpha
             self._bg_cache_key = cache_key
         np.copyto(buf, self._bg_cached)
 
         # 2. 投影中层神经网节点 + 排斥波动
-        nx, ny, nz = self._proj_vec(self._net_xyz[:, 0], self._net_xyz[:, 1], self._net_xyz[:, 2], ay, ax, cx, cy, scale * 0.88)
-        nx, ny = self._apply_repel_vec(nx, ny, self._net_ox, self._net_oy)
+        nx, ny, nz = self._proj_vec(model._net_xyz[:, 0], model._net_xyz[:, 1], model._net_xyz[:, 2], ay, ax, cx, cy, inner_scale * 0.88)
+        nx, ny = self._apply_repel_vec(nx, ny, model._net_ox, model._net_oy)
 
         # 原生 1:1 分辨率绘制 1px 清晰神经连线、外全息细弧与脉冲波（仅叠加非零稀疏像素）
         wimg = self._wire_img
         wdraw = self._wire_draw
         wimg.paste(0, (0, 0, s, s))
 
-        ea, eb = self._edge_a, self._edge_b
+        ea, eb = model._edge_a, model._edge_b
         mz_edges = 0.5 * (nz[ea] + nz[eb])
         nx_l = nx.tolist()
         ny_l = ny.tolist()
@@ -813,25 +883,36 @@ class _LayeredParticleOrb:
         # 外全息极细旋转弧
         deg1 = (math.degrees(ay) * 1.15) % 360
         deg2 = (-math.degrees(ay) * 1.65) % 360
-        ro1 = scale * 1.17
-        ro2 = scale * 1.05
+        ro1 = ring_scale * 1.17
+        ro2 = ring_scale * 1.05
         wdraw.arc((cx - ro1, cy - ro1, cx + ro1, cy + ro1), start=deg1, end=deg1 + 92, fill=76, width=1)
         wdraw.arc((cx - ro1, cy - ro1, cx + ro1, cy + ro1), start=deg1 + 165, end=deg1 + 245, fill=54, width=1)
         wdraw.arc((cx - ro2, cy - ro2, cx + ro2, cy + ro2), start=deg2, end=deg2 + 120, fill=68, width=1)
 
-        if busy or vb > 0.15:
+        ring_strength = float(busy or vb > 0.15)
+        if compact is not None:
+            ring_strength += (max(activity, vb) - ring_strength) * amount
+        if ring_strength > 0:
             for off in (0.0, 0.5):
                 prog = (pulse_phase * 0.48 + off) % 1.0
-                wr = scale * (0.98 + prog * 0.52)
-                wa = int(max(0, (1.0 - prog) * 72))
+                wr = ring_scale * (0.98 + prog * 0.52)
+                wa = int(max(0, (1.0 - prog) * 72 * ring_strength))
                 wdraw.ellipse((cx - wr, cy - wr, cx + wr, cy + wr), outline=wa, width=1)
 
         w_u8 = np.frombuffer(wimg.tobytes(), dtype=np.uint8).reshape(s, s)
-        nz_y, nz_x = np.nonzero(w_u8)
-        if nz_y.size:
-            wv = w_u8[nz_y, nz_x].astype(np.float32) * (1.0 / 255.0)
-            buf[nz_y, nz_x, :3] += wv[:, None] * c_front
-            buf[nz_y, nz_x, 3] += wv * 0.85
+        if compact is None:
+            nz_y, nz_x = np.nonzero(w_u8)
+            if nz_y.size:
+                wv = w_u8[nz_y, nz_x].astype(np.float32) * (1.0 / 255.0)
+                buf[nz_y, nz_x, :3] += wv[:, None] * c_front
+                buf[nz_y, nz_x, 3] += wv * 0.85
+        else:
+            pixels = w_u8.ravel()
+            indices = np.flatnonzero(pixels)
+            wv = pixels[indices].astype(np.float32) * (1.0 / 255.0)
+            for channel, strength in enumerate((*c_front, 0.85)):
+                plane = buf[..., channel].ravel()
+                plane[indices] += wv * strength
 
         # 3. 贴入中层神经网粒子（按深度调整尺寸和主题渐变）
         net_z = np.clip((nz + 1.0) * 0.5, 0.0, 1.0)
@@ -851,51 +932,57 @@ class _LayeredParticleOrb:
 
         # 4. 贴入 10 道突触火花（思考态加亮）
         sp_px, sp_py, sp_col = [], [], []
-        for edge_idx_f, prog, _spd in self._sparks:
+        for edge_idx_f, prog, _spd in model._sparks:
             ei = int(edge_idx_f)
             ia, ib = int(ea[ei]), int(eb[ei])
             sx = float(nx[ia] + (nx[ib] - nx[ia]) * prog)
             sy = float(ny[ia] + (ny[ib] - ny[ia]) * prog)
             sp_px.append(sx)
             sp_py.append(sy)
-            sp_col.append((c_hot[0], c_hot[1], c_hot[2], 1.15 if busy else 0.82))
+            sp_col.append((c_hot[0], c_hot[1], c_hot[2], 0.82 + 0.33 * activity))
         if sp_px:
-            self._splat(buf, np.array(sp_px, dtype=np.float32), np.array(sp_py, dtype=np.float32), np.array(sp_col, dtype=np.float32), 2 if busy else 1)
+            spark_x = np.array(sp_px, dtype=np.float32)
+            spark_y = np.array(sp_py, dtype=np.float32)
+            spark_color = np.array(sp_col, dtype=np.float32)
+            if activity < 1.0:
+                self._splat(buf, spark_x, spark_y, spark_color * (1.0 - activity), 1)
+            if activity > 0.0:
+                self._splat(buf, spark_x, spark_y, spark_color * activity, 2)
 
-        # 5. 内核 110 颗高频聚能粒子
-        cix, six = np.cos(self._core_ix), np.sin(self._core_ix)
-        ciz, siz = np.cos(self._core_iz), np.sin(self._core_iz)
-        clx = np.cos(self._core_theta) * self._core_r
-        clz = np.sin(self._core_theta) * self._core_r
+        # 5. 内核 90 颗高频聚能粒子
+        cix, six = np.cos(model._core_ix), np.sin(model._core_ix)
+        ciz, siz = np.cos(model._core_iz), np.sin(model._core_iz)
+        clx = np.cos(model._core_theta) * model._core_r
+        clz = np.sin(model._core_theta) * model._core_r
         cyr = -clz * six
         czr = clz * cix
         cxr = clx * ciz - cyr * siz
         cyr2 = clx * siz + cyr * ciz
-        cpx, cpy, cpz = self._proj_vec(cxr, cyr2, czr, ay * 0.72, ax, cx, cy, scale * 0.92)
-        cpx, cpy = self._apply_repel_vec(cpx, cpy, self._core_ox, self._core_oy)
+        cpx, cpy, cpz = self._proj_vec(cxr, cyr2, czr, ay * 0.72, ax, cx, cy, inner_scale * 0.92)
+        cpx, cpy = self._apply_repel_vec(cpx, cpy, model._core_ox, model._core_oy)
         ca = np.clip(0.38 + np.maximum(0.0, cpz + 0.4) * 0.55, 0.25, 0.95)
         core_col = np.empty((len(cpx), 4), dtype=np.float32)
         core_col[:, :3] = c_hot[None, :]
-        core_col[:, 3] = ca * self._core_sz
-        self._splat(buf, cpx, cpy, core_col * 0.62, 0)
+        core_col[:, 3] = ca * model._core_sz
+        self._splat(buf, cpx, cpy, core_col * (0.62 * core_gain), 0)
 
-        # 6. 外层 480 颗三倾角星尘粒子环
-        dtx, stx = np.cos(self._dust_tx), np.sin(self._dust_tx)
-        dtz, stz = np.cos(self._dust_tz), np.sin(self._dust_tz)
-        dlx = np.cos(self._dust_theta) * self._dust_r
-        dlz = np.sin(self._dust_theta) * self._dust_r
+        # 6. 外层 270 颗三倾角星尘粒子环
+        dtx, stx = np.cos(model._dust_tx), np.sin(model._dust_tx)
+        dtz, stz = np.cos(model._dust_tz), np.sin(model._dust_tz)
+        dlx = np.cos(model._dust_theta) * model._dust_r
+        dlz = np.sin(model._dust_theta) * model._dust_r
         dyr = -dlz * stx
         dzr = dlz * dtx
         dxr = dlx * dtz - dyr * stz
         dyr2 = dlx * stz + dyr * dtz
         dpx, dpy, dpz = self._proj_vec(dxr, dyr2, dzr, ay * 0.42, ax * 0.70, cx, cy, scale)
-        dpx, dpy = self._apply_repel_vec(dpx, dpy, self._dust_ox, self._dust_oy)
+        dpx, dpy = self._apply_repel_vec(dpx, dpy, model._dust_ox, model._dust_oy)
         dnz = np.clip((dpz + 1.6) / 3.2, 0.0, 1.0)
-        tw = 0.78 + 0.22 * np.sin(pulse_phase * 1.45 + self._dust_phase)
+        tw = 0.78 + 0.22 * np.sin(pulse_phase * 1.45 + model._dust_phase)
         da = (0.14 + dnz * 0.68) * tw
         dust_col = np.empty((len(dpx), 4), dtype=np.float32)
         dust_col[:, :3] = c_front + (c_hot - c_front) * dnz[:, None]
-        dust_col[:, 3] = da * self._dust_sz
+        dust_col[:, 3] = da * model._dust_sz
         d_near = dnz > 0.68
         d_far = ~d_near
         if np.any(d_far):
@@ -904,21 +991,38 @@ class _LayeredParticleOrb:
             self._splat(buf, dpx[d_near], dpy[d_near], dust_col[d_near] * 0.74, 1)
 
         # 7. 原生 1:1 预乘 BGRA32 原位转换并提交 Win32 DWM 合成（无缩放模糊）
-        np.clip(buf, 0.0, 1.0, out=buf)
-        np.max(buf[..., :3], axis=-1, out=self._tmp_m)
+        alpha = buf[..., 3]
+        if compact is None:
+            np.clip(buf, 0.0, 1.0, out=buf)
+            np.max(buf[..., :3], axis=-1, out=self._tmp_m)
+        else:
+            np.maximum(buf[..., 0], buf[..., 1], out=self._tmp_m)
+            np.maximum(self._tmp_m, buf[..., 2], out=self._tmp_m)
+            np.minimum(self._tmp_m, 1.0, out=self._tmp_m)
         self._tmp_m *= 0.94
-        np.maximum(buf[..., 3], self._tmp_m, out=self._tmp_a)
-        np.minimum(buf[..., :3], self._tmp_a[..., None], out=buf[..., :3])
-        buf[..., 3] = self._tmp_a
-        buf *= 255.0
-        np.copyto(self._out_bgra, buf, casting="unsafe")
+        np.maximum(alpha, self._tmp_m, out=alpha)
+        if compact is None:
+            np.minimum(buf[..., :3], alpha[..., None], out=buf[..., :3])
+            buf *= 255.0
+            np.copyto(self._out_bgra, buf, casting="unsafe")
+        else:
+            np.minimum(alpha, 1.0, out=alpha)
+            multiplier = self._compact_fade(s, amount) if amount else 255.0
+            for channel in range(4):
+                plane = buf[..., channel]
+                if channel < 3:
+                    np.minimum(plane, alpha, out=plane)
+                plane *= multiplier
+                np.copyto(self._out_bgra[..., channel], plane, casting="unsafe")
+        if decorate is not None:
+            decorate(self._out_bgra)
 
         ctypes.memmove(self._bits, self._out_bgra.ctypes.data, self._out_bgra.nbytes)
         pt_dst = _POINT(self._screen_x, self._screen_y)
         pt_src = _POINT(0, 0)
         sz = _SIZE(s, s)
         bf = _BLENDFUNCTION(0, 0, 255, 1)
-        _USER32.UpdateLayeredWindow(
+        painted = _USER32.UpdateLayeredWindow(
             self._hwnd,
             self._hdc_screen,
             ctypes.byref(pt_dst),
@@ -929,6 +1033,23 @@ class _LayeredParticleOrb:
             ctypes.byref(bf),
             2,
         )
+        if compact is not None and not painted:
+            raise OSError("Could not present layered particle frame")
+
+    def _compact_fade(self, size, amount):
+        import numpy as np
+
+        if self._edge_fade is None:
+            y, x = np.ogrid[:size, :size]
+            center = (size - 1) / 2
+            radial = np.hypot(x - center, y - center) / size
+            t = np.clip((0.495 - radial) / 0.09, 0.0, 1.0).astype(np.float32)
+            self._edge_fade = 255.0 * t * t * (3.0 - 2.0 * t)
+        if amount == 1.0:
+            return self._edge_fade
+        np.multiply(self._edge_fade, amount, out=self._tmp_m)
+        self._tmp_m += 255.0 * (1.0 - amount)
+        return self._tmp_m
 
 
 class _HudOrbAnimation:

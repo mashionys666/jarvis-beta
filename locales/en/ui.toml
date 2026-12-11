@@ -311,6 +311,18 @@ tray_orb_recover = "Find floating orb"
 tray_orb_toggle = "Expand / collapse to orb"
 tray_orb_dnd = "Do not disturb"
 
+orb_expand = "Expand"
+orb_unpin = "Unpin orb"
+orb_size = "Size"
+orb_size_s = "Small"
+orb_size_m = "Medium"
+orb_size_l = "Large"
+low_power_auto = "Auto-suspend in low-power mode"
+low_power_suspend = "Suspend now"
+low_power_suspended_game = "Suspended (game or fullscreen)"
+low_power_suspended_cpu = "Suspended (high CPU load)"
+low_power_suspended_manual = "Suspended"
+
 [hud_status_voice]
 addressed = "{title}, {body}"
 wait = "Please wait a moment. This may take a little while."

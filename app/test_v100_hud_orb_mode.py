@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from app import hud_win32_guard as win32
 from app.hud_motion import HudAnimation
 from app.hud_orb_mode import HudOrbMode, OrbDrag, OrbFrame, OrbTransition, TopmostRefresh, UnreadBadge
-from app.hud_orb_surface import BADGE_CENTER, ORB_PIXELS, expand_hit
+from app.hud_orb_surface import ORB_MODE_SIZE, expand_hit
 
 
 class ManualScheduler:
@@ -43,7 +43,7 @@ class OrbModeTests(unittest.TestCase):
         motion = HudAnimation(scheduler, clock=lambda: scheduler.now)
         mode = OrbTransition(motion, painted.append, settled.append)
         full = OrbFrame(10, 20, 368, 0.96)
-        orb = OrbFrame(300, 200, ORB_PIXELS, 0.0)
+        orb = OrbFrame(300, 200, ORB_MODE_SIZE, 0.0)
         mode.move(True, orb, origin=full)
         stale_hide = next(iter(scheduler.jobs.values()))
         scheduler.advance(0.09)
@@ -67,21 +67,21 @@ class OrbModeTests(unittest.TestCase):
         self.assertEqual(settled, ["full", "orb", "orb"])
         self.assertFalse(scheduler.jobs)
 
-    def test_drag_threshold_badge_click_and_dpi_hitbox(self):
+    def test_drag_threshold_click_and_dpi_hitbox(self):
         drag = OrbDrag()
-        drag.press((100, 50), (-200, 30), (8, 5), on_badge=True)
+        drag.press((100, 50), (-200, 30), (8, 5), on_orb=True)
         self.assertIsNone(drag.move((108, 55)))
-        self.assertEqual(drag.release((108, 52), on_badge=True), (None, True))
-        drag.press((100, 50), (-200, 30), (8, 5), on_badge=True)
+        self.assertEqual(drag.release((108, 52), on_orb=True), (None, True))
+        drag.press((100, 50), (-200, 30), (8, 5), on_orb=True)
         self.assertEqual(drag.move((110, 51)), (-190, 31))
-        self.assertEqual(drag.release((100, 50), on_badge=True), ((-200, 30), False))
-        drag.press((100, 50), (-200, 30), (8, 5), on_badge=False)
-        self.assertEqual(drag.release((100, 50), on_badge=True), (None, False))
+        self.assertEqual(drag.release((100, 50), on_orb=True), ((-200, 30), False))
+        drag.press((100, 50), (-200, 30), (8, 5), on_orb=False)
+        self.assertEqual(drag.release((100, 50), on_orb=True), (None, False))
         for dpi in (96, 144, 192):
-            size = round(ORB_PIXELS * dpi / 96)
-            x, y = (round(c * size) for c in BADGE_CENTER)
-            self.assertTrue(expand_hit(x, y, size))
-            self.assertFalse(expand_hit(size // 2, size // 2, size))
+            size = round(ORB_MODE_SIZE * dpi / 96)
+            corner = round(0.76 * size)
+            self.assertFalse(expand_hit(corner, corner, size))
+            self.assertTrue(expand_hit(size // 2, size // 2, size))
         user = Mock()
         user.GetDpiForSystem.return_value = 96
         user.GetSystemMetrics.side_effect = {68: 4, 69: 6}.__getitem__
@@ -153,10 +153,13 @@ class OrbModeTests(unittest.TestCase):
             self.assertFalse(mode.pinned)
             self.assertFalse(mode.status_voice.enabled)
             mode.pinned, mode.position, mode.dnd = True, (-210, 42), True
+            mode.size, mode.low_power.enabled = "l", False
             mode.status_voice.enabled = True
             mode._save()
             restored = HudOrbMode(hud)
             self.assertEqual(restored.position, (-210, 42))
+            self.assertEqual(restored.size, "l")
+            self.assertFalse(restored.low_power.enabled)
             self.assertTrue(restored.pinned and restored.dnd and restored.status_voice.enabled)
 
     def test_background_delivery_polled_once_and_only_acknowledged_when_seen(self):
@@ -192,7 +195,7 @@ class OrbModeTests(unittest.TestCase):
 
     def test_no_hardcoded_vocatives_in_new_modules(self):
         terms = re.compile(r"\b(?:sir|boss|jarvis)\b|贾维斯|星期五", re.IGNORECASE)
-        for name in ("hud_orb_mode.py", "hud_orb_surface.py", "hud_status_voice.py", "hud_win32_guard.py", "hud_motion.py", "hud_layout.py"):
+        for name in ("hud_orb_mode.py", "hud_orb_surface.py", "hud_status_voice.py", "hud_win32_guard.py", "hud_motion.py", "hud_layout.py", "hud_low_power.py"):
             source = Path(__file__).with_name(name).read_text(encoding="utf-8")
             tree = ast.parse(source)
             for node in ast.walk(tree):
