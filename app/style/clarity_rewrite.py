@@ -14,6 +14,8 @@ from pathlib import Path
 from threading import BoundedSemaphore, Thread
 
 from app.context_ledger import estimate_tokens
+from app.style import text_brain
+from app.style.brain_health import UNKNOWN_LATENCY, brain_id, brain_key, load_brain_health
 from app.style.clarity_check import TERMS, check_clarity, protected_spans
 from app.style.text_brain import call_configured_text
 from core import ContextFirewall
@@ -29,6 +31,7 @@ MAX_WAIT_SECONDS = 3.0
 DAILY_REWRITE_PERCENT = 8
 DAILY_FREE_REWRITES = 3  # sparse users still get a few rewrites before the percentage cap applies
 REWRITE_SHAPES = frozenset({"status", "teach"})
+REWRITE_MODES = frozenset({"auto", "on", "off"})
 
 _WORKER = BoundedSemaphore(1)
 _NUMBER = re.compile(
@@ -109,6 +112,62 @@ def preserves_facts(original: str, candidate: str) -> bool:
     return required <= remaining
 
 
+def _rewrite_mode_path(data_dir: Path | None) -> Path:
+    return require_plain_path(private_style_dir(data_dir) / "rewrite_mode.json")
+
+
+def get_rewrite_mode(data_dir: Path | None = None) -> str:
+    try:
+        mode = read_json(_rewrite_mode_path(data_dir), {}).get("rewrite_mode")
+    except (OSError, ValueError, RuntimeError):
+        return "auto"
+    return mode if isinstance(mode, str) and mode in REWRITE_MODES else "auto"
+
+
+def save_rewrite_mode(mode: str, data_dir: Path | None = None) -> None:
+    if not isinstance(mode, str) or mode not in REWRITE_MODES:
+        raise ValueError("Invalid rewrite mode")
+    write_json(_rewrite_mode_path(data_dir), {"rewrite_mode": mode})
+
+
+def _rewrite_status(mode: str, data_dir: Path | None) -> tuple[bool, str, str]:
+    if mode == "off":
+        return False, "off", ""
+    try:
+        specs = text_brain.configured_http_brains()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        specs = []
+    if not specs:
+        return False, "no_http_brain", ""
+
+    health = load_brain_health(data_dir)
+    now = time.time()
+    configured = [(spec, health.get(brain_id(brain_key(spec)))) for spec in specs]
+    if mode == "auto" and all(record and record.failure_category and record.open_until > now
+                              for _, record in configured):
+        return False, "config_fault", ""
+
+    # Mirror the text caller's latency ordering and circuit checks for the status label.
+    available = [
+        (record.ewma_sec if record else UNKNOWN_LATENCY, spec["model"])
+        for spec, record in configured
+        if not record or (record.open_until <= now and record.ewma_sec <= MAX_WAIT_SECONDS * 1.5)
+    ]
+    first = min(available, key=lambda candidate: candidate[0], default=(0, ""))
+    return True, "ok", first[1]
+
+
+def rewrite_enabled(data_dir: Path | None = None) -> tuple[bool, str]:
+    enabled, reason, _ = _rewrite_status(get_rewrite_mode(data_dir), data_dir)
+    return enabled, reason
+
+
+def rewrite_mode_state(data_dir: Path | None = None) -> dict:
+    mode = get_rewrite_mode(data_dir)
+    enabled, reason, label = _rewrite_status(mode, data_dir)
+    return {"mode": mode, "enabled": enabled, "reason": reason, "brain_label": label}
+
+
 def _reserve_daily_call(eligible: bool, data_dir: Path | None, *, today: date | None = None) -> bool:
     day = (today or date.today()).isoformat()
     try:
@@ -180,6 +239,8 @@ def maybe_rewrite(
     data_dir: Path | None = None, started_at: float | None = None,
 ) -> str:
     deadline = (time.monotonic() if started_at is None else started_at) + MAX_WAIT_SECONDS
+    if not rewrite_enabled(data_dir)[0]:
+        return original
     eligible = (
         shape in REWRITE_SHAPES and len(set(flags)) >= MIN_FLAGS
         and MIN_REPLY_CHARS <= len(original.strip()) <= MAX_INPUT_CHARS

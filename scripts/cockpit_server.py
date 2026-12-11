@@ -78,6 +78,7 @@ from scripts.cockpit_cli_bootstrap import (  # noqa: E402
     CliBootstrapError, cancel_oauth_proc, install_agy, install_codex, register_oauth_proc, run_codex_oauth_login,
 )
 from scripts.cockpit_identity_api import handle_identity_api, lineage_status_payload, notify_hud_identity_changed, to_plain_dict
+from scripts.cockpit_style_api import handle_style_api
 from scripts.cockpit_lifecycle import schedule_server_restart, spawn_updated_cockpit as _spawn_updated_cockpit
 from scripts.cockpit_net_probe import run_environment_and_network_probe
 from scripts.cockpit_inbox_api import (
@@ -926,7 +927,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
+        if handle_style_api(self, path) or handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
             return
 
         if path in ("/", "/index.html"):
@@ -1110,7 +1111,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         self._body_consumed = False
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
+        if handle_style_api(self, path) or handle_identity_api(self, path) or self.server.inbox_api.handle(self, path):
             return
         if path == "/api/window-closed":
             if not self._check_host_and_origin(require_csrf_header=False):
@@ -1506,7 +1507,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         )
         notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
         self._send_json(200, {"ok": True, "message": "模型分配已保存，下一句对话立即生效！", "state": state})
-
 
 # ---------------------------------------------------------------------------
 # 单实例智能探测与桌面窗口启动桥接

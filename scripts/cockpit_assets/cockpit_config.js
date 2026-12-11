@@ -12,6 +12,8 @@ let CFG_STATE = null;
 let activeCfgTab = 'providers';
 let editingCustom = null;
 let responseStyleSaving = false;
+let rewriteModeSaving = false;
+let rewriteModeRequest = 0;
 const expandedBoundAccounts = new Set();
 let draftRoutingSlots = {};
 let routingDraftDirty = false;
@@ -44,6 +46,7 @@ if (DATA.liveServer && location.protocol.startsWith('http')) {
   setInterval(() => {
     if (document.hidden) return;
     if (inDrawer('router')) void hydrateLiveOverview(true);
+    if (cfgMask.classList.contains('open') && activeCfgTab === 'providers') void refreshRewriteMode();
     void apiCall('/api/overview?activity=1').then(({ ok, data }) => {
       if (ok) setToolActivity(data.overview?.recent_tool_calls);
     }).catch(() => {});
@@ -143,7 +146,9 @@ async function apiCall(path, method = 'GET', bodyObj = null) {
     await ensureUnlockedThen(async () => { await refreshSkills(); });
     throw new Error(data.error || '会话已锁定，请重新验证管理密码');
   }
-  if (resp.status === 401 && path !== '/api/config/net-probe' && ['/api/config/', '/api/lineage/', '/api/identity/'].some(prefix => path.startsWith(prefix))) {
+  const needsUnlock = ['/api/config/', '/api/lineage/', '/api/identity/'].some(prefix => path.startsWith(prefix))
+    || (path === '/api/style/rewrite' && method === 'POST');
+  if (resp.status === 401 && path !== '/api/config/net-probe' && needsUnlock) {
     cfgMask.classList.remove('open');
     devVerifyMask.classList.remove('open');
     await ensureUnlockedThen(path.startsWith('/api/lineage/') ? openDevVerifyModal : loadConfigStateAndOpen);
@@ -761,6 +766,72 @@ async function saveResponseStyle(style, controlEl) {
   }
 }
 
+function renderRewriteMode() {
+  const choices = ['auto', 'on', 'off'].map(mode => `
+    <option value="${mode}">${esc(uiT('rewrite_mode.' + mode))}</option>`).join('');
+  return `<div class="cfg-setting-item">
+    <div class="cfg-setting-bar">
+      <div class="cfg-rewrite-copy">
+        <label class="d-name" for="rewriteModeSelect" data-ui="rewrite_mode.title">${esc(uiT('rewrite_mode.title'))}</label>
+        <div class="cfg-inline-status" id="rewriteModeDescription" data-ui="rewrite_mode.description">${esc(uiT('rewrite_mode.description'))}</div>
+      </div>
+      <select class="cfg-sel cfg-setting-select" id="rewriteModeSelect" aria-describedby="rewriteModeDescription rewriteModeStatus"
+        onchange="saveRewriteMode(this)" disabled>${choices}</select>
+    </div>
+    <div class="cfg-inline-status cfg-rewrite-status" id="rewriteModeStatus" role="status">${esc(uiT('rewrite_mode.loading'))}</div>
+  </div>`;
+}
+
+function paintRewriteMode(state) {
+  const select = document.getElementById('rewriteModeSelect');
+  const status = document.getElementById('rewriteModeStatus');
+  if (!select || !status) return;
+  select.value = state.mode;
+  select.dataset.savedMode = state.mode;
+  select.disabled = false;
+  const reason = state.reason === 'ok' && !state.brain_label ? 'config_fault'
+    : state.reason === 'no_http_brain' && state.mode === 'on' ? 'no_http_brain_on' : state.reason;
+  const message = uiT('rewrite_mode.status_' + reason, { model: state.brain_label });
+  if (status.textContent !== message) status.textContent = message;
+}
+
+async function refreshRewriteMode() {
+  if (!isLive() || rewriteModeSaving) return;
+  const status = document.getElementById('rewriteModeStatus');
+  if (!status) return;
+  const request = ++rewriteModeRequest;
+  try {
+    const { ok, data } = await apiCall('/api/style/rewrite');
+    if (!ok) throw new Error();
+    if (status.isConnected && request === rewriteModeRequest) paintRewriteMode(data);
+  } catch (_) {
+    if (status.isConnected && request === rewriteModeRequest) {
+      status.textContent = uiT('rewrite_mode.load_failed');
+    }
+  }
+}
+
+async function saveRewriteMode(select) {
+  const previous = select.dataset.savedMode;
+  if (rewriteModeSaving || select.value === previous) return;
+  rewriteModeSaving = true;
+  rewriteModeRequest++;
+  select.disabled = true;
+  try {
+    const { ok, data } = await apiCall('/api/style/rewrite', 'POST', { mode: select.value });
+    if (!ok) throw new Error();
+    paintRewriteMode(data);
+    showCfgToast(uiT('rewrite_mode.saved'));
+  } catch (_) {
+    select.value = previous;
+    showCfgToast(uiT('rewrite_mode.save_failed'), false);
+  } finally {
+    rewriteModeSaving = false;
+    select.disabled = false;
+    if (!select.isConnected && document.getElementById('rewriteModeSelect')?.disabled) void refreshRewriteMode();
+  }
+}
+
 function renderProvidersTab() {
   if (!CFG_STATE) return;
   const bpMap = {};
@@ -883,6 +954,7 @@ function renderProvidersTab() {
         <div class="cfg-net-results" id="cfgNetProbeResults"></div>
       </div>
       ${renderResponseStyle()}
+      ${renderRewriteMode()}
     </div>
     <div id="cfgAccountConnections"></div>
     <div class="cfg-account-guide">
@@ -983,6 +1055,7 @@ function renderProvidersTab() {
   `;
   renderAccountConnections();
   mountNetProbe("cfgNetProbe");
+  void refreshRewriteMode();
 }
 
 function testBuiltinDom(btn) {

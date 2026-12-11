@@ -26,6 +26,22 @@ detailed = "Detailed"
 saved = "Response style saved"
 save_failed = "Could not save response style"
 
+[cockpit.rewrite_mode]
+title = "Reply polishing"
+description = "Rewrite long technical updates in plain language. This requires an API model you configure. The reply text is sent to a model used by fast routing."
+auto = "Auto"
+on = "On"
+off = "Off"
+loading = "Loading polishing status…"
+status_ok = "Active with {model}"
+status_off = "Reply polishing is off"
+status_no_http_brain = "Automatically off because no API model is configured"
+status_no_http_brain_on = "Configure an API model to use reply polishing"
+status_config_fault = "The API is temporarily unavailable"
+saved = "Reply polishing setting saved"
+save_failed = "Could not save the reply polishing setting"
+load_failed = "Could not load reply polishing status"
+
 [cockpit.accounts]
 tab = "Accounts & API Channels"
 subscription_hint = "Use ChatGPT Plus/Pro or a Google AI Pro+ subscription with active Antigravity (agy) CLI capability and quota. Choose an account above and {agent_name} will open sign-in."

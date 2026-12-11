@@ -98,6 +98,8 @@
   .cfg-setting-label .d-name { overflow-wrap: anywhere; }
   .cfg-inline-status { color: var(--mut); font-size: 12px; }
   .cfg-inline-status:empty { display: none; }
+  .cfg-rewrite-copy { display: grid; gap: 4px; min-width: 0; }
+  .cfg-rewrite-status { padding-bottom: 9px; overflow-wrap: anywhere; }
   .cfg-account-dot { width: 7px; height: 7px; border-radius: 50%; align-self: center; flex: none; }
   .cfg-account-dot.ok { background: var(--ok); }
   .cfg-account-dot.warn { background: var(--warn); }

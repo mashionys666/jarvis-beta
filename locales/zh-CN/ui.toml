@@ -26,6 +26,22 @@ detailed = "详尽"
 saved = "回复风格已保存"
 save_failed = "无法保存回复风格"
 
+[cockpit.rewrite_mode]
+title = "回复润色"
+description = "把偏工程腔的长汇报改写成人话。需要你配置的 API 模型；回复正文会发往快速路由所用的大脑。"
+auto = "自动"
+on = "开启"
+off = "关闭"
+loading = "正在读取润色状态…"
+status_ok = "当前已生效，使用 {model} 模型"
+status_off = "回复润色已关闭"
+status_no_http_brain = "未配置 API 模型，已自动关闭"
+status_no_http_brain_on = "需要先配置 API 模型"
+status_config_fault = "该 API 暂不可用"
+saved = "回复润色设置已保存"
+save_failed = "无法保存回复润色设置"
+load_failed = "无法读取回复润色状态"
+
 [cockpit.accounts]
 tab = "账号与 API 渠道"
 subscription_hint = "使用 ChatGPT Plus/Pro，或具备 Antigravity (agy) CLI 可用能力和额度的 Google AI Pro 及以上订阅。选择上方账号，{agent_name} 会自动打开登录。"
