@@ -47,6 +47,8 @@ def _user32():
     user.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MonitorInfo)]
     user.GetMonitorInfoW.restype = wintypes.BOOL
     user.GetForegroundWindow.restype = wintypes.HWND
+    user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     user.GetCursorPos.restype = wintypes.BOOL
     user.WindowFromPoint.argtypes = [wintypes.POINT]
@@ -158,3 +160,29 @@ def left_button_down() -> bool:
 def foreground_is(hwnd: int) -> bool:
     user = _user32()
     return user is not None and user.GetForegroundWindow() == hwnd
+
+
+def cursor_in_window(hwnd: int) -> bool:
+    user = _user32()
+    point = cursor_position()
+    bounds = wintypes.RECT()
+    if point is None or user is None or not user.GetWindowRect(hwnd, ctypes.byref(bounds)):
+        return False
+    return bounds.left <= point[0] < bounds.right and bounds.top <= point[1] < bounds.bottom
+
+
+def cockpit_foreground() -> bool:
+    from core.i18n import t
+    from core.identity import get_agent_display_name
+
+    user = _user32()
+    if user is None:
+        return False
+    title = ctypes.create_unicode_buffer(256)
+    hwnd = user.GetForegroundWindow()
+    if not hwnd or not user.GetWindowTextW(hwnd, title, len(title)):
+        return False
+    if not title.value.endswith((" 后台", " Console")):
+        return False
+    name = get_agent_display_name()
+    return any(title.value == t("cockpit.topbar.title", lang, agent_name=name) for lang in ("zh-CN", "en"))

@@ -121,8 +121,8 @@ class LowPowerTests(unittest.TestCase):
             self.assertEqual(mode._badge.count, 3)
 
     def test_tray_checked_and_tooltip_keeps_suspend_status_across_profile_updates(self):
-        tray = _Win32TrayIcon(ico_path=None, tooltip="Ready", on_low_power=Mock(), low_power_checked=lambda: True,
-                              on_suspend=Mock(), orb_size=lambda: "m")
+        tray = _Win32TrayIcon(ico_path=None, tooltip="Ready", on_low_power=Mock(), on_suspend=Mock())
+        tray.set_menu_state(dnd=False, low_power=True, orb_size="m", alerts=True, idle_collapse=True)
         self.assertTrue(tray._checked(1010))
         self.assertTrue(tray._checked(1015))
         self.assertFalse(tray._checked(1016))

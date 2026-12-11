@@ -1,6 +1,7 @@
 """Localized HUD copy and reusable Tk widgets."""
 from __future__ import annotations
 
+import math
 import threading
 import time
 import tkinter as tk
@@ -587,7 +588,103 @@ class ChatBubble:
 
 
 class _HudChatWidgets:
-    """Render and scroll the HUD chat bubbles."""
+    """Render the HUD controls and scrolling chat bubbles."""
+
+    def _draw_ctrl_pill(self) -> None:
+        c = self.ctrl_canvas
+        t = self.THEME
+        self._action_bar.update_idletasks()
+        rw = self._action_bar.winfo_reqwidth()
+        rh = self._action_bar.winfo_reqheight()
+        w = max(220, rw + 2 * GRID)
+        h = max(30, rh + GRID)
+        c.configure(width=w, height=h)
+        c.delete("pill_bg")
+        _draw_rounded_rect(c, 1, 1, w - 1, h - 1, r=h // 2, fill=self.DOCK_BG, outline=t["dim"], width=1.2, tags="pill_bg")
+        c.tag_lower("pill_bg")
+        c.coords(self.ctrl_win_id, w // 2, h // 2)
+
+    def _draw_ctrl_toggle(self) -> None:
+        c = self.ctrl_toggle_canvas
+        c.delete("all")
+        t = self.THEME
+        hover = self._toggle_hover_amount
+        level = 1.0 if self._ctrl_expanded else hover
+        fill = mix_color(c, self.DOCK_BG, t["pill_active"], level)
+        bd = t["accent"] if self._ctrl_expanded else mix_color(c, t["dim"], t["primary"], hover)
+        fg = mix_color(c, self.MUTED, t["bright"], level)
+        _draw_rounded_rect(c, 2, 2, 32, 32, r=15, fill=fill, outline=bd, width=1.1)
+        glyph = "▴" if self._ctrl_expanded else "⋯"
+        c.create_text(17, 17, text=glyph, fill=fg, font=("Segoe UI Semibold", 10))
+
+    def _set_toggle_hover(self, hovered: bool) -> None:
+        if self._orb_mode.suspended is True:
+            return
+        initial = self._toggle_hover_amount
+
+        def paint(progress):
+            self._toggle_hover_amount = initial + (float(hovered) - initial) * progress
+            self._draw_ctrl_toggle()
+
+        self._toggle_anim.start(120, paint)
+
+    def _set_ctrl_expanded(self, expanded: bool) -> None:
+        self._ctrl_expanded = expanded
+        if expanded:
+            self.ctrl_canvas.pack(expand=True)
+            self._draw_ctrl_pill()
+        else:
+            self.ctrl_canvas.pack_forget()
+        self._draw_ctrl_toggle()
+
+    def _toggle_ctrl_bar(self) -> None:
+        self._set_ctrl_expanded(not self._ctrl_expanded)
+
+    def _draw_status_badge(self) -> None:
+        if getattr(getattr(self, "_orb_mode", None), "suspended", False) is True:
+            return
+        c = self.status_canvas
+        c.delete("all")
+        t = self.THEME
+        bd = t["accent"] if self._busy else t["dim"]
+        _draw_rounded_rect(c, 2, 2, 224, 32, r=15, fill=self.DOCK_BG, outline=bd, width=1.1)
+        dot_col = self.VOICE_ACTIVE if self.voice.listening else t["accent"]
+        if self._busy and not self.voice.listening:
+            from app.hud_orb import _lerp_hex
+
+            dot_col = _lerp_hex(t["accent"], t["primary"], (1 + math.sin(self._pulse_phase * 2.5)) * 0.5)
+        c.create_oval(14, 14, 20, 20, fill=dot_col, outline="")
+        name_font = ("Segoe UI Semibold", 8)
+        title = c.create_text(27, 17, text=self._badge_agent_name(c, name_font), fill=t["primary"], font=name_font, anchor="w")
+        separator = c.bbox(title)[2] + 4
+        font = ("Microsoft YaHei UI", 7)
+        idle = self._idle_status_text() if not getattr(self, "_brain_lit", True) and not self._busy else self._status_text
+        status = getattr(getattr(self, "_voice_ui", None), "status", "") or idle
+        available = 207 - separator
+        if c.tk.call("font", "measure", font, status) > available:
+            while status and c.tk.call("font", "measure", font, status + "…") > available:
+                status = status[:-1]
+            status = status + "…" if status else ""
+        c.create_text(separator, 17, text=f"· {status}", fill=self.MUTED, font=font, anchor="w")
+
+    def _on_input_modified(self, _event: tk.Event) -> None:
+        if self.input_text.edit_modified():
+            self.input_text.edit_modified(False)
+            self._sync_input_height()
+
+    def _sync_input_height(self, force: bool = False) -> None:
+        display_lines = None if self._placeholder_active else self.input_text.count("1.0", "end", "displaylines")
+        target_lines = max(1, min(4, display_lines[0] if display_lines else 1))
+
+        if force or target_lines != self._input_lines:
+            self._input_lines = target_lines
+            self.input_text.configure(height=target_lines)
+            self.dock_inner.update_idletasks()
+            self._dock_height = max(58, self.dock_inner.winfo_reqheight() + 22)
+            self.dock_canvas.configure(height=self._dock_height)
+            self._draw_input_dock()
+        if not self._placeholder_active:
+            self.input_text.see("insert")
 
     def _on_progress(self, text: str) -> None:
         if self._busy:

@@ -9,21 +9,23 @@ import time
 from uuid import uuid4
 
 from app import hud_win32_guard as win32
+from app.hud_alerts import BackgroundAlerts, migrate_alerts, peer_card_source
+from app.hud_idle_collapse import IdleCollapse
 from app.hud_low_power import LowPowerGuard, LowPowerSensitivity
 from app.hud_motion import GRID, ORB_ACTIVE_FPS, ORB_IDLE_FPS, HudAnimation, OrbMotion, lerp
 from app.hud_orb_surface import (
-    HOVER_FADE_SECONDS, HOVER_SECONDS, ORB_MODE_SIZES, OrbSurface, decorate_orb, expand_hit,
+    HOVER_FADE_SECONDS, HOVER_SECONDS, ORB_MODE_SIZES, OrbSurface, badge_scale, decorate_orb,
 )
 from app.hud_status_voice import StatusVoice, WindowsStatusTTS
 from app.hud_widgets import hud_text
 from app.hud_win32 import _USER32
-from core.bg_tasks import _pending_path
+from core.bg_tasks import _pending_path, enqueue_bg_notification
 from core.file_store import read_json, write_json
 from core.paths import get_data_dir, require_plain_path
 
 FULL_ALPHA = 0.96
 TRANSITION_MS = 220
-PULSE_SECONDS = 2.2
+PULSE_SECONDS = 0.18
 ORB_INNER_SCALE = 1.46
 _LOG = logging.getLogger(__name__)
 
@@ -113,7 +115,7 @@ class UnreadBadge:
             return False
         self._unread.add(event_id)
         if animate:
-            self._pulse = self.clock()
+            self.start_pulse()
         return True
 
     @property
@@ -123,6 +125,9 @@ class UnreadBadge:
     @property
     def pulse(self) -> float:
         return max(0.0, 1.0 - (self.clock() - self._pulse) / PULSE_SECONDS) if self._pulse is not None else 0.0
+
+    def start_pulse(self) -> None:
+        self._pulse = self.clock()
 
     def stop_pulse(self) -> None:
         self._pulse = None
@@ -182,6 +187,8 @@ class HudOrbMode:
         if not isinstance(state, dict):
             state = {}
         self._preferences = state
+        migrated = migrate_alerts(state)
+        self.idle_collapse = IdleCollapse(state)
         self.pinned = state.get("orb_pinned") is True
         size = state.get("orb_size")
         self.size = size if isinstance(size, str) and size in ORB_MODE_SIZES else "m"
@@ -198,6 +205,9 @@ class HudOrbMode:
         self._surface: OrbSurface | None = None
         self._drag = OrbDrag()
         self._badge = UnreadBadge()
+        self._display_unread = 0
+        self._alerts = BackgroundAlerts()
+        self._request_names: dict[str, str] = {}
         self._topmost = TopmostRefresh()
         self._animation = HudAnimation(self.root)
         self._transition = OrbTransition(self._animation, self._paint, self._settled)
@@ -205,9 +215,14 @@ class HudOrbMode:
         self._focus_on_expand = False
         self._voice_provider = None
         self.status_voice = StatusVoice(
-            hud.voice, lang=lambda: hud._ui_lang, muted=lambda: self.suspended or self.dnd or win32.fullscreen_busy(),
+            hud.voice, lang=lambda: hud._ui_lang,
+            muted=lambda: self.background or self.dnd or win32.fullscreen_busy(),
         )
-        self.status_voice.enabled = state.get("status_voice") is True
+        self.status_voice.enabled = state.get("alerts_enabled") is not False
+        if "tts_enabled" in state:
+            hud.voice.tts_enabled = state["tts_enabled"] is True
+        if migrated:
+            self._save()
         self._controls = {}
         self._next_check = 0.0
         self._next_background_poll = 0.0
@@ -215,9 +230,7 @@ class HudOrbMode:
         self._background_seen: set[str] = set()
         self._motion = None
         self._hover = OrbHover()
-        self._context_menu = None
         self._frame_deadline = None
-        self._voice_started = False
 
     @property
     def compact(self) -> bool:
@@ -239,7 +252,7 @@ class HudOrbMode:
 
         for name, glyph, command in (
             ("orb_pin", "📌", self.toggle),
-            ("status_voice", "♪", self.toggle_voice),
+            ("alerts_enabled", "🔔", self.toggle_alerts),
         ):
             button = tk.Button(parent, text=glyph, command=command, **button_config)
             button.pack(side="left")
@@ -250,7 +263,7 @@ class HudOrbMode:
         from app.hud_widgets import _bind_hover
 
         self._refresh_tray_status()
-        states = {"orb_pin": self.pinned, "status_voice": self.status_voice.enabled}
+        states = {"orb_pin": self.pinned, "alerts_enabled": self.status_voice.enabled}
         for name, (button, tip) in self._controls.items():
             enabled = states[name]
             theme = self.hud.THEME
@@ -266,7 +279,8 @@ class HudOrbMode:
             self._preferences.update({
                 "orb_size": self.size, "low_power_auto": self.low_power.enabled,
                 "orb_pinned": self.pinned, "orb_position": self.position,
-                "status_voice": self.status_voice.enabled, "do_not_disturb": self.dnd,
+                "alerts_enabled": self.status_voice.enabled, "do_not_disturb": self.dnd,
+                "idle_collapse_enabled": self.idle_collapse.enabled,
             })
             write_json(self._state_path, self._preferences)
         except (OSError, ValueError, TypeError):
@@ -327,11 +341,11 @@ class HudOrbMode:
             except (AttributeError, OSError):
                 _LOG.exception("Floating orb is unavailable")
                 return False
-        self._close_menu()
         self._stop_orb_tick()
         self._drag.cancel()
         self._hover = OrbHover()
         self.pinned = to_orb
+        self._clear_background_alerts()
         if to_orb:
             self._focus_on_expand = False
         self.refresh_controls()
@@ -377,7 +391,7 @@ class HudOrbMode:
         hud = self.hud
         motion = self._motion
         speed = motion.step(
-            time.monotonic(), busy=hud._busy, listening=hud.voice.listening, unread=self._badge.count > 0,
+            time.monotonic(), busy=hud._busy, listening=hud.voice.listening, unread=self._display_unread > 0,
         )
         self._surface.overlay.model.step_all(0.9 * speed, 0.85 * speed, 0.85 * speed)
         amount = max(0.0, min(1.0, 1.0 - frame.alpha / FULL_ALPHA))
@@ -386,16 +400,18 @@ class HudOrbMode:
         inner_scale = lerp(hud._orb_size, compact_size * ORB_INNER_SCALE, amount) / frame.size
         style = motion.style(amount, inner_scale=inner_scale)
         decoration = None
-        if self._transition.state == "orb" and (self._badge.count or self._hover.opacity):
+        unread = self._display_unread if self._transition.state == "orb" else 0
+        pulse = self._badge.pulse if unread and not self.dnd else 0
+        if self._transition.state == "orb" and (unread or self._hover.opacity):
             def decoration(pixels):
                 decorate_orb(
-                    pixels, hud.THEME, self._dpi, unread=self._badge.count,
-                    pulse=0 if self.dnd else self._badge.pulse, hint=self._hover.opacity,
+                    pixels, hud.THEME, self._dpi, unread=unread, pulse=pulse, hint=self._hover.opacity,
                 )
         try:
             self._surface.present(
                 frame.x, frame.y, frame.size, motion, style, decoration,
                 busy=hud._busy, tightness=lerp(hud._orb_tightness, 1.0, amount),
+                badge_scale=badge_scale(pulse) if unread else 0,
             )
         except OSError:
             _LOG.exception("Could not render the floating orb")
@@ -425,6 +441,8 @@ class HudOrbMode:
             self._motion = None
             activate, self._focus_on_expand = self._focus_on_expand, False
             hud._finish_full_window(activate=activate)
+            if activate:
+                self.mark_read()
 
     def fade_out(self, done) -> None:
         self._animation.start(108, lambda progress: self.root.attributes("-alpha", FULL_ALPHA * (1 - progress)), done)
@@ -458,7 +476,8 @@ class HudOrbMode:
         if self._transition.state != "orb":
             return
         self._topmost.tick(self._surface.hwnd)
-        fps = ORB_ACTIVE_FPS if self._motion.target or self._motion.activity > 0 else ORB_IDLE_FPS
+        active = self._motion.target or self._motion.activity > 0 or self._badge.pulse > 0
+        fps = ORB_ACTIVE_FPS if active else ORB_IDLE_FPS
         period = 1 / fps
         deadline = (self._frame_deadline or now) + period
         rendered = time.monotonic()
@@ -479,8 +498,7 @@ class HudOrbMode:
             self._drag.cancel()
         if point is None or self._transition.state != "orb":
             return
-        frame = self._transition.frame
-        on_orb = expand_hit(point[0] - frame.x, point[1] - frame.y, frame.size)
+        on_orb = self._surface.hit(point)
         if action == "menu" and on_orb:
             self.hud._post_ui(self._show_menu, point)
         elif action == "press" and on_orb:
@@ -528,47 +546,16 @@ class HudOrbMode:
         if size in ORB_MODE_SIZES and size != self.size:
             self.size = size
             self.display_changed()
+            self._refresh_tray_status()
             self._save()
 
-    def _close_menu(self) -> None:
-        if self._context_menu is not None:
-            self._context_menu.destroy()
-            self._context_menu = None
-
     def _show_menu(self, point) -> None:
-        import tkinter as tk
-
-        if self.suspended or self._transition.state != "orb":
-            return
-        self._close_menu()
-        menu = self._context_menu = tk.Menu(self.root, tearoff=False)
-        low = tk.BooleanVar(menu, self.low_power.enabled)
-        dnd = tk.BooleanVar(menu, self.dnd)
-        choice = tk.StringVar(menu, self.size)
-        menu.variables = low, dnd, choice
-
-        def label(key):
-            return hud_text(key, self.hud._ui_lang)
-
-        menu.add_command(label=label("orb_expand"), command=self.expand_from_menu)
-        menu.add_checkbutton(label=label("low_power_auto"), variable=low, command=self.toggle_low_power)
-        menu.add_command(label=label("low_power_suspend"), command=self.low_power.suspend)
-        menu.add_checkbutton(label=label("tray_orb_dnd"), variable=dnd, command=self.toggle_dnd)
-        sizes = tk.Menu(menu, tearoff=False)
-        for key in ORB_MODE_SIZES:
-            sizes.add_radiobutton(
-                label=label("orb_size_" + key), value=key, variable=choice,
-                command=lambda value=key: self.set_size(value),
-            )
-        menu.add_cascade(label=label("orb_size"), menu=sizes)
-        menu.add_command(label=label("orb_unpin"), command=self.toggle)
-        try:
-            menu.tk_popup(*point)
-        finally:
-            menu.grab_release()
+        if not self.suspended and self._transition.state == "orb":
+            self.hud._tray.show_orb_menu(point)
 
     def toggle_low_power(self) -> None:
         self.low_power.toggle()
+        self._refresh_tray_status()
         self._save()
 
     def wake_or(self, action) -> None:
@@ -577,12 +564,21 @@ class HudOrbMode:
 
     def _refresh_tray_status(self) -> None:
         tray = getattr(self.hud, "_tray", None)
-        if tray is not None:
-            reason = self.low_power.reason
-            tray.set_suspended_tooltip(hud_text("low_power_suspended_" + reason, self.hud._ui_lang) if reason else None)
+        if tray is None:
+            return
+        tray.set_menu_state(
+            dnd=self.dnd, low_power=self.low_power.enabled, orb_size=self.size,
+            alerts=self.status_voice.enabled, idle_collapse=self.idle_collapse.enabled,
+        )
+        reason, lang = self.low_power.reason, self.hud._ui_lang
+        status = hud_text("low_power_suspended_" + reason, lang) if reason else ""
+        count = self._display_unread
+        if count:
+            unread = hud_text("alerts_unread", lang, count=min(count, 999))
+            status = (status or self.hud._peer_tooltip()) + " · " + unread
+        tray.set_suspended_tooltip(status or None)
 
     def _enter_suspend(self) -> None:
-        self._close_menu()
         self._animation.cancel()
         self._stop_orb_tick()
         self._drag.cancel()
@@ -611,23 +607,27 @@ class HudOrbMode:
         self._refresh_tray_status()
 
     def _leave_suspend(self) -> None:
+        self.hud._mark_interact()
+        self._clear_background_alerts()
         self._refresh_tray_status()
         if not (self.pinned and self.start()):
             self.hud.show_window()
 
-    def toggle_voice(self) -> None:
+    def toggle_alerts(self) -> None:
         self.status_voice.enabled = not self.status_voice.enabled
         self._sync_voice()
+        if not self.status_voice.enabled:
+            self._clear_background_alerts()
+        self._sync_alert_visibility(animate=False)
         self.refresh_controls()
         self._save()
 
     def _sync_voice(self) -> None:
-        self._voice_started = True
-        if self.status_voice.enabled and self._voice_provider is None:
-            self._voice_provider = WindowsStatusTTS()
-            self.hud.voice.set_tts_provider(self._voice_provider)
-        self.hud.voice.tts_enabled = self.status_voice.enabled
-        if not self.status_voice.enabled:
+        if self.status_voice.enabled and self.hud.voice.tts_enabled:
+            if self._voice_provider is None and not self.hud.voice.tts_available:
+                self._voice_provider = WindowsStatusTTS()
+                self.hud.voice.set_tts_provider(self._voice_provider)
+        else:
             self.status_voice.silence()
 
     def toggle_dnd(self) -> None:
@@ -635,27 +635,106 @@ class HudOrbMode:
         if self.dnd:
             self._badge.stop_pulse()
             self.status_voice.silence()
+            self._clear_background_alerts()
+        self._sync_alert_visibility(animate=False)
+        self._refresh_tray_status()
         self._save()
 
-    def note_message(self, event_id: str, *, watching=None) -> bool:
-        return self._badge.notify(
-            event_id, watching=False if self.suspended else self.watching if watching is None else watching,
-            animate=not (self.dnd or self.suspended),
-        )
+    def toggle_idle_collapse(self) -> None:
+        self.idle_collapse.enabled = not self.idle_collapse.enabled
+        self.hud._mark_interact()
+        self._refresh_tray_status()
+        self._save()
+
+    @property
+    def background(self) -> bool:
+        return self.suspended or (not self.compact and (not self.hud._visible or self.hud._minimizing))
+
+    def _clear_background_alerts(self):
+        if self._alerts.clear():
+            tray = getattr(self.hud, "_tray", None)
+            if tray is not None:
+                tray.dismiss_notifications()
+
+    def _sync_alert_visibility(self, *, animate, fullscreen=None):
+        if fullscreen is None:
+            fullscreen = win32.fullscreen_busy()
+        count = self._display_unread
+        if not self.status_voice.enabled:
+            count = 0
+        elif not self.dnd and not fullscreen:
+            count = self._badge.count
+        if count != self._display_unread:
+            if animate and count > self._display_unread and self.compact and not self.suspended:
+                self._badge.start_pulse()
+            self._display_unread = count
+            self._refresh_tray_status()
+
+    def mark_read(self):
+        self._badge.mark_read(watching=True)
+        self._clear_background_alerts()
+        if self._display_unread:
+            self._display_unread = 0
+            self._refresh_tray_status()
+
+    def open_alert(self):
+        self.low_power.wake()
+        self.hud.show_window()
+        self.mark_read()
+
+    def note_message(self, event_id: str, *, watching=None, kind="message", name="", created=None) -> bool:
+        fullscreen = win32.fullscreen_busy()
+        watching = self.watching if watching is None else watching
+        if not self._badge.notify(event_id, watching=watching and not (self.suspended or fullscreen), animate=False):
+            return False
+        self._sync_alert_visibility(animate=True, fullscreen=fullscreen)
+        if self.status_voice.enabled and not (self.dnd or fullscreen):
+            if self.background:
+                tray = getattr(self.hud, "_tray", None)
+                self._alerts.note(kind, name, time.monotonic(), self.hud._ui_lang,
+                                  None if tray is None else tray.notify)
+            elif kind == "task":
+                self.status_voice.task_finished(name, watching=False, created=created)
+        return True
 
     def note_mobile_message(self) -> None:
-        self.note_message("mobile:" + uuid4().hex)
+        self.note_message("mobile:" + uuid4().hex, name=hud_text("alerts_mobile", self.hud._ui_lang))
 
-    def request_started(self) -> str:
+    def note_group_task(self, task: str) -> None:
+        self.note_message("group-task:" + uuid4().hex, kind="task", name=task.partition("\n")[0])
+
+    def present_peer_card(self, text: str) -> None:
+        # The inbox has already verified and deduplicated the signed event ID.
+        self.note_message("peer:" + uuid4().hex, name=peer_card_source(text))
+        if self.hud._visible and not self.hud._minimizing and not self.compact:
+            self.hud._add_bubble("peer", text, self.hud._now_hm())
+        else:
+            enqueue_bg_notification(text)
+
+    def request_started(self, task="") -> str:
         event_id = uuid4().hex
         self.status_voice.request_started(event_id)
+        self._request_names[event_id] = task
         return event_id
 
-    def finish_request(self, event_id: str, handler, result) -> None:
+    def finish_request(self, event_id: str, handler, result, failed=False) -> None:
         if not self.status_voice.request_finished(event_id):
             return
-        self.note_message("reply:" + event_id)
-        handler(result)
+        name = self._request_names.pop(event_id, "")
+        try:
+            self.note_message("reply:" + event_id, kind="reply_error" if failed else "task", name="" if failed else name)
+        finally:
+            handler(result)
+
+    def _poll_idle(self, now, fullscreen):
+        hud = self.hud
+        blocked = (self.suspended or self.compact or self.pinned or not hud._visible or hud._minimizing
+                   or fullscreen or hud.voice.listening or hud._voice_ui.preview.active or hud._drag_origin is not None)
+        if not blocked:
+            blocked = (win32.left_button_down() or win32.cursor_in_window(hud._get_hwnd())
+                       or win32.cockpit_foreground())
+        if self.idle_collapse.due(now, hud._last_interact_mono, blocked=blocked):
+            self.toggle()
 
     def tick(self) -> None:
         self.low_power.poll()
@@ -663,19 +742,26 @@ class HudOrbMode:
         if now < self._next_check:
             return
         self._next_check = now + 0.2
+        fullscreen = win32.fullscreen_busy()
+        if not self.suspended:
+            self._sync_voice()
+            self.status_voice.tick()
         if now >= self._next_background_poll:
             self._next_background_poll = now + 0.8
             self._poll_background(now)
-        if self.suspended:
-            return
-        if not self._voice_started:
-            self._sync_voice()
-        self.status_voice.tick()
-        watching = self.watching
-        if watching and not self.hud._busy and self._background_pending and self.hud._show_bg_notifications():
-            self._background_pending = False
-            self._background_seen.clear()
-        self._badge.mark_read(watching=self.watching and not self._background_pending)
+        if self.background and self.status_voice.enabled and not (self.dnd or fullscreen):
+            tray = getattr(self.hud, "_tray", None)
+            self._alerts.flush(now, self.hud._ui_lang, None if tray is None else tray.notify)
+        else:
+            self._clear_background_alerts()
+        self._sync_alert_visibility(animate=True, fullscreen=fullscreen)
+        if not fullscreen and self.watching:
+            if not self.hud._busy and self._background_pending and self.hud._show_bg_notifications():
+                self._background_pending = False
+                self._background_seen.clear()
+            if not self._background_pending:
+                self.mark_read()
+        self._poll_idle(now, fullscreen)
 
     def _poll_background(self, now: float) -> None:
         # Observe the scheduler's existing outbox; it is drained only into the chat.
@@ -693,7 +779,7 @@ class HudOrbMode:
         age = max(0.0, time.time() - stamp.st_mtime)
         previous = {}
         for item in records:
-            if isinstance(item, str) and self.suspended:
+            if isinstance(item, str) and self.suspended and not peer_card_source(item):
                 item = {"text": item, "raw_markdown": item}
             if not isinstance(item, dict):
                 continue
@@ -717,12 +803,12 @@ class HudOrbMode:
             if key in self._background_seen:
                 continue
             display_id = key if event_id else f"{key}:{stamp.st_mtime_ns}"
-            if self.note_message(display_id, watching=watching) and completion and not self.suspended:
-                self.status_voice.task_finished(title, watching=False, created=now - age)
+            self.note_message(display_id, watching=watching, kind="task" if completion else "message",
+                              name=title, created=now - age)
         self._background_seen = current
 
     def close(self) -> None:
-        self._close_menu()
+        self._clear_background_alerts()
         self._animation.cancel()
         self._stop_orb_tick()
         self.status_voice.silence()

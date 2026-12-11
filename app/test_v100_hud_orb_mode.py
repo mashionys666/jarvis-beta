@@ -93,14 +93,14 @@ class OrbModeTests(unittest.TestCase):
         badge = UnreadBadge(clock=lambda: scheduler.now)
         self.assertTrue(badge.notify("desktop:42", watching=False))
         self.assertTrue(badge.notify("peer:ab", watching=False))
-        scheduler.now = 1.0
+        scheduler.now = 0.09
         pulse = badge.pulse
         self.assertFalse(badge.notify("peer:ab", watching=False))
         self.assertEqual(badge.pulse, pulse)
         self.assertEqual(badge.count, 2)
         badge.mark_read(watching=False)
         self.assertEqual(badge.count, 2)
-        scheduler.now = 2.9
+        scheduler.now = 0.18
         self.assertEqual(badge.pulse, 0)
         badge.mark_read(watching=True)
         self.assertEqual(badge.count, 0)
@@ -151,16 +151,18 @@ class OrbModeTests(unittest.TestCase):
             hud = Mock()
             mode = HudOrbMode(hud)
             self.assertFalse(mode.pinned)
-            self.assertFalse(mode.status_voice.enabled)
+            self.assertTrue(mode.status_voice.enabled)
+            self.assertTrue(mode.idle_collapse.enabled)
             mode.pinned, mode.position, mode.dnd = True, (-210, 42), True
             mode.size, mode.low_power.enabled = "l", False
-            mode.status_voice.enabled = True
+            mode.status_voice.enabled = False
             mode._save()
             restored = HudOrbMode(hud)
             self.assertEqual(restored.position, (-210, 42))
             self.assertEqual(restored.size, "l")
             self.assertFalse(restored.low_power.enabled)
-            self.assertTrue(restored.pinned and restored.dnd and restored.status_voice.enabled)
+            self.assertTrue(restored.pinned and restored.dnd)
+            self.assertFalse(restored.status_voice.enabled)
 
     def test_background_delivery_polled_once_and_only_acknowledged_when_seen(self):
         with tempfile.TemporaryDirectory() as directory, patch(
@@ -175,14 +177,17 @@ class OrbModeTests(unittest.TestCase):
             hud._busy = False
             hud._visible = False
             mode = HudOrbMode(hud)
+            hud._peer_tooltip.return_value = "Ready"
+            hud._ui_lang = "en"
             mode.status_voice = Mock()
-            mode._voice_started = True
             with patch("app.hud_orb_mode._pending_path", return_value=path), \
-                 patch.object(win32, "foreground_is", return_value=True):
+                 patch.object(win32, "foreground_is", return_value=True), \
+                 patch.object(win32, "fullscreen_busy", return_value=False):
                 mode._poll_background(100)
                 mode._poll_background(101)
-                mode.status_voice.task_finished.assert_called_once()
-                self.assertEqual(mode.status_voice.task_finished.call_args.args, ("Report",))
+                mode.status_voice.task_finished.assert_not_called()
+                hud._tray.notify.assert_called_once()
+                self.assertIn("Report", hud._tray.notify.call_args.args[1])
                 self.assertEqual(mode._badge.count, 1)
                 hud._show_bg_notifications.assert_not_called()
                 hud._visible = True

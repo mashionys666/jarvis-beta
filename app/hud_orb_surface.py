@@ -8,6 +8,7 @@ import logging
 import math
 
 from app import hud_win32_guard as win32
+from app.hud_tray_log import tray_logger
 from app.hud_win32 import _USER32, _ensure_win32_sigs
 
 ORB_MODE_SIZE = 260
@@ -27,6 +28,21 @@ _WM_DPICHANGED = 0x02E0
 
 def expand_hit(x: int, y: int, size: int) -> bool:
     return math.hypot(x / size - 0.5, y / size - 0.5) <= 0.345
+
+
+def badge_scale(pulse: float) -> float:
+    if pulse <= 0:
+        return 1.0
+    elapsed = 1.0 - pulse
+    if elapsed < 0.65:
+        return 0.6 + 0.5 * elapsed / 0.65
+    return 1.1 - 0.1 * (elapsed - 0.65) / 0.35
+
+
+def _badge_geometry(size, scale):
+    # The visible ball occupies 69% of its transparent window.
+    diameter = round(max(18, round(size * 0.69 * 0.15)) * scale)
+    return round(size * 0.76), round(size * 0.24), diameter
 
 
 @lru_cache(maxsize=8)
@@ -52,15 +68,15 @@ def _composite(frame, image, x, y):
 
 
 @lru_cache(maxsize=24)
-def _badge_image(diameter, count, accent):
+def _badge_image(diameter, count):
     from PIL import Image, ImageDraw
 
     image = Image.new("RGBA", (diameter, diameter))
     draw = ImageDraw.Draw(image)
-    draw.ellipse((0, 0, diameter - 1, diameter - 1), fill=(*accent, 226))
+    draw.ellipse((0, 0, diameter - 1, diameter - 1), fill="#F04438", outline="#651D1A", width=1)
     draw.text(
         (diameter / 2, diameter / 2), count, font=_badge_font(max(5, round(diameter * (0.42 if len(count) > 2 else 0.60)))),
-        fill=(14, 19, 26, 255), anchor="mm", stroke_width=0,
+        fill="white", anchor="mm", stroke_width=0,
     )
     return image
 
@@ -72,22 +88,9 @@ def decorate_orb(frame, theme, dpi, *, unread=0, pulse=0.0, hint=0.0):
     size = frame.shape[0]
     px = dpi / 96
     if unread:
-        diameter = max(2, round(14 * px))
-        center_x, center_y = round(size * 0.78), round(size * 0.22)
-        rgb = tuple(bytes.fromhex(theme["accent"][1:]))
-        average = sum(rgb) / 3
-        accent = tuple(round(value * 0.60 + average * 0.40) for value in rgb)
-        if 0 < pulse < 1:
-            radius = diameter / 2 + px * (2 + 6 * (1 - pulse))
-            extent = math.ceil(radius)
-            ring = Image.new("RGBA", (extent * 2 + 1, extent * 2 + 1))
-            ImageDraw.Draw(ring).ellipse(
-                (0, 0, extent * 2, extent * 2), outline=(*accent, round(90 * math.sin(math.pi * pulse))),
-                width=max(1, round(px)),
-            )
-            _composite(frame, ring, center_x - extent, center_y - extent)
+        center_x, center_y, diameter = _badge_geometry(size, badge_scale(pulse))
         count = "99+" if unread > 99 else str(unread)
-        image = _badge_image(diameter, count, accent)
+        image = _badge_image(diameter, count)
         _composite(frame, image, center_x - diameter // 2, center_y - diameter // 2)
     if hint > 0:
         extent = max(3, round(11 * px))
@@ -113,6 +116,7 @@ class OrbSurface:
         self.on_dpi = on_dpi
         self.visible = False
         self._frame = None
+        self._badge_scale = 0
         self._main_size = overlay.size
         self._style = None
         self._windows = []
@@ -122,7 +126,12 @@ class OrbSurface:
         if point is None or self._frame is None:
             return False
         x, y, size = self._frame
-        return expand_hit(point[0] - x, point[1] - y, size)
+        dx, dy = point[0] - x, point[1] - y
+        if self._badge_scale:
+            bx, by, diameter = _badge_geometry(size, self._badge_scale)
+            if math.hypot(dx - bx, dy - by) <= diameter / 2:
+                return True
+        return expand_hit(dx, dy, size)
 
     def hovered(self, point) -> bool:
         return self.hit(point) and win32.window_at(point) in self._windows
@@ -154,6 +163,7 @@ class OrbSurface:
                     if msg == _WM_RBUTTONUP:
                         point = win32.cursor_position()
                         if self.hit(point):
+                            tray_logger().info("Orb context callback hwnd=%s", hwnd)
                             self.on_pointer("menu", point)
                         return 0
                     if msg == _WM_MOUSEACTIVATE:
@@ -189,9 +199,10 @@ class OrbSurface:
                 raise OSError("Could not attach floating orb window procedure")
             self._windows.append(hwnd)
 
-    def present(self, x, y, size, motion, style, decoration, *, busy, tightness) -> None:
+    def present(self, x, y, size, motion, style, decoration, *, busy, tightness, badge_scale=0) -> None:
         overlay = self.overlay
         self._frame = x, y, size
+        self._badge_scale = badge_scale
         if not self.visible:
             self._style = _USER32.GetWindowLongW(self.hwnd, -20)
             win32.set_noactivate(self.hwnd)

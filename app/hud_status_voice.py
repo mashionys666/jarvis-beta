@@ -71,7 +71,8 @@ class StatusVoice:
             self._queue.append(_Event("peer", self.clock()))
 
     def _can_speak(self) -> bool:
-        return self.enabled and self.voice.tts_available and not self.voice.listening and not self.muted()
+        return (self.enabled and self.voice.tts_enabled and self.voice.tts_available
+                and not self.voice.listening and not self.muted())
 
     def _text(self, event: _Event) -> str:
         lang = self.lang()

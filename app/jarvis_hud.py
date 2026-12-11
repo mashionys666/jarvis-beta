@@ -7,7 +7,6 @@ import argparse
 import math
 import os
 import queue
-import subprocess
 import sys
 import threading
 import time
@@ -19,6 +18,10 @@ from tkinter import filedialog
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+from app.hud_tray_log import ensure_console_streams, tray_logger  # noqa: E402
+
+ensure_console_streams()
 
 from app.backends import IMAGE_EXTS, SessionOrchestrator  # noqa: E402
 from app.config import (  # noqa: E402
@@ -36,7 +39,7 @@ from app.hud_orb import (  # noqa: E402
 )
 from app.hud_theme import _HudTheme  # noqa: E402
 from app.hud_layout import CHROMA_KEY, DOCK_INSET, build_hud_layout  # noqa: E402
-from app.hud_motion import GRID, HudAnimation, mix_color  # noqa: E402
+from app.hud_motion import HudAnimation  # noqa: E402
 from app.hud_orb_mode import FULL_ALPHA, HudOrbMode  # noqa: E402
 from app.hud_widgets import (  # noqa: E402
     HUD_TEXTS, ChatBubble, _HudChatWidgets,
@@ -75,6 +78,7 @@ from app.screen_context import capture_foreground_context, capture_screen_snapsh
 from app.snip_capture import SnipController  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
+from core import proc  # noqa: E402
 from core.bootstrap import is_onboarding_needed  # noqa: E402
 from core.daemons import should_start_memory_sync, should_start_mobile_gateway  # noqa: E402
 from core.i18n import (  # noqa: E402
@@ -209,8 +213,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._attach_file_drop_targets()
         self._init_taskbar_host(ico_path)
         self.root.bind("<Configure>", lambda e: self._sync_orb_position() if e.widget is self.root else None)
-        self.root.bind_all("<KeyPress>", lambda _e: self._mark_interact(), add="+")
-        self.root.bind_all("<ButtonPress-1>", lambda _e: self._mark_interact(), add="+")
+        for event in ("<KeyPress>", "<ButtonPress>", "<MouseWheel>", "<Motion>", "<Enter>"):
+            self.root.bind_all(event, lambda _e: self._mark_interact(), add="+")
+        self.input_text.bind("<KeyPress>", lambda _e: self._mark_interact(), add="+")
 
         self.orchestrator = SessionOrchestrator(
             settings=settings,
@@ -240,7 +245,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             if should_start_mobile_gateway():
                 self.mobile_gateway = MobileGatewayServer(
                     orchestrator=self.orchestrator,
-                    on_mobile_exchange=lambda q, a: self._post_ui(self._mirror_mobile_bubbles, q, a),
+                    on_mobile_exchange=lambda q, a: self._post_ui(self._mirror_mobile_bubbles, q, a, True),
                 )
                 self.mobile_gateway.start()
         except Exception:
@@ -270,7 +275,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             ico_path=ico_path,
             image=icon_image,
             tooltip=self._peer_tooltip(),
-            on_toggle=self._on_tray_toggle,
+            on_toggle=lambda: self._post_ui(self.toggle_visibility),
             on_cockpit=lambda: self._post_ui(self.open_cockpit),
             on_blackbox=lambda: self._post_ui(self.open_blackbox),
             on_reset=lambda: self._post_ui(self.trigger_reset),
@@ -279,16 +284,17 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_recover_orb=lambda: self._post_ui(self._orb_mode.recover),
             on_toggle_orb=lambda: self._post_ui(self._orb_mode.toggle),
             on_dnd=lambda: self._post_ui(self._orb_mode.toggle_dnd),
-            dnd_checked=lambda: self._orb_mode.dnd,
             on_display_change=lambda: self._post_ui(self._orb_mode.display_changed),
             on_low_power=lambda: self._post_ui(self._orb_mode.toggle_low_power),
             on_suspend=lambda: self._post_ui(self._orb_mode.low_power.suspend),
-            low_power_checked=lambda: self._orb_mode.low_power.enabled,
             on_orb_size=lambda size: self._post_ui(self._orb_mode.set_size, size),
-            orb_size=lambda: self._orb_mode.size,
             on_expand_orb=lambda: self._post_ui(self._orb_mode.expand_from_menu),
             on_unpin_orb=lambda: self._post_ui(self._orb_mode.expand_from_menu),
+            on_alerts=lambda: self._post_ui(self._orb_mode.toggle_alerts),
+            on_idle_collapse=lambda: self._post_ui(self._orb_mode.toggle_idle_collapse),
+            on_alert_click=lambda: self._post_ui(self._orb_mode.open_alert),
         )
+        self._orb_mode.refresh_controls()
         self._tray.start()
         self._reload_hud_config()
         self._start_peer_bridge()
@@ -319,26 +325,20 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if is_fullscreen_or_game_active()[0]:
             return
         try:
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 0
-            r = subprocess.run(
+            r = proc.run(
                 ["git", "-c", "http.proxy=", "-c", "https.proxy=", "pull", "--rebase", "--autostash", "origin", "main"],
                 cwd=str(ROOT_DIR),
                 capture_output=True,
                 text=True,
                 timeout=20,
-                creationflags=0x08000000 | 0x00004000,
-                startupinfo=si,
+                creationflags=0x00004000,
             )
             if r.returncode != 0:
-                subprocess.run(
+                proc.run(
                     ["git", "rebase", "--abort"],
                     cwd=str(ROOT_DIR),
                     capture_output=True,
                     timeout=5,
-                    creationflags=0x08000000,
-                    startupinfo=si,
                 )
         except Exception:
             pass
@@ -379,7 +379,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             try:
                 fn(*args)
             except Exception:
-                pass
+                tray_logger().exception("HUD callback failed: %s", fn)
         if not self._orb_mode.suspended:
             self._poll_language_change()
         self._orb_mode.tick()
@@ -573,100 +573,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     # === 3D 神经网络大脑与全息组件渲染 ===
 
-    def _draw_ctrl_pill(self) -> None:
-        c = self.ctrl_canvas
-        t = self.THEME
-        self._action_bar.update_idletasks()
-        rw = self._action_bar.winfo_reqwidth()
-        rh = self._action_bar.winfo_reqheight()
-        w = max(220, rw + 2 * GRID)
-        h = max(30, rh + GRID)
-        c.configure(width=w, height=h)
-        c.delete("pill_bg")
-        _draw_rounded_rect(c, 1, 1, w - 1, h - 1, r=h // 2, fill=self.DOCK_BG, outline=t["dim"], width=1.2, tags="pill_bg")
-        c.tag_lower("pill_bg")
-        c.coords(self.ctrl_win_id, w // 2, h // 2)
-
-    def _draw_ctrl_toggle(self) -> None:
-        c = self.ctrl_toggle_canvas
-        c.delete("all")
-        t = self.THEME
-        hover = self._toggle_hover_amount
-        level = 1.0 if self._ctrl_expanded else hover
-        fill = mix_color(c, self.DOCK_BG, t["pill_active"], level)
-        bd = t["accent"] if self._ctrl_expanded else mix_color(c, t["dim"], t["primary"], hover)
-        fg = mix_color(c, self.MUTED, t["bright"], level)
-        _draw_rounded_rect(c, 2, 2, 32, 32, r=15, fill=fill, outline=bd, width=1.1)
-        glyph = "▴" if self._ctrl_expanded else "⋯"
-        c.create_text(17, 17, text=glyph, fill=fg, font=("Segoe UI Semibold", 10))
-
-    def _set_toggle_hover(self, hovered: bool) -> None:
-        if self._orb_mode.suspended is True:
-            return
-        initial = self._toggle_hover_amount
-
-        def paint(progress):
-            self._toggle_hover_amount = initial + (float(hovered) - initial) * progress
-            self._draw_ctrl_toggle()
-
-        self._toggle_anim.start(120, paint)
-
-    def _set_ctrl_expanded(self, expanded: bool) -> None:
-        self._ctrl_expanded = expanded
-        if expanded:
-            self.ctrl_canvas.pack(expand=True)
-            self._draw_ctrl_pill()
-        else:
-            self.ctrl_canvas.pack_forget()
-        self._draw_ctrl_toggle()
-
-    def _toggle_ctrl_bar(self) -> None:
-        self._set_ctrl_expanded(not self._ctrl_expanded)
-
-    def _draw_status_badge(self) -> None:
-        if getattr(getattr(self, "_orb_mode", None), "suspended", False) is True:
-            return
-        c = self.status_canvas
-        c.delete("all")
-        t = self.THEME
-        bd = t["accent"] if self._busy else t["dim"]
-        _draw_rounded_rect(c, 2, 2, 224, 32, r=15, fill=self.DOCK_BG, outline=bd, width=1.1)
-        dot_col = self.VOICE_ACTIVE if self.voice.listening else t["accent"]
-        if self._busy and not self.voice.listening:
-            dot_col = _lerp_hex(t["accent"], t["primary"], (1 + math.sin(self._pulse_phase * 2.5)) * 0.5)
-        c.create_oval(14, 14, 20, 20, fill=dot_col, outline="")
-        name_font = ("Segoe UI Semibold", 8)
-        title = c.create_text(27, 17, text=self._badge_agent_name(c, name_font), fill=t["primary"], font=name_font, anchor="w")
-        separator = c.bbox(title)[2] + 4
-        font = ("Microsoft YaHei UI", 7)
-        idle = self._idle_status_text() if not getattr(self, "_brain_lit", True) and not self._busy else self._status_text
-        status = getattr(getattr(self, "_voice_ui", None), "status", "") or idle
-        available = 207 - separator
-        if c.tk.call("font", "measure", font, status) > available:
-            while status and c.tk.call("font", "measure", font, status + "…") > available:
-                status = status[:-1]
-            status = status + "…" if status else ""
-        c.create_text(separator, 17, text=f"· {status}", fill=self.MUTED, font=font, anchor="w")
-
-    def _on_input_modified(self, _event: tk.Event) -> None:
-        if self.input_text.edit_modified():
-            self.input_text.edit_modified(False)
-            self._sync_input_height()
-
-    def _sync_input_height(self, force: bool = False) -> None:
-        display_lines = None if self._placeholder_active else self.input_text.count("1.0", "end", "displaylines")
-        target_lines = max(1, min(4, display_lines[0] if display_lines else 1))
-
-        if force or target_lines != self._input_lines:
-            self._input_lines = target_lines
-            self.input_text.configure(height=target_lines)
-            self.dock_inner.update_idletasks()
-            self._dock_height = max(58, self.dock_inner.winfo_reqheight() + 22)
-            self.dock_canvas.configure(height=self._dock_height)
-            self._draw_input_dock()
-        if not self._placeholder_active:
-            self.input_text.see("insert")
-
     def _draw_input_dock(self) -> None:
         c = self.dock_canvas
         c.delete("dock_bg")
@@ -776,6 +682,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def _on_paste(self, _event: tk.Event):
         """智能粘贴：支持直接粘贴系统截图（Win+Shift+S / 微信截图）与资源管理器复制的文件；否则正常粘文字。"""
+        self._mark_interact()
         try:
             from PIL import Image, ImageGrab
 
@@ -989,9 +896,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         return "break"
 
     def _on_shift_return(self, _e: tk.Event) -> None:
+        self._mark_interact()
         self._clear_placeholder()
 
     def trigger_voice(self) -> None:
+        self._mark_interact()
         self._voice_ui.toggle()
 
     def trigger_snip(self) -> None:
@@ -1218,6 +1127,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self.show_window()
 
     def _submit_from_input(self) -> None:
+        self._mark_interact()
         if self._voice_ui.preview.active:
             return
         prompt = "" if self._placeholder_active else self.input_text.get("1.0", "end-1c").strip()
@@ -1240,11 +1150,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._slow_hint_shown = False
         ctx_hints = [self._snap_ctx_map.pop(p) for p in attachments if p in self._snap_ctx_map]
         full_prompt = "\n".join([*ctx_hints, prompt]).strip() if ctx_hints else prompt
-        event_id = self._orb_mode.request_started()
+        event_id = self._orb_mode.request_started(prompt.partition("\n")[0])
         self.orchestrator.submit(
             full_prompt,
             on_done=lambda txt: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_done, txt),
-            on_error=lambda err: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_error, err),
+            on_error=lambda err: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_error, err, True),
             attachments=attachments,
             project_dirs=project_dirs,
             scope_prompt=prompt,
@@ -1263,9 +1173,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._slow_hint_shown = False
         self._add_bubble("error", hud_text("reply_error", err=err), f"{self._now_hm()} · {hud_text('logged')}")
 
-    def _mirror_mobile_bubbles(self, q: str, a: str) -> None:
-        """iPhone 快捷指令发来的对话自动同步到桌面气泡（仅在窗口可见时刷新渲染）。"""
-        self._orb_mode.note_mobile_message()
+    def _present_peer_card(self, text: str) -> None:
+        self._orb_mode.present_peer_card(text)
+
+    def _mirror_mobile_bubbles(self, q: str, a: str, from_phone=False) -> None:
+        if from_phone:
+            self._orb_mode.note_mobile_message()
+        else:
+            self._orb_mode.note_group_task(q)
         self._dismiss_startup_actions()
         self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · {self.owner_title}"))
         self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}",

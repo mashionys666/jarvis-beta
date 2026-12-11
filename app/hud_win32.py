@@ -11,9 +11,12 @@ import time
 import tkinter as tk
 from io import BytesIO
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Callable
 
 from app.config import IPC_HOST, IPC_PORT
+from app.hud_tray_log import tray_logger
+from app.hud_win32_guard import fullscreen_busy
 from app.hud_widgets import build_tray_menu_items as _base_tray_menu_items, hud_text
 from core.i18n import get_lang
 
@@ -459,24 +462,38 @@ def _icon_from_image(image):
     return create_icon(ctypes.create_string_buffer(resource), len(resource), True, 0x00030000, size, size, 0)
 
 
+_WM_TRAY = 0x0414
 _WM_TRAY_REFRESH_ICON = 0x8000
-
-
+_WM_TRAY_WORK = 0x8001
+_NIN_BALLOONUSERCLICK = 0x0405
+_TRAY_TIMER = 1
+_TRAY_HEALTH_MS = 20_000
+_TRAY_STARTUP_RETRY_MS = (1000, 2000, 4000, 8000, 16000)
 _ORB_SIZE_COMMANDS = {1014: "s", 1015: "m", 1016: "l"}
+_ORB_MENU_KEYS = {
+    1012: "orb_expand", 1018: "alerts_enabled", 1009: "tray_orb_dnd", 1010: "low_power_auto",
+    1019: "idle_collapse_enabled", 1013: "orb_size", 1017: "orb_unpin", 1011: "low_power_suspend",
+}
+_CHECK_COMMANDS = (1009, 1010, 1018, 1019, *_ORB_SIZE_COMMANDS)
+
+
+class _NOTIFYICONIDENTIFIER(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("guidItem", wintypes.DWORD * 4),
+    ]
 
 
 def build_tray_menu_items(lang: str | None = None, *, orb: bool = False, low_power: bool = False):
     items = _base_tray_menu_items(lang, orb=orb)
-    extra = []
+    commands = []
     if orb:
-        extra.extend((command, hud_text(key, lang)) for command, key in (
-            (1012, "orb_expand"), (1013, "orb_size"), (1017, "orb_unpin"),
-        ))
+        commands.extend((1012, 1013, 1017, 1018, 1019))
     if low_power:
-        extra.extend((command, hud_text(key, lang)) for command, key in (
-            (1010, "low_power_auto"), (1011, "low_power_suspend"),
-        ))
-    return items[:-2] + extra + items[-2:]
+        commands.extend((1010, 1011))
+    return items[:-2] + [(cmd, hud_text(_ORB_MENU_KEYS[cmd], lang)) for cmd in commands] + items[-2:]
 
 
 class _Win32TrayIcon:
@@ -497,15 +514,15 @@ class _Win32TrayIcon:
         on_recover_orb=None,
         on_toggle_orb=None,
         on_dnd=None,
-        dnd_checked=None,
         on_display_change=None,
         on_low_power=None,
         on_suspend=None,
-        low_power_checked=None,
         on_orb_size=None,
-        orb_size=None,
         on_expand_orb=None,
         on_unpin_orb=None,
+        on_alerts=None,
+        on_idle_collapse=None,
+        on_alert_click=None,
     ) -> None:
         self._ico_path = ico_path
         self._image = image
@@ -526,14 +543,19 @@ class _Win32TrayIcon:
             1011: on_suspend,
             1012: on_expand_orb,
             1017: on_unpin_orb,
+            1018: on_alerts,
+            1019: on_idle_collapse,
+            1020: on_alert_click,
         }
         if on_orb_size is not None:
             self._callbacks.update({
                 cmd: lambda size=size: on_orb_size(size) for cmd, size in _ORB_SIZE_COMMANDS.items()
             })
-        self._dnd_checked = dnd_checked
-        self._low_power_checked = low_power_checked
-        self._orb_size = orb_size
+        self._menu_state = {}
+        self._menu_open = False
+        self._work = SimpleQueue()
+        self._taskbar_created = 0
+        self._retry = 0
         self._on_display_change = on_display_change
         self._hwnd: int | None = None
         self._nid: _NOTIFYICONDATAW | None = None
@@ -547,9 +569,10 @@ class _Win32TrayIcon:
     def start(self) -> None:
         if sys.platform != "win32" or self._thread is not None or self._pystray_icon is not None:
             return
-        if self._on_display_change is None and self._image is not None and self._start_pystray():
+        if (self._on_display_change is None and self._callbacks.get(1020) is None
+                and self._image is not None and self._start_pystray()):
             return
-        self._thread = threading.Thread(target=self._run, name="JarvisTrayIcon", daemon=True)
+        self._thread = threading.Thread(target=self._run_logged, name="JarvisTrayIcon", daemon=True)
         self._thread.start()
 
     def _start_pystray(self) -> bool:
@@ -559,9 +582,9 @@ class _Win32TrayIcon:
             return False
 
         def item(cmd_id, label):
-            toggle = cmd_id in (1009, 1010) or cmd_id in _ORB_SIZE_COMMANDS
+            toggle = cmd_id in _CHECK_COMMANDS
             return pystray.MenuItem(
-                label, lambda _icon, _item: self._callbacks[cmd_id](),
+                label, lambda _icon, _item: self._dispatch(cmd_id),
                 default=cmd_id == 1001, radio=cmd_id in _ORB_SIZE_COMMANDS,
                 checked=(lambda _item: self._checked(cmd_id)) if toggle else None,
             )
@@ -569,7 +592,7 @@ class _Win32TrayIcon:
         def items():
             lang = get_lang()
             for cmd_id, label in self._menu_items(lang):
-                if cmd_id == 1013 and self._orb_size is not None:
+                if cmd_id == 1013 and self._callbacks.get(1015) is not None:
                     submenu = pystray.Menu(lambda: [item(cmd, name) for cmd, name in self._size_items(get_lang())])
                     yield pystray.MenuItem(label, submenu)
                 elif self._callbacks.get(cmd_id) is not None:
@@ -607,14 +630,12 @@ class _Win32TrayIcon:
             self._pystray_icon.title = self._tooltip
             self._pystray_icon.update_menu()
             return
-        nid = self._nid
-        if nid is None or sys.platform != "win32":
-            return
-        try:
-            nid.szTip = self._tooltip
-            _SHELL32.Shell_NotifyIconW(0x01, ctypes.byref(nid))  # NIM_MODIFY
-        except Exception:
-            pass
+        self._queue_work(self._update_native_tooltip)
+
+    def _update_native_tooltip(self) -> None:
+        if self._nid is not None:
+            self._nid.szTip = self._tooltip
+            self._notify(1, self._nid)
 
     def set_image(self, image) -> None:
         self._image = image
@@ -633,7 +654,7 @@ class _Win32TrayIcon:
         self._hicon, self._owns_hicon = icon, True
         self._nid.hIcon = icon
         try:
-            _SHELL32.Shell_NotifyIconW(0x01, ctypes.byref(self._nid))  # NIM_MODIFY
+            self._notify(1, self._nid)
         finally:
             if owned:
                 _USER32.DestroyIcon(previous)
@@ -645,9 +666,13 @@ class _Win32TrayIcon:
         hwnd = self._hwnd
         if hwnd and sys.platform == "win32":
             try:
-                _USER32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                _USER32.PostMessageW(hwnd, 0x001F, 0, 0)  # WM_CANCELMODE
+                if not _USER32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+                    tray_logger().warning("Could not post tray close hwnd=%s", hwnd)
             except Exception:
-                pass
+                tray_logger().exception("Could not stop tray hwnd=%s", hwnd)
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1)
 
     _menu_user32 = staticmethod(lambda: _USER32)
 
@@ -660,55 +685,259 @@ class _Win32TrayIcon:
     def _size_items(lang):
         return [(cmd, hud_text("orb_size_" + size, lang)) for cmd, size in _ORB_SIZE_COMMANDS.items()]
 
-    def _checked(self, cmd):
-        if cmd == 1009 and self._dnd_checked:
-            return bool(self._dnd_checked())
-        if cmd == 1010 and self._low_power_checked:
-            return bool(self._low_power_checked())
-        return bool(cmd in _ORB_SIZE_COMMANDS and self._orb_size and self._orb_size() == _ORB_SIZE_COMMANDS[cmd])
+    def set_menu_state(self, *, dnd, low_power, orb_size, alerts, idle_collapse) -> None:
+        self._menu_state = {
+            1009: dnd, 1010: low_power, 1018: alerts, 1019: idle_collapse,
+            **{cmd: size == orb_size for cmd, size in _ORB_SIZE_COMMANDS.items()},
+        }
 
-    def _show_menu(self, hwnd: int) -> None:
-        user32 = self._menu_user32()
-        hmenu = user32.CreatePopupMenu()
-        if not hmenu:
-            return
+    def _checked(self, cmd, snapshot=None) -> bool:
+        return bool((self._menu_state if snapshot is None else snapshot).get(cmd, False))
+
+    def _dispatch(self, cmd) -> None:
+        callback = self._callbacks.get(cmd)
+        if callback is not None:
+            self._invoke(cmd, callback)
+
+    @staticmethod
+    def _invoke(command, callback) -> None:
+        log = tray_logger()
+        log.info("Dispatch command=%s", command)
         try:
-            mf_string = 0x0000
-            mf_sep = 0x0800
-            # 每次右键都实时读取当前语言，实现免重启热切换
-            lang = get_lang()
-            for cmd_id, label in self._menu_items(lang):
-                if cmd_id == 0:
-                    user32.AppendMenuW(hmenu, mf_sep, 0, None)
-                elif cmd_id == 1013 and self._orb_size is not None:
-                    submenu = user32.CreatePopupMenu()
-                    if submenu:
-                        for size_cmd, name in self._size_items(lang):
-                            user32.AppendMenuW(submenu, 0x0008 if self._checked(size_cmd) else 0, size_cmd, name)
-                        if not user32.AppendMenuW(hmenu, 0x0010, submenu, label):
-                            user32.DestroyMenu(submenu)
-                elif cmd_id < 1010 or self._callbacks.get(cmd_id) is not None:
-                    checked = self._checked(cmd_id)
-                    user32.AppendMenuW(hmenu, mf_string | (0x0008 if checked else 0), cmd_id, label)
-            pt = _POINT()
-            user32.GetCursorPos(ctypes.byref(pt))
-            user32.SetForegroundWindow(hwnd)
-            cmd = user32.TrackPopupMenu(hmenu, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd, None)
-            user32.PostMessageW(hwnd, 0x0000, 0, 0)
-            cb = self._callbacks.get(int(cmd))
-            if cb is not None:
-                cb()
+            callback()
+        except Exception:
+            log.exception("Command failed command=%s", command)
+
+    def _append_item(self, user32, menu, cmd, label, snapshot) -> bool:
+        try:
+            flags = 0x0800 if not cmd else 0x0008 if self._checked(cmd, snapshot) else 0
+            if not user32.AppendMenuW(menu, flags, cmd, label if cmd else None):
+                raise OSError("AppendMenuW returned false")
+            return True
+        except Exception:
+            tray_logger().exception("Menu item failed command=%s", cmd)
+            return False
+
+    def _append_sizes(self, user32, menu, label, lang, snapshot) -> None:
+        submenu = user32.CreatePopupMenu()
+        if not submenu:
+            raise OSError("CreatePopupMenu failed for orb size")
+        attached = False
+        try:
+            count = sum(self._append_item(user32, submenu, cmd, name, snapshot)
+                        for cmd, name in self._size_items(lang))
+            attached = bool(count and user32.AppendMenuW(menu, 0x0010, submenu, label))
+            if not attached:
+                raise OSError("Could not attach orb size menu")
         finally:
-            user32.DestroyMenu(hmenu)
+            if not attached:
+                user32.DestroyMenu(submenu)
+
+    def _show_menu(self, hwnd: int, *, point=None, orb=False, keyboard=False) -> None:
+        if self._menu_open:
+            return
+        log = tray_logger()
+        user32 = self._menu_user32()
+        menu = None
+        self._menu_open = True
+        try:
+            menu = user32.CreatePopupMenu()
+            if not menu:
+                raise OSError("CreatePopupMenu returned null")
+            fallback = ((1012, "Open") if orb else (1001, "Open"), (1005, "Exit"))
+            try:
+                lang = get_lang()
+                items = ([(cmd, hud_text(key, lang)) for cmd, key in _ORB_MENU_KEYS.items()]
+                         if orb else self._menu_items(lang))
+            except Exception:
+                log.exception("Could not build menu labels")
+                items = fallback
+                lang = None
+            snapshot = self._menu_state
+            count = 0
+            for cmd, label in items:
+                if cmd == 1013 and self._callbacks.get(1015) is not None:
+                    try:
+                        self._append_sizes(user32, menu, label, lang, snapshot)
+                        count += 1
+                    except Exception:
+                        log.exception("Orb size menu failed")
+                elif not cmd or (not orb and cmd < 1010) or self._callbacks.get(cmd) is not None:
+                    if self._append_item(user32, menu, cmd, label, snapshot) and cmd:
+                        count += 1
+            if not count:
+                for cmd, label in fallback:
+                    if self._callbacks.get(cmd) is not None:
+                        self._append_item(user32, menu, cmd, label, {})
+            if point is None and keyboard:
+                rect = self._icon_rect()
+                if rect is not None:
+                    point = ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            if point is None:
+                cursor = _POINT()
+                if not user32.GetCursorPos(ctypes.byref(cursor)):
+                    log.warning("GetCursorPos failed for menu hwnd=%s", hwnd)
+                point = cursor.x, cursor.y
+            foreground = bool(user32.SetForegroundWindow(hwnd))
+            cmd = user32.TrackPopupMenu(menu, 0x0100 | 0x0002, *point, 0, hwnd, None)
+            log.info("Menu tracked source=%s hwnd=%s foreground=%s command=%s checks=%s",
+                     "orb" if orb else "tray", hwnd, foreground, cmd, snapshot)
+            user32.PostMessageW(hwnd, 0, 0, 0)
+            if cmd:
+                self._dispatch(int(cmd))
+            elif not orb and self._nid is not None:
+                self._notify(3, self._nid)  # NIM_SETFOCUS after dismissing a tray menu
+        except Exception:
+            log.exception("TrackPopupMenu failed hwnd=%s orb=%s", hwnd, orb)
+        finally:
+            self._menu_open = False
+            if menu:
+                user32.DestroyMenu(menu)
+
+    def _queue_work(self, callback, *args) -> None:
+        hwnd = self._hwnd
+        if hwnd:
+            self._work.put((callback, args))
+            if not _USER32.PostMessageW(hwnd, _WM_TRAY_WORK, 0, 0):
+                tray_logger().warning("Could not post tray work hwnd=%s", hwnd)
+
+    def show_orb_menu(self, point) -> None:
+        self._queue_work(self._open_orb_menu, point)
+
+    def _open_orb_menu(self, point) -> None:
+        if self._hwnd and not fullscreen_busy():
+            self._show_menu(self._hwnd, point=point, orb=True)
+
+    def notify(self, title: str, body: str) -> None:
+        self._queue_work(self._balloon, title, body)
+
+    def dismiss_notifications(self) -> None:
+        self._queue_work(self._balloon, "", "")
+
+    def _balloon(self, title, body) -> None:
+        if self._nid is None or (body and fullscreen_busy()):
+            return
+        data = _NOTIFYICONDATAW()
+        data.cbSize, data.hWnd, data.uID = self._nid.cbSize, self._nid.hWnd, self._nid.uID
+        data.uFlags = 0x10  # NIF_INFO; independent from the icon, tooltip, and callback registration.
+        data.szInfoTitle = title.encode("utf-16-le")[:126].decode("utf-16-le", errors="ignore")
+        data.szInfo = body[:60]
+        data.dwInfoFlags = 0x01 | 0x10  # NIIF_INFO | NIIF_NOSOUND
+        self._notify(1, data)
+
+    @staticmethod
+    def _notify(command, data) -> bool:
+        result = bool(_SHELL32.Shell_NotifyIconW(command, ctypes.byref(data)))
+        if not result and command != 2:
+            tray_logger().warning("Shell_NotifyIconW failed operation=%s hwnd=%s flags=%#x",
+                                  command, data.hWnd, data.uFlags)
+        return result
+
+    def _icon_rect(self):
+        get_rect = getattr(_SHELL32, "Shell_NotifyIconGetRect", None)
+        if self._nid is None or get_rect is None:
+            return None
+        identity = _NOTIFYICONIDENTIFIER()
+        identity.cbSize = ctypes.sizeof(identity)
+        identity.hWnd, identity.uID = self._nid.hWnd, self._nid.uID
+        rect = wintypes.RECT()
+        result = get_rect(ctypes.byref(identity), ctypes.byref(rect))
+        if result == 0:
+            return rect
+        tray_logger().info("Shell_NotifyIconGetRect failed hwnd=%s HRESULT=%#x", identity.hWnd, result & 0xFFFFFFFF)
+        return None
+
+    def _check_registration(self, *, readd=False) -> None:
+        nid = self._nid
+        if nid is None or self._stop.is_set():
+            return
+        delay = _TRAY_HEALTH_MS
+        if readd or self._icon_rect() is None:
+            self._notify(2, nid)  # Remove a prior registration for this HWND and ID.
+            nid.szTip = self._tooltip
+            if self._notify(0, nid):
+                self._retry = 0
+                # Version 3 enables keyboard context menus while preserving lParam event encoding.
+                nid.uTimeoutOrVersion = 3
+                self._notify(4, nid)
+                tray_logger().info("Tray icon registered hwnd=%s id=%s", nid.hWnd, nid.uID)
+            elif self._retry < len(_TRAY_STARTUP_RETRY_MS):
+                delay = _TRAY_STARTUP_RETRY_MS[self._retry]
+                self._retry += 1
+        if not _USER32.SetTimer(nid.hWnd, _TRAY_TIMER, delay, None):
+            tray_logger().warning("Could not set tray health timer hwnd=%s", nid.hWnd)
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == _WM_TRAY:
+                event = int(lparam) & 0xFFFF
+                if event in (0x0205, 0x007B):  # WM_RBUTTONUP / WM_CONTEXTMENU
+                    tray_logger().info("Tray context callback hwnd=%s event=%#x", hwnd, event)
+                    if event == 0x007B:
+                        self._show_menu(hwnd, keyboard=True)
+                    else:
+                        self._show_menu(hwnd)
+                    return 0
+                if event in (0x0202, 0x0401):  # WM_LBUTTONUP / NIN_KEYSELECT
+                    self._dispatch(1001)
+                    return 0
+                if event == _NIN_BALLOONUSERCLICK:
+                    self._dispatch(1020)
+                    return 0
+            elif msg == 0x007B:  # WM_CONTEXTMENU sent directly to the owner.
+                self._show_menu(hwnd, keyboard=True)
+                return 0
+            elif self._taskbar_created and msg == self._taskbar_created:
+                self._retry = 0
+                self._check_registration(readd=True)
+                return 0
+            elif msg == 0x0113 and wparam == _TRAY_TIMER:  # WM_TIMER
+                self._check_registration()
+                return 0
+            elif msg == 0x007E or (msg == 0x0218 and wparam in {7, 18}):
+                if self._on_display_change is not None:
+                    self._invoke("display change", self._on_display_change)
+                return 1
+            elif msg == _WM_TRAY_REFRESH_ICON:
+                self._refresh_native_icon()
+                return 0
+            elif msg == _WM_TRAY_WORK:
+                while True:
+                    try:
+                        callback, args = self._work.get_nowait()
+                    except Empty:
+                        break
+                    self._invoke(callback.__name__, lambda: callback(*args))
+                return 0
+            elif msg == 0x001F and self._menu_open:  # WM_CANCELMODE
+                _USER32.EndMenu()
+                return 0
+            elif msg == 0x0010:  # WM_CLOSE
+                _USER32.DestroyWindow(hwnd)
+                return 0
+            elif msg == 0x0002:  # WM_DESTROY
+                try:
+                    self._remove_native_icon()
+                finally:
+                    _USER32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            tray_logger().exception("Tray window message failed hwnd=%s msg=%#x lParam=%#x", hwnd, msg, lparam)
+            return 0
+        return _USER32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _remove_native_icon(self) -> None:
+        nid, self._nid = self._nid, None
+        if nid is not None:
+            self._notify(2, nid)
+
+    def _run_logged(self) -> None:
+        try:
+            self._run()
+        except Exception:
+            tray_logger().exception("Tray thread failed")
 
     def _run(self) -> None:
-        wm_tray = 0x0400 + 20
-        wm_destroy = 0x0002
-        wm_close = 0x0010
-        wm_lbuttonup = 0x0202
-        wm_rbuttonup = 0x0205
-        wm_contextmenu = 0x007B
-
         wndproc_t = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
         class _WNDCLASSW(ctypes.Structure):
@@ -736,6 +965,11 @@ class _Win32TrayIcon:
         ]
         _USER32.CreateWindowExW.restype = wintypes.HWND
         _USER32.DestroyWindow.argtypes = [wintypes.HWND]
+        _USER32.IsWindow.argtypes = [wintypes.HWND]
+        _USER32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        _USER32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+        _USER32.SetTimer.restype = ctypes.c_size_t
+        _USER32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
         _USER32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         _USER32.PostQuitMessage.argtypes = [ctypes.c_int]
         _USER32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
@@ -757,62 +991,34 @@ class _Win32TrayIcon:
         _USER32.RegisterWindowMessageW.restype = wintypes.UINT
         _SHELL32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
         _SHELL32.Shell_NotifyIconW.restype = wintypes.BOOL
+        if hasattr(_SHELL32, "Shell_NotifyIconGetRect"):
+            _SHELL32.Shell_NotifyIconGetRect.argtypes = [
+                ctypes.POINTER(_NOTIFYICONIDENTIFIER), ctypes.POINTER(wintypes.RECT),
+            ]
+            _SHELL32.Shell_NotifyIconGetRect.restype = ctypes.c_long
         _KERNEL32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         _KERNEL32.GetModuleHandleW.restype = wintypes.HMODULE
 
         ole32 = ctypes.windll.ole32
         ole32.CoInitialize(None)
+        hwnd = None
+        atom = 0
         try:
-            wm_taskbar_created = _USER32.RegisterWindowMessageW("TaskbarCreated")
-
-            def _wndproc(hwnd, msg, wparam, lparam):
-                try:
-                    if msg == wm_tray:
-                        ev = int(lparam) & 0xFFFF
-                        if ev == wm_lbuttonup:
-                            cb = self._callbacks.get(1001)
-                            if cb is not None:
-                                cb()
-                            return 0
-                        if ev in (wm_rbuttonup, wm_contextmenu):
-                            self._show_menu(hwnd)
-                            return 0
-                    elif wm_taskbar_created and msg == wm_taskbar_created:
-                        if self._nid is not None:
-                            _SHELL32.Shell_NotifyIconW(0x00, ctypes.byref(self._nid))
-                        return 0
-                    elif msg == 0x007E or (msg == 0x0218 and wparam in {7, 18}):
-                        # WM_DISPLAYCHANGE, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC
-                        if self._on_display_change is not None:
-                            self._on_display_change()
-                        return 1
-                    elif msg == _WM_TRAY_REFRESH_ICON:
-                        self._refresh_native_icon()
-                        return 0
-                    elif msg == wm_close:
-                        _USER32.DestroyWindow(hwnd)
-                        return 0
-                    elif msg == wm_destroy:
-                        if self._nid is not None:
-                            _SHELL32.Shell_NotifyIconW(0x02, ctypes.byref(self._nid))  # NIM_DELETE
-                        _USER32.PostQuitMessage(0)
-                        return 0
-                except Exception:
-                    return 0
-                return _USER32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
-            self._wndproc_ref = wndproc_t(_wndproc)
+            self._taskbar_created = _USER32.RegisterWindowMessageW("TaskbarCreated")
+            self._wndproc_ref = wndproc_t(self._wndproc)
             hinst = _KERNEL32.GetModuleHandleW(None)
             cls_name = f"JarvisOSTrayCls_{os.getpid()}_{id(self)}"
             wc = _WNDCLASSW()
             wc.lpfnWndProc = self._wndproc_ref
             wc.hInstance = hinst
             wc.lpszClassName = cls_name
-            _USER32.RegisterClassW(ctypes.byref(wc))
+            atom = _USER32.RegisterClassW(ctypes.byref(wc))
+            if not atom:
+                raise ctypes.WinError()
 
             hwnd = _USER32.CreateWindowExW(0, cls_name, "JarvisTrayMsg", 0, 0, 0, 0, 0, None, None, hinst, None)
             if not hwnd:
-                return
+                raise ctypes.WinError()
             self._hwnd = hwnd
 
             hicon = _icon_from_image(self._image) if self._image is not None else None
@@ -828,36 +1034,33 @@ class _Win32TrayIcon:
             nid.hWnd = hwnd
             nid.uID = 1
             nid.uFlags = 0x01 | 0x02 | 0x04  # NIF_MESSAGE | NIF_ICON | NIF_TIP
-            nid.uCallbackMessage = wm_tray
+            nid.uCallbackMessage = _WM_TRAY
             nid.hIcon = hicon
             nid.szTip = self._tooltip
             self._nid = nid
-            # Explorer may not be ready during early startup. Keep the broadcast listener alive.
-            _SHELL32.Shell_NotifyIconW(0x00, ctypes.byref(nid))  # NIM_ADD
+            self._check_registration(readd=True)
 
             msg = wintypes.MSG()
             while not self._stop.is_set():
                 ret = _USER32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if ret <= 0:
+                if ret == -1:
+                    raise ctypes.WinError()
+                if ret == 0:
                     break
                 _USER32.TranslateMessage(ctypes.byref(msg))
                 _USER32.DispatchMessageW(ctypes.byref(msg))
         finally:
-            if self._nid is not None:
-                try:
-                    _SHELL32.Shell_NotifyIconW(0x02, ctypes.byref(self._nid))
-                except Exception:
-                    pass
-            if self._hicon and self._owns_hicon:
-                try:
-                    _USER32.DestroyIcon(self._hicon)
-                except Exception:
-                    pass
             self._hwnd = None
-            try:
-                ole32.CoUninitialize()
-            except Exception:
-                pass
+            self._remove_native_icon()
+            if hwnd:
+                _USER32.KillTimer(hwnd, _TRAY_TIMER)
+                if _USER32.IsWindow(hwnd):
+                    _USER32.DestroyWindow(hwnd)
+            if atom:
+                _USER32.UnregisterClassW(cls_name, hinst)
+            if self._hicon and self._owns_hicon:
+                _USER32.DestroyIcon(self._hicon)
+            ole32.CoUninitialize()
 
 
 class SingleInstanceGuard:

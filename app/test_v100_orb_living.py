@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from app.hud_motion import ORB_ACTIVE_PERIOD, ORB_IDLE_PERIOD, OrbMotion, OrbRenderStyle
 from app.hud_orb import NeuralSphereModel, _LayeredParticleOrb
 from app.hud_orb_mode import HudOrbMode, OrbDrag, OrbFrame, OrbHover, UnreadBadge
-from app.hud_orb_surface import ORB_MODE_SIZE, ORB_MODE_SIZES, decorate_orb
+from app.hud_orb_surface import ORB_MODE_SIZE, ORB_MODE_SIZES, OrbSurface, decorate_orb
 from app.hud_theme import HUD_THEMES
 
 
@@ -86,6 +86,7 @@ class LivingOrbTests(unittest.TestCase):
         mode._motion = OrbMotion(0.0, 0.0, 0.34, 0.0)
         mode._hover = OrbHover()
         mode._badge = UnreadBadge()
+        mode._display_unread = 0
         mode._surface = Mock()
         mode._surface.overlay.model = model
         mode._paint(OrbFrame(100, 100, ORB_MODE_SIZE, 0.0))
@@ -103,10 +104,13 @@ class LivingOrbTests(unittest.TestCase):
         mode._dpi = 96
         mode.position = (10, 20)
         mode._reposition, mode._save = Mock(), Mock()
-        center, old_badge = (140, 150), (208, 218)
+        mode._surface = object.__new__(OrbSurface)
+        mode._surface._frame = (10, 20, 260)
+        mode._surface._badge_scale = 0
+        center, badge = (140, 150), (208, 82)
         with patch("app.hud_orb_mode.win32.drag_threshold", return_value=(4, 4)):
-            mode._pointer("press", old_badge)
-            mode._pointer("release", old_badge)
+            mode._pointer("press", badge)
+            mode._pointer("release", badge)
             mode.hud._post_ui.assert_not_called()
             mode._pointer("press", center)
             mode._pointer("move", (160, 150))
@@ -116,6 +120,11 @@ class LivingOrbTests(unittest.TestCase):
             mode._save.assert_called_once()
             mode._pointer("press", center)
             mode._pointer("release", center)
+            mode.hud._post_ui.assert_called_once_with(mode.expand_from_menu)
+            mode.hud._post_ui.reset_mock()
+            mode._surface._badge_scale = 1
+            mode._pointer("press", badge)
+            mode._pointer("release", badge)
             mode.hud._post_ui.assert_called_once_with(mode.expand_from_menu)
 
     def test_hover_delays_fades_and_empty_raster_has_no_badge(self):
@@ -136,27 +145,28 @@ class LivingOrbTests(unittest.TestCase):
         self.assertLessEqual(pixels[..., 3].max(), 140)
         self.assertFalse(pixels[:190].any())
 
-    def test_unread_raster_and_single_ring(self):
+    def test_unread_red_raster_and_pop(self):
         import numpy as np
 
         theme = HUD_THEMES["standard"]
         blank = np.zeros((260, 260, 4), dtype=np.uint8)
-        pixels, glowing = blank.copy(), blank.copy()
+        pixels, popping = blank.copy(), blank.copy()
         decorate_orb(pixels, theme, 96, unread=100)
-        decorate_orb(glowing, theme, 96, unread=100, pulse=0.5)
+        decorate_orb(popping, theme, 96, unread=100, pulse=0.35)
         y, x = np.nonzero(pixels[..., 3])
-        self.assertLessEqual(max(x.max() - x.min(), y.max() - y.min()) + 1, 14)
-        self.assertGreater(np.count_nonzero(glowing[..., 3]), np.count_nonzero(pixels[..., 3]))
-        self.assertTrue(np.all(glowing[..., :3] <= glowing[..., 3:4]))
+        self.assertEqual(max(x.max() - x.min(), y.max() - y.min()) + 1, 27)
+        self.assertTrue(np.any(np.all(pixels == (0x38, 0x44, 0xF0, 255), axis=2)))
+        self.assertGreater(np.count_nonzero(popping[..., 3]), np.count_nonzero(pixels[..., 3]))
+        self.assertTrue(np.all(popping[..., :3] <= popping[..., 3:4]))
 
         now = [0.0]
         badge = UnreadBadge(clock=lambda: now[0])
         self.assertTrue(badge.notify("silent", watching=False, animate=False))
         self.assertEqual((badge.count, badge.pulse), (1, 0))
         self.assertTrue(badge.notify("visible", watching=False))
-        now[0] = 1.1
+        now[0] = 0.09
         self.assertAlmostEqual(badge.pulse, 0.5)
-        now[0] = 2.2
+        now[0] = 0.18
         self.assertEqual((badge.count, badge.pulse), (2, 0))
 
     def test_new_menu_keys_exist_in_both_locales(self):
@@ -168,7 +178,8 @@ class LivingOrbTests(unittest.TestCase):
                 text = tomllib.loads((root / "locales" / lang / "ui.toml").read_text(encoding="utf-8"))["hud"]
                 menu = dict(build_tray_menu_items(lang, orb=True, low_power=True))
                 keys = {1010: "low_power_auto", 1011: "low_power_suspend", 1012: "orb_expand",
-                        1013: "orb_size", 1017: "orb_unpin"}
+                        1013: "orb_size", 1017: "orb_unpin", 1018: "alerts_enabled",
+                         1019: "idle_collapse_enabled"}
                 for command, key in keys.items():
                     self.assertEqual(menu[command], text[key])
                 self.assertEqual(list(dict(_Win32TrayIcon._size_items(lang)).values()),
