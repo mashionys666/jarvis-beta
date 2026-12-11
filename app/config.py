@@ -22,7 +22,7 @@ from app.transcript import format_turn  # noqa: E402
 from core.contracts import PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
 from core.identity import get_agent_display_name
-from core.persona import compile_persona  # noqa: E402
+from core.persona import _TEXT as _PERSONA_COPY, compile_persona  # noqa: E402
 from core.paths import (  # noqa: E402
     get_blackbox_dir,
     get_dashboard_dir,
@@ -137,6 +137,12 @@ def _read_agents_with_local(max_lines: int = 85) -> list[str]:
     return blocks
 
 
+def _compose_persona(data_dir: Path, lang: str, model_hint: str) -> str:
+    bundle = compile_persona(data_dir, lang=lang, model_hint=model_hint)
+    contract = get_persona_prompt("cold_start_style", lang, data_dir=data_dir, include_identity=False)
+    return bundle.text.replace(_PERSONA_COPY[lang]["guidance"], contract, 1) if contract else bundle.text
+
+
 def build_cold_start_sections(
     vault_cards: list[tuple[str, str]] | None = None,
     guard_alerts: list[str] | None = None,
@@ -161,7 +167,15 @@ def build_cold_start_sections(
         if not api_mode or key not in {"cold_start_execution", "cold_start_capability_gap"}
     ]
     if include_persona:
-        static_blocks.insert(0, compile_persona(data_dir, lang=lang, model_hint=model_hint).text)
+        static_blocks.insert(0, _compose_persona(data_dir, lang, model_hint))
+    elif not api_mode and static_blocks:
+        # CLI runners own their persona. Replace the prose guidance in the existing execution block.
+        _, separator, rest = static_blocks[0].partition(". When " if lang == "en" else "。当")
+        contract = get_persona_prompt("cold_start_style", lang, data_dir=data_dir, include_identity=False)
+        _, _, guidance = contract.partition("\n")
+        if separator and guidance:
+            execution = separator.lstrip(".。 ") + rest
+            static_blocks[0] = f"{guidance}\n{execution}"
     static_blocks.append(render_tool_schema(api_mode=True) if api_mode else render_tool_schema())
     if include_agents and not api_mode:
         static_blocks.extend(_read_agents_with_local(85))
@@ -284,7 +298,7 @@ def build_continuation_prompt(
     data_dir = get_data_dir(auto_bootstrap=False).resolve()
     static_system = _instance_path_note(data_dir)
     if include_persona:
-        static_system = f"{compile_persona(data_dir, model_hint=model_hint).text}\n{static_system}"
+        static_system = f"{_compose_persona(data_dir, get_lang(data_dir), model_hint)}\n{static_system}"
     semi_parts: list[str] = []
     if new_cards:
         vault_dir = get_vault_dir(data_dir).resolve()

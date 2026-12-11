@@ -178,7 +178,8 @@ class StyleTests(LocalCase):
 
     def test_brief_structured_and_guided_delivery(self) -> None:
         short = resolve_turn_style_policy("明早提醒我学习二极管", data_dir=self.base)
-        self.assertEqual((short.max_lines, short.max_output_tokens, short.prompt_directive), (5, 900, ""))
+        self.assertEqual((short.max_lines, short.max_output_tokens), (5, 900))
+        self.assertEqual(short.shape, "question")
         prose = "\n".join(f"这是第{i}行" for i in range(12))
         self.assertEqual(finalize_channel_delivery(prose, style_policy=short, data_dir=self.base), prose)
         brain_config.save_brain_config({"response_style": "concise"}, config_path=self.base / "brain_config.json")
@@ -188,7 +189,7 @@ class StyleTests(LocalCase):
         teaching = resolve_turn_style_policy("二极管的原理是什么？", data_dir=self.base)
         self.assertTrue(teaching.allow_visual_aid)
         self.assertEqual(teaching.max_output_tokens, 2000)
-        for keyword in ("circuit", "flowchart", "card", "1. / 2. / 3.", "https://"):
+        for keyword in ("circuit", "flowchart", "card", "https://"):
             self.assertIn(keyword, teaching.prompt_directive)
         guide = resolve_turn_style_policy("企业微信为什么没收到推送？", data_dir=self.base)
         self.assertEqual((guide.kind, guide.max_lines, guide.max_output_tokens), ("guided_setup", None, 1400))

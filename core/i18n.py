@@ -144,7 +144,7 @@ def get_persona_prompt(kind: str, lang: str | None = None, *, data_dir: Path | N
     if val is None:
         return ""
     val = format_text(val, kwargs, data_dir)
-    if kind in {"cold_start_style", "continuation_reminder"}:
+    if kind == "continuation_reminder":
         if prompt_lang == "en":
             val += ("\nSpeak in everyday language. Keep developer terms, internal file and script paths, "
                     "CSS variables, and tool-call markup out of user-facing replies.")

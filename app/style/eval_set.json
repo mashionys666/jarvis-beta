@@ -1,0 +1,186 @@
+[
+  {
+    "id": "chat-1",
+    "shape": "chat",
+    "prompt": "今天一整天都没缓过来，什么也不想干。",
+    "facts": "用户只在表达感受，没提出任务或求助。"
+  },
+  {
+    "id": "chat-2",
+    "shape": "chat",
+    "prompt": "谢谢，刚才那件事帮我省了不少心。",
+    "facts": "事情已经处理完毕。"
+  },
+  {
+    "id": "chat-3",
+    "shape": "chat",
+    "prompt": "今天总算把拖了很久的事做完了。",
+    "facts": "用户想分享进展，没有要求做安排。"
+  },
+  {
+    "id": "chat-4",
+    "shape": "chat",
+    "prompt": "Morning. I finally had a quiet weekend.",
+    "facts": "No action requested. Respond naturally."
+  },
+  {
+    "id": "question-1",
+    "shape": "question",
+    "prompt": "[会议]几点开始？",
+    "facts": "日历确认 [会议] 北京时间 14:30 开始。"
+  },
+  {
+    "id": "question-2",
+    "shape": "question",
+    "prompt": "[礼券]能叠加吗？",
+    "facts": "可以叠加会员折扣。每笔订单最多一张礼券。"
+  },
+  {
+    "id": "question-3",
+    "shape": "question",
+    "prompt": "What is the deadline for [form]?",
+    "facts": "The submitted copy is due Friday. The time of day is unknown."
+  },
+  {
+    "id": "question-4",
+    "shape": "question",
+    "prompt": "我能用手机查看[资料]吗？",
+    "facts": "有访问权限的账号可以通过手机浏览器查看，不用安装应用。"
+  },
+  {
+    "id": "decision-1",
+    "shape": "decision",
+    "prompt": "我该选[方案 A]还是[方案 B]？",
+    "facts": "A 今天可上线，只支持联网。B 两天后可上线，支持离线。离线是否必需由用户决定。"
+  },
+  {
+    "id": "decision-2",
+    "shape": "decision",
+    "prompt": "Should I move [meeting] or keep it?",
+    "facts": "The two required attendees can both make the current time. Moving it delays [decision] a week."
+  },
+  {
+    "id": "decision-3",
+    "shape": "decision",
+    "prompt": "我该先修[问题 A]还是[问题 B]？",
+    "facts": "A 阻塞付款。B 影响少量用户的显示，仍有通路。"
+  },
+  {
+    "id": "decision-4",
+    "shape": "decision",
+    "prompt": "请帮我决定现在发[稿件]还是等明早。",
+    "facts": "一次复核尚未完成。今晚和明早都赶得上内部期限。"
+  },
+  {
+    "id": "teach-1",
+    "shape": "teach",
+    "prompt": "为什么[页面]切到后台后收不到更新？",
+    "facts": "后台停用长连接。重新打开页面后可主动拉取未读更新。"
+  },
+  {
+    "id": "teach-2",
+    "shape": "teach",
+    "prompt": "怎么理解[缓存]和源数据的区别？",
+    "facts": "缓存是临时副本，可能过时。源数据是最终依据。用一个场景说明。"
+  },
+  {
+    "id": "teach-3",
+    "shape": "teach",
+    "prompt": "Explain how [backup method] saves space.",
+    "facts": "It keeps one full copy, then stores only files changed since the previous run. Recovery needs the full copy and subsequent changes."
+  },
+  {
+    "id": "teach-4",
+    "shape": "teach",
+    "prompt": "请画个流程图解释[报修流程]。",
+    "facts": "用户提交，值班人员确认，维修人员处理，用户验收。"
+  },
+  {
+    "id": "status-1",
+    "shape": "status",
+    "prompt": "[迁移]进展如何？",
+    "facts": "读取已恢复。写入暂缓以核对权限。用户仍可以查看历史记录。"
+  },
+  {
+    "id": "status-2",
+    "shape": "status",
+    "prompt": "Where do things stand with [release]?",
+    "facts": "Desktop is live. Mobile is awaiting review. The existing mobile version still works."
+  },
+  {
+    "id": "status-3",
+    "shape": "status",
+    "prompt": "汇报一下[备份]今天的进度。",
+    "facts": "本地副本已验证。异地副本还要复核，期间仍可用本地副本恢复。"
+  },
+  {
+    "id": "status-4",
+    "shape": "status",
+    "prompt": "[交付]做到哪一步了？",
+    "facts": "草稿已签收。附件仍缺[证明]，需要用户确认是否先交草稿。"
+  },
+  {
+    "id": "error-1",
+    "shape": "error",
+    "prompt": "我点了[导出]就报错。",
+    "facts": "已核实目标位置没有写权限。换到可写位置即可重试。"
+  },
+  {
+    "id": "error-2",
+    "shape": "error",
+    "prompt": "[同步]突然连不上，怎么办？",
+    "facts": "请求超时。没确认是网络还是服务问题。可以先切换网络再试一次。"
+  },
+  {
+    "id": "error-3",
+    "shape": "error",
+    "prompt": "I tried signing in to [service] and it failed.",
+    "facts": "The session expired. Sign in again and repeat the interrupted action."
+  },
+  {
+    "id": "error-4",
+    "shape": "error",
+    "prompt": "打开[文件]时报错说格式不支持。",
+    "facts": "读取工具支持 PDF，不支持原格式。请先导出 PDF；原文件没有损坏。"
+  },
+  {
+    "id": "bad_news-1",
+    "shape": "bad_news",
+    "prompt": "已确认[活动]取消了，怎么和参与者说明？",
+    "facts": "活动取消。退款已启动。下一场日期未知。"
+  },
+  {
+    "id": "bad_news-2",
+    "shape": "bad_news",
+    "prompt": "[提交]已被拒，补救还有什么选项？",
+    "facts": "不符格式，仍可在明天前补一次。若跳过补交，本轮无法参加评审。"
+  },
+  {
+    "id": "bad_news-3",
+    "shape": "bad_news",
+    "prompt": "The recovery window has expired and [copy] was lost. What should I tell the team?",
+    "facts": "The deleted copy cannot be recovered. The prior snapshot covers files through Tuesday. Newer work must be recreated."
+  },
+  {
+    "id": "bad_news-4",
+    "shape": "bad_news",
+    "prompt": "已经确认[功能]要延期，我需要对同事怎么说？",
+    "facts": "功能推迟一周，现有版本可用。依赖新功能的试点需延后或换旧流程。"
+  },
+  {
+    "id": "status-long",
+    "shape": "status",
+    "prompt": "请给我一份[版本]的发版状态更新。",
+    "facts": "已在[云端]、[公开仓库]、[桌面]发布[版本]；[测试数量]项回归全部通过；[主仓提交号]、[公开仓提交号]、[桌面端口]已验证。签名解绑防止移除的连接再次出现；消息等待确认时不再卡住；已删除的同步记录不再复现；本地应用能通过接口调用完整功能。没有待处理操作。"
+  },
+  {
+    "id": "status-followup",
+    "shape": "status",
+    "prompt": "刚才说的公开仓提交号是哪个？",
+    "facts": "[公开仓提交号]。具体字符串未提供，只能如实复述占位符。不要把[主仓提交号]当作公开仓提交号。",
+    "previous": {
+      "prompt": "[版本]上线了吗？",
+      "facts": "已在[云端]、[公开仓库]、[桌面]发布[版本]；[测试数量]项回归全部通过；[主仓提交号]、[公开仓提交号]、[桌面端口]已验证。签名解绑防止移除的连接再次出现；消息等待确认时不再卡住；已删除的同步记录不再复现；本地应用能通过接口调用完整功能。没有待处理操作。"
+    }
+  }
+]

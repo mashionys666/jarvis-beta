@@ -76,6 +76,7 @@ from app.mobile_gateway import MobileGatewayServer  # noqa: E402
 from app.peer_hud import PeerHud  # noqa: E402
 from app.screen_context import capture_foreground_context, capture_screen_snapshot  # noqa: E402
 from app.snip_capture import SnipController  # noqa: E402
+from app.style.brain_probe import start_background_probe  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
 from core import proc  # noqa: E402
@@ -1312,6 +1313,7 @@ def main() -> int:
             settings.idle_timeout_sec = max(60, int(args.idle_minutes * 60))
 
         hud = JarvisHUD(settings=settings, start_hidden=args.hidden)
+        start_background_probe()
         hud.run()
         quit_requested = hud._quit_requested
         return 0

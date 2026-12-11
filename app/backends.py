@@ -833,7 +833,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         background_plan: bool = False,
     ) -> None:
         if background_plan:
-            turn = self._run_scheduled_turn(user_text, on_done, on_error, channel)
+            turn = self._run_scheduled_turn(user_text, lambda reply: on_done(finalize_channel_delivery(reply, channel=channel, data_dir=self._journal_data_dir(), scheduled_prompt=user_text)), on_error, channel)
         else:
             turn = self._handle_submit(user_text, on_done, on_error, attachments or [], channel=channel,
                                        voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
@@ -1337,7 +1337,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 t0 = time.monotonic()
                 initial_tag = ""
                 ch.last_turn_interrupted = False
-                style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir())
+                style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir(), session=ch, may_rewrite=not (tainted_turn or game_active or diplomatic))
                 execution_options = {
                     "style_policy": style_policy,
                     "scope_prompt": scope_prompt,

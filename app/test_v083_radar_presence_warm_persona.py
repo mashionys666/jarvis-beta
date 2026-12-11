@@ -350,7 +350,8 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
     def test_compilation_tool_hot_reload_and_in_memory_legacy_filter(self):
         from app import config, tools
         from core.file_store import sha256_file
-        from core.persona import compile_persona, resolve_backend_detic
+        from core.i18n import get_lang, get_persona_prompt
+        from core.persona import _TEXT, compile_persona, resolve_backend_detic
 
         protected = [ROOT / "memory" / "rules.md", ROOT / "AGENTS.md"]
         original = [sha256_file(path) for path in protected]
@@ -372,7 +373,10 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
         saved = json.loads((self.data / "instance" / "custom_persona.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, {"directness": "blunt", "proactivity": "low"})
         static, context = config.build_cold_start_sections(include_agents=False)
-        self.assertIn(updated.text, static)
+        lang = get_lang(self.data)
+        guidance = _TEXT[lang]["guidance"]
+        contract = get_persona_prompt("cold_start_style", lang, data_dir=self.data, include_identity=False)
+        self.assertIn(updated.text.replace(guidance, contract, 1), static)
         self.assertIn("记忆门禁保留", context)
         self.assertNotIn("英伦管家", context)
         self.assertNotIn("硬限 3～5 行", context)

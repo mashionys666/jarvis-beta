@@ -1,0 +1,19 @@
+# Signals describe prose, including bilingual replies. Keep expressions narrow.
+[zh]
+terms = ["签名解绑", "防幽灵复活", "外交信封", "防死锁", "三态", "受管哈希", "差集", "热更新", "多端同步", "状态同步", "原子工具", "幂等", "全链路", "水闸", "胶囊", "全能力闭环"]
+verbs = ["可以", "会", "是", "让", "使", "用于", "防止", "阻止", "出现", "恢复", "上线", "修复", "通过", "需要", "保留", "改用"]
+openers = ['好问题[。！!，、\s]', '当然可以(?:[。！!，、：:\s]|$)', '作为(?:一个)?\s*AI', '下面我将', '首先[，,]感谢']
+closers = ['希望(?:这)?对(?:你|您)有(?:所)?帮助', '如有(?:任何)?(?:其他)?问题[，,]?\s*(?:请|欢迎|随时)', '综上所述[，,]']
+protected = ['失败|故障|异常|报错|中断', '风险|可能|未知|不确定|未经证实|注意|警告|过期', '需要你|需要您|必须|请(?=先|重新|确认|登录|检查|重试|恢复|备份)', '丢失|泄露|停机|回滚|不可逆|影响范围']
+negations = ['尚未|仍未|未能|未(?!来)', '没有|没能|没', '无法|不能|不可|不要|不必|无需|禁止|切勿|(?<![分区个离识告差性特])别', '不|无(?!缝|论|疑)']
+
+[en]
+terms = ["attestation", "revocation", "tombstone", "differential sync", "peer envelope", "reconciliation", "idempotency", "write barrier", "fanout", "orchestration", "hash set", "hot reload", "control plane"]
+verbs = ['\b(?:is|are|was|were|can|could|should|must|will|may|has|have|had|lets?|stops?|blocks?|fix(?:es|ed)?|uses?|keeps?|works?|runs?|covers?|removes?|prevents?|updates?)\b']
+openers = ['\b(?:great|good|excellent) question\b', '\b(?:sure thing|of course|absolutely)(?:[,.!:]|$)', '\bas an ai\b', '\b(?:here is what i will|below i will)\b']
+closers = ['\b(?:i )?hope (?:this|that) helps\b', '\b(?:feel free to|let me know if you have) (?:ask|any other questions)\b', '\bin conclusion\b']
+protected = ['\b(?:fail(?:ed|s|ure|ures|ing)?|error(?:s)?|outage(?:s)?|broken|blocked|interrupted)\b', '\b(?:risk(?:s|y)?|might|may|unknown|uncertain|unconfirmed|unverified|cautions?|warnings?|expir(?:ed|es|ing|y|ation))\b', '\b(?:must|required|need(?:s)? to|need you to|please (?:confirm|restart|retry|check|sign in|restore|back up))\b', '\b(?:loss|leak(?:ed|s)?|downtime|roll(?: |-)?back|irreversible)\b']
+negations = ['\b(?:not|no|never|without|cannot|neither|nor)\b', "n['’]t\\b"]
+
+[abbreviations]
+allow = ["AI", "OK", "URL", "HTML", "PDF", "USB", "WiFi", "USB-C", "PC", "ID", "TV", "AM", "PM", "UTC", "SMS", "PIN", "FAQ", "UI", "CPU", "GPS"]
