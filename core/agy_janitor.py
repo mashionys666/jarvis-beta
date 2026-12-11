@@ -14,6 +14,7 @@ from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from pathlib import Path
 
+from core import proc as jarvis_proc
 from core.file_store import file_lock, read_json, write_json
 from core.paths import get_data_dir, require_plain_path
 
@@ -226,7 +227,7 @@ def _clean_agy_conversation(conversation_id: str) -> None:
     if not exe:
         return
     windows = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
-    subprocess.run([exe, "conversations", "clean", "-y", conversation_id], capture_output=True,
+    jarvis_proc.run([exe, "conversations", "clean", "-y", conversation_id], capture_output=True,
                    text=True, encoding="utf-8", errors="replace", timeout=10, **windows)
 
 

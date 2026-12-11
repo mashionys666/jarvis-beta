@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 from app.hud_widgets import hud_text
 from app.peer_bridge import PeerBridge
 from core.bg_tasks import enqueue_bg_notification
@@ -58,7 +60,12 @@ class PeerHud:
         return name + "…"
 
     def _present_peer_card(self, text: str) -> None:
-        if getattr(self, "_visible", False) and not getattr(self, "_minimizing", False):
+        # The inbox has already verified and deduplicated the signed envelope.
+        mode = getattr(self, "_orb_mode", None)
+        event_id = "peer:" + uuid4().hex
+        if mode is not None:
+            mode.note_message(event_id)
+        if getattr(self, "_visible", False) and not getattr(self, "_minimizing", False) and not (mode and mode.compact):
             self._add_bubble("peer", text, self._now_hm())
         else:
             enqueue_bg_notification(text)

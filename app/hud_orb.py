@@ -7,6 +7,7 @@ import random
 import time
 import tkinter as tk
 
+from app import hud_win32_guard as win32
 from app.hud_theme import HUD_THEMES
 from app.hud_win32 import (
     DRAG_PX,
@@ -606,7 +607,7 @@ class _LayeredParticleOrb:
         self.pointer_nx = 0.0
         self.pointer_ny = 0.0
 
-    def show(self, x: int, y: int) -> None:
+    def show(self, x: int, y: int, *, activate: bool = True) -> None:
         self._ensure_buffers()
         self._screen_x = int(x)
         self._screen_y = int(y)
@@ -634,11 +635,15 @@ class _LayeredParticleOrb:
                 ctypes.byref(bf),
                 2,
             )
-        self._top.geometry(f"{self.size}x{self.size}+{self._screen_x}+{self._screen_y}")
-        self._top.deiconify()
         self._shown = True
-        self._top.lift()
-        self._top.attributes("-topmost", True)
+        if activate:
+            self._top.deiconify()
+            self.lift()
+        else:
+            win32.set_noactivate(self._hwnd)
+            _USER32.ShowWindow(self._hwnd, 4)  # SW_SHOWNOACTIVATE
+            if not win32.fullscreen_busy():
+                win32.apply_topmost_noactivate(self._hwnd)
 
     def set_position(self, x: int, y: int) -> None:
         ix, iy = int(x), int(y)
@@ -651,9 +656,8 @@ class _LayeredParticleOrb:
             _USER32.SetWindowPos(self._hwnd, None, ix, iy, 0, 0, 0x0001 | 0x0004 | 0x0010)
 
     def lift(self) -> None:
-        if self._shown:
-            self._top.lift()
-            self._top.attributes("-topmost", True)
+        if self._shown and not win32.fullscreen_busy():
+            win32.apply_topmost_noactivate(self._hwnd)
 
     def hide_and_release(self) -> None:
         self._shown = False
@@ -1109,7 +1113,8 @@ class _HudOrbAnimation:
             self._anim_job = None
 
     def _sync_orb_position(self) -> None:
-        if self._orb_overlay is not None and self._visible:
+        mode = getattr(self, "_orb_mode", None)
+        if self._orb_overlay is not None and self._visible and not (mode and mode.compact):
             try:
                 ox = self.orb_canvas.winfo_rootx()
                 oy = self.orb_canvas.winfo_rooty()
@@ -1118,6 +1123,9 @@ class _HudOrbAnimation:
                 pass
 
     def _render_orb_frame(self, *, animate: bool = False, active: bool = False) -> None:
+        mode = getattr(self, "_orb_mode", None)
+        if mode and mode.compact:
+            return
         if self._orb_overlay is None:
             if animate:
                 self._sphere.step_all(
@@ -1145,7 +1153,8 @@ class _HudOrbAnimation:
             self._draw_neural_orb()
 
     def _tick_anim(self) -> None:
-        if not self._visible or self._orb_dormant:
+        mode = getattr(self, "_orb_mode", None)
+        if not self._visible or self._orb_dormant or (mode and mode.compact):
             self._anim_job = None
             return
 

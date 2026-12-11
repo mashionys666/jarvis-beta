@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from app.hud_theme import HUD_THEMES
+from core import proc as jarvis_proc
 from core import lineage, theme
 from core.i18n import LOCALES_DIR
 from core.settings import tomllib
@@ -291,7 +292,7 @@ vm.runInContext(page.split('<script>')[1].split('</script>')[0] + `
         ):
             with self.subTest(lang=lang), mock.patch.object(theme, "is_creator_active", return_value=True):
                 page = builder.build_cockpit_html(live_server=True, lang=lang)
-                run = subprocess.run(
+                run = jarvis_proc.run(
                     [shutil.which("node"), "-e", checks], input=page, capture_output=True, encoding="utf-8", timeout=15,
                 )
                 self.assertEqual(run.returncode, 0, run.stderr)
@@ -378,7 +379,7 @@ for (const [veteran, lit, expected] of [
   assert.deepEqual(events, expected);
 }
 """
-        run = subprocess.run(
+        run = jarvis_proc.run(
             [shutil.which("node"), "-", str(ROOT / "scripts/cockpit_tour.js")], input=checks,
             capture_output=True, encoding="utf-8", timeout=15,
         )
@@ -876,7 +877,7 @@ finally:
     bus.stop()
     guard.release()
 ''', encoding="utf-8")
-        old = subprocess.Popen(
+        old = jarvis_proc.popen(
             [sys.executable, str(old_entry), "hud", "--foreground", pipe, str(token), str(ready), mutex],
             cwd=data, env=dict(os.environ, PYTHONPATH=str(ROOT), JARVIS_TEST_MODE="1", JARVIS_DATA_DIR=str(data),
                                JARVIS_ENV_FILE=""),

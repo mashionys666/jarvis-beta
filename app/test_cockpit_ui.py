@@ -6,7 +6,6 @@ import http.cookies
 import json
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -24,6 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from app import cockpit_window  # noqa: E402
 from app.brain_config import resolve_effective_slots_summary  # noqa: E402
+from core import proc as jarvis_proc
 from core import lineage  # noqa: E402
 from core.cockpit_overview import public_slots_overview  # noqa: E402
 from scripts import cockpit_server  # noqa: E402
@@ -158,7 +158,7 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as td:
                     js_p = Path(td) / "ui_check.js"
                     js_p.write_text(m_js.group(1), encoding="utf-8")
-                    proc = subprocess.run([node_exe, "--check", str(js_p)], capture_output=True, text=True)
+                    proc = jarvis_proc.run([node_exe, "--check", str(js_p)], capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
 
             self.assertNotIn(secret, doc, f"Provider secret leaked into {label} HTML")
@@ -470,7 +470,7 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
 
         with (
             mock.patch.object(cockpit_window, "has_pywebview", return_value=True),
-            mock.patch.object(cockpit_window.subprocess, "Popen") as mock_wv_popen,
+            mock.patch.object(cockpit_window.jarvis_proc, "popen") as mock_wv_popen,
         ):
             w_res = cockpit_window.open_cockpit(port=47295, ensure_server=False, prefer_webview=True)
             self.assertTrue(w_res["ok"])
@@ -482,7 +482,7 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
         with (
             mock.patch.object(cockpit_window, "has_pywebview", return_value=False),
             mock.patch.object(cockpit_window, "find_chromium_browser", return_value=r"C:\Edge\msedge.exe"),
-            mock.patch.object(cockpit_window.subprocess, "Popen") as mock_app_popen,
+            mock.patch.object(cockpit_window.jarvis_proc, "popen") as mock_app_popen,
         ):
             a_res = cockpit_window.open_cockpit(port=47295, ensure_server=False)
             self.assertTrue(a_res["ok"])

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from app import plan_scheduler
 from app.tools import execute_structured_tool, get_api_tool_schemas, render_tool_schema
+from core import proc as jarvis_proc
 from core.file_store import read_json, write_json
 from core.schedule import outbox_sync
 from core.special_dates import (
@@ -141,7 +141,7 @@ class SpecialDatesTests(unittest.TestCase):
         self.assertEqual(result["data"]["item"]["note"], "[REDACTED]")
         self.assertTrue(execute_structured_tool("special_dates", {"action": "list"}, tainted=True,
                                                data_dir=self.base)["ok"])
-        output = subprocess.run([sys.executable, str(ROOT / "core/special_dates.py"), "list"], cwd=ROOT,
+        output = jarvis_proc.run([sys.executable, str(ROOT / "core/special_dates.py"), "list"], cwd=ROOT,
                                 check=True, capture_output=True, encoding="utf-8")
         item, = json.loads(output.stdout)["items"]
         self.assertEqual((item["title"], item["note"]), ("测试生日", "[REDACTED]"))

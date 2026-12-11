@@ -27,6 +27,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from app.config import build_cold_start_prompt, format_wechat_body, load_dotenv  # noqa: E402
 from app.doc_extract import (  # noqa: E402
@@ -606,7 +607,7 @@ def _amr_to_wav_if_possible(amr_bytes: bytes) -> tuple[bytes, str]:
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = 0  # SW_HIDE
             win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW, "startupinfo": si}
-        r = subprocess.run(
+        r = jarvis_proc.run(
             ["ffmpeg", "-y", "-i", str(in_p), "-ar", "16000", "-ac", "1", str(out_p)],
             capture_output=True,
             timeout=15,

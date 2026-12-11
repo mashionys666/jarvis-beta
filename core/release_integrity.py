@@ -13,13 +13,20 @@ from typing import Iterator
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from core import lineage
-from core.paths import ROOT_DIR
+from core.paths import (
+    JARVIS_CTL, LAUNCHER, LAUNCHERS_DIR, RELEASE_DIR, RELEASE_MANIFEST, RELEASE_SIGNATURE,
+    RELEASE_SIGNATURE_ALIAS, REQUIREMENTS, ROOT_DIR,
+)
 
-MANIFEST_FILENAME = "RELEASE_MANIFEST.json"
-SIG_FILENAME = "RELEASE_MANIFEST.sig"
-ENGINE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", "docs")
-ENGINE_FILES = ("jarvis_ctl.py", "requirements.txt", ".env.example", "AGENTS.md",
-                "一键安装启动_Setup.bat", "打开全息总览.vbs", "启动Jarvis助手.vbs")
+MANIFEST_FILENAME = f"{RELEASE_DIR}/{RELEASE_MANIFEST}"
+SIG_FILENAME = f"{RELEASE_DIR}/{RELEASE_SIGNATURE}"
+SIG_ALIAS_FILENAME = f"{RELEASE_DIR}/{RELEASE_SIGNATURE_ALIAS}"
+RELEASE_FILES = (MANIFEST_FILENAME, SIG_FILENAME, SIG_ALIAS_FILENAME)
+LEGACY_RELEASE_FILES = (RELEASE_MANIFEST, RELEASE_SIGNATURE, RELEASE_SIGNATURE_ALIAS)
+ENGINE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", "docs", LAUNCHERS_DIR)
+ENGINE_FILES = (JARVIS_CTL, REQUIREMENTS, "AGENTS.md", LAUNCHER, "README.md", "LICENSE")
+LEGACY_ENGINE_FILES = (JARVIS_CTL, REQUIREMENTS, ".env.example", "AGENTS.md",
+                       "一键安装启动_Setup.bat", "打开全息总览.vbs", "启动Jarvis助手.vbs")
 EXCLUDED = set("""instance memory logs dashboard orders workspace build dist toolchain .git .venv venv
 __pycache__ .tls .attachments .outbox .brain_config.json .cockpit_auth.json .model_catalog.json
 .eq_state.json agents.local.md .privacy_rules.local.json .env .jarvis_lang .skills_state.json
@@ -40,12 +47,14 @@ def linked(path: Path) -> bool:
                                              & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def iter_managed_engine_files(root_dir: Path) -> Iterator[tuple[str, Path]]:
-    for name in ENGINE_FILES:
+def iter_managed_engine_files(root_dir: Path, *, legacy: bool = False) -> Iterator[tuple[str, Path]]:
+    for name in LEGACY_ENGINE_FILES if legacy else ENGINE_FILES:
         path = root_dir / name
         if path.is_file() and not linked(path):
             yield name, path
     for name in ENGINE_DIRS:
+        if legacy and name == LAUNCHERS_DIR:
+            continue
         base = root_dir / name
         if not base.is_dir() or linked(base):
             continue
@@ -70,8 +79,22 @@ def compute_canonical_sha256(path: Path) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _inventory(root):
-    return {rel: compute_canonical_sha256(path) for rel, path in iter_managed_engine_files(root)}
+def _inventory(root, *, legacy=False):
+    return {rel: compute_canonical_sha256(path) for rel, path in iter_managed_engine_files(root, legacy=legacy)}
+
+
+def release_paths(root: Path) -> tuple[Path, Path]:
+    """Prefer the new layout as a pair and never mix old and new metadata."""
+    directory = root / RELEASE_DIR
+    if any(os.path.lexists(root / name) for name in RELEASE_FILES) or (
+        os.path.lexists(directory) and linked(directory)
+    ):
+        manifest, signature = root / MANIFEST_FILENAME, root / SIG_FILENAME
+    else:
+        manifest, signature = root / RELEASE_MANIFEST, root / RELEASE_SIGNATURE
+    if not os.path.lexists(signature):
+        signature = manifest.with_name(RELEASE_SIGNATURE_ALIAS)
+    return manifest, signature
 
 
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$")
@@ -97,8 +120,14 @@ def sign_release_manifest(root_dir: Path, *, version: str,
     manifest = dict(version=version, signed_at=datetime.now(timezone.utc).isoformat(),
                     pubkey_fingerprint=lineage.GENESIS_ROOT_PUBKEY_HEX[:16], files=_inventory(root_dir))
     raw = json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
+    directory = root_dir / RELEASE_DIR
+    directory.mkdir(exist_ok=True)
+    if linked(directory) or any(os.path.lexists(root_dir / name) and linked(root_dir / name) for name in RELEASE_FILES):
+        raise ValueError("Linked release metadata path")
+    signature = key.sign(raw)
     (root_dir / MANIFEST_FILENAME).write_bytes(raw)
-    (root_dir / SIG_FILENAME).write_bytes(key.sign(raw))
+    (root_dir / SIG_FILENAME).write_bytes(signature)
+    (root_dir / SIG_ALIAS_FILENAME).write_bytes(signature)
     return manifest
 
 
@@ -109,10 +138,14 @@ def verify_release_manifest(root_dir: Path = ROOT_DIR, *, pubkey_hex: str | None
 
     if not lineage.verify_genesis_integrity() and pubkey_hex is None:
         return result("forked", "独立衍生分支", "Derived Fork")
-    manifest, signature = root_dir / MANIFEST_FILENAME, root_dir / SIG_FILENAME
-    if not manifest.is_file() or not signature.is_file():
-        return result("unsigned_dev", "开发工作区", "Dev Workspace")
     try:
+        manifest, signature = release_paths(root_dir)
+        if any(os.path.lexists(path) and linked(path) for path in (manifest.parent, manifest, signature)):
+            raise ValueError("Linked release metadata path")
+        if not (os.path.lexists(manifest) or os.path.lexists(signature)):
+            return result("unsigned_dev", "开发工作区", "Dev Workspace")
+        if not manifest.is_file() or not signature.is_file():
+            raise ValueError("Incomplete release metadata")
         raw = manifest.read_bytes()
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex or lineage.GENESIS_ROOT_PUBKEY_HEX))
         pub.verify(signature.read_bytes(), raw)
@@ -121,7 +154,7 @@ def verify_release_manifest(root_dir: Path = ROOT_DIR, *, pubkey_hex: str | None
             raise ValueError("invalid inventory")
     except (InvalidSignature, ValueError, KeyError, TypeError, OSError):
         return result("invalid_signature", "签名校验未通过", "Invalid Signature")
-    actual = _inventory(root_dir)
+    actual = _inventory(root_dir, legacy=manifest.parent == root_dir)
     modified = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
     if modified:
         return result("local_modified", f"本地修改版（{len(modified)} 处改动）",

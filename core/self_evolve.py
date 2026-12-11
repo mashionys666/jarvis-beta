@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core import proc as jarvis_proc
 from core.file_store import file_lock, read_json, write_json
 from core.isolation_guard import (
     CREATE_NO_WINDOW,
@@ -160,7 +161,7 @@ def _run_git(
     command = [executable, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "--literal-pathspecs"]
     if git_dir is not None:
         command.extend([f"--git-dir={git_dir}", f"--work-tree={cwd}"])
-    res = subprocess.run(
+    res = jarvis_proc.run(
         [*command, *args],
         cwd=str(cwd),
         input=input_text,

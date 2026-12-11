@@ -27,6 +27,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from app.config import load_dotenv  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
@@ -441,43 +442,43 @@ def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_g
             si.wShowWindow = 0
             kw["creationflags"] = CREATE_NO_WINDOW
             kw["startupinfo"] = si
-        subprocess.run(["git", "add", "--", *add_targets], **kw)
-        diff_chk = subprocess.run(["git", "diff", "--cached", "--quiet"], **kw)
+        jarvis_proc.run(["git", "add", "--", *add_targets], **kw)
+        diff_chk = jarvis_proc.run(["git", "diff", "--cached", "--quiet"], **kw)
         commit_ok = True
         if diff_chk.returncode != 0:
             msg = f"chore(memory): {action} - {detail[:40]}"
-            cm = subprocess.run(["git", "commit", "-m", msg], **kw)
+            cm = jarvis_proc.run(["git", "commit", "-m", msg], **kw)
             if cm.returncode != 0:
                 commit_ok = False
                 git_note = f"本地提交失败（{(cm.stderr or cm.stdout).strip()[:80]}）"
 
         # 检查是否存在新提交或此前尚未推送的本地提交（支持中断后自愈补推）
-        ahead_chk = subprocess.run(["git", "rev-list", "--count", "origin/main..HEAD"], **kw)
+        ahead_chk = jarvis_proc.run(["git", "rev-list", "--count", "origin/main..HEAD"], **kw)
         need_push = (diff_chk.returncode != 0) or (ahead_chk.returncode == 0 and int((ahead_chk.stdout or "0").strip() or "0") > 0)
 
         if commit_ok and need_push:
-            pl = subprocess.run(
+            pl = jarvis_proc.run(
                 ["git", "-c", "http.proxy=", "-c", "https.proxy=", "pull", "--rebase", "--autostash", "origin", "main"],
                 timeout=30,
                 **kw,
             )
             if pl.returncode != 0:
-                subprocess.run(["git", "rebase", "--abort"], **kw)
+                jarvis_proc.run(["git", "rebase", "--abort"], **kw)
                 git_note = f"云端合并冲突已中止（{(pl.stderr or pl.stdout).strip()[:70]}）"
             else:
-                ps = subprocess.run(
+                ps = jarvis_proc.run(
                     ["git", "-c", "http.proxy=", "-c", "https.proxy=", "push", "origin", "main"],
                     timeout=30,
                     **kw,
                 )
                 ecs_key = get_ssh_key_path()
-                rem_chk = subprocess.run(["git", "remote"], **kw)
+                rem_chk = jarvis_proc.run(["git", "remote"], **kw)
                 has_ecs = "ecs" in (rem_chk.stdout or "").splitlines()
                 ecs_ok = False
                 if has_ecs and ecs_key and ecs_key.is_file():
                     ecs_env = os.environ.copy()
                     ecs_env["GIT_SSH_COMMAND"] = f'ssh -i "{ecs_key.as_posix()}" -o StrictHostKeyChecking=no -o ConnectTimeout=8'
-                    ps_ecs = subprocess.run(["git", "push", "ecs", "main"], timeout=20, env=ecs_env, **kw)
+                    ps_ecs = jarvis_proc.run(["git", "push", "ecs", "main"], timeout=20, env=ecs_env, **kw)
                     ecs_ok = ps_ecs.returncode == 0
 
                 if ps.returncode == 0 or ecs_ok:

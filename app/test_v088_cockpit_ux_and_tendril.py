@@ -3,13 +3,13 @@
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import tomllib
 import unittest
 
 from app.brain_config import BRAIN_SLOT_DEFINITIONS
 from app.orchestrator_helpers import brain_not_ready_message
+from core import proc as jarvis_proc
 from core.skill_nodes import SKILL_NODES
 from scripts.build_cockpit import build_cockpit_html
 
@@ -161,7 +161,7 @@ class CockpitV088Tests(unittest.TestCase):
             "ui": {lang: ui["cockpit"] for lang, ui in self.ui.items()},
             "slots": BRAIN_SLOT_DEFINITIONS,
         }
-        result = subprocess.run(
+        result = jarvis_proc.run(
             [NODE, "-e", VM_SETUP + source],
             cwd=ROOT, input=json.dumps(fixture), encoding="utf-8", capture_output=True, timeout=20,
         )

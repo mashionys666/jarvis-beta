@@ -23,7 +23,6 @@ import os
 import re
 import secrets
 import socket
-import subprocess
 import sys
 import time
 import urllib.error
@@ -35,6 +34,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.paths import find_pythonw_gui  # noqa: E402
 from worker.config import CTL_HOST, CTL_PORT, get_worker_home  # noqa: E402
 from worker.dlp import build_dlp_hash_payload_from_env_file, save_dlp_hash_payload  # noqa: E402
@@ -275,7 +275,7 @@ def start_worker_daemon(
         f"-Arguments @{{ CommandLine = '{cmd_line}'; CurrentDirectory = '{cwd_str}' }}; "
         "if ($null -eq $r -or $r.ReturnValue -ne 0) { exit 1 }"
     )
-    proc = subprocess.run(
+    proc = jarvis_proc.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd],
         capture_output=True,
         timeout=10.0,

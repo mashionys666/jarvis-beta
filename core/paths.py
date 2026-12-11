@@ -17,6 +17,17 @@ from collections.abc import Iterable
 from pathlib import Path
 
 ROOT_DIR: Path = Path(__file__).resolve().parent.parent
+JARVIS_CTL = "jarvis_ctl.py"
+REQUIREMENTS = "requirements.txt"
+ENV_TEMPLATE = "templates/.env.example"
+LAUNCHER = "启动 Jarvis.vbs"
+LAUNCHERS_DIR = "launchers"
+HUD_LAUNCHER = f"{LAUNCHERS_DIR}/hud.vbs"
+OVERVIEW_LAUNCHER = f"{LAUNCHERS_DIR}/overview.vbs"
+RELEASE_DIR = ".release"
+RELEASE_MANIFEST = "RELEASE_MANIFEST.json"
+RELEASE_SIGNATURE = "RELEASE_MANIFEST.sig"
+RELEASE_SIGNATURE_ALIAS = f"{RELEASE_MANIFEST}.sig"
 
 
 def require_plain_path(path: Path) -> Path:
@@ -233,22 +244,31 @@ def find_python_cli() -> str:
     return shutil.which("python3") or "python3"
 
 
-def find_pythonw_gui() -> str:
-    """发现无控制台 GUI 解释器（pythonw），失败时回退到 CLI 解释器."""
-    p = _env_exe("JARVIS_PYTHONW_EXE")
-    if p:
-        return str(p)
+def find_pythonw() -> str:
+    """Prefer the matching GUI interpreter and fall back to a console interpreter."""
+    if sys.platform != "win32":
+        return find_python_cli()
 
-    if sys.platform == "win32":
-        candidates: list[Path] = [ROOT_DIR / ".venv" / "Scripts" / "pythonw.exe"]
-        if sys.executable:
-            candidates.append(Path(sys.executable).with_name("pythonw.exe"))
-        for c in candidates:
-            if _is_valid_win_python(c):
-                return str(c)
-        for name in ("pythonw", "pyw"):
-            found = shutil.which(name)
-            if found and _is_valid_win_python(Path(found)):
-                return found
+    cli = find_python_cli()
+    override = _env_exe("JARVIS_PYTHONW_EXE")
+    venv = ROOT_DIR / ".venv" / "Scripts" / "pythonw.exe"
+    for candidate in (override, venv):
+        if candidate and _is_valid_win_python(candidate):
+            return str(candidate)
+    venv_cli = venv.with_name("python.exe")
+    if _is_valid_win_python(venv_cli):
+        return str(venv_cli)
 
-    return find_python_cli()
+    current = Path(sys.executable).with_name("pythonw.exe") if sys.executable else None
+    for candidate in (Path(cli).with_name("pythonw.exe"), current):
+        if candidate and _is_valid_win_python(candidate):
+            return str(candidate)
+    for name in ("pythonw", "pyw"):
+        found = shutil.which(name)
+        if found and _is_valid_win_python(Path(found)):
+            return found
+    return cli
+
+
+# Existing callers use this spelling.
+find_pythonw_gui = find_pythonw

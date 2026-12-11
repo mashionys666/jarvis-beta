@@ -402,6 +402,9 @@ class HudVoice:
             self.placeholder_cursor = self.hud.input_text.index("insert")
         self.hud._clear_placeholder()
         self.preview.begin(self.hud.THEME)
+        mode = getattr(self.hud, "_orb_mode", None)
+        if mode is not None:
+            mode.status_voice.silence()
         if not self.hud.voice.start(
             levels.append,
             lambda: self.hud._post_ui(self._ended, session),

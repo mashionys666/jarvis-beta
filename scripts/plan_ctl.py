@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core import proc as jarvis_proc
 from core import cron_plans
 
 
@@ -58,7 +59,7 @@ def main() -> int:
     if args.action in {"defer", "pause", "resume", "remove", "update-progress"} and os.environ.get("JARVIS_TEST_MODE") != "1":
         try:
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-            subprocess.Popen(
+            jarvis_proc.popen(
                 [sys.executable, "-m", "core.schedule.outbox_sync"], cwd=ROOT, **options,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )

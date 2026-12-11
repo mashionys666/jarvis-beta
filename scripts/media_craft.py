@@ -19,6 +19,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.local_workspace import _confined_path, _path_input
+from core import proc as jarvis_proc
 from core.paths import get_data_dir, require_plain_path
 
 _STYLES = ("pulse", "wave", "progress", "cards")
@@ -40,7 +41,7 @@ _SAPI_SCRIPT = (
 def _synthesize_windows_sapi(text: str, out_path: Path, rate: int) -> bool:
     powershell = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
     try:
-        result = subprocess.run(
+        result = jarvis_proc.run(
             [powershell, "-NoProfile", "-NonInteractive", "-Command", _SAPI_SCRIPT],
             env={**os.environ, "JARVIS_TTS_TEXT": text, "JARVIS_TTS_OUT": str(out_path), "JARVIS_TTS_RATE": str(rate)},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

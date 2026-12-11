@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 import tkinter as tk
+from core import proc as jarvis_proc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -40,7 +40,7 @@ class TestSprint1Modularity(unittest.TestCase):
             "app.hud_widgets, app.hud_win32, app.jarvis_hud, app.brain_config, app.backends",
         ):
             with self.subTest(import_order=import_order):
-                result = subprocess.run(
+                result = jarvis_proc.run(
                     [sys.executable, "-c", f"import {import_order}"],
                     cwd=ROOT,
                     capture_output=True,

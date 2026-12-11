@@ -10,7 +10,6 @@ import mimetypes
 import os
 import re
 import socket
-import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +20,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from core import proc as jarvis_proc
 from app.api_tool_loop import _extract_output_text_from_items, plain_api_reply, run_api_tool_loop
 from app.config import ENV_FILE
 
@@ -1023,7 +1023,7 @@ def test_provider_connectivity(
         t0 = time.perf_counter()
         try:
             child_env = _bc.resolve_working_proxy_env(os.environ)
-            proc = subprocess.run(
+            proc = jarvis_proc.run(
                 [*cmd, "login", "status"],
                 capture_output=True,
                 text=True,

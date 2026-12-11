@@ -35,11 +35,13 @@ from app.hud_orb import (  # noqa: E402
     dx_dy_kern as dx_dy_kern,
 )
 from app.hud_theme import _HudTheme  # noqa: E402
-from app.hud_voice import HudVoice  # noqa: E402
+from app.hud_layout import CHROMA_KEY, DOCK_INSET, build_hud_layout  # noqa: E402
+from app.hud_motion import GRID, HudAnimation, mix_color  # noqa: E402
+from app.hud_orb_mode import FULL_ALPHA, HudOrbMode  # noqa: E402
 from app.hud_widgets import (  # noqa: E402
     HUD_TEXTS, ChatBubble, _HudChatWidgets,
     _INLINE_MD_RE as _INLINE_MD_RE,
-    _Tooltip, _bind_hover, _draw_rounded_rect,
+    _bind_hover, _draw_rounded_rect,
     _insert_markdown_text as _insert_markdown_text,
     _make_startup_pill,
     _tray_label as _tray_label,
@@ -83,9 +85,6 @@ from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
 from core.paths import get_blackbox_dir  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
 from core.upstream_radar import maybe_trigger_background_radar_check  # noqa: E402
-
-CHROMA_KEY = "#010203"
-DOCK_INSET = 18
 
 # Preserve the legacy patch point for callers that replace the tray API.
 _Win32TrayIcon._menu_user32 = staticmethod(lambda: _USER32)
@@ -142,7 +141,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._quitting = False
         self._quit_requested = False
         self._minimizing = False
-        self._fade_job: str | None = None
         self._pending_taskbar_restore = False
         self._syncing_taskbar = False
         self._last_shown_mono = self._theme_poll_mono if self._visible else float("-inf")
@@ -201,6 +199,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             for _mode in ("idle", "busy", "voice"):
                 self._orb_glow_photos[_mode] = _build_orb_glow_photo(self._orb_size, _mode, self.THEME)
 
+        self._orb_mode = HudOrbMode(self)
+        self._toggle_anim = HudAnimation(self.root)
+        self._toggle_hover_amount = 0.0
         self._build_ui()
         self._apply_theme_widgets()
         self._drop_target = Win32DropTarget(self.root, self._on_file_drop)
@@ -228,7 +229,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         elif not self._bubbles:
             greet_txt, greet_meta = build_eq_greeting()
             self._add_bubble("jarvis", greet_txt, greet_meta)
-        self._show_bg_notifications()
         self.ipc_bus: IpcBusServer | None = None
         self._init_ipc_bus()
 
@@ -276,6 +276,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_reset=lambda: self._post_ui(self.trigger_reset),
             on_quit=lambda: self._post_ui(self.quit_app),
             on_switch_lang=lambda: self._post_ui(self._toggle_language),
+            on_recover_orb=lambda: self._post_ui(self._orb_mode.recover),
+            on_toggle_orb=lambda: self._post_ui(self._orb_mode.toggle),
+            on_dnd=lambda: self._post_ui(self._orb_mode.toggle_dnd),
+            dnd_checked=lambda: self._orb_mode.dnd,
+            on_display_change=lambda: self._post_ui(self._orb_mode.display_changed),
         )
         self._tray.start()
         self._reload_hud_config()
@@ -283,12 +288,24 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._ui_pump_job = self.root.after(80, self._drain_ui_queue)
         maybe_trigger_background_radar_check()
 
-        if start_hidden:
+        if self._orb_mode.pinned:
+            self.root.attributes("-alpha", 0.0)
+            self.root.after(0, self._restore_pinned_orb, start_hidden)
+        elif start_hidden:
             self.root.withdraw()
             self._set_taskbar_minimized(True, hide=True)
             self.root.after(220, _trim_working_set)
         else:
             self.root.after(60, self.show_window)
+
+    def _restore_pinned_orb(self, start_hidden: bool) -> None:
+        if not self._orb_mode.start():
+            if start_hidden:
+                self.hide_window()
+                self._set_taskbar_minimized(True, hide=True)
+            else:
+                self.show_window()
+
     @staticmethod
     def _silent_cloud_pull() -> None:
         """后台静默同步 GitHub 云端待办变更（防云地漂移，全屏游戏期间不拉起 git 子进程）。"""
@@ -357,6 +374,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             except Exception:
                 pass
         self._poll_language_change()
+        self._orb_mode.tick()
         if not self._quitting:
             final_pending = getattr(self, "_voice_ui", None) and self._voice_ui.pending
             self._ui_pump_job = self.root.after(12 if final_pending else 80, self._drain_ui_queue)
@@ -397,6 +415,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 self._bubbles[0].text = hud_text("welcome", eff)
                 self._render_bubbles()
             self._render_startup_actions()
+        if hasattr(self, "_orb_mode"):
+            self._orb_mode.refresh_controls()
         for attr, key in (
             ("btn_send", "send"),
             ("btn_new", "act_new"),
@@ -419,6 +439,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             ("_tip_quit", "tip_quit"),
             ("_tip_send", "tip_send"),
             ("_tip_toggle", "tip_toggle"),
+            ("_tip_snap", "tip_snapshot"),
+            ("_tip_attach", "tip_attachments"),
         ):
             tip = getattr(self, attr, None)
             if tip is not None:
@@ -538,288 +560,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _build_ui(self) -> None:
-        def tooltip(widget, text):
-            return _Tooltip(widget, text, theme=lambda: self.THEME)
-
-        t = self.THEME
-        stage = tk.Frame(self.root, bg=CHROMA_KEY)
-        stage.pack(fill="both", expand=True)
-
-        # 同轴几何：440x440 真透明粒子星核中心 X == 底部输入舱中心 X，回复流紧邻星核右侧
-        dock_left = 16
-        self._dock_width = min(680, max(500, int(self._width * 0.59)))
-        orb_col_w = self._orb_size + 8
-        dock_cx = dock_left + self._dock_width // 2
-        left_spacer_w = max(8, dock_cx - orb_col_w // 2)
-
-        # === 底部区域优先 pack（side="bottom"）：按 _dock_width 锁定宽度，星核居中其正上方 ===
-        bottom_area = tk.Frame(stage, bg=CHROMA_KEY)
-        bottom_area.pack(side="bottom", fill="x", pady=(4, 14))
-
-        dock_holder = tk.Frame(bottom_area, bg=CHROMA_KEY, width=self._dock_width)
-        dock_holder.pack(side="left", padx=(dock_left, 0))
-        self._startup_bar = tk.Frame(dock_holder, bg=CHROMA_KEY)
-
-        # 附件胶囊条（有粘贴图片或选文件时动态显示在输入舱上方）
-        self.attach_bar = tk.Frame(dock_holder, bg=CHROMA_KEY)
-
-        # 输入舱支持 1～4 行自适应，以及剪贴板或拖入的附件。
-        self.dock_canvas = tk.Canvas(
-            dock_holder, width=self._dock_width, height=self._dock_height, bg=CHROMA_KEY, highlightthickness=0, bd=0
-        )
-        self.dock_canvas.pack(fill="x")
-        self.dock_canvas.bind("<Configure>", lambda _e: self._draw_input_dock())
-
-        self.dock_inner = tk.Frame(self.dock_canvas, bg=self.INPUT_BG)
-        self.dock_win_id = self.dock_canvas.create_window(DOCK_INSET, self._dock_height // 2, window=self.dock_inner, anchor="w")
-
-        self.prompt_glyph = tk.Label(
-            self.dock_inner, text="✦", bg=self.INPUT_BG, fg=t["primary"], font=("Segoe UI", 11)
-        )
-        self.prompt_glyph.pack(side="left", anchor="center", padx=(0, 10))
-
-        self.input_text = tk.Text(
-            self.dock_inner,
-            height=1,
-            bg=self.INPUT_BG,
-            fg=self.FG,
-            insertbackground=t["accent"],
-            insertwidth=2,
-            selectbackground=self.SELECT_BG,
-            selectforeground=self.FG,
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            wrap="none",
-            spacing1=2,
-            spacing3=2,
-            font=("Microsoft YaHei UI", 10),
-            undo=True,
-        )
-        self.input_text.bind("<Return>", self._on_return_key)
-        self.input_text.bind("<Shift-Return>", self._on_shift_return)
-        self.input_text.bind("<<Modified>>", self._on_input_modified)
-        self.input_text.bind("<Configure>", lambda _e: self._sync_input_height())
-        self.input_text.bind("<<Paste>>", self._on_paste)
-        self.input_text.bind("<Control-V>", self._on_paste)
-        self.input_text.bind("<Control-Shift-S>", lambda _e: self.capture_active_screen())
-        self.input_text.bind("<Control-Shift-s>", lambda _e: self.capture_active_screen())
-        self.input_text.bind("<Escape>", self._on_escape)
-        self.input_text.bind("<FocusIn>", self._on_entry_focus_in)
-        self.input_text.bind("<FocusOut>", self._on_entry_focus_out)
-
-        # 输入舱右侧按钮列：📷 抓屏 | 📎 附件 | 🎙 语音 | 发送 ↵
-        btn_group = tk.Frame(self.dock_inner, bg=self.INPUT_BG)
-        self._input_buttons = btn_group
-        # Reserve space for the controls before the text field fills the remaining width.
-        btn_group.pack(side="right", anchor="center", padx=(10, 0))
-        self.input_text.pack(side="left", anchor="center", fill="x", expand=True, pady=2)
-
-        self.btn_snap = tk.Button(
-            btn_group,
-            text="📷",
-            command=self.capture_active_screen,
-            bg=self.BTN_BG,
-            fg=self.MUTED,
-            activebackground=t["pill_hover"],
-            activeforeground=t["bright"],
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            font=("Segoe UI Emoji", 9),
-            padx=8,
-            pady=4,
-        )
-        self.btn_snap.pack(side="left", padx=(0, 5))
-        tooltip(self.btn_snap, "抓取当前窗口/屏幕上下文（Ctrl+Shift+S）")
-
-        self.btn_attach = tk.Button(
-            btn_group,
-            text="📎",
-            command=self.pick_files,
-            bg=self.BTN_BG,
-            fg=self.MUTED,
-            activebackground=t["pill_hover"],
-            activeforeground=t["bright"],
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            font=("Segoe UI Emoji", 9),
-            padx=8,
-            pady=4,
-        )
-        self.btn_attach.pack(side="left", padx=(0, 5))
-        tooltip(self.btn_attach, "选择图片或文件（支持 Ctrl+V 直接粘图）")
-
-        self._voice_ui = HudVoice(self, btn_group)
-
-        self.btn_send = tk.Button(
-            btn_group,
-            text=hud_text("send"),
-            command=self._submit_from_input,
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 8, "bold"),
-            padx=12,
-            pady=5,
-        )
-        self.btn_send.pack(side="left")
-        self._tip_send = tooltip(self.btn_send, hud_text("tip_send"))
-
-        # === 上部主舞台：左侧透明垫片 + 居中大尺寸 3D 粒子星核 + 右侧全高回复气泡流 ===
-        top_area = tk.Frame(stage, bg=CHROMA_KEY)
-        top_area.pack(side="top", fill="both", expand=True, padx=(0, 14), pady=(10, 4))
-
-        # 左侧透明占位垫片：使星核中心 X 严格对齐底部输入舱中心 X
-        left_spacer = tk.Frame(top_area, bg=CHROMA_KEY, width=left_spacer_w)
-        left_spacer.pack(side="left", fill="y")
-        left_spacer.pack_propagate(False)
-
-        # 视觉中心列：顶部折叠控制槽位 -> 居中大号 3D 粒子星核 (368x368) -> 状态铭牌 + 展开开关
-        left_col = tk.Frame(top_area, bg=CHROMA_KEY, width=orb_col_w)
-        left_col.pack(side="left", fill="y", padx=(0, 14))
-        left_col.pack_propagate(False)
-        self._left_col = left_col
-
-        # 1. 星核正上方预留固定 34px 透明槽位：默认隐藏，点击下方「⋯」或右键星核才展开，零跳动
-        ctrl_slot = tk.Frame(left_col, bg=CHROMA_KEY, height=34)
-        ctrl_slot.pack(side="top", fill="x", pady=(2, 2))
-        ctrl_slot.pack_propagate(False)
-
-        self.ctrl_canvas = tk.Canvas(ctrl_slot, width=280, height=30, bg=CHROMA_KEY, highlightthickness=0, bd=0)
-
-        action_bar = tk.Frame(self.ctrl_canvas, bg=self.DOCK_BG)
-        self.ctrl_win_id = self.ctrl_canvas.create_window(140, 15, window=action_bar, anchor="center")
-
-        act_cfg = dict(
-            bg=self.DOCK_BG,
-            fg=self.MUTED,
-            activebackground=t["pill_active"],
-            activeforeground=t["bright"],
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 8),
-            padx=5,
-            pady=2,
-        )
-        btn_new = tk.Button(
-            action_bar,
-            text=hud_text("act_new"),
-            command=lambda: (self._set_ctrl_expanded(False), self.trigger_reset()),
-            **act_cfg,
-        )
-        self.btn_new = btn_new
-        btn_new.pack(side="left")
-        self._tip_new = tooltip(btn_new, hud_text("tip_new"))
-
-        btn_deck = tk.Button(
-            action_bar,
-            text=hud_text("act_deck"),
-            command=lambda: (self._set_ctrl_expanded(False), self.open_cockpit()),
-            **{**act_cfg, "fg": t["primary"]},
-        )
-        self.btn_deck = btn_deck
-        btn_deck.pack(side="left")
-        self._tip_deck = tooltip(btn_deck, hud_text("tip_deck"))
-
-        btn_bb = tk.Button(
-            action_bar,
-            text=hud_text("act_bb"),
-            command=lambda: (self._set_ctrl_expanded(False), self.open_blackbox()),
-            **act_cfg,
-        )
-        self.btn_bb = btn_bb
-        btn_bb.pack(side="left")
-        self._tip_bb = tooltip(btn_bb, hud_text("tip_bb"))
-
-        btn_hide = tk.Button(action_bar, text=hud_text("act_hide"), command=self.withdraw_hud, **act_cfg)
-        self.btn_hide = btn_hide
-        btn_hide.pack(side="left")
-        self._tip_hide = tooltip(btn_hide, hud_text("tip_hide"))
-
-        btn_quit = tk.Button(
-            action_bar,
-            text=hud_text("act_quit"),
-            command=self.quit_app,
-            **{**act_cfg, "fg": t["danger"], "activebackground": t["danger_bg"], "activeforeground": t["danger_hover"], "padx": 6},
-        )
-        self.btn_quit = btn_quit
-        btn_quit.pack(side="left")
-        self._tip_quit = tooltip(btn_quit, hud_text("tip_quit"))
-
-        self._action_bar = action_bar
-
-        # 3. 星核正下方（优先锚定底部防提示栏挤压）：精简单行状态铭牌 + 折叠控制条开关胶囊「⋯」
-        title_bar = tk.Frame(left_col, bg=CHROMA_KEY)
-        title_bar.pack(side="bottom", pady=(2, 6))
-        self._bind_drag_surface(title_bar, double_click=True)
-
-        self.status_canvas = tk.Canvas(
-            title_bar, width=226, height=34, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="fleur"
-        )
-        self.status_canvas.pack(side="left", padx=(0, 6))
-        self._bind_drag_surface(self.status_canvas, double_click=True)
-
-        self._toggle_hover = False
-        self.ctrl_toggle_canvas = tk.Canvas(
-            title_bar, width=34, height=34, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="hand2"
-        )
-        self.ctrl_toggle_canvas.pack(side="left")
-        self.ctrl_toggle_canvas.bind("<ButtonPress-1>", lambda _e: self._toggle_ctrl_bar())
-        self.ctrl_toggle_canvas.bind("<Enter>", lambda _e: self._set_toggle_hover(True))
-        self.ctrl_toggle_canvas.bind("<Leave>", lambda _e: self._set_toggle_hover(False))
-        self._tip_toggle = tooltip(self.ctrl_toggle_canvas, hud_text("tip_toggle"))
-
-        # 2. 大尺寸 3D 粒子星核锚点（真透明分层窗精确贴合此区域；降级时在此直接绘制）
-        self.orb_canvas = tk.Canvas(
-            left_col, width=self._orb_size, height=self._orb_size, bg=CHROMA_KEY, highlightthickness=0, bd=0, cursor="fleur"
-        )
-        self.orb_canvas.pack(expand=True, pady=(0, 2))
-        self._bind_drag_surface(self.orb_canvas, double_click=True)
-        self.orb_canvas.bind("<ButtonPress-3>", lambda _e: self._toggle_ctrl_bar())
-        self.orb_canvas.bind("<Configure>", lambda _e: self._draw_dormant_orb())
-
-        # 右侧列：全高悬浮圆角聊天气泡流 + 极细冰蓝滚动指示轨
-        right_col = tk.Frame(top_area, bg=CHROMA_KEY)
-        right_col.pack(side="left", fill="both", expand=True)
-
-        self.chat_scroll_canvas = tk.Canvas(
-            right_col, width=12, bg=CHROMA_KEY, highlightthickness=0, bd=0
-        )
-        self.chat_scroll_canvas.pack(side="right", fill="y", padx=(4, 0))
-        self._bind_chat_scrollbar()
-
-        self.chat_canvas = tk.Canvas(
-            right_col,
-            bg=CHROMA_KEY,
-            highlightthickness=0,
-            bd=0,
-            yscrollincrement=1,
-            yscrollcommand=self._on_chat_yscroll,
-        )
-        self.chat_canvas.pack(side="left", fill="both", expand=True)
-        self.chat_canvas.bind("<Configure>", self._on_chat_configure)
-        self.chat_canvas.bind("<MouseWheel>", self._on_chat_wheel)
-        self._bind_drag_surface(self.chat_canvas)
-
-        self._set_placeholder()
-        if self._orb_overlay is None:
-            self._draw_neural_orb()
-        self._draw_status_badge()
-        self._draw_ctrl_toggle()
-        self.root.after(20, self._sync_input_height, True)
-
-        self.root.bind("<Escape>", self._on_escape)
-        self.root.bind("<Control-n>", lambda _e: self.trigger_reset())
-        self.root.bind("<Control-N>", lambda _e: self.trigger_reset())
-        self.root.bind("<Control-l>", lambda _e: self.open_blackbox())
-        self.root.bind("<Control-L>", lambda _e: self.open_blackbox())
-        self.root.bind("<Control-d>", lambda _e: self.open_cockpit())
-        self.root.bind("<Control-D>", lambda _e: self.open_cockpit())
-        self.root.bind("<Control-q>", lambda _e: self.quit_app())
-        self.root.bind("<Control-Q>", lambda _e: self.quit_app())
+        build_hud_layout(self)
 
     # === 3D 神经网络大脑与全息组件渲染 ===
 
@@ -829,8 +570,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._action_bar.update_idletasks()
         rw = self._action_bar.winfo_reqwidth()
         rh = self._action_bar.winfo_reqheight()
-        w = max(220, rw + 16)
-        h = max(30, rh + 8)
+        w = max(220, rw + 2 * GRID)
+        h = max(30, rh + GRID)
         c.configure(width=w, height=h)
         c.delete("pill_bg")
         _draw_rounded_rect(c, 1, 1, w - 1, h - 1, r=h // 2, fill=self.DOCK_BG, outline=t["dim"], width=1.2, tags="pill_bg")
@@ -841,17 +582,23 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         c = self.ctrl_toggle_canvas
         c.delete("all")
         t = self.THEME
-        active = self._ctrl_expanded or self._toggle_hover
-        fill = t["pill_active"] if active else self.DOCK_BG
-        bd = t["accent"] if self._ctrl_expanded else (t["primary"] if self._toggle_hover else t["dim"])
-        fg = t["bright"] if active else self.MUTED
+        hover = self._toggle_hover_amount
+        level = 1.0 if self._ctrl_expanded else hover
+        fill = mix_color(c, self.DOCK_BG, t["pill_active"], level)
+        bd = t["accent"] if self._ctrl_expanded else mix_color(c, t["dim"], t["primary"], hover)
+        fg = mix_color(c, self.MUTED, t["bright"], level)
         _draw_rounded_rect(c, 2, 2, 32, 32, r=15, fill=fill, outline=bd, width=1.1)
         glyph = "▴" if self._ctrl_expanded else "⋯"
         c.create_text(17, 17, text=glyph, fill=fg, font=("Segoe UI Semibold", 10))
 
     def _set_toggle_hover(self, hovered: bool) -> None:
-        self._toggle_hover = hovered
-        self._draw_ctrl_toggle()
+        initial = self._toggle_hover_amount
+
+        def paint(progress):
+            self._toggle_hover_amount = initial + (float(hovered) - initial) * progress
+            self._draw_ctrl_toggle()
+
+        self._toggle_anim.start(120, paint)
 
     def _set_ctrl_expanded(self, expanded: bool) -> None:
         self._ctrl_expanded = expanded
@@ -1125,10 +872,12 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             Path(path) for path in (images or ()) if isinstance(path, (Path, str)) and path
         ) if isinstance(images, (list, tuple)) else ()
         raw = raw_markdown if isinstance(raw_markdown, str) else None
-        self._bubbles.append(ChatBubble(role=role, text=text, meta=meta, raw_markdown=raw, images=image_paths))
+        self._bubbles.append(ChatBubble(role=role, text=text, meta=meta, raw_markdown=raw, images=image_paths,
+                                        appeared_at=time.monotonic()))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]
-        self._render_bubbles(scroll_to_bottom=True)
+        if self._visible and not self._orb_mode.compact:
+            self._render_bubbles(scroll_to_bottom=role == "user" or self.chat_canvas.yview()[1] >= 0.999)
 
     def _init_ipc_bus(self) -> None:
         """启动 Win32 命名管道 + DPAPI 令牌鉴权本地控制总线（兼容测试态沙箱隔离）。"""
@@ -1334,12 +1083,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def activate_window(self) -> None:
         self._pending_taskbar_restore = False
+        if self._orb_mode.expand(activate=True):
+            return
         if not self._visible or self._minimizing:
             self.show_window()
             return
         self._mark_interact()
         self.root.attributes("-topmost", False)
-        self._show_bg_notifications()
         self.root.lift()
         self.root.attributes("-topmost", True)
         self._sync_orb_position()
@@ -1349,10 +1099,16 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.input_text.focus_force()
 
     def show_window(self) -> None:
+        if self._orb_mode.expand(activate=True):
+            return
+        self._prepare_full_window(activate=True, alpha=FULL_ALPHA)
+        self._finish_full_window(activate=True)
+
+    def _prepare_full_window(self, *, activate: bool, alpha: float) -> None:
         self._last_shown_mono = time.monotonic()
         self._mark_interact()
         self._cancel_withdraw()
-        self.root.attributes("-alpha", 0.96)
+        self.root.attributes("-alpha", alpha)
         try:
             if _USER32.GetForegroundWindow() != self._taskbar_hwnd:
                 ctx = capture_foreground_context(exclude_hwnd=self._get_hwnd())
@@ -1365,7 +1121,10 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._floating_position is not None:
             x, y = self._floating_position
             self.root.geometry(f"+{x}+{y}")
-        self.root.deiconify()
+        if activate:
+            self.root.deiconify()
+        else:
+            _USER32.ShowWindow(self._get_hwnd(), SW_SHOWNOACTIVATE)
         self.root.update_idletasks()
         self._attach_file_drop_targets()
         if self._ctrl_expanded:
@@ -1373,11 +1132,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._draw_ctrl_toggle()
         self._sync_input_height(force=True)
         self._render_bubbles(scroll_to_bottom=True)
+
+    def _finish_full_window(self, *, activate: bool) -> None:
         if self._orb_overlay is not None:
             ox = self.orb_canvas.winfo_rootx()
             oy = self.orb_canvas.winfo_rooty()
-            self._orb_overlay.show(ox, oy)
-        self.activate_window()
+            self._orb_overlay.show(ox, oy, activate=activate)
+        if activate:
+            self.activate_window()
         self._draw_dormant_orb()
         self._start_anim()
 
@@ -1399,7 +1161,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         _trim_working_set()
 
     def withdraw_hud(self, *, to_tray: bool = True) -> None:
-        if not self._visible or self._minimizing or self._quitting:
+        if self._orb_mode.compact or not self._visible or self._minimizing or self._quitting:
             return
         self._withdraw_to_tray, self._minimizing = to_tray, True
         self._voice_ui.finish_on_hide()
@@ -1408,20 +1170,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._stop_anim()
         if self._orb_overlay is not None:
             self._orb_overlay.hide_and_release()
-        self._fade(0.96, 0.0, steps=6, ms=18, done=self._finish_withdraw)
-
-    def _fade(self, start: float, end: float, *, steps: int, ms: int, done) -> None:
-        def frame(step: int) -> None:
-            self._fade_job = None
-            if not self._minimizing or self._quitting:
-                return
-            self.root.attributes("-alpha", start + (end - start) * step / steps)
-            if step == steps:
-                done()
-            else:
-                self._fade_job = self.root.after(ms, frame, step + 1)
-
-        frame(0)
+        self._orb_mode.fade_out(self._finish_withdraw)
 
     def _finish_withdraw(self) -> None:
         if not self._minimizing:
@@ -1438,11 +1187,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def _cancel_withdraw(self) -> None:
         self._minimizing = False
-        if self._fade_job is not None:
-            self.root.after_cancel(self._fade_job)
-            self._fade_job = None
+        self._orb_mode.cancel_fade()
 
     def toggle_visibility(self) -> None:
+        if self._orb_mode.expand(activate=True):
+            return
         if self._visible and not self._minimizing:
             self.withdraw_hud()
         else:
@@ -1471,10 +1220,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._slow_hint_shown = False
         ctx_hints = [self._snap_ctx_map.pop(p) for p in attachments if p in self._snap_ctx_map]
         full_prompt = "\n".join([*ctx_hints, prompt]).strip() if ctx_hints else prompt
+        event_id = self._orb_mode.request_started()
         self.orchestrator.submit(
             full_prompt,
-            on_done=lambda txt: self._post_ui(self._on_reply_done, txt),
-            on_error=lambda err: self._post_ui(self._on_reply_error, err),
+            on_done=lambda txt: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_done, txt),
+            on_error=lambda err: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_error, err),
             attachments=attachments,
             project_dirs=project_dirs,
             scope_prompt=prompt,
@@ -1495,13 +1245,15 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def _mirror_mobile_bubbles(self, q: str, a: str) -> None:
         """iPhone 快捷指令发来的对话自动同步到桌面气泡（仅在窗口可见时刷新渲染）。"""
+        self._orb_mode.note_mobile_message()
         self._dismiss_startup_actions()
         self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · {self.owner_title}"))
-        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}"))
+        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}",
+                                        appeared_at=time.monotonic()))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]
         if self._visible:
-            self._render_bubbles(scroll_to_bottom=True)
+            self._render_bubbles(scroll_to_bottom=self.chat_canvas.yview()[1] >= 0.999)
 
     def trigger_reset(self) -> None:
         self._bubbles.clear()
@@ -1551,6 +1303,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._ui_pump_job = None
         self._stop_anim()
         self._cancel_withdraw()
+        self._orb_mode.close()
+        self._toggle_anim.cancel()
         self._cancel_bubble_relayout()
         if self._syscmd_hook is not None:
             self._syscmd_hook.detach()

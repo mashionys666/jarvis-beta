@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from collections.abc import Callable, Iterator
@@ -11,6 +12,7 @@ from tkinter import font as tkfont
 from unicodedata import combining, east_asian_width
 
 from app.config import load_dotenv, preview_reply, reply_blocks
+from app.hud_motion import GRID, HudAnimation, mix_color
 from core.bg_tasks import drain_bg_notifications
 from core.i18n import format_text, get_lang, normalize_lang, t as _i18n_t
 from core.paths import ROOT_DIR, get_data_dir
@@ -162,7 +164,7 @@ def _tray_label(ui_key: str, hud_key: str, lang: str) -> str:
     return hud_text(hud_key, lang) if v == ui_key else v
 
 
-def build_tray_menu_items(lang: str | None = None) -> list[tuple[int, str]]:
+def build_tray_menu_items(lang: str | None = None, *, orb: bool = False) -> list[tuple[int, str]]:
     """构建托盘右键菜单项 ``(命令 ID, 文案)``，命令 ID 为 0 表示分隔线；每次弹出时实时取语言。"""
     eff = normalize_lang(lang) if lang else get_lang()
     switch = f"{_tray_label('tray.switch_lang', 'tray_switch_lang', eff)} -> {hud_text('lang_switch_target', eff)}"
@@ -172,6 +174,9 @@ def build_tray_menu_items(lang: str | None = None) -> list[tuple[int, str]]:
         (1003, hud_text("tray_blackbox", eff)),
         (1004, _tray_label("tray.new_topic", "tray_new_topic", eff)),
         (1006, switch),
+        *([(1007, hud_text("tray_orb_recover", eff)),
+           (1008, hud_text("tray_orb_toggle", eff)),
+           (1009, hud_text("tray_orb_dnd", eff))] if orb else []),
         (0, ""),
         (1005, _tray_label("tray.quit", "tray_quit", eff)),
     ]
@@ -327,23 +332,58 @@ def _bind_hover(
     normal_fg: str | None = None,
     hover_fg: str | None = None,
 ) -> None:
-    bound = hasattr(widget, "_hover_colors")
-    widget._hover_colors = ((normal_bg, normal_fg), (hover_bg, hover_fg))
-    if bound:
+    colors = ((normal_bg, normal_fg), (hover_bg, hover_fg))
+    if hasattr(widget, "_hover_animation"):
+        widget._hover_animation.cancel()
+        widget._hover_colors = colors
+        if widget._hovered:
+            _animate_hover(widget, True)
         return
 
-    def _paint(hovered: bool) -> None:
-        bg, fg = widget._hover_colors[hovered]
-        cfg = {"bg": bg}
-        if fg is not None:
-            cfg["fg"] = fg
-        try:
-            widget.configure(**cfg)
-        except Exception:
-            pass
+    animation = widget._hover_animation = HudAnimation(widget)
+    widget._hover_colors = colors
+    widget._hovered = False
+    widget.bind("<Enter>", lambda _e: _animate_hover(widget, True), add="+")
+    widget.bind("<Leave>", lambda _e: _animate_hover(widget, False), add="+")
+    widget.bind("<Destroy>", lambda _e: animation.cancel(), add="+")
 
-    widget.bind("<Enter>", lambda _e: _paint(True), add="+")
-    widget.bind("<Leave>", lambda _e: _paint(False), add="+")
+
+def _animate_hover(widget: tk.Widget, hovered: bool) -> None:
+    widget._hovered = hovered
+    bg, fg = widget._hover_colors[hovered]
+    target = {"bg": bg}
+    if fg is not None:
+        target["fg"] = fg
+    original = {option: widget.cget(option) for option in target}
+
+    def paint(progress):
+        widget.configure(**{
+            option: mix_color(widget, original[option], color, progress) for option, color in target.items()
+        })
+
+    widget._hover_animation.start(120, paint)
+
+
+def _fade_bubble(canvas, background, text, fill, outline) -> None:
+    origin = canvas.cget("bg")
+    foreground = text.cget("fg")
+    colors = [
+        (tag, key, value)
+        for tag in text.tag_names() if tag != "sel"
+        for key in ("foreground", "background")
+        if (value := text.tag_cget(tag, key))
+    ]
+    animation = HudAnimation(text)
+    text.bind("<Destroy>", lambda _e: animation.cancel(), add="+")
+
+    def paint(progress):
+        background_color = mix_color(canvas, origin, fill, progress)
+        canvas.itemconfigure(background, fill=background_color, outline=mix_color(canvas, origin, outline, progress))
+        text.configure(bg=background_color, fg=mix_color(text, origin, foreground, progress))
+        for tag, key, color in colors:
+            text.tag_configure(tag, **{key: mix_color(text, origin, color, progress)})
+
+    animation.start(120, paint)
 
 
 _INLINE_MD_RE = INLINE_PATTERN
@@ -521,6 +561,7 @@ class ChatBubble:
     expanded: bool = False
     raw_markdown: str | None = None
     images: tuple[Path, ...] = ()
+    appeared_at: float = 0.0
 
     @property
     def reader_text(self) -> str:
@@ -556,13 +597,13 @@ class _HudChatWidgets:
             if not self._bubbles or self._bubbles[-1].role != "thinking" or self._bubbles[-1].text != text:
                 self._add_bubble("thinking", text, "")
 
-    def _show_bg_notifications(self) -> None:
+    def _show_bg_notifications(self) -> bool:
         if not self._visible or self._busy:
-            return
+            return False
         try:
             pending = drain_bg_notifications()
         except (OSError, ValueError):
-            return
+            return False
         for item in pending:
             if isinstance(item, str):
                 self._add_bubble("jarvis", item, self._now_hm())
@@ -571,6 +612,7 @@ class _HudChatWidgets:
                     "jarvis", item["text"], self._now_hm(),
                     raw_markdown=item.get("raw_markdown"), images=item.get("images"),
                 )
+        return bool(pending)
 
     @staticmethod
     def _is_brain_lit() -> bool:
@@ -726,6 +768,7 @@ class _HudChatWidgets:
     def _render_bubbles_impl(self, scroll_to_bottom: bool = False, _relayout_attempt: int = 0) -> None:
         self._cancel_bubble_relayout()
         c = self.chat_canvas
+        old_top = c.canvasy(0)
         for w in self._bubble_widgets:
             try:
                 w.destroy()
@@ -754,8 +797,8 @@ class _HudChatWidgets:
         vis_y = max(0, int(c.canvasy(0)))
 
         max_text_w = int(cw * 0.84)
-        pad_x = 15
-        pad_y = 11
+        pad_x = 2 * GRID
+        pad_y = GRID
         footer_h = 22
         table_font = tkfont.Font(root=c, family="Consolas", size=9)
         table_cell_width = max(1, table_font.measure("0" * 10) / 10)
@@ -849,7 +892,7 @@ class _HudChatWidgets:
             measured.append((b, txt_w, win_id, tw, th, bh, has_reader))
             total_h += bh + 12
 
-        y = max(8, ch - total_h)
+        y = max(GRID, ch - total_h)
 
         # 第二遍：定位绘制圆角气泡并移动 Text 控件就位
         for b, txt_w, win_id, tw, th, bh, has_reader in measured:
@@ -938,13 +981,14 @@ class _HudChatWidgets:
                         self._bubble_widgets.append(reader_btn)
                         c.create_window(bx2 - pad_x - footer_offset - 2, by2 - 12, window=reader_btn, anchor="e")
 
+            if time.monotonic() - b.appeared_at < 0.12:
+                _fade_bubble(c, bg_id, txt_w, bg_fill, bd_col)
             y = by2 + 12
 
         content_h = max(ch, y + 10)
         self._chat_overflow = (y + 10) > ch
         c.configure(scrollregion=(0, 0, cw, content_h))
-        if scroll_to_bottom:
-            c.yview_moveto(1.0)
+        c.yview_moveto(1.0 if scroll_to_bottom else max(0, old_top) / content_h)
         first, last = c.yview()
         self._on_chat_yscroll(str(first), str(last))
         if needs_relayout and _relayout_attempt < 1 and self._visible:

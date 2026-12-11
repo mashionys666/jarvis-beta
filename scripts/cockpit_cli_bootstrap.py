@@ -22,6 +22,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from app.game_guard import resolve_working_proxy_env
+from core import proc as jarvis_proc
 from core.paths import require_plain_path
 from core.toolchain import (
     find_managed_codex_cmd,
@@ -135,7 +136,7 @@ def _install_portable_node(data_dir: Path | str | None, progress: Callable[[str]
 
 
 def _run_installer(args: list[str], env: dict[str, str], timeout: int) -> int:
-    return subprocess.run(
+    return jarvis_proc.run(
         args,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -224,8 +225,9 @@ def open_modern_browser(url: str) -> bool:
     exe = find_modern_browser_exe()
     if exe:
         try:
-            subprocess.Popen(
+            jarvis_proc.popen(
                 [exe, url],
+                show_gui=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -262,7 +264,7 @@ def kill_oauth_proc(proc: Any) -> None:
     pid = getattr(proc, "pid", None)
     if os.name == "nt" and isinstance(pid, int) and pid > 0:
         try:
-            subprocess.run(
+            jarvis_proc.run(
                 ["taskkill", "/T", "/F", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,

@@ -148,6 +148,9 @@ class _HudTheme:
             style(button, self.BTN_BG, self.MUTED, t["pill_active"], t["primary"],
                   pressed=t["pill_hover"], pressed_fg=t["bright"])
         self._voice_ui.refresh()
+        mode = getattr(self, "_orb_mode", None)
+        if mode is not None:
+            mode.refresh_controls()
         style(self.btn_send, t["send_bg"], t["send_text"], t["send_hover"], t["send_text"])
         for button in (self.btn_new, self.btn_bb, self.btn_hide, self.btn_deck):
             fg = t["primary"] if button is self.btn_deck else self.MUTED

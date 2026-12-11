@@ -13,6 +13,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+
 import socket
 import subprocess
 import sys
@@ -21,7 +22,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core import proc as jarvis_proc
+from core.paths import JARVIS_CTL, ROOT_DIR
 DEFAULT_PROXY_PORT = 7890
 DEFAULT_HUD_IPC_PORT = 47291
 DEFAULT_GATEWAY_PORT = 47292
@@ -29,7 +34,6 @@ DEFAULT_GATEWAY_PORT = 47292
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
-DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -101,7 +105,7 @@ def _is_proc_running(image_name: str) -> bool:
     if sys.platform != "win32":
         return False
     try:
-        out = subprocess.check_output(
+        out = jarvis_proc.check_output(
             ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
             creationflags=CREATE_NO_WINDOW,
             stderr=subprocess.DEVNULL,
@@ -116,8 +120,8 @@ def _is_proc_running(image_name: str) -> bool:
 
 
 def _detached_popen(cmd: list[str], cwd: Path | None = None) -> None:
-    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    subprocess.Popen(
+    flags = CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    jarvis_proc.popen(
         cmd,
         cwd=str(cwd) if cwd else None,
         stdin=subprocess.DEVNULL,
@@ -201,7 +205,7 @@ def execute_wake_full(
     if port_check_fn("127.0.0.1", DEFAULT_HUD_IPC_PORT) and port_check_fn("127.0.0.1", DEFAULT_GATEWAY_PORT):
         steps["hud"] = "already_online"
     else:
-        ctl_file = ROOT_DIR / "jarvis_ctl.py"
+        ctl_file = ROOT_DIR / JARVIS_CTL
         if hud_script is None and ctl_file.exists():
             pyw = _resolve_pythonw()
             popen_fn([pyw, str(ctl_file), "hud", "--hidden", "--foreground"], cwd=ROOT_DIR)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -18,6 +17,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from app import backends, game_guard, router  # noqa: E402
 from app.backends import AgyRunner, CodexRunner, SessionOrchestrator  # noqa: E402
 from app.config import HudSettings  # noqa: E402
@@ -79,7 +79,7 @@ class GameGuardAndCircuitBreakerTests(unittest.TestCase):
 
         # Spawning the stub must fail immediately in kernel with WinError 193 (ERROR_BAD_EXE_FORMAT), 0 windows
         with self.assertRaises(OSError):
-            subprocess.Popen(
+            jarvis_proc.popen(
                 [resolved, "url.dll,FileProtocolHandler", "https://accounts.google.com/o/oauth2/auth"],
                 **game_guard.win_subprocess_kwargs(),
             )
@@ -149,7 +149,10 @@ class GameGuardAndCircuitBreakerTests(unittest.TestCase):
             asyncio.run(_verify_async_and_recovery())
 
     def test_mid_game_forces_https_chain_and_defers_dream(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(router, "get_brain_config", return_value={"routing_slots": {}}),
+        ):
             orch = SessionOrchestrator(settings=HudSettings(), ledger_path=Path(td) / "ledger.db")
             try:
                 primary = RouteDecision(
@@ -468,6 +471,8 @@ class PostGameGuaranteedResumeTests(unittest.TestCase):
                 return "执行完毕。"
 
             with (
+                mock.patch.dict("os.environ", {"DOMESTIC_MODEL": "deepseek-chat"}),
+                mock.patch.object(router, "get_brain_config", return_value={"routing_slots": {}}),
                 mock.patch.object(router, "get_model_tiers", return_value=tiers_stub),
                 mock.patch.object(backends, "get_model_tiers", return_value=tiers_stub),
                 mock.patch.object(router, "_is_overseas_reachable", return_value=True),

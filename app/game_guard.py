@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.cli_stream import CliResult, drain_cli_process
+from core import proc as jarvis_proc
 from core.agy_quota import is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
 
@@ -993,7 +994,7 @@ def run_agy_sync(
     win_kw = win_subprocess_kwargs(below_normal=True)
 
     with WinJobProcessGuard() as job_guard:
-        proc = subprocess.Popen(
+        proc = jarvis_proc.popen(
             list(cmd),
             cwd=str(cwd or ROOT_DIR),
             stdin=subprocess.PIPE,

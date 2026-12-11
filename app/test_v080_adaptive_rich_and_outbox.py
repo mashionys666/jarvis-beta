@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -23,6 +22,7 @@ from app import brain_config, plan_scheduler
 from app.api_tool_loop import run_api_tool_loop
 from app.style.delivery import finalize_channel_delivery
 from app.style.policy import HintEngine, resolve_turn_style_policy
+from core import proc as jarvis_proc
 from core import cron_plans
 from core.bg_tasks import drain_bg_notifications
 from core.identity import canonical_json, ensure_agent_identity, sign_peer_http_request
@@ -71,7 +71,7 @@ class StructureTests(LocalCase):
             "assert r.diagram_png is r.diagram_png; assert s.outbox_sync is s.outbox_sync; assert a.policy is a.policy;"
             "assert {'core.render.diagram_png','core.schedule.outbox_sync','app.style.policy'} <= sys.modules.keys()"
         )
-        subprocess.run([sys.executable, "-B", "-c", code], cwd=_ROOT, check=True, timeout=15)
+        jarvis_proc.run([sys.executable, "-B", "-c", code], cwd=_ROOT, check=True, timeout=15)
 
     def test_domains_shrink_serialized_schemas_with_full_fallback(self) -> None:
         from app.tools import TOOL_SPECS, get_api_tool_schemas
@@ -119,7 +119,7 @@ out.reopenedChildren = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g
         harness = self.base / "harness.js"
         harness.write_text(_NODE_HARNESS.replace("console.log(JSON.stringify(out));", extra + "console.log(JSON.stringify(out));"),
                            encoding="utf-8")
-        result = subprocess.run([node, str(harness), str(page)], capture_output=True, encoding="utf-8", timeout=30)
+        result = jarvis_proc.run([node, str(harness), str(page)], capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         out = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual((out["layers"], out["cards"], out["childrenNone"]), (6, 13, 0))

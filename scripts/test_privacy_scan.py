@@ -124,7 +124,7 @@ class ExportTests(IsolatedRuleTests):
             _w(src, "memory/profile.md", "private")
             _w(src, "memory/.env", "SECRET=1")
             _w(src, ".env", "SECRET=1")
-            _w(src, ".env.example", "A=\n")
+            _w(src, "templates/.env.example", "A=\n")
             _w(src, "AGENTS.md", "# rules\n")
             _w(src, "AGENTS.local.md", "local")
             _w(src, "dashboard/TODAY.md", "private")
@@ -134,7 +134,7 @@ class ExportTests(IsolatedRuleTests):
             _w(src, "instance/a.md", "i")
             rep = exp.export_public_repo(dst, source_dir=src)
             self.assertTrue(rep["ok"], rep)
-            for rel in ("core/m.py", ".env.example", "AGENTS.md", "README.md"):
+            for rel in ("core/m.py", "templates/.env.example", "AGENTS.md", "README.md"):
                 self.assertTrue((dst / rel).is_file(), rel)
             for rel in ("memory", ".env", "AGENTS.local.md", "dashboard", "instance",
                         "app/.brain_config.json", "app/voice_aliases_private.py", "app/x.log", "core/__pycache__"):

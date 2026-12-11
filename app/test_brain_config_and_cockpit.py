@@ -20,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import app.brain_config as bc  # noqa: E402
+from core import proc as jarvis_proc
 from app.brain_config import (  # noqa: E402
     CustomApiRunner,
     build_protocol_request,
@@ -374,7 +375,6 @@ class TestCockpitAuthAndMicroServer(unittest.TestCase):
     def test_generated_cockpit_js_syntax_and_zero_env_secret_leak(self) -> None:
         import re
         import shutil
-        import subprocess
 
         for live in (False, True):
             html_doc = build_cockpit_html(live_server=live)
@@ -386,7 +386,7 @@ class TestCockpitAuthAndMicroServer(unittest.TestCase):
                 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                     js_file = Path(td) / "cockpit.js"
                     js_file.write_text(m.group(1), encoding="utf-8")
-                    proc = subprocess.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
+                    proc = jarvis_proc.run([node_exe, "--check", str(js_file)], capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
 
             env_map = read_dotenv_map()

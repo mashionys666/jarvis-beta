@@ -3,7 +3,6 @@
 import ast
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import jarvis_ctl
+from core import proc as jarvis_proc
 from core import bootstrap, paths
 
 with mock.patch.dict(os.environ, {"JARVIS_ENV_FILE": ""}):
@@ -26,7 +26,8 @@ class InstallTests(unittest.TestCase):
             root = Path(tmp)
             (root / "memory").mkdir()
             (root / "memory/profile.md").touch()
-            (root / ".env.example").write_bytes(b"INSTALL_TEST=1\n")
+            (root / "templates").mkdir()
+            (root / "templates/.env.example").write_bytes(b"INSTALL_TEST=1\n")
             env = {"JARVIS_DATA_DIR": "", "JARVIS_TEST_MODE": "0", "JARVIS_ENV_FILE": str(root / ".env")}
             with mock.patch.dict(os.environ, env), mock.patch.object(paths, "ROOT_DIR", root), \
                     mock.patch.object(jarvis_ctl, "ROOT_DIR", root), mock.patch.object(jarvis_ctl, "_install_shortcuts"), \
@@ -47,7 +48,7 @@ class InstallTests(unittest.TestCase):
             args = ["install", "--no-launch", "--desktop-dir", str(desktop), "--start-menu-dir", str(menu)]
             with mock.patch.dict(os.environ, env):
                 self.assertEqual(jarvis_ctl.main(args), 0)
-                self.assertEqual(env_file.read_bytes(), (jarvis_ctl.ROOT_DIR / ".env.example").read_bytes())
+                self.assertEqual(env_file.read_bytes(), (jarvis_ctl.ROOT_DIR / "templates/.env.example").read_bytes())
                 self.assertTrue((data / ".initialized").is_file())
                 env_file.write_bytes(b"TEST_CONFIG=keep\n")
                 self.assertEqual(jarvis_ctl.main(args), 0)
@@ -65,13 +66,13 @@ $links = foreach ($dir in @($env:LINK_DESKTOP, $env:LINK_MENU)) {
 }
 ConvertTo-Json -InputObject @($links) -Compress
 """
-            result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            result = jarvis_proc.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                                     capture_output=True, encoding="utf-8", check=True,
                                     env=dict(os.environ, LINK_DESKTOP=str(desktop), LINK_MENU=str(menu)))
             links = {Path(item["file"]): item for item in json.loads(result.stdout)}
             self.assertEqual(len(links), 4)
             for directory in (desktop, menu):
-                for name, vbs in (("Jarvis 助手", "启动Jarvis助手.vbs"), ("Jarvis 总览舱", "打开全息总览.vbs")):
+                for name, vbs in (("Jarvis 助手", "launchers/hud.vbs"), ("Jarvis 总览", "launchers/overview.vbs")):
                     link = links[directory / (name + ".lnk")]
                     self.assertEqual(Path(link["target"]).name.lower(), "wscript.exe")
                     self.assertEqual(link["args"], f'//B "{jarvis_ctl.ROOT_DIR / vbs}"')
@@ -236,7 +237,7 @@ class ProviderTests(unittest.TestCase):
 
 class HudTests(unittest.TestCase):
     def test_tk_orb_double_click_uses_the_drag_aware_handler(self):
-        source = Path(__file__).with_name("jarvis_hud.py").read_text(encoding="utf-8")
+        source = Path(__file__).with_name("hud_layout.py").read_text(encoding="utf-8")
         bindings = [
             node for node in ast.walk(ast.parse(source))
             if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._bind_drag_surface"
@@ -253,6 +254,7 @@ class HudTests(unittest.TestCase):
         hud._visible = True
         hud._minimizing = hud._syncing_taskbar = hud._quitting = False
         hud._get_hwnd.return_value = 17
+        hud._orb_mode.expand.return_value = False
         hud.activate_window.side_effect = lambda: jarvis_hud.JarvisHUD.activate_window(hud)
         hud._queue_taskbar_restore.side_effect = lambda: jarvis_hud.JarvisHUD._queue_taskbar_restore(hud)
         with (
@@ -265,7 +267,9 @@ class HudTests(unittest.TestCase):
             hook_type.call_args.args[1]()
             hud._post_ui.assert_called_once_with(hud.activate_window)
             hud.activate_window.assert_not_called()
+            hud._orb_mode.expand.assert_not_called()
             hud._post_ui.call_args.args[0]()
+            hud._orb_mode.expand.assert_called_once_with(activate=True)
             hud.hide_window.assert_not_called()
             hud.root.lift.assert_called_once()
             self.assertEqual(hud.root.attributes.call_args_list, [

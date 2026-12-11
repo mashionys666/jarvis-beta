@@ -32,6 +32,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from core.paths import get_data_dir, get_memory_dir
 from scripts.memory_guard import atomic_write_text  # noqa: E402
@@ -299,7 +300,7 @@ def tick_due_reminders(
 
 def _sync_to_cloud(action: str, detail: str) -> None:
     try:
-        subprocess.run(
+        jarvis_proc.run(
             [
                 sys.executable,
                 str(ROOT_DIR / "scripts" / "heartbeat.py"),

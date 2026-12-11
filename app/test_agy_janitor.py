@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -17,6 +16,7 @@ from uuid import UUID, uuid4
 
 from app.context_ledger import ContextLedger
 from app.hud_attachments import prune_attachment_cache
+from core import proc as jarvis_proc
 from core import agy_janitor as janitor
 from core.paths import ROOT_DIR
 
@@ -66,7 +66,7 @@ class JanitorSandbox:
     @staticmethod
     def link_directory(link, target):
         if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/j", str(link), str(target)],
+            jarvis_proc.run(["cmd.exe", "/d", "/c", "mklink", "/j", str(link), str(target)],
                            check=True, capture_output=True)
         else:
             link.symlink_to(target, target_is_directory=True)
@@ -343,7 +343,7 @@ class StorageJanitorTests(JanitorSandbox, unittest.TestCase):
         before = self.ledger_path.read_bytes()
         sidecars = set(self.ledger_path.parent.iterdir())
         launcher = ["py", "-3"] if os.name == "nt" else [sys.executable]
-        result = subprocess.run(
+        result = jarvis_proc.run(
             [*launcher, str(ROOT_DIR / "jarvis_ctl.py"), "janitor", "--dry-run"],
             cwd=self.top, env=dict(os.environ, JARVIS_AUTO_BOOTSTRAP="1"),
             capture_output=True, encoding="utf-8", check=True, timeout=30,

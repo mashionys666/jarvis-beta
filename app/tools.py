@@ -22,6 +22,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from core import proc as jarvis_proc
 from core.cron_plans import MODES as PLAN_MODES, SCHEDULE_PATTERN
 from core.identity import list_peers
 from core.i18n import get_lang, normalize_lang  # noqa: E402
@@ -1191,7 +1192,7 @@ def execute_structured_tool(
             python_args = ["-3"] if Path(launcher).stem.lower() == "py" else []
             executable = require_plain_path(_ROOT / TOOL_SPECS[name].file)
             started = time.monotonic()
-            process = subprocess.run(
+            process = jarvis_proc.run(
                 [launcher, *python_args, str(executable), *argv], cwd=str(_ROOT), shell=False, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=100 if name == "notify_wechat" else 30, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

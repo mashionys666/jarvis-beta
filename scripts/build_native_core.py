@@ -19,7 +19,6 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -28,6 +27,9 @@ from typing import Any
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+from core import proc as jarvis_proc
+from core.paths import JARVIS_CTL
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -38,7 +40,7 @@ CORE_SECRET_MODULES: tuple[str, ...] = (
 )
 DEFAULT_BUILD_PYD_DIR = ROOT_DIR / "build" / "native_pyd"
 DEFAULT_DIST_DIR = ROOT_DIR / "dist"
-DEFAULT_ENTRY_SCRIPT = ROOT_DIR / "jarvis_ctl.py"
+DEFAULT_ENTRY_SCRIPT = ROOT_DIR / JARVIS_CTL
 DEFAULT_ICON_PATH = ROOT_DIR / "app" / "jarvis.ico"
 
 
@@ -61,7 +63,7 @@ def _discover_msvc_via_vswhere() -> dict[str, str]:
 
     if vswhere.is_file():
         try:
-            proc = subprocess.run(
+            proc = jarvis_proc.run(
                 [
                     str(vswhere),
                     "-latest",
@@ -316,7 +318,7 @@ def execute_native_build(
 
     if target in ("pyd", "all"):
         for item in plan["pyd_builds"]:
-            proc = subprocess.run(
+            proc = jarvis_proc.run(
                 item["cmd"],
                 cwd=str(ROOT_DIR),
                 capture_output=True,
@@ -339,7 +341,7 @@ def execute_native_build(
     if target in ("standalone", "all") and plan["standalone_build"]["cmd"]:
         dist_root = Path(output_dir).resolve() if output_dir else DEFAULT_DIST_DIR
         dist_root.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
+        proc = jarvis_proc.run(
             plan["standalone_build"]["cmd"],
             cwd=str(ROOT_DIR),
             capture_output=True,

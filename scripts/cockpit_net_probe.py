@@ -29,6 +29,7 @@ from app.brain_config import (
 )
 from app.config import ENV_FILE
 from app.game_guard import detect_local_proxy_url, win_subprocess_kwargs
+from core import proc as jarvis_proc
 from core.paths import find_python_cli
 from core.peer_settings import get_relay_settings
 from core.toolchain import _find_managed_node_tool, find_git_exe, get_managed_toolchain_dir
@@ -55,7 +56,7 @@ def _tool_check(check_id, label, executable, missing_hint):
         if check_id == "python" and Path(executable).stem.lower() == "py":
             args.append("-3")
         try:
-            proc = subprocess.run(
+            proc = jarvis_proc.run(
                 [*args, "--version"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_TIMEOUT, check=True, **win_subprocess_kwargs(),
             )

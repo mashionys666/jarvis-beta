@@ -9,7 +9,6 @@ import json
 import multiprocessing
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -22,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from core import proc as jarvis_proc
 from core import paths, skill_governance as skills
 from scripts import skill_forge
 
@@ -85,7 +85,7 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
         parent.mkdir()
         git = shutil.which("git")
         if git:
-            subprocess.run([git, "init", "--quiet", str(parent)], check=True, capture_output=True)
+            jarvis_proc.run([git, "init", "--quiet", str(parent)], check=True, capture_output=True)
         data = parent / "fixture"
         runtime = skills.ensure_butler_runtime_isolated(data)
         self.assertEqual(runtime, (data / "butler_runtime").resolve())
@@ -96,7 +96,7 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
         self.assertTrue((runtime / ".git" / "refs" / "heads").is_dir())
         self.assertEqual(skills.ensure_butler_runtime_isolated(data), runtime)
         if git:
-            top = subprocess.check_output([git, "-C", str(runtime), "rev-parse", "--show-toplevel"], encoding="utf-8")
+            top = jarvis_proc.check_output([git, "-C", str(runtime), "rev-parse", "--show-toplevel"], encoding="utf-8")
             self.assertEqual(Path(top.strip()).resolve(), runtime)
         with mock.patch.dict(os.environ, {"JARVIS_BUTLER_RUNTIME_DIR": str(paths.ROOT_DIR / "inside-repo")}):
             with self.assertRaises(ValueError):
@@ -178,7 +178,7 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
         outside.mkdir()
         link = root / "bad-target"
         if sys.platform == "win32":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            jarvis_proc.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
             self.addCleanup(link.rmdir)
         else:
             link.symlink_to(outside, target_is_directory=True)

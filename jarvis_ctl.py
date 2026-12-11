@@ -30,12 +30,10 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+from core import proc as jarvis_proc
+from core.paths import ENV_TEMPLATE, HUD_LAUNCHER, JARVIS_CTL, OVERVIEW_LAUNCHER, ROOT_DIR, find_pythonw
 
 CREATE_NO_WINDOW = 0x08000000
-DETACHED_PROCESS = 0x00000008
 LEGACY_IPC_HOST = "127.0.0.1"
 LEGACY_IPC_PORT = 47291
 HUD_MUTEX_NAME = "Local\\JarvisOS_DesktopHUD_Mutex"
@@ -47,9 +45,7 @@ WINDOWS_EPOCH_SECONDS = 11_644_473_600
 
 def resolve_gui_python() -> str:
     """Return a console-less pythonw for GUI components (dynamic discovery, no hardcoded paths)."""
-    from core.paths import find_pythonw_gui
-
-    return find_pythonw_gui()
+    return find_pythonw()
 
 
 def try_ipc_control_hud(
@@ -135,7 +131,7 @@ def _is_local_hud_script(script: Path, cwd: str | None = None) -> bool:
             return False
         script = Path(cwd) / script
     try:
-        return script.resolve() in (ROOT_DIR / "jarvis_ctl.py", ROOT_DIR / "app" / "jarvis_hud.py")
+        return script.resolve() in (ROOT_DIR / JARVIS_CTL, ROOT_DIR / "app" / "jarvis_hud.py")
     except (OSError, RuntimeError):
         return False
 
@@ -177,7 +173,7 @@ ConvertTo-Json -InputObject $items -Compress
     kernel32.LocalFree.restype = wintypes.HLOCAL
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:
-        result = subprocess.run(
+        result = jarvis_proc.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             check=True, capture_output=True, encoding="utf-8", timeout=timeout, creationflags=CREATE_NO_WINDOW,
         )
@@ -312,7 +308,7 @@ def spawn_detached_hud(
     from core.settings import environment_for_jarvis_child
 
     exe = resolve_gui_python()
-    cmd = [exe, str(ROOT_DIR / "jarvis_ctl.py"), "hud", "--foreground", "--skip-onboarding"]
+    cmd = [exe, str(ROOT_DIR / JARVIS_CTL), "hud", "--foreground", "--skip-onboarding"]
     if force_hud:
         cmd.append("--force-hud")
     if hidden:
@@ -323,18 +319,17 @@ def spawn_detached_hud(
         cmd.extend(["--hotkey", hotkey])
     if idle_minutes is not None:
         cmd.extend(["--idle-minutes", str(idle_minutes)])
-    flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
     env = environment_for_jarvis_child()
     if onboarding_greeting:
         env["JARVIS_ONBOARDING_GREETING"] = "1"
-    proc = subprocess.Popen(
+    proc = jarvis_proc.popen(
         cmd,
         cwd=str(ROOT_DIR),
         env=env,
+        show_gui=not hidden,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=flags,
         close_fds=True,
     )
     return int(proc.pid or 0)
@@ -414,7 +409,8 @@ if (!$desktop) { $desktop = $shell.SpecialFolders.Item('Desktop') }
 if (!$menu) { $menu = $shell.SpecialFolders.Item('Programs') }
 foreach ($folder in @($desktop, $menu)) {
     [void][IO.Directory]::CreateDirectory($folder)
-    foreach ($item in @(@('Jarvis 助手', '启动Jarvis助手.vbs'), @('Jarvis 总览舱', '打开全息总览.vbs'))) {
+    $overviewName = if (Test-Path -LiteralPath (Join-Path $folder 'Jarvis 总览舱.lnk')) { 'Jarvis 总览舱' } else { 'Jarvis 总览' }
+    foreach ($item in @(@('Jarvis 助手', $env:JARVIS_LINK_HUD), @($overviewName, $env:JARVIS_LINK_OVERVIEW))) {
         $link = $shell.CreateShortcut((Join-Path $folder ($item[0] + '.lnk')))
         $link.TargetPath = Join-Path $env:SystemRoot 'System32/wscript.exe'
         $link.Arguments = '//B "' + (Join-Path $env:JARVIS_LINK_ROOT $item[1]) + '"'
@@ -426,10 +422,11 @@ foreach ($folder in @($desktop, $menu)) {
 """
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     env = dict(os.environ, JARVIS_LINK_ROOT=str(ROOT_DIR),
+               JARVIS_LINK_HUD=HUD_LAUNCHER, JARVIS_LINK_OVERVIEW=OVERVIEW_LAUNCHER,
                JARVIS_LINK_DESKTOP=str(desktop.resolve()) if desktop else "",
                JARVIS_LINK_MENU=str(start_menu.resolve()) if start_menu else "")
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                   check=True, env=env, creationflags=CREATE_NO_WINDOW)
+    jarvis_proc.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                   check=True, env=env)
 
 
 def _cmd_install(args: argparse.Namespace) -> int:
@@ -455,7 +452,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print("Test install requires an isolated environment file.", file=sys.stderr)
         return 2
     env_path.parent.mkdir(parents=True, exist_ok=True)
-    template = (ROOT_DIR / ".env.example").read_bytes()
+    template = (ROOT_DIR / ENV_TEMPLATE).read_bytes()
     try:
         with env_path.open("xb") as stream:
             stream.write(template)
@@ -511,14 +508,12 @@ def _cmd_sentinel(args: argparse.Namespace) -> int:
         return int(wake_sentinel.main())
 
     exe = resolve_gui_python()
-    flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
-    proc = subprocess.Popen(
-        [exe, str(ROOT_DIR / "jarvis_ctl.py"), "sentinel", "--foreground"],
+    proc = jarvis_proc.popen(
+        [exe, str(ROOT_DIR / JARVIS_CTL), "sentinel", "--foreground"],
         cwd=str(ROOT_DIR),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=flags,
         close_fds=True,
     )
     out = {"ok": True, "status": "sentinel_background_started", "pid": int(proc.pid or 0)}
@@ -535,12 +530,12 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
     if rest[0] == "daemon":
         daemon_py = ROOT_DIR / "worker" / "daemon.py"
-        proc = subprocess.run([sys.executable, str(daemon_py), *rest[1:]], cwd=str(ROOT_DIR))
+        proc = jarvis_proc.run([sys.executable, str(daemon_py), *rest[1:]], cwd=str(ROOT_DIR))
         return int(proc.returncode)
 
     ctl_py = ROOT_DIR / "scripts" / "worker_ctl.py"
     creationflags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    proc = subprocess.run(
+    proc = jarvis_proc.run(
         [sys.executable, str(ctl_py), *rest],
         cwd=str(ROOT_DIR),
         creationflags=creationflags,
@@ -742,8 +737,25 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 
 def _cmd_update(args):
+    from core.paths import require_plain_path
     from core.updater import apply_update, check_for_updates
-    result = apply_update() if args.apply else check_for_updates()
+
+    if args.installation_dir or args.archive:
+        try:
+            if not (args.apply and args.installation_dir and args.archive):
+                raise ValueError("--installation-dir and --archive must be used together with --apply")
+            target = require_plain_path(args.installation_dir)
+            if not (target / JARVIS_CTL).is_file():
+                raise ValueError("The target does not contain a Jarvis installation")
+            with args.archive.open("rb") as source:
+                raw = source.read((128 << 20) + 1)
+            if len(raw) > 128 << 20:
+                raise ValueError("Release archive exceeds size limit")
+            result = apply_update(target, archive_bytes=raw, restart_hud=False, require_signed=True)
+        except (OSError, ValueError) as exc:
+            result = {"ok": False, "error": str(exc)}
+    else:
+        result = apply_update() if args.apply else check_for_updates()
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -803,6 +815,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--apply", action="store_true")
     update.add_argument("--json", action="store_true")
+    update.add_argument("--installation-dir", type=Path, help="Migrate a legacy installation")
+    update.add_argument("--archive", type=Path, help="Signed release archive to use for the migration")
 
     janitor = sub.add_parser("janitor", help="清理附件、对话账本、Jarvis 自有 Antigravity 会话或工具链")
     janitor.add_argument("--dry-run", action="store_true", help="预览清理数量和可释放空间")

@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -25,6 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.test_cockpit_arch_and_skills import _NODE_HARNESS, _OfflineBase
+from core import proc as jarvis_proc
 from core import arch_graph
 from core.arch_blueprint import get_process_arch_prefs, reset_process_arch_prefs, update_process_arch_prefs
 from core.arch_graph import build_architecture_graph, list_skills_safe
@@ -428,7 +428,7 @@ class TestBlueprintFrontend(BlueprintFixture):
         fixtures = self.write_fixture("fixtures.json", as_json({"public": public, "dev": dev, "restart": restart}))
         page = self.write_fixture("cockpit.html", html)
         harness = self.write_fixture("view.cjs", _NODE_HARNESS.split("vm.createContext(ctx);", 1)[0] + _NODE_BLUEPRINT)
-        result = subprocess.run(
+        result = jarvis_proc.run(
             [node, str(harness), str(page), str(fixtures)], capture_output=True, text=True, encoding="utf-8", timeout=20,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

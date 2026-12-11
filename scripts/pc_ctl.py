@@ -32,6 +32,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from app.config import ATTACH_DIR, load_dotenv  # noqa: E402
 from core.paths import get_memory_dir  # noqa: E402
@@ -52,7 +53,6 @@ from scripts.notify_wechat import send_wechat  # noqa: E402
 PENDING_FILE = get_memory_dir() / ".pc_ctl_pending.json"
 PENDING_TTL_SEC = 300.0
 CREATE_NO_WINDOW = 0x08000000
-DETACHED_PROCESS = 0x00000008
 
 # Preserve the established status payload for existing automation.
 _PROXY_CLIENT_RUNNING_KEY = f"{LEGACY_PROXY_NAME}_client_running"
@@ -154,7 +154,7 @@ def _run_hidden(cmd: list[str], *, input_text: str | None = None, timeout: float
         kwargs["startupinfo"] = hidden_startupinfo()
     if input_text is not None:
         kwargs["input"] = input_text
-    return subprocess.run(cmd, **kwargs)
+    return jarvis_proc.run(cmd, **kwargs)
 
 
 def _is_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
@@ -266,13 +266,12 @@ def proxy_control(action: str, mode: str = "rule") -> dict[str, Any]:
             return {"ok": False, "error": f"未找到本机代理客户端 {client_exe}"}
         if not _is_proc_running(client_name):
             flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
-            subprocess.Popen(
+            jarvis_proc.popen(
                 [str(client_exe)],
                 cwd=str(client_exe.parent),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=flags,
                 close_fds=True,
             )
         deadline = time.monotonic() + 3.0
@@ -355,13 +354,13 @@ def app_open(alias: str) -> dict[str, Any]:
         os.startfile(str(target))
         return {"ok": True, "alias": key, "opened": str(target)}
     flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
-    subprocess.Popen(
+    jarvis_proc.popen(
         [str(target)],
         cwd=str(target.parent) if target.exists() else str(ROOT_DIR),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=flags,
+        show_gui=True,
         close_fds=True,
     )
     return {"ok": True, "alias": key, "launched": str(target)}

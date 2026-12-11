@@ -36,6 +36,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.i18n import get_lang  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_setting, get_ssh_key_path, resolve_writable_env_file  # noqa: E402
@@ -172,7 +173,7 @@ def detect_tailscale_ip() -> str | None:
     )
     if ts_exe:
         try:
-            r = subprocess.run(
+            r = jarvis_proc.run(
                 [ts_exe, "ip", "-4"],
                 capture_output=True,
                 text=True,
@@ -697,7 +698,7 @@ class MobileGatewayServer:
                     with self._proc_lock:
                         if self._tunnel_stop.is_set():
                             break
-                        proc = subprocess.Popen(
+                        proc = jarvis_proc.popen(
                             cmd,
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
@@ -733,7 +734,7 @@ class MobileGatewayServer:
             return
         try:
             with self._proc_lock:
-                self._ngrok_proc = subprocess.Popen(
+                self._ngrok_proc = jarvis_proc.popen(
                     [exe, "http", f"--domain={domain}", f"127.0.0.1:{self._port}"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,

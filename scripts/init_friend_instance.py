@@ -10,9 +10,10 @@ import sys
 from datetime import date
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.paths import ENV_TEMPLATE, ROOT_DIR  # noqa: E402
 
 from scripts.memory_guard import atomic_write_text, run_memory_guard  # noqa: E402
 
@@ -49,7 +50,7 @@ def init_clean_instance(owner_name: str, force: bool = False) -> None:
         )
 
     env_dst = ROOT_DIR / ".env"
-    env_tpl = ROOT_DIR / ".env.example"
+    env_tpl = ROOT_DIR / ENV_TEMPLATE
     if not env_dst.exists() and env_tpl.exists():
         txt = env_tpl.read_text(encoding="utf-8")
         tok = secrets.token_urlsafe(24)

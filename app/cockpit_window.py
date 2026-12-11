@@ -8,7 +8,6 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -22,14 +21,15 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name  # noqa: E402
+from core.paths import find_pythonw  # noqa: E402
 
 DEFAULT_COCKPIT_HOST = "127.0.0.1"
 DEFAULT_COCKPIT_PORT = 47295
 DEFAULT_WINDOW_WIDTH = 1320
 DEFAULT_WINDOW_HEIGHT = 860
 ICON_PATH = ROOT_DIR / "app" / "jarvis.ico"
-CREATE_NO_WINDOW = 0x08000000
 
 
 def has_pywebview() -> bool:
@@ -123,18 +123,15 @@ def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 8.
     if is_server_ready(port):
         return True
 
-    py_exe = Path(sys.executable)
-    pythonw = py_exe.with_name("pythonw.exe")
-    runner = str(pythonw if pythonw.is_file() else py_exe)
+    runner = find_pythonw()
     from core.settings import environment_for_jarvis_child
 
     server_script = ROOT_DIR / "scripts" / "cockpit_server.py"
 
-    subprocess.Popen(
+    jarvis_proc.popen(
         [runner, str(server_script), "--serve-only", "--port", str(int(port))],
         cwd=str(ROOT_DIR),
         env=environment_for_jarvis_child(),
-        creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     deadline = time.monotonic() + max(0.3, float(wait_sec))
     while time.monotonic() < deadline:
@@ -209,9 +206,7 @@ def open_cockpit(
                 "server_ready": True,
                 "icon": str(ICON_PATH) if ICON_PATH.is_file() else "",
             }
-        py_exe = Path(sys.executable)
-        pythonw = py_exe.with_name("pythonw.exe")
-        runner = str(pythonw if pythonw.is_file() else py_exe)
+        runner = find_pythonw()
         cmd = [
             runner,
             "-m",
@@ -227,10 +222,10 @@ def open_cockpit(
             str(int(height)),
         ]
         try:
-            subprocess.Popen(
+            jarvis_proc.popen(
                 cmd,
                 cwd=str(ROOT_DIR),
-                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                show_gui=True,
             )
             return {
                 "ok": True,
@@ -246,9 +241,9 @@ def open_cockpit(
     if browser:
         args = build_app_browser_args(browser, target_url, width=width, height=height)
         try:
-            subprocess.Popen(
+            jarvis_proc.popen(
                 args,
-                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                show_gui=True,
             )
             return {
                 "ok": True,

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+from core import proc as jarvis_proc
 import threading
 import time
 from dataclasses import dataclass
@@ -138,7 +139,7 @@ def _fetch_agy_quota(timeout: float) -> AgyQuotaSnapshot | None:
         exe = _find_agy_exe()
         if not exe:
             return None
-        result = subprocess.run(
+        result = jarvis_proc.run(
             [exe, "usage", "--json"],
             cwd=Path(exe).parent,
             stdin=subprocess.DEVNULL,

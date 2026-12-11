@@ -21,7 +21,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from core.file_store import FileLockBusy as _LockBusy, file_lock as _file_lock
 from core.file_store import read_json as _read_json, write_json as _write_json
-from core import radar_filter
+from core import proc as jarvis_proc, radar_filter
 from core.work_orders import accept_work_order
 from core.paths import get_data_dir
 from core.settings import tomllib
@@ -181,7 +181,7 @@ def _run_cli(tool: str, *args: str) -> str | None:
     env.pop("CODEX_HOME", None)
     env.update(NO_COLOR="1", FORCE_COLOR="0", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", AGY_CLI_DISABLE_AUTO_UPDATE="1")
     try:
-        result = subprocess.run(
+        result = jarvis_proc.run(
             [*command, *args], stdin=subprocess.DEVNULL, capture_output=True,
             encoding="utf-8", errors="replace", timeout=12, env=env, cwd=sys.base_prefix,
             **win_subprocess_kwargs(below_normal=True),

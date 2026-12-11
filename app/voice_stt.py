@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from core import proc as jarvis_proc
 import threading
 import time
 import unicodedata
@@ -767,7 +768,7 @@ def _read_compressed_audio(path: Path, np):
         import imageio_ffmpeg
 
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    result = subprocess.run(
+    result = jarvis_proc.run(
         [ffmpeg, "-nostdin", "-y", "-protocol_whitelist", "file,pipe",
          "-i", str(path.resolve()), "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "s16le", "-"],
         capture_output=True, shell=False, timeout=15, check=True,

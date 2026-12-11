@@ -7,7 +7,6 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from app.peer_bridge import PeerRelayClient, PeerRelayError
+from core import proc as jarvis_proc
 from core import device_anchor
 from core.cloud_task_lease import OfflineQuotaGuard
 from core.identity import (
@@ -404,7 +404,7 @@ class CockpitUpdateTests(unittest.TestCase):
         end = self.page.index("setTimeout(autoCheckCockpitUpdate, 900);", start)
         source = self.page[start:end] + "setTimeout(autoCheckCockpitUpdate, 900);"
         script = "const source = " + json.dumps(source) + ";\n" + _COCKPIT_HARNESS
-        result = subprocess.run([shutil.which("node"), "-"], input=script, capture_output=True, encoding="utf-8", timeout=15)
+        result = jarvis_proc.run([shutil.which("node"), "-"], input=script, capture_output=True, encoding="utf-8", timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

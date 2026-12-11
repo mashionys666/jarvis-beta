@@ -219,6 +219,21 @@ class VoiceController:
             return False
         return self.start(on_level, lambda: self.stop(on_transcript, on_error), on_error)
 
+    def set_tts_provider(self, provider: TTSProvider) -> None:
+        self._tts = provider
+
+    @property
+    def tts_available(self) -> bool:
+        return self.tts_enabled and self._tts is not None and getattr(self._tts, "available", True)
+
+    @property
+    def tts_speaking(self) -> bool:
+        return self._tts is not None and getattr(self._tts, "speaking", False)
+
+    def stop_speaking(self) -> None:
+        if self._tts is not None:
+            self._tts.stop()
+
     def speak_if_enabled(self, text: str) -> None:
         if self.tts_enabled and self._tts is not None and text.strip():
             self._tts.speak(text)

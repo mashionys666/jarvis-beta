@@ -301,6 +301,23 @@ mode_gpt = "GPT"
 status_ready = "待命"
 status_busy = "处理中"
 
+tip_snapshot = "抓取当前窗口或屏幕（Ctrl+Shift+S）"
+tip_attachments = "选择图片或文件（Ctrl+V 可直接粘贴图片）"
+orb_pin_off = "收为常驻悬浮球"
+orb_pin_on = "还原完整窗口"
+status_voice_off = "开启状态播报"
+status_voice_on = "关闭状态播报"
+tray_orb_recover = "找回悬浮球"
+tray_orb_toggle = "展开 / 收为悬浮球"
+tray_orb_dnd = "免打扰"
+
+[hud_status_voice]
+addressed = "{title}，{body}"
+wait = "稍等，这可能要花一点时间。"
+task = "刚才的任务完成了，有空时请审核。"
+task_named = "刚才的任务「{task}」完成了，有空时请审核。"
+peer = "收到一条高优先级组内消息。"
+
 [tray]
 wake_hud = "唤醒 {agent_name}"
 open_cockpit = "打开后台"

@@ -6,7 +6,6 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -21,6 +20,7 @@ from app.hud_theme import HUD_THEMES, _HudTheme
 from app.hud_widgets import _HudChatWidgets
 from app.self_evolve_bridge import EvolutionBridge
 from app.tools import execute_structured_tool, get_api_tool_schemas
+from core import proc as jarvis_proc
 from core import release_integrity as release, updater
 from core.paths import ROOT_DIR
 from core.user_theme import RESET_FILENAME, THEME_FILENAME, build_theme_from_spec
@@ -198,7 +198,7 @@ class ThemeAndUpdateTests(unittest.TestCase):
         self.assertEqual(set(self.sign(self.root)["files"]), {ENGINE})
 
     def git(self, *args):
-        return subprocess.run(
+        return jarvis_proc.run(
             [self.git_exe, "-c", "core.autocrlf=false", "-c", "user.name=Test",
              "-c", "user.email=test@example.com", *args],
             cwd=self.root, capture_output=True, check=True, timeout=15,
@@ -230,7 +230,7 @@ class ThemeAndUpdateTests(unittest.TestCase):
             self.assertEqual(result["preserved_files"], [ENGINE])
             self.assertEqual(result["conflict_backups"], [])
             self.assertEqual(local_path.read_text(encoding="utf-8"), upstream.replace("LOCAL = 1", "LOCAL = 9"))
-            official = {ENGINE, release.MANIFEST_FILENAME, release.SIG_FILENAME}
+            official = {ENGINE, release.MANIFEST_FILENAME, release.SIG_FILENAME, release.SIG_ALIAS_FILENAME}
             self.assertEqual(set(self.git("ls-tree", "-r", "--name-only", TAG).decode("utf-8").splitlines()), official)
             for rel in official:
                 self.assertEqual(self.git("show", f"{TAG}:{rel}"), (incoming / rel).read_bytes())

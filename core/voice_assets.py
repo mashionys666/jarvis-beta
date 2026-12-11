@@ -17,6 +17,7 @@ from importlib.machinery import PathFinder
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from core import proc as jarvis_proc
 from core.file_store import FileLockBusy
 from core.paths import get_data_dir, require_plain_path
 from core.toolchain import managed_tool_update
@@ -118,7 +119,7 @@ def _check_cancel(cancel):
 def _run(args, cancel, *, capture=False):
     # Probe in a child so the installer never holds DLLs open in its target directory.
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    with subprocess.Popen(
+    with jarvis_proc.popen(
         [sys.executable, *args], creationflags=flags, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         encoding="utf-8",

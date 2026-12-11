@@ -306,6 +306,7 @@ class LocalEvolutionTests(unittest.IsolatedAsyncioTestCase):
             with (
                 mock.patch.object(execution, "inspect_codex_auth_status", return_value={"logged_in": False}),
                 mock.patch.object(execution, "inspect_agy_status", return_value={"logged_in": True}) as agy,
+                mock.patch.object(execution, "has_configured_api_coding_brain", return_value=False),
                 mock.patch.object(backends, "decide_route", return_value=route),
                 mock.patch.object(backends, "_find_agy_exe", return_value="agy.exe"),
                 mock.patch.object(backends, "build_sanitized_agent_env", return_value={}),

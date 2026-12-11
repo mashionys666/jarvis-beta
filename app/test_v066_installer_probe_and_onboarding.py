@@ -2,7 +2,6 @@
 
 import json
 import shutil
-import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -11,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app import cockpit_window
+from core import proc as jarvis_proc
 from core.bootstrap import ensure_instance_initialized, save_icebreaker_answers
 from core.identity import get_agent_profile
 from core.paths import ROOT_DIR
@@ -20,14 +20,11 @@ from scripts import cockpit_inbox_api, cockpit_net_probe
 
 class WindowsBootstrapTests(unittest.TestCase):
     def test_existing_launchers_and_pinned_installer(self):
-        launcher = ROOT_DIR / "一键安装启动_Setup.bat"
-        self.assertIn(
-            r'powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0scripts\windows_bootstrap.ps1"',
-            launcher.read_text(encoding="utf-8"),
-        )
-        for name in ("启动Jarvis助手.vbs", "打开全息总览.vbs"):
+        launcher = ROOT_DIR / "启动 Jarvis.vbs"
+        self.assertIn(r"launchers\launch.vbs", launcher.read_text(encoding="utf-8"))
+        for name in ("launchers/hud.vbs", "launchers/overview.vbs"):
             self.assertTrue((ROOT_DIR / name).is_file())
-        script = (ROOT_DIR / "scripts/windows_bootstrap.ps1").read_text(encoding="utf-8")
+        script = (ROOT_DIR / "launchers/provision_python.ps1").read_text(encoding="utf-8")
         self.assertIn("python-3.13.5-amd64.exe", script)
         self.assertRegex(script, r"\$sha256\s*=\s*'c1cb40978b28f696b111c36034a1bdeda17d25e35c74a08ef5e5ff405a63fc20'")
         self.assertRegex(script, r"Get-FileHash\b[^\n]*-Algorithm SHA256")
@@ -35,7 +32,7 @@ class WindowsBootstrapTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("powershell.exe"), "Windows PowerShell is required for the AST check")
     def test_windows_bootstrap_powershell_ast(self):
         command = r"""
-$p = Join-Path (Get-Location) 'scripts/windows_bootstrap.ps1'
+$p = Join-Path (Get-Location) 'launchers/provision_python.ps1'
 $tokens = $null
 $errors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errors)
@@ -46,7 +43,7 @@ if (-not $body) { throw 'Missing UTF-8 bootstrap body' }
 $null = [System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$tokens, [ref]$errors)
 if ($errors) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }
 """
-        process = subprocess.run(
+        process = jarvis_proc.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
             cwd=ROOT_DIR, capture_output=True, text=True, errors="replace", timeout=20,
         )
@@ -184,7 +181,7 @@ class OnboardingAndCockpitTests(unittest.TestCase):
         self.assertIn(f"--user-data-dir={profile}", args)
         self.assertTrue(any(arg.startswith("--window-size=") for arg in args))
         with patch.object(cockpit_window, "ensure_cockpit_server", return_value=False), \
-             patch.object(cockpit_window.subprocess, "Popen") as popen:
+             patch.object(cockpit_window.jarvis_proc, "popen") as popen:
             self.assertFalse(cockpit_window.open_cockpit(prefer_webview=False)["ok"])
         popen.assert_not_called()
 

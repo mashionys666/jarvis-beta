@@ -24,7 +24,15 @@ DRAG_PX = 5
 
 def _enable_dpi_awareness() -> None:
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        enable = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        enable.argtypes = [ctypes.c_void_p]
+        enable.restype = wintypes.BOOL
+        if enable(ctypes.c_void_p(-4)):
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
@@ -469,6 +477,11 @@ class _Win32TrayIcon:
         on_reset=None,
         on_quit=None,
         on_switch_lang=None,
+        on_recover_orb=None,
+        on_toggle_orb=None,
+        on_dnd=None,
+        dnd_checked=None,
+        on_display_change=None,
     ) -> None:
         self._ico_path = ico_path
         self._image = image
@@ -480,7 +493,12 @@ class _Win32TrayIcon:
             1004: on_reset,
             1005: on_quit,
             1006: on_switch_lang,
+            1007: on_recover_orb,
+            1008: on_toggle_orb,
+            1009: on_dnd,
         }
+        self._dnd_checked = dnd_checked
+        self._on_display_change = on_display_change
         self._hwnd: int | None = None
         self._nid: _NOTIFYICONDATAW | None = None
         self._hicon = None
@@ -493,7 +511,7 @@ class _Win32TrayIcon:
     def start(self) -> None:
         if sys.platform != "win32" or self._thread is not None or self._pystray_icon is not None:
             return
-        if self._image is not None and self._start_pystray():
+        if self._on_display_change is None and self._image is not None and self._start_pystray():
             return
         self._thread = threading.Thread(target=self._run, name="JarvisTrayIcon", daemon=True)
         self._thread.start()
@@ -585,11 +603,13 @@ class _Win32TrayIcon:
             mf_string = 0x0000
             mf_sep = 0x0800
             # 每次右键都实时读取当前语言，实现免重启热切换
-            for cmd_id, label in build_tray_menu_items(get_lang()):
+            actions = build_tray_menu_items(get_lang(), orb=self._callbacks.get(1007) is not None)
+            for cmd_id, label in actions:
                 if cmd_id == 0:
                     user32.AppendMenuW(hmenu, mf_sep, 0, None)
                 else:
-                    user32.AppendMenuW(hmenu, mf_string, cmd_id, label)
+                    checked = cmd_id == 1009 and self._dnd_checked and self._dnd_checked()
+                    user32.AppendMenuW(hmenu, mf_string | (0x0008 if checked else 0), cmd_id, label)
             pt = _POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             user32.SetForegroundWindow(hwnd)
@@ -681,6 +701,11 @@ class _Win32TrayIcon:
                         if self._nid is not None:
                             _SHELL32.Shell_NotifyIconW(0x00, ctypes.byref(self._nid))
                         return 0
+                    elif msg == 0x007E or (msg == 0x0218 and wparam in {7, 18}):
+                        # WM_DISPLAYCHANGE, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC
+                        if self._on_display_change is not None:
+                            self._on_display_change()
+                        return 1
                     elif msg == _WM_TRAY_REFRESH_ICON:
                         self._refresh_native_icon()
                         return 0
@@ -727,10 +752,8 @@ class _Win32TrayIcon:
             nid.hIcon = hicon
             nid.szTip = self._tooltip
             self._nid = nid
-            added = bool(_SHELL32.Shell_NotifyIconW(0x00, ctypes.byref(nid)))  # NIM_ADD
-            if not added:
-                _USER32.DestroyWindow(hwnd)
-                return
+            # Explorer may not be ready during early startup. Keep the broadcast listener alive.
+            _SHELL32.Shell_NotifyIconW(0x00, ctypes.byref(nid))  # NIM_ADD
 
             msg = wintypes.MSG()
             while not self._stop.is_set():

@@ -18,6 +18,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from app import brain_config, policy, runners
+from core import proc as jarvis_proc
 from core.bootstrap import save_icebreaker_answers
 from core.identity import get_agent_profile
 from core.paths import ROOT_DIR
@@ -52,13 +53,13 @@ class ZeroFlashTests(unittest.TestCase):
                 calls = [
                     call for call in ast.walk(tree)
                     if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "subprocess"
-                    and call.func.attr in {"run", "Popen"}
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id in {"jarvis_proc", "subprocess"}
+                    and call.func.attr in {"run", "popen", "Popen"}
                 ]
                 self.assertTrue(calls, rel)
                 for call in calls:
                     with self.subTest(file=rel, line=call.lineno):
-                        self.assertTrue(any(
+                        self.assertTrue(call.func.value.id == "jarvis_proc" or any(
                             kw.arg == "creationflags"
                             or (kw.arg is None and isinstance(kw.value, ast.Call)
                                 and ast.unparse(kw.value.func).endswith("win_subprocess_kwargs"))
@@ -69,20 +70,15 @@ class ZeroFlashTests(unittest.TestCase):
         self.assertEqual(covered, expected)
 
     def test_installer_preserves_headless_and_hands_off_interactive(self):
-        bat = (ROOT_DIR / "一键安装启动_Setup.bat").read_text(encoding="utf-8")
-        self.assertIn('if "%JARVIS_BOOTSTRAP_HEADLESS%"=="1" goto headless', bat)
-        self.assertIn('wscript.exe //B "%~dp0scripts\\launch_bootstrap_hidden.vbs"\nexit /b %errorlevel%', bat)
-        self.assertIn(
-            ':headless\npowershell.exe -NoProfile -ExecutionPolicy Bypass -STA '
-            '-File "%~dp0scripts\\windows_bootstrap.ps1"\nexit /b %errorlevel%', bat,
-        )
-        for name in ("一键安装启动_Setup.vbs", "scripts/launch_bootstrap_hidden.vbs"):
-            vbs = (ROOT_DIR / name).read_text(encoding="utf-8")
-            self.assertIn('CreateObject("WScript.Shell")', vbs)
-            self.assertIn('powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File', vbs)
-            self.assertIn('scripts\\windows_bootstrap.ps1', vbs)
-            self.assertIn(', 0, False', vbs)
-        self.assertIn("一键安装启动_Setup.vbs", export_public_repo.INCLUDE_FILES)
+        from core.paths import LAUNCHER
+
+        launcher = (ROOT_DIR / LAUNCHER).read_text(encoding="utf-8")
+        self.assertIn("WScript.ScriptFullName", launcher)
+        self.assertIn(r"launchers\launch.vbs", launcher)
+        self.assertIn(LAUNCHER, export_public_repo.INCLUDE_FILES)
+        bootstrap = (ROOT_DIR / "launchers/bootstrap.py").read_text(encoding="utf-8")
+        self.assertIn("JARVIS_BOOTSTRAP_HEADLESS", bootstrap)
+        self.assertIn("tk.Tk()", bootstrap)
 
     def test_codex_exec_uses_windows_feature_overrides(self):
         flags = ["-c", "features.shell_snapshot=false", "-c", "features.shell_snapshot_v2=false",
@@ -219,7 +215,7 @@ class SkillGuideTests(unittest.TestCase):
             + f"console.log(JSON.stringify({json.dumps([missing, static], ensure_ascii=True)}"
               f".map(guide => skillGuideHtml(guide, {json.dumps(fields)}))));"
         )
-        result = subprocess.run(
+        result = jarvis_proc.run(
             ["node", "-"], input=script, check=True, capture_output=True, text=True, encoding="utf-8",
             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

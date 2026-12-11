@@ -301,6 +301,23 @@ mode_gpt = "GPT"
 status_ready = "Ready"
 status_busy = "Working"
 
+tip_snapshot = "Capture the active window or screen (Ctrl+Shift+S)"
+tip_attachments = "Choose images or files (Ctrl+V to paste an image)"
+orb_pin_off = "Pin as floating orb"
+orb_pin_on = "Return to full HUD"
+status_voice_off = "Turn on spoken status updates"
+status_voice_on = "Turn off spoken status updates"
+tray_orb_recover = "Find floating orb"
+tray_orb_toggle = "Expand / collapse to orb"
+tray_orb_dnd = "Do not disturb"
+
+[hud_status_voice]
+addressed = "{title}, {body}"
+wait = "Please wait a moment. This may take a little while."
+task = "The background task is complete. Please review it when you have a moment."
+task_named = "The task ‘{task}’ is complete. Please review it when you have a moment."
+peer = "A high-priority message has arrived."
+
 [tray]
 wake_hud = "Wake {agent_name}"
 open_cockpit = "Open Console"

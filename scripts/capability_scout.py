@@ -29,6 +29,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from core.addressing import strip_address_prefix
 from core.paths import get_data_dir, get_vault_dir
@@ -248,7 +249,7 @@ def start_scout(task: str, gap: str = "") -> str:
             return f"scout_cached id={tid} status={hit['status']} detail={hit['rest']}"
 
     _upsert(tid, task, "调研中", gap)
-    subprocess.Popen(
+    jarvis_proc.popen(
         [sys.executable, str(Path(__file__).resolve()), f"--run={tid}", f"--task={task}", f"--gap={gap}"],
         cwd=str(ROOT_DIR),
         stdin=subprocess.DEVNULL,

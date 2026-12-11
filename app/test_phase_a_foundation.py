@@ -675,13 +675,13 @@ class DynamicDataDirTests(EnvIsolatedCase):
 class LaunchScriptTests(unittest.TestCase):
     def _scripts(self) -> list[Path]:
         found = [
-            ROOT_DIR / "app" / "start_jarvis.bat",
+            ROOT_DIR / "launchers/setup.bat",
             ROOT_DIR / "app" / "start_jarvis.vbs",
             ROOT_DIR / "app" / "start_sentinel.vbs",
             ROOT_DIR / "app" / "wake_jarvis.vbs",
             ROOT_DIR / "worker" / "start_worker.vbs",
-            ROOT_DIR / "启动Jarvis助手.vbs",
-            ROOT_DIR / "打开全息总览.vbs",
+            ROOT_DIR / "launchers/hud.vbs",
+            ROOT_DIR / "launchers/overview.vbs",
         ]
         return found
 
@@ -723,12 +723,11 @@ class PrivacyAndExportTests(unittest.TestCase):
         ), [])
 
     def test_public_files_have_no_blocking_findings(self) -> None:
-        report = privacy_scan.run_privacy_scan(ROOT_DIR)
-        public_findings = [
-            item for item in report["blocking_findings"]
-            if item["file"] not in export_public_repo.BUSINESS_EXCLUSIONS
-        ]
-        self.assertEqual(public_findings, [], public_findings[:10])
+        with _tmpdir() as td:
+            exported = export_public_repo.export_public_repo(Path(td) / "public", strict_scan=True)
+            self.assertTrue(exported["ok"], exported)
+            self.assertEqual(exported["privacy_scan"]["blocking_findings"], [])
+            self.assertEqual(exported["privacy_scan"]["deferred_warnings"], [])
 
     def test_export_clean_overwrite_and_readme(self) -> None:
         with _tmpdir() as td:
@@ -741,7 +740,7 @@ class PrivacyAndExportTests(unittest.TestCase):
             readme = (target / "README.md").read_text(encoding="utf-8")
             self.assertIn("## English", readme)
             self.assertIn("## 简体中文", readme)
-            for rel in ("AGENTS.md", ".env.example", "core/paths.py", "templates/en/config.toml",
+            for rel in ("AGENTS.md", "templates/.env.example", "core/paths.py", "templates/en/config.toml",
                         "templates/zh-CN/config.toml", "locales/en/ui.toml", "locales/zh-CN/ui.toml",
                         "scripts/export_public_repo.py", "app/test_phase_a_foundation.py"):
                 self.assertTrue((target / rel).is_file(), rel)

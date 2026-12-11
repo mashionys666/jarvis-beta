@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -40,6 +39,7 @@ import jarvis_ctl  # noqa: E402
 from app.config import HudSettings, clamp_boss_view, format_wechat_body  # noqa: E402
 from app.memory_tree import MemoryTreeEngine  # noqa: E402
 from app.tools import render_tool_schema  # noqa: E402
+from core import proc as jarvis_proc
 from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
 from core.isolation_guard import Ring0IntegrityGuard  # noqa: E402
 from scripts import build_native_core  # noqa: E402
@@ -463,9 +463,10 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
 
     def test_jarvis_ctl_single_entrypoint_named_pipe_ipc_and_native_build_plan(self) -> None:
         # 1. Verify VBS compatibility shims all point to unified jarvis_ctl.py
-        for vbs_rel in ("打开全息总览.vbs", "app/wake_jarvis.vbs", "worker/start_worker.vbs"):
+        for vbs_rel in ("launchers/overview.vbs", "app/wake_jarvis.vbs", "worker/start_worker.vbs"):
             vbs_txt = (ROOT_DIR / vbs_rel).read_text(encoding="utf-8")
-            self.assertIn("jarvis_ctl.py", vbs_txt, f"{vbs_rel} did not delegate to jarvis_ctl.py!")
+            self.assertIn("launch.vbs", vbs_txt, vbs_rel)
+        self.assertIn("ROOT_DIR / JARVIS_CTL", (ROOT_DIR / "launchers/bootstrap.py").read_text(encoding="utf-8"))
 
         # 2. Verify jarvis_ctl.try_ipc_control_hud communicates over authenticated Win32 Named Pipe
         pipe_name = get_default_pipe_name(f"v1test-{os.getpid()}")
@@ -502,7 +503,7 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
             ["harden", "--json"],
             ["build", "--target", "doctor", "--json"],
         ):
-            proc = subprocess.run(
+            proc = jarvis_proc.run(
                 [sys.executable, str(ROOT_DIR / "jarvis_ctl.py"), *sub_args],
                 cwd=str(ROOT_DIR),
                 capture_output=True,

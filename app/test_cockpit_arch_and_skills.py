@@ -7,7 +7,6 @@ import http.cookiejar
 import json
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -22,6 +21,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app import brain_config  # noqa: E402
+from core import proc as jarvis_proc
 from core import arch_graph  # noqa: E402
 from core.arch_graph import (  # noqa: E402
     build_architecture_graph,
@@ -343,11 +343,11 @@ class TestGeneratedHtml(_OfflineBase):
                 self.assertIsNotNone(m)
                 js_p = Path(td) / f"{label}.js"
                 js_p.write_text(m.group(1), encoding="utf-8")
-                proc = subprocess.run([node, "--check", str(js_p)], capture_output=True, text=True)
+                proc = jarvis_proc.run([node, "--check", str(js_p)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 html_p = Path(td) / f"{label}.html"
                 html_p.write_text(doc, encoding="utf-8")
-                run = subprocess.run([node, str(harness), str(html_p)], capture_output=True, text=True, timeout=60)
+                run = jarvis_proc.run([node, str(harness), str(html_p)], capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 out = json.loads(run.stdout.strip().splitlines()[-1])
                 self.assertEqual(out["layers"], 6)

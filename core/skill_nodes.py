@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from core import proc as jarvis_proc
 from core.paths import ROOT_DIR, get_data_dir
 from core.settings import (
     PROXY_CLIENT_EXE_ALIASES,
@@ -538,7 +539,7 @@ def _run(cmd: list[str], timeout: float, cwd: Path | None = None) -> tuple[int, 
         kw: dict[str, Any] = {}
         if sys.platform == "win32":
             kw["creationflags"] = 0x08000000
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None, **kw)
+        p = jarvis_proc.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None, **kw)
         return p.returncode, (p.stdout or "").strip()
     except (OSError, subprocess.SubprocessError):
         return -1, ""

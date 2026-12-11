@@ -17,7 +17,6 @@ import hashlib
 import json
 import os
 import secrets
-import subprocess
 import sys
 import tempfile
 import time
@@ -35,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey 
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat  # noqa: E402
 
 import core.lineage as lineage  # noqa: E402
+from core import proc as jarvis_proc
 from core.ipc_bus import IpcAuthError, IpcBusClient, IpcBusServer, get_default_pipe_name  # noqa: E402
 from core.isolation_guard import (  # noqa: E402
     Ring0IntegrityGuard,
@@ -495,7 +495,7 @@ class TestSelfEvolveSandbox(unittest.TestCase):
         self._tmp.cleanup()
 
     def _git(self, *args: str) -> str:
-        r = subprocess.run(
+        r = jarvis_proc.run(
             ["git", *args],
             cwd=str(self.repo_dir),
             capture_output=True,

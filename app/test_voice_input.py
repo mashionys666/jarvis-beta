@@ -9,7 +9,6 @@ import math
 from pathlib import Path
 from queue import Queue
 import random
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -18,6 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from core import proc as jarvis_proc
 from app.voice import VoiceController
 
 try:
@@ -117,7 +117,7 @@ class InputEditingTests(unittest.TestCase):
             "app.voice.VoiceController(); "
             "assert not {'numpy', 'sounddevice', 'sherpa_onnx'}.intersection(sys.modules)"
         )
-        proc = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+        proc = jarvis_proc.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
                               capture_output=True, encoding="utf-8", timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 

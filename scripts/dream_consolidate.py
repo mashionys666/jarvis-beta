@@ -30,6 +30,7 @@ from app import game_guard  # noqa: E402
 from app.brain_config import _find_codex_cmd
 from app.http_providers import call_configured_text_brain_sync
 from app.policy import codex_windows_exec_args
+from core import proc as jarvis_proc
 from core.identity import get_agent_display_name
 from core.paths import get_blackbox_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
@@ -198,7 +199,7 @@ def _call_codex_read_only(command: list[str], prompt: str, *, timeout: float, se
     env = {name: value for name, value in os.environ.items()
            if name not in {"OPENAI_API_KEY", "OPENAI_BOUNTY_API_KEY"}}
     flags = ["--search"] if search else []
-    result = subprocess.run(
+    result = jarvis_proc.run(
         [*command, *flags, "exec", "--ephemeral", "-s", "read-only", "--skip-git-repo-check",
          *codex_windows_exec_args(), "-"],
         input=prompt, capture_output=True, cwd=ROOT_DIR, env=env, encoding="utf-8",

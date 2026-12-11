@@ -7,7 +7,6 @@ import io
 import json
 import os
 import secrets
-import subprocess
 import sys
 import tempfile
 import threading
@@ -21,6 +20,7 @@ from urllib.parse import urlsplit
 
 from app import tools
 from app.peer_bridge import PeerRelayClient, PeerRelayError
+from core import proc as jarvis_proc
 from core import cloud_standby_brain as brain
 from core.identity import ensure_agent_identity
 from core.peer_protocol import make_peer_card
@@ -412,7 +412,7 @@ class StandbyRelayTests(unittest.TestCase):
         env = {**os.environ, **_provider_env(), "JARVIS_DATA_DIR": str(self.desktop)}
 
         def cli(*args):
-            result = subprocess.run([sys.executable, "-X", "utf8", str(script), *args], cwd=self.root, env=env,
+            result = jarvis_proc.run([sys.executable, "-X", "utf8", str(script), *args], cwd=self.root, env=env,
                                     capture_output=True, encoding="utf-8", timeout=15, check=True)
             return json.loads(result.stdout)
 

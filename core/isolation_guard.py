@@ -37,6 +37,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from core import proc as jarvis_proc
 from core.lineage import dpapi_protect, dpapi_unprotect, verify_creator_code
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -425,7 +426,7 @@ def run_isolated_subprocess(
         extra_popen = {"creationflags": creationflags, "startupinfo": si}
 
     with WinJobProcessGuard() as job:
-        proc = subprocess.Popen(
+        proc = jarvis_proc.popen(
             list(cmd),
             cwd=str(workdir),
             env=env,
@@ -910,7 +911,7 @@ def provision_low_priv_agent_account(
     executed: list[str] = []
 
     # 1. 创建或更新本地标准用户（不加入 Administrators 组）
-    chk = subprocess.run(
+    chk = jarvis_proc.run(
         ["net", "user", username],
         capture_output=True,
         text=True,
@@ -921,7 +922,7 @@ def provision_low_priv_agent_account(
         if chk.returncode == 0
         else ["net", "user", username, random_pw, "/add", "/active:yes"]
     )
-    res_user = subprocess.run(
+    res_user = jarvis_proc.run(
         user_cmd,
         capture_output=True,
         text=True,
@@ -949,7 +950,7 @@ def provision_low_priv_agent_account(
             acl_cmds.append(["icacls", str(secret_path), "/deny", f"{username}:(F)"])
 
     for cmd in acl_cmds:
-        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags)
+        r = jarvis_proc.run(cmd, capture_output=True, text=True, creationflags=creationflags)
         if r.returncode != 0:
             return {
                 "ok": False,

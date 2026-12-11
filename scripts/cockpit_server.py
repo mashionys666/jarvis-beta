@@ -57,6 +57,7 @@ from app.brain_config import (  # noqa: E402
     update_dotenv_vars,
 )
 from app.config import ENV_FILE  # noqa: E402
+from core import proc as jarvis_proc
 from core.arch_graph import (  # noqa: E402
     build_architecture_graph,
     list_skills_safe,
@@ -282,7 +283,7 @@ def _run_codex_login(cmd: list[str], child_env: dict[str, str]) -> None:
             auth_url=url,
         )
 
-    st, msg = run_codex_oauth_login(subprocess.Popen, cmd, child_env, on_url=_on_url)
+    st, msg = run_codex_oauth_login(jarvis_proc.popen, cmd, child_env, on_url=_on_url)
     if (_OAUTH_FLOWS.get("codex") or {}).get("status") == "idle":
         return
     _set_oauth_flow("codex", st, msg, ok=(st == "done"))
@@ -296,10 +297,9 @@ def _run_agy_login(cmd: list[str], child_env: dict[str, str], *, just_installed:
     if sys.platform == "win32":
         si = subprocess.STARTUPINFO()
         si.lpTitle = "Google 账号登录 — 授权完成后关闭此窗口即可"
-        popen_kwargs["startupinfo"] = si
-        popen_kwargs["creationflags"] = CREATE_NEW_CONSOLE
+        popen_kwargs.update(startupinfo=si, creationflags=CREATE_NEW_CONSOLE)
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = jarvis_proc.popen(cmd, visible=True, **popen_kwargs)  # Interactive Antigravity sign-in.
     register_oauth_proc("agy", proc)
     try:
         proc.wait(timeout=600.0)
@@ -494,7 +494,7 @@ def sync_domestic_to_ecs(*, env_path: Path = ENV_FILE, lang: str | None = None) 
     ).encode("utf-8")
 
     try:
-        proc = subprocess.run(
+        proc = jarvis_proc.run(
             ssh_cmd,
             input=stdin_payload,
             capture_output=True,
