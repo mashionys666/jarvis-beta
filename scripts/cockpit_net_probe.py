@@ -96,10 +96,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _http_probe(url, *, method="GET", proxy_url=None, headers=None, read_json=False):
+def _http_probe(url, *, method="GET", proxy_url=None, headers=None, read_json=False, data=None):
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect())
-    request = urllib.request.Request(url, headers=headers or {}, method=method)
+    request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with opener.open(request, timeout=_TIMEOUT) as response:
             payload = None
@@ -240,7 +240,7 @@ def _peer_check(data_dir, env_path):
             else:
                 return _check(
                     "peer", label, "fail", "中继端口 18443 当前使用 HTTP",
-                    ["请在「身份与互联」中将中继地址的 https:// 改为 http://。"],
+                    ["请核对 HTTPS 监听端口和证书。不要通过明文 HTTP 发送令牌。"],
                     issue="tls_mismatch",
                 )
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
@@ -261,11 +261,54 @@ def _peer_check(data_dir, env_path):
     except (TypeError, ValueError, OverflowError, AttributeError, OSError):
         pass
     if 200 <= status < 300:
-        return _check("peer", label, "ok", "中继健康检查通过", http_status=status)
+        from core import secure_relay
+        from core.identity import get_identity_data_dir
+        from core.peer_crypto import normalize_relay_box_public_key
+
+        try:
+            code, _, hello = _http_probe(url + secure_relay.HELLO, method="POST", data=b"{}",
+                                         headers={"Content-Type": "application/json"}, read_json=True)
+            if (code != 200 or not isinstance(hello, dict) or hello.get("ok") is not True
+                    or hello.get("v") != secure_relay.VERSION):
+                return _check("peer", label, "fail", "中继可达，但加密协议未就绪",
+                              ["请核对云端版本与反向代理配置。"], issue="relay_version", http_status=code)
+            public = normalize_relay_box_public_key(hello["public"])
+            pin = secure_relay.pinned_key(url, get_identity_data_dir(data_dir))
+            if pin and pin != public:
+                return _check("peer", label, "fail", "中继公钥与本机记录不一致",
+                              ["请通过可信渠道复核公钥。"], issue="relay_identity")
+            if not pin and not secure_relay.trusted_bootstrap(url):
+                return _check("peer", label, "fail", "首次连接需通过 HTTPS 或预先核实公钥",
+                              issue="relay_untrusted")
+        except (OSError, ValueError, http.client.HTTPException, KeyError, TypeError):
+            return _check("peer", label, "fail", "加密中继握手失败", issue="relay_handshake")
+        return _check("peer", label, "ok", "中继支持加密协议，尚未验证消息投递", http_status=status)
     return _check(
         "peer", label, "warn", f"中继可达 · 健康检查返回 HTTP {status}",
         ["请确认中继服务和地址配置。"], http_status=status,
     )
+
+
+def _delivery_checks(env_path):
+    """Configuration checks only. Never send a test notification or an authentication token."""
+    from core.settings import get_cloud_base_url, get_setting
+
+    for key, title, url in [
+        ("wake", "远程唤醒", get_cloud_base_url(env_file=env_path)),
+        ("wecom_proxy", "微信主动推送代理", get_setting("WECOM_PROXY_URL", env_file=env_path)),
+    ]:
+        if not url:
+            continue
+        try:
+            parts = urlsplit(url)
+            tls = parts.scheme == "https" and bool(parts.hostname)
+        except ValueError:
+            tls = False
+        if not tls:
+            yield _check(key, title, "fail", "该通道已停用，令牌只能通过 HTTPS 发送",
+                         ["请配置可信 HTTPS 服务地址并核对证书。"], issue="https_required")
+        else:
+            yield _check(key, title, "skipped", "已配置 HTTPS，未发送真实请求")
 
 
 def run_environment_and_network_probe(*, target: str = "all", env_path=None, config_path=None, data_dir=None) -> dict:
@@ -302,6 +345,7 @@ def run_environment_and_network_probe(*, target: str = "all", env_path=None, con
                 ))
         if target in ("all", "peer"):
             jobs.append(pool.submit(_peer_check, data_dir, env_path))
+            checks.extend(_delivery_checks(env_path))
         if target in ("all", "local"):
             checks.extend(_local_checks(data_dir, proxy_url))
         checks.extend(job.result() for job in jobs)

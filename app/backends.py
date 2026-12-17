@@ -71,7 +71,8 @@ from app.policy import (  # noqa: E402
     format_butler_convergence_fallback,
     format_orchestra_blackbox_detail,
 )
-from app import memory_tree, session_ctl  # noqa: E402
+from app import desktop_actions, memory_tree, session_ctl  # noqa: E402
+from app.api_tool_loop import TurnHandle  # noqa: E402
 from app.brain_config import CustomApiRunner, _find_codex_cmd, get_brain_config  # noqa: E402,F401
 from app.router import (  # noqa: E402
     domestic_model_label,
@@ -103,7 +104,7 @@ from app.style.policy import is_hint_opt_out, maybe_consume_hint, resolve_turn_s
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
-from core.paths import require_plain_path, safe_project_workspace_dirs  # noqa: E402
+from core.paths import installed_state_dir, require_plain_path, safe_project_workspace_dirs  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
 from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
@@ -129,7 +130,7 @@ from app.orchestrator_helpers import (  # noqa: E402
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner  # noqa: E402
 
 
-DEFERRED_MAINT_FILE = ROOT_DIR / "memory" / ".deferred_maint.json"
+DEFERRED_MAINT_FILE = installed_state_dir(ROOT_DIR) / "memory" / ".deferred_maint.json"
 
 CREATE_NO_WINDOW = 0x08000000
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
@@ -254,23 +255,12 @@ class SessionOrchestrator(_OrchestratorExecution):
     def _sync_cloud_context_blocking(self, *, timeout: float = 3.0) -> int:
         if not self._enable_cloud_sync:
             return 0
-        base, tok = self._resolve_cloud_sync_endpoint()
-        if not base or not tok:
-            return 0
         try:
+            from app.peer_bridge import PeerRelayClient
             ledger = self._ensure_ledger()
-            snap = ledger.export_cloud_snapshot(max_recent_tokens=4000)
-            snap["pull_since_ts"] = float(self._cloud_pull_since_ts)
-            body = json.dumps(snap, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(
-                f"{base}/context/sync",
-                data=body,
-                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-                method="POST",
+            data = PeerRelayClient().post(
+                "/api/diplomat/primary/context", {"since": float(self._cloud_pull_since_ts)}, timeout=timeout,
             )
-            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with direct.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
             ecs_turns = data.get("ecs_turns") if isinstance(data, dict) else None
             inserted = 0
             if isinstance(ecs_turns, list) and ecs_turns:
@@ -311,6 +301,8 @@ class SessionOrchestrator(_OrchestratorExecution):
         base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
         model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
         if api_key:
+            from core.api_catalog import chat_options, resolve_model
+            model = resolve_model(base, model, api_key)
             sys_p = (
                 "你是对话工作记忆压缩器。请把【已有工作记忆】和【新增完整对话】整合成一份 ≤1200 字的高密度工作记忆卡：\n"
                 "1. 保留进行中的话题与上下文脉络；2. 精确保留所有数字、日期、文件名、端口、技术决定与承诺（严禁模糊）；"
@@ -320,6 +312,7 @@ class SessionOrchestrator(_OrchestratorExecution):
             payload = {
                 "model": model,
                 "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
+                **chat_options(base, model),
                 "temperature": 0.2,
             }
             req = urllib.request.Request(
@@ -352,24 +345,26 @@ class SessionOrchestrator(_OrchestratorExecution):
         self._compacting_slots.add(slot_key)
         try:
             ledger = self._ensure_ledger()
-            wm = ledger.get_working_memory()
-            covered = int(wm.get("covered_until_seq") or 0)
-            new_turns = ledger.get_turns_since(covered, limit=80)
+            state = ledger.compaction_state(channel, family)
+            new_turns = ledger.get_turns_since(state.covered, limit=80)
             if not new_turns:
                 ledger.clear_session(channel, family)
                 return False
             summary = await asyncio.to_thread(
                 self._summarize_for_working_memory_sync,
-                str(wm.get("summary_text") or ""),
+                state.previous,
                 new_turns,
             )
             max_seq = int(new_turns[-1]["seq"])
-            ledger.save_working_memory(summary, max_seq)
-            ledger.clear_session(channel, family)
             ch = self._channels.get(channel)
+            if ch is not None and ch.pending_ledger_reset:
+                return False
+            if not ledger.finish_compaction(channel, family, state, summary, max_seq):
+                return False
             if ch is not None:
                 agy_runner = ch.runners.get("agy")
-                if isinstance(agy_runner, AgyRunner) and agy_runner._model_family == family:
+                if (isinstance(agy_runner, AgyRunner) and agy_runner._model_family == family
+                        and agy_runner._conversation_id == state.session["conversation_id"]):
                     await agy_runner.destroy("上下文超预算后台压缩双缓冲换气")
             append_blackbox(
                 f"上下文双缓冲异步换气 [{slot_key}]",
@@ -465,10 +460,8 @@ class SessionOrchestrator(_OrchestratorExecution):
 
     def _emit_mode(self, mode: str) -> None:
         if self._on_mode_change:
-            try:
+            with suppress(Exception):
                 self._on_mode_change(mode)
-            except Exception:
-                pass
 
     def _emit_progress(self, text: str) -> None:
         if self._on_progress is not None:
@@ -479,10 +472,8 @@ class SessionOrchestrator(_OrchestratorExecution):
 
     def _emit_busy(self, busy: bool) -> None:
         if self._on_busy_change:
-            try:
+            with suppress(Exception):
                 self._on_busy_change(busy)
-            except Exception:
-                pass
 
     def _any_alive(self) -> bool:
         return any(ch.any_alive() for ch in self._channels.values())
@@ -557,6 +548,12 @@ class SessionOrchestrator(_OrchestratorExecution):
             ch.pending_ledger_reset = False
 
     async def _destroy_channel(self, ch: _ChannelState, reason: str, sweep_done: bool = True) -> None:
+        if ch.name == "desktop":
+            base = self._journal_data_dir()
+            with suppress(OSError, ValueError):
+                clear_task_checkpoint(data_dir=base)
+            await asyncio.to_thread(desktop_actions.retire_recovery, base)
+            ch.unresolved_action = None
         ch.clear_routing_context()
         ch.advance_topic()
         ch.pending_diplomat = None
@@ -819,27 +816,6 @@ class SessionOrchestrator(_OrchestratorExecution):
         label = {"auto": "AUTO 智能调度", "gemini": "Gemini", "claude": "Claude Opus", "gpt": "GPT 5x"}[mode]
         self._emit_status(f"在线 · {label}")  # _emit_status 统一本地化（en: Online · AUTO Smart Routing）
 
-    def submit(
-        self,
-        user_text: str,
-        on_done: Callable[[str], None],
-        on_error: Callable[[str], None],
-        attachments: list[Path] | None = None,
-        channel: str = "desktop",
-        *,
-        voice_without_transcript: bool = False,
-        scope_prompt: str | None = None,
-        project_dirs: Sequence[str | Path] = (),
-        background_plan: bool = False,
-    ) -> None:
-        if background_plan:
-            turn = self._run_scheduled_turn(user_text, lambda reply: on_done(finalize_channel_delivery(reply, channel=channel, data_dir=self._journal_data_dir(), scheduled_prompt=user_text)), on_error, channel)
-        else:
-            turn = self._handle_submit(user_text, on_done, on_error, attachments or [], channel=channel,
-                                       voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
-                                       project_dirs=tuple(project_dirs))
-        asyncio.run_coroutine_threadsafe(turn, self._loop)
-
     def reset_now(
         self,
         reason: str = "手动触发新话题",
@@ -852,42 +828,12 @@ class SessionOrchestrator(_OrchestratorExecution):
                 assert ch.lock is not None
                 async with ch.lock:
                     await self._destroy_channel(ch, reason, sweep_done=True)
-                    if ch.name == "desktop":
-                        with suppress(OSError, ValueError):
-                            clear_task_checkpoint(data_dir=self._journal_data_dir())
                     ch.last_active = time.monotonic()
             self._emit_status(f"新会话 · {self._mode.upper()}")
             if on_done:
                 on_done(format_reset_reply())
 
         asyncio.run_coroutine_threadsafe(_do_reset(), self._loop)
-
-    async def _apply_inner_session_ctl(self, ch: _ChannelState, ctl: dict[str, str | None]) -> None:
-        """执行内层大脑通过 `session_ctl` 或 `[SESSION_CTL:...]` 提交的受控状态切换。"""
-        act = str(ctl.get("action") or "")
-        if act == "reset_topic":
-            await self._destroy_channel(ch, "内层大脑 session_ctl：新话题翻篇", sweep_done=True)
-            return
-
-        if act == "set_mode":
-            ch.clear_routing_context()
-            target_m = str(ctl.get("mode") or "auto").strip().lower()
-            target_e = ctl.get("effort")
-            if target_m == "auto":
-                ch.sticky_mode = None
-                ch.sticky_high_tier = False
-                ch.sticky_effort = "low" if str(target_e or "").strip().lower() == "low" else None
-                if ch.name == "desktop":
-                    self._mode = "auto"
-                    self._emit_mode("auto")
-            else:
-                ch.sticky_mode = target_m
-                ch.sticky_effort = str(target_e).lower() if target_e else None
-                ch.sticky_high_tier = ch.sticky_effort in ("high", "xhigh")
-                hud_m = "claude" if target_m == "sonnet" else target_m
-                if ch.name == "desktop" and hud_m in VALID_MODES:
-                    self._mode = hud_m
-                    self._emit_mode(hud_m)
 
     async def _handle_submit(
         self,
@@ -897,6 +843,8 @@ class SessionOrchestrator(_OrchestratorExecution):
         attachments: list[Path] | None = None,
         channel: str = "desktop",
         *,
+        on_partial: Callable[[str], None] | None = None,
+        stop: TurnHandle | None = None,
         voice_without_transcript: bool = False,
         scope_prompt: str | None = None,
         project_dirs: Sequence[str | Path] = (),
@@ -910,8 +858,11 @@ class SessionOrchestrator(_OrchestratorExecution):
         ch = self._get_channel(channel)
         assert ch.lock is not None
         async with ch.lock:
+            if stop:
+                stop.admitted()
             ch.busy = True
             self._emit_busy(True)
+            actions = action_token = None
             try:
                 user_utterance = _strip_system_wrapper(text)
                 scope_prompt = user_utterance if scope_prompt is None else scope_prompt
@@ -928,6 +879,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 tainted_turn = ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
+                if ch.name == "desktop" and not attachments and not tainted_turn:
+                    local = await desktop_actions.local_reply(self._journal_data_dir(), raw_text, original_user_text,
+                                                              control_text, wrapped=wrapper_prefix, projects=project_dirs)
+                    if local is not None:
+                        return on_done(local)
                 if is_hint_opt_out(control_text) and control_text.strip() == original_user_text.strip():
                     maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
                     return on_done(_l("已关闭小提示。", "Hints are off."))
@@ -1000,9 +956,16 @@ class SessionOrchestrator(_OrchestratorExecution):
                     ch.name == "desktop" and not attachments and not project_dirs and not tainted_turn
                     and re.fullmatch(r"(?:继续|接着做|continue|resume)[。！.!]?", user_utterance, re.IGNORECASE)
                 ):
+                    base = self._journal_data_dir()
+                    saved = load_task_checkpoint(data_dir=base)
+                    receipt = await asyncio.to_thread(
+                        desktop_actions.resume, base, get_lang(base), ch.unresolved_action, saved, not ch.turn_count,
+                    )
+                    if receipt:
+                        return on_done(receipt)
                     game_state = is_fullscreen_or_game_active()
                     if not game_state[0]:
-                        checkpoint = load_task_checkpoint(data_dir=self._journal_data_dir())
+                        checkpoint = saved
                 standalone_target, standalone_eff = (
                     parse_standalone_switch(control_text) if not attachments else (None, None)
                 )
@@ -1033,6 +996,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     previous = ch.last_route
                     intent = await asyncio.to_thread(
                         classify_turn_intent, user_utterance,
+                        desktop_turn=ch.name == "desktop",
                         current_mode=ch.sticky_mode or self._mode,
                         last_route_summary=(
                             {"model": previous.model, "slot": ch.last_slot, "effort": previous.effort}
@@ -1049,9 +1013,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                     if raw_reset:
                         reset_remainder = raw_remainder
                     await self._destroy_channel(ch, "用户指令：新话题/重开窗口", sweep_done=True)
-                    if ch.name == "desktop":
-                        with suppress(OSError, ValueError):
-                            clear_task_checkpoint(data_dir=self._journal_data_dir())
                     ch.last_active = time.monotonic()
                     if not reset_remainder and not attachments:
                         cur_lbl = get_mode_label(ch.sticky_mode or self._mode)
@@ -1242,6 +1203,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                             on_done(format_switch_reply(force_once_mode, force_once_effort))
                             return
 
+                previous_dirs = ch.active_project_dirs
                 if ch.name == "desktop":
                     requested_dirs = extract_project_dirs_from_prompt(scope_prompt, project_dirs)
                     if requested_dirs:
@@ -1336,8 +1298,13 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 t0 = time.monotonic()
                 initial_tag = ""
+                was_interrupted = ch.last_turn_interrupted
                 ch.last_turn_interrupted = False
                 style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir(), session=ch, may_rewrite=not (tainted_turn or game_active or diplomatic))
+                if ch.name == "desktop":
+                    actions = desktop_actions.DesktopTurn(self._journal_data_dir(), supervised=True)
+                    actions.lang = get_lang(actions.base)
+                    action_token = desktop_actions.CURRENT.set(actions)
                 execution_options = {
                     "style_policy": style_policy,
                     "scope_prompt": scope_prompt,
@@ -1348,6 +1315,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                     "tainted": tainted_turn or checkpoint is not None or isinstance(diplomatic, GenerationPlan),
                     "checkpoint_allowed": not isinstance(diplomatic, GenerationPlan),
                 }
+                if stop and not (diplomatic or checkpoint or voice_without_transcript):
+                    execution_options["stop"] = stop
+                if on_partial and not (diplomatic or voice_without_transcript):
+                    execution_options["on_partial"] = on_partial
                 try:
                     full_reply, actual_route = await self._execute_with_fallback(
                         ch,
@@ -1361,7 +1332,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                     )
                     initial_tag = actual_route.tag
                     # 若极速模型自判难度超标输出 [ESCALATE:...]，跨模式通用拦截并同族无感升档重算
-                    esc_m = ESCALATE_RE.search(full_reply) if (not game_active and actual_route.provider != "domestic") else None
+                    esc_m = ESCALATE_RE.search(full_reply) if (
+                        not game_active and actual_route.provider != "domestic"
+                        and (not actions or actions.can_escalate(actual_route.provider, full_reply))
+                    ) else None
                     if esc_m and len(full_reply.strip()) < 100:
                         esc_target = esc_m.group(1).lower()
                         esc_route = build_escalated_route(
@@ -1373,6 +1347,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                             or esc_route.model != actual_route.model
                             or esc_route.effort != actual_route.effort
                         ):
+                            if actions and actions.cli_pending:
+                                await asyncio.to_thread(actions.rejected)
                             append_blackbox(
                                 "极速模型自主请求升档",
                                 f"- mode: `{effective_mode}` | from: `{actual_route.tag}` -> to: `{esc_route.tag}` (`{esc_target}`)",
@@ -1395,9 +1371,9 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                     # 零裸漏兜底：严禁任何 [ESCALATE:...] 内部暗号暴露给用户
                     if ESCALATE_INLINE_RE.search(full_reply):
-                        cleaned_reply = _strip_escalate_tags(full_reply)
-                        if cleaned_reply:
-                            full_reply = cleaned_reply
+                        cleaned_reply = desktop_actions.require_cli_reply(actions, _strip_escalate_tags(full_reply))
+                        if cleaned_reply or (actions and actions.rows):
+                            full_reply = cleaned_reply or actions.summary()
                         else:
                             append_blackbox("拦截未消费的 ESCALATE 暗号并强制直答", f"- route: `{actual_route.tag}`")
                             forced_prompt = f"{text}\n（系统强制要求：当前通道无法再升档，严禁输出任何 [ESCALATE:...] 内部标签，请立刻直接用中文回答老板。）"
@@ -1415,6 +1391,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                             if not full_reply:
                                 full_reply = f"收到，{get_owner_title(self._journal_data_dir())}，请发具体文件或补充要求，我直接为您处理。"
                 except (Exception, asyncio.CancelledError):
+                    if stop and stop.stopped:
+                        ch.last_turn_interrupted = was_interrupted
+                        ch.active_project_dirs = previous_dirs
+                        # A later "send that file" must not select an abandoned attachment.
+                        ch.recent_attachments = [(ts, p) for ts, p in ch.recent_attachments if ts != now_att]
                     if self._ring0_guard is not None:
                         try:
                             self._ring0_guard.verify_and_restore(restore=True)
@@ -1548,11 +1529,21 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if isinstance(diplomatic, GenerationPlan):
                     on_done(finish_generation(ch, diplomatic, full_reply))
                 else:
-                    on_done(finalize_channel_delivery(
-                        full_reply, style_policy=style_policy, channel=ch.name, data_dir=self._journal_data_dir(),
+                    on_done(desktop_actions.deliver(
+                        actions, full_reply, finalize_channel_delivery,
+                        style_policy=style_policy, channel=ch.name, data_dir=self._journal_data_dir(),
                         disclosure=disclosure_line, provenance=provenance_line if ch.name == "mobile" else "",
                     ))
+                    if actions and not actions.uncertain and not ch.last_turn_interrupted and not touched_core:
+                        await asyncio.to_thread(actions.returned)
 
+            except desktop_actions.NoAnswer:
+                # Keep a partial response out of the transcript, style pass and session controls.
+                session_ctl.consume_pending_session_ctl(channel=ch.name)
+                ch.last_turn_interrupted = True
+                if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
+                    return on_done(_l("已恢复受保护文件，请检查其他操作结果。", "Protected files restored. Check other actions."))
+                on_done(await asyncio.to_thread(actions.interrupted))
             except BrainNotReadyError as exc:
                 append_blackbox(f"大脑未点火引导 [{ch.name}]", "- core.brain 未点亮：已引导用户前往驾驶舱完成「管家激活」")
                 self._emit_status("待机 · 大脑未点火", channel=ch.name)
@@ -1563,6 +1554,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                 self._emit_status("执行异常", channel=ch.name)
                 on_error(clamp_boss_view(err_msg, 5))
             finally:
+                if action_token is not None:
+                    actions.closed = True
+                    if not (stop and stop.stopped):
+                        ch.unresolved_action = actions.resume_key()
+                    desktop_actions.CURRENT.reset(action_token)
                 ch.busy = False
                 self._emit_busy(self._any_busy())
 

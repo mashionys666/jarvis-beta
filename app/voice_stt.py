@@ -106,7 +106,10 @@ def load_corrections(data_dir: Path, persona_name: str | None = None) -> dict[st
         mapping = {}
     present = {key.casefold() for key in mapping}
     merged = {key: value for key, value in seeds.items() if key.casefold() not in present} | mapping
-    folded_names = {key.casefold() for key in merged if any(_latin_edge(ch) for ch in key)}
+    # A user-entered acronym can also be an ordinary word ("US" vs "us").
+    # Active names still match dictation regardless of their capitalization.
+    folded_names = {key.casefold() for key in seeds.keys() | mapping.keys()
+                    if (key in seeds or not key.isupper()) and any(_latin_edge(ch) for ch in key)}
     return _VoiceCorrections(merged, folded_names)
 
 

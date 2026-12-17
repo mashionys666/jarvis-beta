@@ -152,7 +152,7 @@ class SpecialDatesTests(unittest.TestCase):
         for name in ("special_dates.json", ".special_dates_state.json"):
             for prefix in ("memory/", "app/", ""):
                 self.assertTrue(_skip(prefix + name))
-        self.assertIn("memory/special_dates.json", heartbeat.SYNC_ALLOWLIST)
+        self.assertFalse(hasattr(heartbeat, "SYNC_ALLOWLIST"))
 
     def test_heartbeat_and_desktop_share_a_delivery_claim(self):
         now = datetime(2027, 6, 18, 8, 36)

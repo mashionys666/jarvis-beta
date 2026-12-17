@@ -444,6 +444,13 @@ def _resolve_proxy_dict(
     return None
 
 
+class _NoModelRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is not permission to send a provider credential to a new endpoint."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _post_json_with_proxy_compat(
     url: str,
     headers: dict[str, str],
@@ -462,15 +469,15 @@ def _post_json_with_proxy_compat(
     opener_candidates: list[urllib.request.OpenerDirector] = []
     if proxies is not None:
         opener_candidates.append(
-            urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+            urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoModelRedirect())
         )
         if proxies:
             # Fallback to direct if local proxy port is closed
             opener_candidates.append(
-                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoModelRedirect())
             )
     else:
-        opener_candidates.append(urllib.request.build_opener())
+        opener_candidates.append(urllib.request.build_opener(_NoModelRedirect()))
 
     last_net_err: Exception | None = None
     for idx, opener in enumerate(opener_candidates):
@@ -960,6 +967,10 @@ class DomesticChatTransport:
             raise WatergateUnavailable("Missing DOMESTIC_API_KEY", provider="domestic")
 
         eff_model = (model or src.get("DOMESTIC_MODEL") or "deepseek-chat").strip()
+        from core.api_catalog import chat_options, resolve_model
+        url = self._resolve_endpoint()
+        reasoning = eff_model == "deepseek-reasoner"
+        eff_model = resolve_model(url.removesuffix("/chat/completions"), eff_model, key)
         sys_msg = system_instruction.strip()
         if contract is not None:
             schema_hint = json.dumps(contract.schema, ensure_ascii=False)
@@ -978,6 +989,7 @@ class DomesticChatTransport:
             "messages": messages,
             "temperature": float(temperature),
             "max_tokens": max(64, int(max_output_tokens)),
+            **chat_options(url, eff_model, reasoning=reasoning),
         }
         if contract is not None:
             payload["response_format"] = {"type": "json_object"}
@@ -987,7 +999,6 @@ class DomesticChatTransport:
             "Authorization": f"Bearer {key}",
             "User-Agent": "JarvisCore/1.0",
         }
-        url = self._resolve_endpoint()
         t0 = time.perf_counter()
         resp_data = _post_json_with_proxy_compat(
             url,

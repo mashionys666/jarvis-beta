@@ -470,7 +470,7 @@ class Win32HudTests(unittest.TestCase):
         self.enterContext(mock.patch.multiple(
             jarvis_hud, SessionOrchestrator=mock.Mock(), LocalWakeServer=mock.Mock(), _Win32TrayIcon=mock.Mock(),
             should_start_mobile_gateway=mock.Mock(return_value=False),
-            should_start_memory_sync=mock.Mock(return_value=False), capture_foreground_context=mock.Mock(),
+            capture_foreground_context=mock.Mock(),
             _is_test_runtime=mock.Mock(return_value=True), build_eq_greeting=mock.Mock(return_value=("Hello", "")),
             get_lang=mock.Mock(return_value="en"), force_foreground=mock.Mock(), _trim_working_set=mock.Mock(),
         ))
@@ -587,10 +587,14 @@ class Win32HudTests(unittest.TestCase):
                 self.assertEqual(entry.get("1.0", "end-1c"), placeholder)
                 self.assertEqual(entry.cget("wrap"), "none")
                 self.assertEqual(entry.cget("height"), 1)
-                for widget in (hud.prompt_glyph, hud.btn_send):
-                    center = widget.winfo_rooty() + widget.winfo_height() / 2
-                    entry_center = entry.winfo_rooty() + entry.winfo_height() / 2
-                    self.assertAlmostEqual(center, entry_center, delta=1)
+                def center(widget):
+                    return widget.winfo_rooty() + widget.winfo_height() / 2
+
+                self.assertAlmostEqual(center(hud.prompt_glyph), center(entry), delta=1)
+                self.assertGreater(hud.btn_send.winfo_rooty(), entry.winfo_rooty() + entry.winfo_height())
+                self.assertAlmostEqual(center(hud.btn_send), center(hud.btn_attach), delta=1)
+                self.assertLess(hud.btn_send.winfo_rooty() + hud.btn_send.winfo_height(),
+                                hud.dock_canvas.winfo_rooty() + single_line_dock)
 
                 entry.event_generate("<FocusIn>")
                 self.assertFalse(hud._placeholder_active)
@@ -644,7 +648,12 @@ class Win32HudTests(unittest.TestCase):
         for color in {str(color).upper() for color in colors} - {"", "#010203"}:
             with self.subTest(color=color):
                 red, green, blue = widget.winfo_rgb(color)
-                self.assertGreaterEqual(red, max(green, blue))
+                # Ink-violet surfaces are intentional. Only these specific
+                # backgrounds may be cool, never the standard blue palette.
+                if color in {"#15131D", "#16121B", "#1B1824"}:
+                    self.assertLess(max(red, green, blue), 40 * 257)
+                else:
+                    self.assertGreaterEqual(red, max(green, blue))
 
     def _canvas_colors(self, canvas):
         return [canvas.cget("background")] + [
@@ -726,7 +735,14 @@ class Win32HudTests(unittest.TestCase):
             orb.render_and_blit(0.1, 0.3, 0.6, True, blend, 1.0)
             blue, green, red, alpha = np.moveaxis(orb._out_bgra, -1, 0)
             self.assertTrue(np.all(alpha[disk] >= 2))
-            self.assertTrue(np.all(red >= np.maximum(green, blue)))
+            lit = (alpha > 60) & (np.maximum(red, blue) > 70)
+            self.assertTrue(lit.any())
+            self.assertGreater(np.mean(red[lit] >= np.maximum(green[lit], blue[lit])), .80)
+            # Voice keeps the original warm palette. The desktop mesh can
+            # have lilac highlights but must never pick up standard cyan.
+            self.assertFalse(np.any(lit & (green > red) & (blue > red)))
+            if blend == 1.0:
+                self.assertTrue(np.all(red >= np.maximum(green, blue)))
             self.assertGreater(int(red.max()), 100)
 
     def test_sovereign_tray_icon_and_default_item_toggle(self):

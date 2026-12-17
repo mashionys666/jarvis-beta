@@ -221,20 +221,21 @@ class TenantPushTests(LocalFixture):
         )
         self.addCleanup(hub.close)
         path = "/api/tenant/push"
-        body = canonical_json({"title": "今日计划", "body": "内容" * 500})
+        from app.relay_test_support import relay_wire
+        body, decode = relay_wire(hub, path, {"title": "今日计划", "body": "内容" * 500}, self.data / "tenant")
 
         def dispatch(headers, payload=body):
             handler = SimpleNamespace(path=path, headers={"Content-Length": str(len(payload)), **headers},
                                       rfile=io.BytesIO(payload), _send_json=mock.Mock())
             self.assertTrue(hub.dispatch(handler, "POST", path))
-            return handler._send_json.call_args.args
+            return decode(*handler._send_json.call_args.args)
 
         def signed(directory="tenant"):
             return sign_peer_http_request("POST", path, body, data_dir=self.data / directory)
 
         with mock.patch.object(cloud_peer_hub.sqlite3, "connect", side_effect=AssertionError("Unexpected SQLite access")):
-            self.assertEqual(dispatch({})[0], 403)
-            self.assertEqual(dispatch(signed("primary"))[0], 403)
+            self.assertEqual(dispatch({})[0], 400)
+            self.assertEqual(dispatch(signed("primary"))[0], 400)
             self.assertEqual(dispatch(signed(), b"x" * 16385)[0], 413)
             nonce = signed()
             self.assertEqual(dispatch(nonce), (200, {"ok": True, "pushed": True}))
@@ -285,7 +286,7 @@ class PlanTests(LocalFixture):
               mock.patch("scripts.notify_wechat.send_wechat") as push):
             for _ in range(2):
                 plan_scheduler.tick_local_plans(orch, lambda: False, now=now)
-            reminders.assert_called_with(notify=True)
+            self.assertEqual(reminders.call_args_list, [mock.call(now=now, notify=True)] * 2)
             push.assert_called_once_with("硬件案例", content)
         self.assertEqual(orch.submit.call_args.kwargs, {"channel": "mobile", "background_plan": True})
         plan, = cron_plans.list_plans()

@@ -308,7 +308,7 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
                 finally:
                     orch.shutdown()
 
-    def test_cloud_edge_context_sync_roundtrip(self) -> None:
+    def test_plaintext_context_sync_requires_upgrade(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             cache_f = td_path / ".cloud_cache.json"
@@ -326,11 +326,7 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
             )
             ledger.save_working_memory("当前正在修改系统架构设计文档第三节。", covered_until_seq=1)
 
-            with (
-                mock.patch.object(cloud_node, "CLOUD_CONTEXT_CACHE_FILE", cache_f),
-                mock.patch.object(cloud_node, "CLOUD_ECS_TURNS_FILE", ecs_f),
-            ):
-                cloud_node._append_ecs_turn("手机离线问了云端一个编号3344", "云端DeepSeek记住3344", "deepseek-chat")
+            with mock.patch.object(cloud_node, "_primary_vault", return_value=None):
                 handler_cls = cloud_node.make_cloud_handler("sync-tok", cloud_node._RateGuard())
                 srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
                 port = srv.server_address[1]
@@ -348,17 +344,12 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
                         method="POST",
                     )
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    with opener.open(req, timeout=5.0) as resp:
-                        body = json.loads(resp.read().decode("utf-8"))
-                    self.assertTrue(body.get("ok"))
-                    inserted = ledger.merge_cloud_turns(body.get("ecs_turns") or [])
-                    self.assertEqual(inserted, 1)
-
-                    delta_txt, _ = ledger.build_delta_context("mobile", "gemini", max_tokens=4000)
-                    self.assertIn("3344", delta_txt)
-                    self.assertIn("云端 DeepSeek", delta_txt)
-                    cached = json.loads(cache_f.read_text(encoding="utf-8"))
-                    self.assertIn("系统架构设计文档第三节", cached["working_memory"])
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        opener.open(req, timeout=5.0)
+                    with denied.exception as response:
+                        self.assertEqual(response.status, 426)
+                        self.assertIn("v2", json.loads(response.read())["error"])
+                    self.assertFalse(cache_f.exists())
                 finally:
                     srv.shutdown()
                     srv.server_close()

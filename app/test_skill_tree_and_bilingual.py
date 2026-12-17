@@ -127,12 +127,14 @@ class IsolatedCase(unittest.TestCase):
             f"MAIL_AUTH_CODE={_MAIL_PASS}\n"
             "WECOM_CORP_ID=ww123456\n"
             "WECOM_AGENT_ID=1000002\n"
+            "WECOM_TO_USER=owner\n"
             f"WECOM_SECRET={_WECOM_SECRET}\n"
             "WECOM_CALLBACK_TOKEN=cbtoken123\n"
             f"WECOM_ENCODING_AES_KEY={_AES_KEY}\n"
             "FEISHU_APP_ID=cli_test123\n"
             f"FEISHU_APP_SECRET={_FEISHU_SECRET}\n"
             "JARVIS_CLOUD_HOST=relay.example.com\n"
+            "JARVIS_CLOUD_SCHEME=https\n"
             f"JARVIS_SSH_KEY_PATH={key_file}\n"
             f"JARVIS_MOBILE_TOKEN={_MOBILE_TOKEN}\n"
             f"WORKER_CONTROL_TOKEN={_WORKER_TOKEN}\n"
@@ -965,11 +967,11 @@ class HudBilingualTests(IsolatedCase):
         hud.btn_hide.configure.assert_called_with(text="Hide")
         hud.btn_quit.configure.assert_called_with(text="Quit ×")
         hud._tray.set_tooltip.assert_called_with("Atlas · Online")
-        self.assertEqual(hud._status_text, "AUTO · Online")
+        self.assertEqual(hud._status_text, "AUTO · Configured")
         hud.apply_language("zh-CN")
         hud.btn_send.configure.assert_called_with(text="发送 ↵")
         hud._tray.set_tooltip.assert_called_with("Atlas · 在线")
-        self.assertEqual(hud._status_text, "AUTO · 在线")
+        self.assertEqual(hud._status_text, "AUTO · 已配置")
         self.assertEqual(jarvis_hud.hud_text("placeholder", "en"), "How may I help, Sir… (paste or drop files)")
         self.assertEqual(jarvis_hud.hud_text("placeholder", "zh-CN"), "请讲，Sir…（支持粘贴或拖入文件）")
 

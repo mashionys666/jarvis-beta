@@ -302,7 +302,8 @@ class EvolutionEditorTests(LocalFixture):
             }[protocol]
             snapshots = []
 
-            def send(_openers, _url, _headers, payload):
+            def send(_openers, _url, _headers, payload, *, is_responses):
+                self.assertEqual(is_responses, protocol == "responses")
                 snapshots.append(json.loads(json.dumps(payload)))
                 return call if len(snapshots) == 1 else {}
 
@@ -366,7 +367,8 @@ class MediaTests(LocalFixture):
                 return {"errcode": 0, "access_token": "fixture"}
             return {"errcode": {"text": 44004, "video": 40001}.get(payload["msgtype"], 0)}
 
-        env = {"WECOM_CORP_ID": "corp", "WECOM_AGENT_ID": "2", "WECOM_SECRET": "fixture", "WECOM_TO_USER": "owner"}
+        env = {"WECOM_PROXY_URL": notify_wechat.WECOM_ORIGIN,
+               "WECOM_CORP_ID": "corp", "WECOM_AGENT_ID": "2", "WECOM_SECRET": "fixture", "WECOM_TO_USER": "owner"}
         with (
             mock.patch.dict(os.environ, env),
             mock.patch.object(notify_wechat, "_http_json", side_effect=http) as send,
@@ -410,12 +412,13 @@ class MediaTests(LocalFixture):
 
         def post(route, payload, *, timeout):
             self.assertEqual((route, timeout), ("/api/tenant/push", 45))
-            raw = canonical_json(payload)
+            from app.relay_test_support import relay_wire
+            raw, decode = relay_wire(hub, route, payload, self.data)
             headers = sign_peer_http_request("POST", route, raw, data_dir=self.data)
             handler = SimpleNamespace(path=route, rfile=io.BytesIO(raw),
                                       headers={"Content-Length": str(len(raw)), **headers}, _send_json=mock.Mock())
             self.assertTrue(hub.dispatch(handler, "POST", route))
-            code, result = handler._send_json.call_args.args
+            code, result = decode(*handler._send_json.call_args.args)
             self.assertEqual(code, 200, result)
             return result
 

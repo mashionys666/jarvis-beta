@@ -74,6 +74,11 @@ class TestHudDictation(unittest.TestCase):
             hud.root = tk.Tk()
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable: {exc}")
+        # Tk interpreters must be finalized on the creating thread. The mock
+        # callbacks can retain the whole HUD until a later asyncio worker runs GC.
+        import gc
+        self.addCleanup(gc.collect)
+        self.addCleanup(delattr, self, "hud")
         self.addCleanup(hud.root.destroy)
         hud.root.withdraw()
         hud._select_theme("standard")

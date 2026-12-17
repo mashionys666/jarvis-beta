@@ -18,7 +18,9 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
 
 from app.hotkey import _load_win32, _win32_fn, force_foreground
 from app.hud_attachments import prune_attachment_cache
+from app.hud_win32_guard import monitor_dpi
 from app.screen_context import capture_foreground_context
+from app.snip_toolbar import SnipToolbar
 
 Rect = tuple[int, int, int, int]
 Point = tuple[int, int]
@@ -419,23 +421,29 @@ class SnipController:
         save_path = None
         try:
             with closing(self.overlay.render_final()) as final_img:
-                copy_image_to_clipboard(final_img)
                 if save_dialog:
                     target = filedialog.asksaveasfilename(
                         parent=self.overlay.top, defaultextension=".png", filetypes=[("PNG", "*.png")],
                         initialfile=f"snip_{datetime.now():%Y%m%d_%H%M%S}.png",
                     )
-                    if target:
-                        final_img.save(target, format="PNG")
+                    if not target:
+                        return  # The dialog was cancelled. Keep editing the same selection.
+                    final_img.save(target, format="PNG")
                 elif send_to_hud:
                     self.attach_dir.mkdir(parents=True, exist_ok=True)
                     candidate = self.attach_dir / f"snip_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
                     final_img.save(candidate, format="PNG")
                     save_path = candidate
+                elif not copy_image_to_clipboard(final_img):
+                    self.overlay.report("copy_error")
+                    return
         except (OSError, tk.TclError):
-            pass
+            if self.overlay is not None:
+                self.overlay.report("save_error" if save_dialog else "attach_error" if send_to_hud else "copy_error")
+            return
         finally:
-            self.close(wake=save_path is not None)
+            self._finishing = False
+        self.close(wake=save_path is not None)
         if save_path is not None:
             hud = self.hud
             prune_attachment_cache(self.attach_dir, protected_paths=(*hud._attachments, save_path))
@@ -466,6 +474,7 @@ class SnipOverlay:
         self._moved = False
         self._shown_rect = None
         self.display_img = self.dim_photo = self.sel_photo = None
+        self._tools = None
 
     def open(self) -> None:
         vx, vy, vw, vh = self.bounds
@@ -476,10 +485,10 @@ class SnipOverlay:
         top.geometry(f"{vw}x{vh}+{vx}+{vy}")
         self.display_img = (self.full_img if self.full_img.size == (vw, vh)
                             else self.full_img.resize((vw, vh), Image.Resampling.BILINEAR))
-        dim_img = ImageEnhance.Brightness(self.display_img).enhance(0.45)
         self.canvas = tk.Canvas(top, highlightthickness=0, bd=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
-        self.dim_photo = ImageTk.PhotoImage(dim_img, master=top)
+        with closing(ImageEnhance.Brightness(self.display_img).enhance(0.45)) as dim_img:
+            self.dim_photo = ImageTk.PhotoImage(dim_img, master=top)
         self.canvas.create_image(0, 0, image=self.dim_photo, anchor="nw")
         self._selection_item = self.canvas.create_image(0, 0, anchor="nw", state="hidden")
         self._make_toolbar()
@@ -489,12 +498,13 @@ class SnipOverlay:
             ("<Double-Button-1>", self._on_double_click), ("<ButtonPress-3>", self._on_right_click),
         ):
             self.canvas.bind(event, callback)
-        for event, action in (
-            ("<Escape>", self.controller.close), ("<Return>", self._confirm),
-            ("<Control-Return>", self._send), ("<Control-s>", self.controller.save_as),
-            ("<Control-S>", self.controller.save_as),
-        ):
-            top.bind(event, lambda _event, action=action: self._key(action))
+        top.bind("<Escape>", lambda _: self._key(self.controller.close))
+        top.bind("<Return>", lambda _: self._run(self._confirm))
+        top.bind("<Control-Return>", lambda _: self._run(self._send))
+        for shortcut, command in (("Control-s", "save"), ("Control-z", "undo"), ("Control-c", "copy"),
+                                  ("r", "rect"), ("a", "arrow"), ("p", "pen")):
+            for suffix in (shortcut[-1].lower(), shortcut[-1].upper()):
+                top.bind(f"<{shortcut[:-1]}{suffix}>", lambda _, name=command: self._run(self._commands[name]))
         top.protocol("WM_DELETE_WINDOW", self.controller.close)
         top.deiconify()
         top.update_idletasks()
@@ -517,6 +527,8 @@ class SnipOverlay:
 
     def destroy(self) -> None:
         try:
+            if self._tools is not None:
+                self._tools.clear_hint()
             if self.top is not None:
                 self.top.destroy()
         finally:
@@ -528,27 +540,24 @@ class SnipOverlay:
             self.display_img = self.full_img = None
 
     def _make_toolbar(self) -> None:
-        bg, border = "#151B24", "#2A3544"
-        bar = tk.Frame(self.canvas, bg=bg, highlightthickness=1, highlightbackground=border, padx=3, pady=2)
-        self._tool_buttons = {}
-        buttons = (
-            ("▢", "rect", None), ("↗", "arrow", None), ("✎", "pen", None), ("↶", None, self._undo),
-            ("💾", None, self.controller.save_as), ("✦", None, self._send),
-            ("×", None, self.controller.close), ("✓", None, self._confirm),
-        )
-        for icon, tool, action in buttons:
-            if icon == "💾":
-                tk.Frame(bar, bg=border, width=1).pack(side="left", fill="y", padx=3, pady=4)
-            button = tk.Button(
-                bar, text=icon, command=action or (lambda tool=tool: self._select_tool(tool)),
-                bg=bg, fg="#E9EEF5", activebackground=border, activeforeground="white",
-                relief="flat", bd=0, width=2, font=("Segoe UI Symbol", 11), takefocus=False,
-            )
-            button.pack(side="left")
-            if tool:
-                self._tool_buttons[tool] = button
-        self._toolbar = self.canvas.create_window(0, 0, window=bar, anchor="nw", state="hidden")
-        self._bar = bar
+        self._commands = {
+            **{tool: (lambda name=tool: self._select_tool(name)) for tool in ("rect", "arrow", "pen")},
+            "undo": self._undo, "save": self.controller.save_as, "attach": self._send,
+            "cancel": self.controller.close, "copy": lambda: self.controller.finish_copy(send_to_hud=False),
+        }
+        default = "attach" if self.controller.was_visible else "copy"
+        self._tools = SnipToolbar(self.canvas, self.controller.hud, default, self._commands)
+        self._bar = self._tools.frame
+        self._toolbar = self.canvas.create_window(0, 0, window=self._bar, anchor="nw", state="hidden")
+
+    def _run(self, action) -> str:
+        if self.selection and self._gesture is None and not self.controller._finishing:
+            return self._key(action)
+        return "break"
+
+    def report(self, error):
+        if self._tools is not None:
+            self._tools.report(error)
 
     @staticmethod
     def _key(action) -> str:
@@ -563,8 +572,8 @@ class SnipOverlay:
 
     def _select_tool(self, tool: str | None) -> None:
         self.tool = None if self.tool == tool else tool
-        for name, button in self._tool_buttons.items():
-            button.configure(bg="#2A3544" if name == self.tool else "#151B24")
+        if self._tools is not None:
+            self._tools.refresh(self.tool, bool(self.annotations))
 
     def _undo(self) -> None:
         if self.annotations:
@@ -579,14 +588,22 @@ class SnipOverlay:
     def _handles(rect: Rect):
         x1, y1, x2, y2 = rect
         mx, my = (x1 + x2) // 2, (y1 + y2) // 2
-        return zip(("nw", "n", "ne", "e", "se", "s", "sw", "w"),
-                   ((x1, y1), (mx, y1), (x2, y1), (x2, my),
-                    (x2, y2), (mx, y2), (x1, y2), (x1, my)))
+        yield from (("nw", (x1, y1)), ("ne", (x2, y1)), ("se", (x2, y2)), ("sw", (x1, y2)))
+        if x2 - x1 >= 24:
+            yield from (("n", (mx, y1)), ("s", (mx, y2)))
+        if y2 - y1 >= 24:
+            yield from (("e", (x2, my)), ("w", (x1, my)))
 
     def _hit_handle(self, point: Point) -> str | None:
         hits = [(math.dist(point, center), name) for name, center in self._handles(self.selection)]
         distance, name = min(hits)
-        return name if distance <= HANDLE_SIZE + 3 else None
+        radius = HANDLE_SIZE + 3
+        if _contains(self.selection, *point):
+            if self.tool:
+                return None
+            left, top, right, bottom = self.selection
+            radius = min(radius, min(right - left, bottom - top) // 3)
+        return name if distance <= radius else None
 
     def _on_motion(self, event) -> None:
         if self.selection is None and self._gesture is None:
@@ -595,6 +612,7 @@ class SnipOverlay:
                 self._draw(hover)
 
     def _on_press(self, event) -> None:
+        self.canvas.focus_set()
         point = event.x, event.y
         rect = self.selection
         mode = "select"
@@ -702,6 +720,7 @@ class SnipOverlay:
     def _draw(self, rect: Rect | None, *, refresh: bool = False) -> None:
         canvas = self.canvas
         canvas.delete("outline")
+        self._tools.clear_hint()
         canvas.itemconfigure(self._toolbar, state="hidden")
         if rect is None:
             canvas.itemconfigure(self._selection_item, image="", state="hidden")
@@ -715,25 +734,43 @@ class SnipOverlay:
             canvas.itemconfigure(self._selection_item, image=self.sel_photo, state="normal")
             self._shown_rect = rect
         canvas.create_rectangle(x1, y1, x2 - 1, y2 - 1, outline=SELECTION, width=1.5, tags="outline")
+        toolbar = None
+        label_bounds = (0, 0, self.width, self.height)
         if self.selection is not None:
+            r = min(HANDLE_SIZE, max(1, min(x2 - x1, y2 - y1) // 5))
             for _, (x, y) in self._handles(rect):
-                r = HANDLE_SIZE
                 canvas.create_rectangle(x - r, y - r, x + r, y + r, fill=SELECTION,
                                         outline="#11161D", tags="outline")
             if self._gesture is None:
                 monitor = self._monitor(x2 - 1, y2 - 1)
-                bar_w, bar_h = self._bar.winfo_reqwidth(), self._bar.winfo_reqheight()
-                canvas.coords(self._toolbar, *clamp_toolbar_position(rect, bar_w, bar_h, monitor))
+                with _per_monitor_dpi():
+                    dpi = monitor_dpi(x2 - 1 + self.bounds[0], y2 - 1 + self.bounds[1])
+                bar_w, bar_h = self._tools.layout(monitor, dpi)
+                bx, by = clamp_toolbar_position(rect, bar_w, bar_h, monitor, max(8, round(dpi / 12)))
+                self._tools.refresh(self.tool, bool(self.annotations))
+                self._tools.place(bx, by, monitor)
+                toolbar = (bx, by, bx + bar_w, by + bar_h)
+                label_bounds = monitor if _contains(monitor, x1, y1) else self._monitor(x1, y1)
+                canvas.coords(self._toolbar, bx, by)
                 canvas.itemconfigure(self._toolbar, state="normal")
                 canvas.tag_raise(self._toolbar)
         px1, py1, px2, py2 = _pixel_box(self.full_img, rect, (self.width, self.height))
-        badge_y = max(13, y1 - 13)
-        label = canvas.create_text(x1 + 15, badge_y, anchor="w", fill="white",
+        label = canvas.create_text(x1 + 15, y1, anchor="w", fill="white",
                                    text=f"{px2 - px1} × {py2 - py1}", tags="outline")
         left, top, right, bottom = canvas.bbox(label)
         radius = (bottom - top + 4) // 2
-        shift = min(0, self.width - right - 8)
-        canvas.move(label, shift, 0)
+        mx, my, mr, mb = label_bounds
+        shift = max(mx + 9 - left, min(0, mr - right - 9))
+        badge_y = y1 - radius - 5
+        if badge_y < my + radius:
+            badge_y = y1 + radius + 5
+        if toolbar is not None:
+            bx, by, br, bb = toolbar
+            if (by < badge_y + radius and bb > badge_y - radius
+                    and bx < right + shift + 8 and br > left + shift - 8):
+                badge_y = by - radius - 4 if by - my > 2 * radius + 4 else bb + radius + 4
+        badge_y = max(my + radius, min(mb - radius, badge_y))
+        canvas.move(label, shift, badge_y - y1)
         pill = canvas.create_line(left + shift - 8 + radius, badge_y, right + shift + 8 - radius, badge_y,
                                   fill="#11161D", width=2 * radius, capstyle="round", tags="outline")
         canvas.tag_lower(pill, label)

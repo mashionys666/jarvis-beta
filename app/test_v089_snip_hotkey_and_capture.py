@@ -436,7 +436,6 @@ class HeadlessOverlay(snip.SnipOverlay):
     def open(self):
         self.top = mock.Mock()
         self.canvas = mock.Mock()
-        self._tool_buttons = {}
         self.last_drawn = None
         self.activate = mock.Mock()
 
@@ -526,7 +525,7 @@ class HudCaptureTests(unittest.TestCase):
 
     def test_hidden_explicit_send_wakes_and_stages_attachment(self):
         self.lock_window()._send()
-        self.assertEqual(len(self.copies), 1)
+        self.assertEqual(self.copies, [])
         self.hud.show_window.assert_called_once_with()
         self.hud.activate_window.assert_not_called()
         self.trim.assert_not_called()
@@ -552,6 +551,7 @@ class HudCaptureTests(unittest.TestCase):
         self.hud.activate_window.assert_called_once_with()
         self.hud.show_window.assert_not_called()
         self.assert_attachment("[截图来源：editor.exe | Draft]")
+        self.assertEqual(self.copies, [])
 
     def test_locked_desktop_and_empty_image_restore_alpha(self):
         self.hud._visible = True
@@ -604,7 +604,7 @@ class HudCaptureTests(unittest.TestCase):
         self.assertEqual(self.copies, [])
         self.trim.assert_called_once_with()
 
-    def test_save_dialog_and_escape_restore_hud_without_staging(self):
+    def test_save_dialog_and_escape_preserve_clipboard_and_cancel_keeps_selection(self):
         self.hud._visible = True
         for choose_path in (True, False):
             overlay = self.lock_window()
@@ -614,27 +614,30 @@ class HudCaptureTests(unittest.TestCase):
                 overlay._key(self.controller.save_as)
             self.assertEqual(dialog.call_args.kwargs["defaultextension"], ".png")
             self.assertEqual(dialog.call_args.kwargs["filetypes"], [("PNG", "*.png")])
-            self.assertFalse(self.controller.is_active)
+            self.assertEqual(self.controller.is_active, not choose_path)
+            if not choose_path:
+                self.assertIsNotNone(overlay.selection)
+                overlay._key(self.controller.close)
         with Image.open(target) as img:
             self.assertEqual(img.size, (100, 100))
-        self.assertEqual(len(self.copies), 2)
+        self.assertEqual(len(self.copies), 0)
         self.lock_window()._key(self.controller.close)
-        self.assertEqual(len(self.copies), 2)
+        self.assertEqual(len(self.copies), 0)
         self.assertFalse(self.attach_dir.exists())
         self.assertEqual(self.hud.activate_window.call_count, 3)
 
-    def test_actual_overlay_registers_icon_only_tools_and_keyboard_routes(self):
-        top, canvas, bar = mock.Mock(), mock.Mock(), mock.Mock()
+    def test_actual_overlay_registers_toolbar_and_keyboard_routes(self):
+        top, canvas, toolbar = mock.Mock(), mock.Mock(), mock.Mock()
         canvas.winfo_pointerx.return_value, canvas.winfo_pointery.return_value = -65, -15
         canvas.bbox.return_value = (20, 15, 40, 25)
-        bar.winfo_reqwidth.return_value, bar.winfo_reqheight.return_value = 60, 25
+        toolbar.layout.return_value = (60, 25)
         with (
             mock.patch.object(snip, "SnipOverlay", HeadlessOverlay.__base__),
             mock.patch.object(snip, "_load_win32", return_value=None),
             mock.patch.object(snip.tk, "Toplevel", return_value=top),
             mock.patch.object(snip.tk, "Canvas", return_value=canvas),
-            mock.patch.object(snip.tk, "Frame", return_value=bar),
-            mock.patch.object(snip.tk, "Button") as button,
+            mock.patch.object(snip, "SnipToolbar", return_value=toolbar) as create_toolbar,
+            mock.patch.object(snip, "monitor_dpi", return_value=120) as dpi,
             mock.patch.object(snip.ImageTk, "PhotoImage"),
         ):
             self.controller.start_snip()
@@ -645,11 +648,43 @@ class HudCaptureTests(unittest.TestCase):
             mouse["<ButtonPress-1>"](click)
             mouse["<ButtonRelease-1>"](click)
             self.assertEqual(self.controller.overlay.selection, (10, 10, 60, 60))
-            self.assertEqual([call.kwargs["text"] for call in button.call_args_list],
-                             ["▢", "↗", "✎", "↶", "💾", "✦", "×", "✓"])
-            self.assertEqual(set(keymap), {"<Escape>", "<Return>", "<Control-Return>", "<Control-s>", "<Control-S>"})
+            self.assertEqual(set(create_toolbar.call_args.args[-1]),
+                             {"rect", "arrow", "pen", "undo", "save", "cancel", "attach", "copy"})
+            self.assertTrue({"<Escape>", "<Return>", "<Control-Return>", "<Control-s>", "<Control-S>",
+                             "<Control-z>", "<Control-c>", "<r>", "<a>", "<p>"} <= set(keymap))
+            dpi.assert_called_once_with(-41, 9)
+            toolbar.layout.assert_called_once_with((0, 0, 100, 80), 120)
+            self.assertEqual(keymap["<r>"](None), "break")
+            self.assertEqual(self.controller.overlay.tool, "rect")
             self.assertEqual(keymap["<Control-Return>"](None), "break")
         self.assert_attachment("[截图来源：browser.exe | Page]")
+
+    def test_copy_busy_or_save_error_keep_selection_and_annotations_for_retry(self):
+        overlay = self.lock_window()
+        overlay.annotations.append({"kind": "pen", "points": [(21, 21), (25, 25)]})
+        with mock.patch.object(snip, "copy_image_to_clipboard", return_value=False), mock.patch.object(overlay, "report") as report:
+            overlay._confirm()
+            report.assert_called_once_with("copy_error")
+            self.assertTrue(self.controller.is_active)
+            self.assertFalse(self.controller._finishing)
+            with mock.patch.object(snip.filedialog, "asksaveasfilename", return_value=str(self.attach_dir.parent)):
+                self.controller.save_as()
+            report.assert_called_with("save_error")
+        self.assertEqual(len(overlay.annotations), 1)
+        overlay._confirm()
+        self.assertEqual(len(self.copies), 1)
+        self.assertFalse(self.controller.is_active)
+
+    def test_tiny_selection_can_still_be_dragged_and_annotated(self):
+        overlay = self.lock_window()
+        overlay.selection = (11, 12, 17, 19)
+        overlay._on_press(self.point(14, 15))
+        overlay._on_release(self.point(24, 20))
+        self.assertEqual(overlay.selection, (21, 17, 27, 24))
+        overlay._select_tool("pen")
+        overlay._on_press(self.point(21, 17))
+        overlay._on_release(self.point(25, 22))
+        self.assertEqual(overlay.annotations[0]["points"], [(21, 17), (25, 22)])
 
     def test_constructor_error_restores_visible_hud(self):
         self.hud._visible = True

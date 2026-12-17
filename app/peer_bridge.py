@@ -29,6 +29,7 @@ from core.identity import (
     PeerRevokedError, canonical_json, ensure_agent_identity, get_identity_data_dir, is_peers_synced,
     list_peers, mark_peers_synced, sign_peer_http_request, upsert_peer,
 )
+from core import secure_relay
 from core.peer_crypto import open_peer_identity_box
 from core.peer_protocol import (
     CONTROL_KINDS, build_control_envelope, control_aad, make_peer_card, valid_message_id, validate_envelope,
@@ -44,7 +45,7 @@ _FORBIDDEN_HINT = "中继拒绝访问（HTTP 403）。请核对 relay_url，并�
 
 def _tls_hint(url: str) -> str:
     if urlsplit(url).port == 18443:
-        return "中继端口未开启 HTTPS，请将 https:// 改为 http://（如 http://<服务器IP>:18443）。"
+        return "中继端口未开启 HTTPS，请核实服务端配置，首次连接请使用 HTTPS 端口。"
     return "中继 HTTPS 握手失败。请核对中继地址和服务器证书。"
 
 
@@ -65,18 +66,37 @@ _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 class PeerRelayClient:
     def __init__(self, relay_url: str | None = None, *, data_dir=None, env_path=None):
         self.data_dir = get_identity_data_dir(data_dir)
+        self._transport_key = None
         self.url = normalize_relay_url(relay_url) if relay_url is not None else get_relay_settings(data_dir, env_path=env_path)[0]
         if not self.url:
             raise PeerRelayError(0, "请在「身份与互联」配置中继地址。")
 
     def post(self, path: str, payload: dict, *, timeout: float = 35) -> dict:
-        raw = canonical_json(payload)
-        headers = sign_peer_http_request("POST", path, raw, data_dir=self.data_dir)
+        try:
+            public = secure_relay.pinned_key(self.url, self.data_dir)
+            if not public or self._transport_key != public:
+                if not public and not secure_relay.trusted_bootstrap(self.url):
+                    raise PeerRelayError(426, "首次连接请使用 HTTPS 或在本机预先固定已核实的中继公钥。")
+                hello = self._exchange(secure_relay.HELLO, b"{}", {}, timeout)
+                if hello.get("v") != secure_relay.VERSION:
+                    raise PeerRelayError(426, secure_relay.UPGRADE)
+                if public and hello.get("public") != public:
+                    raise PeerRelayError(0, "中继加密公钥已变更。请通过可信渠道重新核实。")
+                public = public or self.pin_box_key(hello.get("public"))
+                self._transport_key = public
+            raw, key = secure_relay.seal_request(public, path, payload, self.data_dir)
+            headers = sign_peer_http_request("POST", path, raw, data_dir=self.data_dir)
+            reply = self._exchange(path, raw, headers, timeout)
+            return secure_relay.open_reply(key, raw, reply)
+        except ValueError as exc:
+            raise PeerRelayError(426, secure_relay.UPGRADE) from exc
+
+    def _exchange(self, path, raw, headers, timeout):
         request = urllib.request.Request(self.url + path, raw, {**headers, "Content-Type": "application/json"}, method="POST")
         try:
             with _DIRECT.open(request, timeout=timeout) as response:
-                body = response.read(_RESPONSE_LIMIT + 1)
-            if len(body) > _RESPONSE_LIMIT:
+                body = response.read(2 * _RESPONSE_LIMIT + 1)
+            if len(body) > 2 * _RESPONSE_LIMIT:
                 raise PeerRelayError(0, "中继返回的数据过大。")
             result = json.loads(body)
             if not isinstance(result, dict) or result.get("ok") is False:
@@ -89,6 +109,8 @@ class PeerRelayClient:
                     error = payload.get("error") or payload.get("detail")
                 except (OSError, ValueError, AttributeError):
                     error = None
+            if path == secure_relay.HELLO and exc.code in (404, 405):
+                raise PeerRelayError(426, secure_relay.UPGRADE) from None
             if not isinstance(error, str) or not error.strip():
                 error = _FORBIDDEN_HINT if exc.code == 403 else f"中继 HTTP {exc.code}"
             raise PeerRelayError(exc.code, error) from None
@@ -338,8 +360,12 @@ class PeerBridge:
     def _run(self) -> None:
         current_url = ""
         current_card_sig = ""
+        client = None
+        refresh_cards = True
         delay = 1
         while not self._stop.is_set():
+            if self._wake.is_set():
+                client = None
             self._wake.clear()
             try:
                 relay_url, tenant_bridge = get_relay_settings(self.data_dir)
@@ -348,12 +374,15 @@ class PeerBridge:
                 if not relay_url:
                     current_url = ""
                     current_card_sig = ""
+                    client = None
                     delay = 1
                     self._wake.wait(2)
                     continue
-                client = PeerRelayClient(relay_url, data_dir=self.data_dir)
                 card_sig = str(make_peer_card(data_dir=self.data_dir).get("sig") or "")
-                if current_url != relay_url or current_card_sig != card_sig:
+                if client is None or current_url != relay_url or current_card_sig != card_sig:
+                    # post() re-reads the pin and seals/signs each request independently.
+                    client = PeerRelayClient(relay_url, data_dir=self.data_dir)
+                    refresh_cards = True
                     try:
                         client.register_self()
                         current_card_sig = card_sig
@@ -363,16 +392,22 @@ class PeerBridge:
                     current_url = relay_url
                 if self._stop.is_set() or self._wake.is_set():
                     continue
-                client.sync_paired_cards()
+                if refresh_cards:
+                    client.sync_paired_cards()
                 if self._stop.is_set() or self._wake.is_set():
                     continue
                 response = client.poll(tenant_bridge)
+                # A missing flag (older V2 peer, idle timeout) keeps the old refresh policy.
+                refresh_cards = response.get("cards_pending") is not False
                 if not self._stop.is_set() and not self._wake.is_set():
                     self.process_poll(client, response, tenant_bridge=tenant_bridge)
                 delay = 1
-            except (OSError, ValueError, TypeError, PeerRelayError):
+            except (OSError, ValueError, TypeError, PeerRelayError) as exc:
                 if self._stop.is_set():
                     break
+                client = None
+                if isinstance(exc, PeerRelayError) and exc.status == 426:
+                    delay = 300
                 delay = 1 if self._wake.wait(delay) else min(delay * 2, 30)
 
     def stop(self) -> None:

@@ -21,8 +21,10 @@ _PRESETS = {
     "#A78BFA": ("purple", "violet", "紫色", "星云紫", "薰衣草"),
     "#45D5A1": ("green", "emerald", "mint", "绿色", "薄荷绿", "翡翠绿"),
     "#F5A64A": ("orange", "amber", "橙色", "暖橙", "琥珀"),
+    "#F7C95C": ("gold", "金色", "鎏金"),
+    "#7DD3FC": ("blue", "蓝色", "深空蓝"),
     "#F06478": ("red", "crimson", "红色", "酒红"),
-    "": ("default", "reset", "默认", "深空蓝", "还原默认"),
+    "": ("default", "reset", "默认", "还原默认"),
 }
 _ALIASES = {alias: color for color, aliases in _PRESETS.items() for alias in aliases}
 _HEX = re.compile(r"#[0-9a-f]{6}", re.IGNORECASE)
@@ -55,7 +57,7 @@ _CSS_RULE = re.compile(r'(?m)^[ \t]*:root(?:\[data-theme=["\x27]standard["\x27]\
 _CSS_PROPERTY = re.compile(r'(?m)(?:^|;)\s*(--[\w-]+)\s*:\s*([^;{}]+?)(?=\s*(?:;|$))')
 _CSS_RGB = r"\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}"
 _CSS_COLOR = re.compile(
-    rf"(?:#[0-9a-f]{{3,8}}|{_CSS_RGB}|rgb\(\s*{_CSS_RGB}\s*\)|"
+    rf"(?:#(?:[0-9a-f]{{3,4}}|[0-9a-f]{{6}}|[0-9a-f]{{8}})|{_CSS_RGB}|rgb\(\s*{_CSS_RGB}\s*\)|"
     rf"rgba\(\s*{_CSS_RGB}\s*,\s*(?:0?\.\d+|[01])\s*\))", re.IGNORECASE,
 )
 
@@ -72,13 +74,15 @@ def _css_rgb(hex_color: str) -> str:
     return ",".join(map(str, _rgb(hex_color)))
 
 
-def _palette(primary: str) -> dict:
+def _palette(primary: str, accent: str | None = None) -> dict:
     base = _rgb(primary)
 
-    def tone(strength: float, neutral: int = 0) -> str:
-        return _hex(tuple(round(channel * strength + neutral * (1 - strength)) for channel in base))
+    def tone(strength: float, neutral: int = 0, source=base) -> str:
+        return _hex(tuple(round(channel * strength + neutral * (1 - strength)) for channel in source))
 
-    accent, bright = tone(.85, 110), tone(.19, 255)
+    dual = accent is not None
+    secondary = _rgb(accent) if accent else base
+    accent, bright = accent or tone(.85, 110), tone(.19, 255)
     hud = {
         "primary": primary, "accent": accent, "bright": bright, "mid": tone(.54, 24),
         "dim": tone(.22, 14), "halo": tone(.12, 12), "orb_bg": tone(.04, 11),
@@ -90,13 +94,14 @@ def _palette(primary: str) -> dict:
         "FG": tone(.06, 255), "FG_SOFT": tone(.22, 233), "MUTED": tone(.36, 138),
         "SELECT": tone(.35, 24), "send_bg": accent,
         "send_text": "#FFFFFF" if sum(c * w for c, w in zip(_rgb(accent), (.213, .715, .072))) < 110 else "#11101A",
-        "send_hover": tone(.74, 255), "voice": tone(.56, 237),
+        "send_hover": tone(.74, 255, secondary), "voice": tone(.56, 237, secondary),
         "tooltip_bg": tone(.08, 12), "tooltip_border": tone(.34, 26), "tooltip_fg": tone(.14, 245),
         "scroll_thumb": tone(.54, 24), "orb_hit": tone(.025, 7), "orb_glow_bg": tone(.04, 7),
         "orb_depth": tuple(tone(s, n) for s, n in ((.12, 12), (.22, 15), (.36, 21),
                                                    (.54, 24), (.78, 42), (.65, 255), (.13, 255))),
         "orb_glow_idle": (tone(.07, 10), tone(.28, 14), tone(.56, 27), tone(.60, 255), bright),
-        "orb_glow_busy": (tone(.12, 11), tone(.38, 20), tone(.73, 38), tone(.45, 255), tone(.08, 255)),
+        "orb_glow_busy": (tone(.12, 11), tone(.38, 20), tone(.73, 38, secondary),
+                          tone(.45, 255, secondary), tone(.08, 255)),
     }
     cockpit = {
         "--bg": tone(.03, 9), "--bg-deep": tone(.07, 12),
@@ -113,18 +118,41 @@ def _palette(primary: str) -> dict:
             "--c-dust-hi": bright, "--c-dust-lo": tone(.74, 176),
         }.items()
     })
+    if dual:
+        # Keep large reading surfaces near charcoal. A small amount of the
+        # second color ties them to the gradient without tinting every line.
+        def ink(neutral, amount, color=secondary):
+            return _hex(tuple(round(n + amount * (v - n)) for n, v in zip(_rgb(neutral), color)))
+
+        hud.update(
+            bubble_bg=ink("#101019", .035), INPUT=ink("#15151F", .04), DOCK=ink("#110F19", .035),
+            user_bg=ink("#191724", .085, base), code_bg=ink("#1B1826", .08),
+            bubble_bd=ink("#2F2630", .20, base), pill_active=ink("#221D28", .11),
+        )
+        cockpit.update({
+            "--bg": ink("#0C0B13", .02), "--bg-deep": ink("#100F17", .035),
+            "--glass": f"rgba({_css_rgb(hud['bubble_bg'])},.82)",
+            "--glass-hi": f"rgba({_css_rgb(hud['INPUT'])},.90)",
+            "--stage-g2": ink("#100C16", .06),
+        })
     return {"hud": hud, "cockpit": cockpit}
 
 
-def build_theme_from_spec(spec: str) -> dict:
+def theme_color(spec: str) -> str:
+    """Normalize a preset or literal to a color, with an empty string for reset."""
     key = spec.strip().casefold().replace(" ", "_")
     if key in _ALIASES:
-        primary = _ALIASES[key]
-    elif _HEX.fullmatch(key):
-        primary = key.upper()
-    else:
-        raise ValueError("请选择受支持的主题预设或输入 #RRGGBB 颜色。")
-    return _palette(primary) if primary else {"reset": True}
+        return _ALIASES[key]
+    if _HEX.fullmatch(key):
+        return key.upper()
+    raise ValueError("请选择受支持的主题预设或输入 #RRGGBB 颜色。")
+
+
+def build_theme_from_spec(spec: str, *, accent: str | None = None) -> dict:
+    primary = theme_color(spec)
+    if accent is not None and (not primary or not _HEX.fullmatch(accent)):
+        raise ValueError("点缀色须与主色一起设置，格式为 #RRGGBB。")
+    return _palette(primary, accent.upper() if accent else None) if primary else {"reset": True}
 
 
 def get_data_dir_for_root(root_dir: Path) -> Path:
@@ -133,18 +161,42 @@ def get_data_dir_for_root(root_dir: Path) -> Path:
 
 
 def _paths(data_dir: Path) -> tuple[Path, Path, Path]:
-    return tuple(require_plain_path(data_dir / name) for name in (THEME_FILENAME, RESET_FILENAME, ".custom_theme.lock"))
+    paths = tuple(require_plain_path(data_dir / name) for name in (THEME_FILENAME, RESET_FILENAME, ".custom_theme.lock"))
+    if any(path.is_file() and path.stat().st_nlink > 1 for path in paths):
+        raise ValueError("主题文件不能是硬链接。")
+    return paths
 
 
-def set_custom_theme(spec: str, data_dir: Path | None = None) -> dict:
-    theme = build_theme_from_spec(spec)
-    path, marker, lock = _paths(data_dir or get_data_dir(auto_bootstrap=False))
+def set_custom_theme(
+    spec: str, data_dir: Path | None = None, *, accent: str | None = None, theme_name: str = "standard",
+) -> dict:
+    """Keep the legacy top-level palette standard-only. A color choice never grants a role."""
+    if theme_name not in {"standard", "sovereign"}:
+        raise ValueError("主题类型无效。")
+    theme = build_theme_from_spec(spec, accent=accent)
+    data = data_dir or get_data_dir(auto_bootstrap=False)
+    path, marker, lock = _paths(data)
+    if theme_name == "sovereign" and not path.exists() and not marker.exists():
+        # Recover a pre-isolation standard palette before creating the first shared file.
+        _load(data, None)
     with file_lock(lock):
-        if theme.get("reset"):
-            write_json(marker, theme)
+        stored = read_json(path, {"reset": True} if marker.is_file() else {})
+        if theme_name == "sovereign":
+            if theme.get("reset"):
+                stored.pop("sovereign", None)
+            else:
+                stored["sovereign"] = theme
+        else:
+            for key in ("reset", "hud", "cockpit"):
+                stored.pop(key, None)
+            stored.update(theme)
+        if stored.get("reset") is True:
+            write_json(marker, {"reset": True})
+        if not stored or stored == {"reset": True}:
             path.unlink(missing_ok=True)
         else:
-            write_json(path, theme)
+            write_json(path, stored)
+        if not stored.get("reset"):
             marker.unlink(missing_ok=True)
     return theme
 
@@ -178,7 +230,10 @@ def _valid_hud(key: str, value) -> bool:
 
 
 def _valid_css(value) -> bool:
-    return isinstance(value, str) and _CSS_COLOR.fullmatch(value) is not None
+    if (not isinstance(value, str) or len(value) > 64 or not value.isascii()
+            or not value.isprintable() or not _CSS_COLOR.fullmatch(value)):
+        return False
+    return value.startswith("#") or all(int(channel) <= 255 for channel in re.findall(r"\d+", value)[:3])
 
 
 def _norm(value) -> str:
@@ -252,7 +307,7 @@ def _saved_theme(path: Path, marker: Path) -> dict | None:
     if path.is_file():
         try:
             return read_json(path, {})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
     if marker.is_file():
         return {"reset": True}
@@ -280,13 +335,15 @@ def rescue_legacy_theme(root_dir: Path, data_dir: Path) -> dict:
     return theme
 
 
-def _load(data_dir: Path | None, root_dir: Path | None, *, cockpit: bool = False) -> dict:
+def _load(
+    data_dir: Path | None, root_dir: Path | None, *, cockpit: bool = False, saved_only: bool = False,
+) -> dict:
     root = Path(root_dir).resolve() if root_dir is not None else ROOT_DIR
     data = Path(data_dir) if data_dir is not None else get_data_dir_for_root(root)
     test = os.environ.get("JARVIS_TEST_MODE") == "1"
     if test and root_dir is None and data_dir is None and data == ROOT_DIR:
         return {}
-    if root_dir is None and data != ROOT_DIR:
+    if not saved_only and root_dir is None and data != ROOT_DIR:
         candidate = data.parent if data.name == "instance" else data
         if (test or (candidate / "build").is_dir() or (candidate / _HUD_FILE).is_file()
                 or (data_dir is not None and data != get_data_dir_for_root(ROOT_DIR))):
@@ -296,6 +353,8 @@ def _load(data_dir: Path | None, root_dir: Path | None, *, cockpit: bool = False
         saved = _saved_theme(path, marker)
         if saved is not None:
             return saved
+        if saved_only:
+            return {}
         if test and cockpit and not any((root / "build").glob("backup_*")):
             return {}
         return rescue_legacy_theme(root, data)
@@ -303,18 +362,33 @@ def _load(data_dir: Path | None, root_dir: Path | None, *, cockpit: bool = False
         return {}
 
 
-def get_custom_hud_overrides(data_dir: Path | None = None, *, root_dir: Path | None = None) -> dict:
-    theme = _load(data_dir, root_dir)
-    if theme.get("reset") is True:
+def get_custom_hud_overrides(
+    data_dir: Path | None = None, *, root_dir: Path | None = None, theme_name: str = "standard",
+) -> dict:
+    if theme_name not in {"standard", "sovereign"}:
+        return {}
+    theme = _load(data_dir, root_dir, saved_only=theme_name == "sovereign")
+    if theme_name == "sovereign":
+        theme = theme.get("sovereign")
+    elif theme.get("reset") is True:
         return dict(_STANDARD_HUD)
-    hud = theme.get("hud")
+    hud = theme.get("hud") if isinstance(theme, dict) else None
     return ({key: tuple(value) if isinstance(value, list) else value for key, value in hud.items()
              if key in _STANDARD_HUD and _valid_hud(key, value)} if isinstance(hud, dict) else {})
 
 
-def render_custom_cockpit_css(data_dir: Path | None = None, *, root_dir: Path | None = None) -> str:
-    theme = _load(data_dir, root_dir, cockpit=True)
-    css = _STANDARD_CSS if theme.get("reset") is True else theme.get("cockpit")
-    properties = [f"    {key}: {value};" for key, value in css.items()
-                  if key in _STANDARD_CSS and _valid_css(value)] if isinstance(css, dict) else []
-    return '\n:root[data-theme="standard"] {\n' + "\n".join(properties) + "\n}\n" if properties else ""
+def render_custom_cockpit_css(
+    data_dir: Path | None = None, *, root_dir: Path | None = None, saved_only: bool = False,
+) -> str:
+    """Only emit known color tokens. Live queries must not trigger legacy import."""
+    theme = _load(data_dir, root_dir, cockpit=True, saved_only=saved_only)
+    rules = []
+    for name, palette in (("standard", theme), ("sovereign", theme.get("sovereign"))):
+        if not isinstance(palette, dict):
+            continue
+        css = _STANDARD_CSS if name == "standard" and palette.get("reset") is True else palette.get("cockpit")
+        properties = [f"    {key}: {value};" for key, value in css.items()
+                      if key in _STANDARD_CSS and _valid_css(value)] if isinstance(css, dict) else []
+        if properties:
+            rules.append(f'\n:root[data-theme="{name}"] {{\n' + "\n".join(properties) + "\n}\n")
+    return "".join(rules)

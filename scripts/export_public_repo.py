@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""One-command clean public repository exporter.
+"""Build a clean public release or a strictly scanned internal development tree.
 
-CLI: py -3 scripts/export_public_repo.py --target <dir> [--force] [--init-git] [--strict-scan] [--json]
+CLI: py -3 scripts/export_public_repo.py --target <dir> [--profile public|internal] [--force] [--init-git] [--strict-scan] [--json]
 """
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,19 +20,29 @@ if __package__ in (None, ""):
 
 from core import proc as jarvis_proc  # noqa: E402
 from core.paths import JARVIS_CTL, LAUNCHER, LAUNCHERS_DIR, REQUIREMENTS, ROOT_DIR  # noqa: E402
-from scripts.privacy_scan import is_link, public_files, run_privacy_scan  # noqa: E402
+from scripts.privacy_scan import PROFILES, is_link, public_files, run_privacy_scan  # noqa: E402
 
 INCLUDE_DIRS = ("core", "app", "scripts", "worker", "locales", "templates", "docs", ".agents", ".github", LAUNCHERS_DIR)
 INCLUDE_FILES = (".gitignore", ".gitattributes", "AGENTS.md", REQUIREMENTS, JARVIS_CTL, LAUNCHER)
 EXCLUSION_MANIFEST = ".public-export-excludes"
-BUSINESS_EXCLUSIONS = frozenset(
-    line.strip() for line in (ROOT_DIR / EXCLUSION_MANIFEST).read_text(encoding="utf-8").splitlines()
-    if line.strip() and not line.lstrip().startswith("#")
-)
+_MANIFEST_TEXT = (ROOT_DIR / EXCLUSION_MANIFEST).read_text(encoding="utf-8")
+
+
+def _manifest_paths(text: str) -> frozenset[str]:
+    return frozenset(line.strip() for line in text.splitlines()
+                     if line.strip() and not line.lstrip().startswith("#"))
+
+
+BUSINESS_EXCLUSIONS = _manifest_paths(_MANIFEST_TEXT)
+_SHARED = _manifest_paths(_MANIFEST_TEXT.partition("# [internal-only]")[0])
+_EXCLUSIONS = {
+    "public": frozenset(path.casefold() for path in BUSINESS_EXCLUSIONS) | {"docs/internal"},
+    "internal": frozenset(path.casefold() for path in _SHARED),
+}
 
 EXCLUDE_DIR_NAMES = frozenset({".git", ".tls", "instance", "memory", "logs", "workspace", "build",
                                "dist", ".venv", "venv", "__pycache__", ".attachments", ".outbox", "orders", "toolchain",
-                               "cloud_peer", "peer_relay", "tenants", "inbox", "bg", "task_journal", "tool_results"})
+                               "scratch", "vaults", "cloud_peer", "peer_relay", "tenants", "inbox", "bg", "task_journal", "tool_results"})
 EXCLUDE_REL_FILES = frozenset({
     "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html", "dashboard/todos.md",
     "dashboard/jarvis_cockpit.html", "app/.brain_config.json", "app/.model_catalog.json",
@@ -43,22 +55,36 @@ PRIVATE_PEER_FILES = frozenset({".agent_identity.json", ".peer_settings.json", "
                                 ".state_sync_server.json", ".cloud_standby_brain.json"})
 
 
-def _skip(rel: str) -> bool:
-    parts = rel.split("/")
-    if any(p.casefold() in EXCLUDE_DIR_NAMES for p in parts):
+_LOCAL_NAMES = frozenset({
+    "custom_theme.json", ".custom_theme_reset.json", "tool_audit.jsonl", "agents.local.md",
+    ".privacy_rules.local.json", ".jarvis_lang", ".skills_state.json", ".mail_state.json",
+    ".feishu_token_cache.json", "cloud_brief.md", "persona_model.md", "reminders.json",
+    "voice_aliases_private.py", "voice_corrections.json",
+})
+_LOCAL_PATHS = frozenset(path.casefold() for path in EXCLUDE_REL_FILES)
+
+
+def _skip(rel: str, *, profile: str = "public") -> bool:
+    key = rel.replace(chr(92), "/").casefold()
+    parts = key.split("/")
+    if any(p in EXCLUDE_DIR_NAMES for p in parts):
         return True
-    if rel in BUSINESS_EXCLUSIONS:
-        return True
-    if rel in EXCLUDE_REL_FILES or parts[-1].casefold() in {"custom_theme.json", ".custom_theme_reset.json"}:
+    if any("/".join(parts[:i]) in _EXCLUSIONS[profile] for i in range(1, len(parts) + 1)):
         return True
     name = parts[-1]
-    if (name.casefold() in PRIVATE_PEER_FILES or name.casefold().startswith(("cloud_peer.sqlite3", "relay_box_key.json"))
-            or name.casefold() == "tool_audit.jsonl"
-            or name in {"AGENTS.local.md", ".privacy_rules.local.json", ".jarvis_lang", ".skills_state.json", ".mail_state.json", ".feishu_token_cache.json"}):
+    if key in _LOCAL_PATHS or name in _LOCAL_NAMES:
+        return True
+    if parts[0] != "templates" and ("vault" in parts or name in {
+        "today.md", "profile.md", "rules.md", "inbox.md", "heartbeat.md",
+    }):
+        return True
+    if name.startswith(("cloud_peer.sqlite3", "relay_box_key.json", ".state_sync_")):
+        return True
+    if name in PRIVATE_PEER_FILES or any(name.startswith(base + ".") for base in PRIVATE_PEER_FILES):
         return True
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
         return True
-    return name.lower().endswith(EXCLUDE_SUFFIXES)
+    return name.endswith(EXCLUDE_SUFFIXES)
 
 
 def _clean_target(target: Path) -> None:
@@ -72,11 +98,11 @@ def _clean_target(target: Path) -> None:
             child.unlink()
 
 
-def _copy_tree(src_root: Path, rel_dir: str, dst_root: Path, copied: list[str]) -> None:
+def _copy_tree(src_root: Path, rel_dir: str, dst_root: Path, copied: list[str], profile: str) -> None:
     base = src_root / rel_dir
     if not base.exists() or is_link(base) or not base.is_dir():
         return
-    for rel, p in public_files(src_root, base, _skip):
+    for rel, p in public_files(src_root, base, partial(_skip, profile=profile)):
         dst = dst_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dst)
@@ -91,6 +117,10 @@ def render_readme() -> str:
 ## 简体中文
 
 **Jarvis OS** 是运行在你自己电脑上的个人 AI 管家系统——克制、平视、具备持久分层记忆与桌面/多端协同能力。
+
+**新电脑**　从 [GitHub Releases](https://github.com/mashionys666/jarvis-beta/releases/latest) 下载 Windows x64 安装程序。首次打开后连接自己的模型账号。换机需要单独迁移数据，下载程序不会自动带回旧电脑的记忆和凭据。
+
+**从 1.0.1 升级**　先退出托盘、总览和后台，备份原目录。默认安装可用原版「检查更新」。手改过程序或主题代码时，请将新版源码 ZIP 解压至其他目录，双击其中的 `launchers\\upgrade.vbs` 并选择旧目录。出现冲突请保留原文件，勿强制覆盖。可用同一助手回退。首次升级不要把安装器指向旧源码目录。
 
 ### ⚠️ 部署前必读（前提说明）
 1. **运行环境**。Windows 10 / 11，启动器会按需安装 Python。通过 Git 克隆时需要 Git。
@@ -112,7 +142,7 @@ def render_readme() -> str:
 ### 核心能力与日常维护
 
 - **桌面语音输入**。点击麦克风或按住 F9 可听写中文、英文或中英混合内容，Esc 取消。首次启用需下载约 230 MB。音频在本机识别，文字插入光标处，由你确认发送。运行 `py -3 jarvis_ctl.py voice uninstall` 可移除语音组件。
-- **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)。
+- **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)和[自建服务器与个人仓](docs/SELF_HOSTED_VAULTS.md)。
 - **轻量化分层记忆**：冷启动仅按需挂载核心摘要，历史细节归入本地检索库。
 - **多模型自动路由**：按任务难度自动调度快答与深度推理模型，支持额度预警与失败自动切换。
 - **桌面 3D 悬浮窗与极简总览**：原生文件拖放、剪贴板粘图、双击收起与任务栏一键切换；微信、邮箱盯盘、飞书与独立工作分身 [Jarvis-Worker](worker/) 默认关闭，可按需在能力面板启用（复制 [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) 可扩展自定义自动化流水线）。
@@ -135,6 +165,10 @@ def render_readme() -> str:
 
 **Jarvis OS** is a local-first personal AI butler operating system built for calm, high-signal daily collaboration.
 
+**New PC**　Download the Windows x64 installer from [Releases](https://github.com/mashionys666/jarvis-beta/releases/latest). Connect your own model account. Personal data and credentials require a separate transfer.
+
+**Upgrading 1.0.1**　Back up your installation first. Use Check for updates for a stock installation. If you edited source files, exit Jarvis, extract the new source archive separately, run `launchers/upgrade.vbs` and select the old folder. Stop on conflicts. Keep the archive for rollback. Do not install the EXE over a source checkout.
+
 ### ⚠️ Prerequisites (Bring Your Own AI)
 1. **System requirements** are Windows 10 / 11 with Python installed on demand. Git is needed to clone the repository.
 2. **Bring your own AI** and open **Accounts & API Channels** in the Overview window. OpenAI / Google subscriptions require network access to their official services (missing official CLIs can be installed with one click here); otherwise paste a direct API key such as DeepSeek.
@@ -155,7 +189,7 @@ Clone https://github.com/mashionys666/jarvis-beta.git to a local folder and run 
 ### Key Capabilities & Updates
 
 - **Desktop dictation**. Click the mic or hold F9 to dictate in English, Chinese, or both. Esc cancels. After a one-time download of about 230 MB, recognition runs locally and inserts text at the cursor for you to review and send. Remove the voice components with `py -3 jarvis_ctl.py voice uninstall`.
-- **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md).
+- **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md) and [self-hosted vaults](docs/SELF_HOSTED_VAULTS.md).
 - **Four-tier lazy memory**: minimal cold-start context with local on-demand recall.
 - **Multi-brain routing**: dispatches chat vs. deep tasks across your connected models with quota-aware fallback.
 - **Desktop 3D HUD & Minimalist Overview**: native file drag-and-drop, clipboard paste, double-click/taskbar collapse, and optional [Jarvis-Worker](worker/) pipelines (copy [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) to add custom workflows).
@@ -176,7 +210,11 @@ Copyright 2026 mashionys. Licensed under [Apache-2.0](LICENSE).
 
 def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwrite: bool = False,
                        init_git: bool = False, strict_scan: bool = False, sign: bool = False,
-                       release_version: str | None = None) -> dict[str, Any]:
+                       release_version: str | None = None, profile: str = "public") -> dict[str, Any]:
+    if profile not in PROFILES:
+        return {"ok": False, "error": "unknown export profile"}
+    if profile == "internal" and sign:
+        return {"ok": False, "error": "signing is reserved for public releases"}
     if sign:
         from core.release_integrity import normalize_release_version
         try:
@@ -191,29 +229,48 @@ def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwri
         return {"ok": False, "error": "nested exports require a subdirectory under build or dist"}
     if target.exists() and any(target.iterdir()) and not overwrite:
         return {"ok": False, "error": f"target not empty (use --force): {target}"}
-    if overwrite and target.is_dir():
-        _clean_target(target)
-    target.mkdir(parents=True, exist_ok=True)
+    if profile == "internal" and (target / ".git").exists():
+        return {"ok": False, "error": "use a fresh internal target without repository history"}
 
-    copied: list[str] = []
-    for d in INCLUDE_DIRS:
-        _copy_tree(source, d, target, copied)
-    for f in INCLUDE_FILES:
-        src = source / f
-        if not _skip(f) and src.exists() and not is_link(src) and src.is_file():
-            dst = target / f
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            copied.append(f)
-    (target / "README.md").write_text(render_readme(), encoding="utf-8", newline="\n")
-    copied.append("README.md")
-    shutil.copyfile(ROOT_DIR / "LICENSE", target / "LICENSE")
-    copied.append("LICENSE")
-    (target / EXCLUSION_MANIFEST).write_text(
-        "# Repository-relative files and directories to omit from the public export, one per line.\n",
-        encoding="utf-8", newline="\n",
-    )
-    copied.append(EXCLUSION_MANIFEST)
+    # Do not install failed exports, sign them or destroy the previous output on a failed scan.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".export-", dir=target.parent) as folder:
+        stage = Path(folder)
+        copied: list[str] = []
+        for directory in INCLUDE_DIRS:
+            _copy_tree(source, directory, stage, copied, profile)
+        for rel in INCLUDE_FILES:
+            src = source / rel
+            if not _skip(rel, profile=profile) and src.exists() and not is_link(src) and src.is_file():
+                dst = stage / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                copied.append(rel)
+        readme = render_readme() if profile == "public" else (
+            "# 开发组工作树\n\n参阅[本地上手与数据隔离说明](docs/internal/DEVELOPER_SETUP.md)。\n"
+        )
+        (stage / "README.md").write_text(readme, encoding="utf-8", newline="\n")
+        shutil.copyfile(ROOT_DIR / "LICENSE", stage / "LICENSE")
+        manifest = _MANIFEST_TEXT if profile == "internal" else "# Public export exclusions, one path per line.\n"
+        (stage / EXCLUSION_MANIFEST).write_text(manifest, encoding="utf-8", newline="\n")
+        copied.extend(("README.md", "LICENSE", EXCLUSION_MANIFEST))
+
+        scan = run_privacy_scan(stage, strict=strict_scan or sign or profile == "internal", profile=profile)
+        if scan["ok"] and sign:
+            from core.release_integrity import RELEASE_FILES, sign_release_manifest
+            sign_release_manifest(stage, version=release_version)
+            copied.extend(RELEASE_FILES)
+            scan = run_privacy_scan(stage, strict=True, profile=profile)
+        if not scan["ok"]:
+            return {"ok": False, "profile": profile, "target": str(target), "files_copied": 0,
+                    "git_init": None, "privacy_scan": scan}
+
+        target.mkdir(parents=True, exist_ok=True)
+        if overwrite:
+            _clean_target(target)
+        for child in stage.iterdir():
+            child.rename(target / child.name)
+        scan["root"] = str(target)
 
     git_ok = None
     if init_git:
@@ -225,18 +282,13 @@ def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwri
         except (OSError, subprocess.SubprocessError):
             git_ok = False
 
-    if sign:
-        from core.release_integrity import RELEASE_FILES, sign_release_manifest
-        sign_release_manifest(target, version=release_version)
-        copied.extend(RELEASE_FILES)
-
-    scan = run_privacy_scan(target, strict=strict_scan)
-    return {"ok": bool(scan["ok"]), "target": str(target), "files_copied": len(copied),
-            "git_init": git_ok, "privacy_scan": scan}
+    return {"ok": git_ok is not False, "profile": profile, "target": str(target),
+            "files_copied": len(copied), "git_init": git_ok, "privacy_scan": scan}
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export clean public Jarvis OS repo")
+    ap = argparse.ArgumentParser(description="Export a sanitized public or internal source tree")
+    ap.add_argument("--profile", choices=PROFILES, default="public", help="internal always requires strict scanning")
     ap.add_argument("--target", required=True)
     ap.add_argument("--sign", action="store_true")
     ap.add_argument("--version", dest="release_version", default=None,
@@ -247,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     rep = export_public_repo(Path(a.target), overwrite=a.force, init_git=a.init_git, strict_scan=a.strict_scan, sign=a.sign,
-                             release_version=a.release_version)
+                             release_version=a.release_version, profile=a.profile)
     if a.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:

@@ -32,7 +32,7 @@ def is_onboarding_needed(data_dir: Path | str | None = None) -> bool:
 def ensure_instance_initialized(data_dir: Path | str | None = None, lang: str | None = None) -> Path:
     """初始化实例目录；绝不覆盖已存在文件（幂等）."""
     target = Path(data_dir).expanduser().resolve() if data_dir is not None else (ROOT_DIR / "instance")
-    if not (ROOT_DIR / ".git").exists():
+    if os.environ.get("JARVIS_INSTALLED") != "1" and not (ROOT_DIR / ".git").exists():
         try:
             from core.self_evolve import ensure_local_git_baseline
 

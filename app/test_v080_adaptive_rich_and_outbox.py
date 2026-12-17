@@ -330,12 +330,13 @@ class RelayTests(LocalCase):
         self.client = SimpleNamespace(post=self.post)
 
     def dispatch(self, route: str, payload: dict, *, data_dir: Path | None = None):
-        raw = canonical_json(payload)
+        from app.relay_test_support import relay_wire
+        raw, decode = relay_wire(self.hub, route, payload, data_dir or self.desktop)
         headers = sign_peer_http_request("POST", route, raw, data_dir=data_dir or self.desktop)
         handler = SimpleNamespace(path=route, headers={"Content-Length": str(len(raw)), **headers},
                                   rfile=io.BytesIO(raw), _send_json=mock.Mock())
         self.assertTrue(self.hub.dispatch(handler, "POST", route))
-        return handler._send_json.call_args.args
+        return decode(*handler._send_json.call_args.args)
 
     def post(self, route: str, payload: dict, *, timeout=0):
         from app.peer_bridge import PeerRelayError

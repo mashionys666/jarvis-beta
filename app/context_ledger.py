@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+from typing import NamedTuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -68,6 +69,14 @@ def _format_turn_block(turn: dict) -> str:
     u_txt = str(turn.get("user_text") or "").strip()
     a_txt = str(turn.get("assistant_text") or "").strip()
     return f"[{tstr} | {ch_label} | 由 {src_note} 回复]\n{format_turn(u_txt, a_txt)}"
+
+
+class _CompactionState(NamedTuple):
+    scope: str
+    covered: int
+    previous: str
+    session: dict
+    reset: int
 
 
 class ContextLedger:
@@ -467,6 +476,32 @@ class ContextLedger:
             ).fetchall()
             return [{k: r[k] for k in r.keys()} for r in rows]
 
+    @staticmethod
+    def _summary_scope(channel: str, reset_seq: int) -> str:
+        # The global card can cover both sides of a channel's reset. Keep one
+        # reusable card per reset channel without deleting the searchable past.
+        return f"reset:{channel}" if reset_seq else "global"
+
+    def compaction_state(self, channel: str, family: str) -> _CompactionState:
+        """Capture the summary and session that this compaction can replace."""
+        with self._lock:
+            reset = self.get_channel_reset_seq(channel)
+            scope = self._summary_scope(channel, reset)
+            card = self.get_working_memory(scope)
+            covered = int(card.get("covered_until_seq") or 0)
+            previous = card["summary_text"] if covered > reset else ""
+            return _CompactionState(scope, max(covered, reset), previous, self.get_session(channel, family), reset)
+
+    def finish_compaction(self, channel: str, family: str, original: _CompactionState,
+                          summary: str, max_seq: int) -> bool:
+        """Ignore work superseded by a reset, a newer turn or another compactor."""
+        with self._lock:
+            if self.compaction_state(channel, family) != original:
+                return False
+            self.save_working_memory(summary, max_seq, scope=original.scope)
+            self.clear_session(channel, family)
+            return True
+
     def get_working_memory(self, scope: str = "global") -> dict:
         with self._lock:
             row = self._conn.execute(
@@ -554,7 +589,7 @@ class ContextLedger:
             if total_tok <= max_tokens:
                 chosen = turns
             else:
-                wm = self.get_working_memory()
+                wm = self.get_working_memory(self._summary_scope(channel, reset_seq))
                 if wm.get("summary_text") and int(wm.get("covered_until_seq") or 0) > floor_seq:
                     parts.append(f"[阶段工作记忆]\n{wm['summary_text']}")
                 chosen = self._select_whole_turns_within_budget(turns, max_tokens, min_turns=3)
@@ -575,7 +610,7 @@ class ContextLedger:
         """Seed a fresh or ephemeral session with the working memory card plus recent turns (24h window + min-turn fallback)."""
         with self._lock:
             reset_seq = self.get_channel_reset_seq(channel)
-            wm = self.get_working_memory()
+            wm = self.get_working_memory(self._summary_scope(channel, reset_seq))
             wm_text = str(wm.get("summary_text") or "").strip()
             wm_cov = int(wm.get("covered_until_seq") or 0)
 
@@ -598,7 +633,7 @@ class ContextLedger:
             ).fetchall()
             turns = [{k: r[k] for k in r.keys()} for r in reversed(tail_rows)]
 
-            if not turns and reset_seq == 0 and wm_cov > 0:
+            if not turns and wm_cov > reset_seq:
                 # Include the most recent few turns even if covered_until_seq caught up to latest_seq
                 fallback_rows = self._conn.execute(
                     """

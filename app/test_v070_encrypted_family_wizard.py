@@ -169,7 +169,8 @@ class WizardTests(unittest.TestCase):
 
     def test_reused_signed_http_nonce_is_rejected(self):
         path = _TENANT + "info"
-        raw = canonical_json({})
+        from app.relay_test_support import relay_wire
+        raw, _ = relay_wire(self.hub, path, {}, self.primary_dir)
         headers = sign_peer_http_request("POST", path, raw, data_dir=self.primary_dir)
         request = urllib.request.Request(self.url + path, raw, headers)
         with urllib.request.urlopen(request, timeout=3) as response:
@@ -180,13 +181,14 @@ class WizardTests(unittest.TestCase):
         error.exception.close()
 
     def test_relay_key_change_requires_explicit_reset(self):
-        _, replacement = load_relay_box_key(self.root / "replacement")
+        replacement_private, replacement = load_relay_box_key(self.root / "replacement")
         save_relay_settings(self.url, True, data_dir=self.primary_dir)
         with mock.patch.object(self.hub, "_box_public", replacement):
             with self.assertRaisesRegex(PeerRelayError, "公钥已变更"):
                 self.client.register_self()
             self.assertTrue(reset_relay_box_pin(self.url, data_dir=self.primary_dir))
-            self.assertEqual(self.client.register_self()["relay_box_pubkey_hex"], replacement)
+            with mock.patch.object(self.hub, "_box_private", replacement_private):
+                self.assertEqual(self.client.register_self()["relay_box_pubkey_hex"], replacement)
 
     def test_cockpit_prepare_sync_and_push_sends_only_a_sealed_envelope(self):
         manager = CockpitAuthManager(self.primary_dir / "auth.json")

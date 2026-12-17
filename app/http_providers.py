@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from core import proc as jarvis_proc
-from app.api_tool_loop import _extract_output_text_from_items, plain_api_reply, run_api_tool_loop
+from app.api_tool_loop import _extract_output_text_from_items, check_http_stop, plain_api_reply, run_api_tool_loop
 from app.config import ENV_FILE
+from app.cli_stream import PREVIEW
 
 
 _REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
@@ -308,11 +309,15 @@ def build_protocol_request(
         u_content = user_text
     oai_messages.append({"role": "user", "content": u_content})
 
+    from core.api_catalog import chat_options, resolve_model
+    original = eff_model
+    eff_model = resolve_model(base_url, original, policy="legacy") if original.startswith("deepseek-") else original
     low_m = eff_model.lower()
     is_reasoning_model = low_m.startswith(_REASONING_MODEL_PREFIXES)
     payload = {
         "model": eff_model or "gpt-4.1-mini",
         "messages": oai_messages,
+        **chat_options(base_url, eff_model, reasoning=original == "deepseek-reasoner"),
     }
     if is_reasoning_model:
         payload["max_completion_tokens"] = max(16, int(max_tokens))
@@ -322,8 +327,77 @@ def build_protocol_request(
     return url, headers, payload
 
 
+def _chat_stream(open_request, request, timeout, on_delta):
+    """Enable Chat SSE for one tool-free turn, preserving endpoints that only return JSON."""
+    payload = json.loads(request.data)
+    streamed = urllib.request.Request(
+        request.full_url, data=json.dumps({**payload, "stream": True}, ensure_ascii=False).encode("utf-8"),
+        headers={**request.headers, "Accept": "text/event-stream"}, method="POST",
+    )
+    try:
+        check_http_stop()
+        response = open_request(streamed, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # Only an explicit, pre-inference rejection of the stream option may be
+        # retried as JSON. Never replay after a 401, rate limit, or broken pipe.
+        if exc.code not in {400, 422, 501}:
+            raise
+        body = exc.read(4096)
+        exc.close()
+        if not (re.search(rb"\bstream(?:ing)?\b", body, re.I)
+                and re.search(rb"unsupported|not supported|unknown|invalid|not allowed|unrecognized", body, re.I)):
+            raise urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.headers, BytesIO(body)) from exc
+        check_http_stop()
+        with open_request(request, timeout=timeout) as plain:
+            return json.loads(plain.read().decode("utf-8", errors="replace"))
+    with response:
+        try:
+            return _parse_chat_stream(response, on_delta)
+        except (OSError, ValueError) as exc:
+            # A truncated generation is not a successful message or a proxy miss.
+            raise RuntimeError("Chat stream interrupted") from exc
+
+
+def _parse_chat_stream(response, on_delta):
+    stream = response if callable(getattr(response, "readline", None)) else BytesIO(response.read())
+    parts = []
+    for raw in iter(stream.readline, b""):
+        check_http_stop()
+        line = raw.decode("utf-8-sig").strip()
+        if not line or line.startswith((":", "event:", "id:", "retry:")):
+            continue
+        if not line.startswith("data:"):
+            if not parts and line.startswith("{"):
+                return json.loads(raw + stream.read())
+            raise RuntimeError("Invalid Chat stream")
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        event = json.loads(payload)
+        if event.get("error"):
+            raise RuntimeError("Chat stream error")
+        choices = event.get("choices") or []
+        if not choices:
+            continue
+        choice = choices[0]
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError("Incomplete Chat stream")
+        delta = choice.get("delta") or {}
+        if (choice.get("index", 0) != 0 or delta.get("role", "assistant") != "assistant"
+                or delta.get("tool_calls") or delta.get("function_call")
+                or choice.get("finish_reason") not in (None, "stop")):
+            raise RuntimeError("Unexpected non-text Chat stream")
+        part = delta.get("content")
+        if isinstance(part, str) and part:
+            parts.append(part)
+            on_delta(part)
+    else:
+        raise RuntimeError("Incomplete Chat stream")
+    return {"choices": [{"message": {"role": "assistant", "content": "".join(parts)}}]}
+
+
 def _parse_responses_sse_or_json(
-    raw: bytes | BinaryIO, *, content_type: str = "",
+    raw: bytes | BinaryIO, *, content_type: str = "", on_delta=None,
 ) -> dict[str, Any]:
     """Read Responses events a line at a time and retain native output items for tool calls."""
     stream = BytesIO(raw) if isinstance(raw, bytes) else raw
@@ -350,7 +424,9 @@ def _parse_responses_sse_or_json(
     output_items: list[dict] = []
     data = {}
     event_type = ""
+    complete = False
     for line in lines:
+        check_http_stop()
         if line.startswith("event:"):
             event_type = line[6:].strip()
         elif not line.strip():
@@ -367,25 +443,39 @@ def _parse_responses_sse_or_json(
             kind = event.get("type") or event_type
             if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
                 deltas.append(event["delta"])
+                if on_delta:
+                    on_delta(event["delta"])
             elif kind == "response.output_item.done" and isinstance(event.get("item"), dict):
                 output_items.append(event["item"])
+                if on_delta and event["item"].get("type") not in ("message", "reasoning"):
+                    on_delta(None)
+            elif kind == "response.output_item.added" and on_delta:
+                item = event.get("item") or {}
+                if (item.get("type") not in ("message", "reasoning")
+                        or item.get("role", "assistant") != "assistant"
+                        or item.get("phase") == "commentary"):
+                    on_delta(None)
             elif kind in {"response.failed", "error"}:
                 response = event.get("response")
                 error = response.get("error") if isinstance(response, Mapping) else event.get("error")
                 message = error.get("message") if isinstance(error, Mapping) else error
                 raise RuntimeError(message or event.get("message") or "Responses API request failed")
             elif kind == "response.completed":
+                complete = True
                 response = event.get("response")
                 if isinstance(response, Mapping):
                     data = dict(response)
                 break
+    if on_delta and not complete:
+        raise RuntimeError("Incomplete Responses stream")
     if data.get("output"):
         output_items = data["output"]
     elif output_items:
         data["output"] = output_items
-    data["output_text"] = (
-        "".join(deltas).strip() if deltas else
-        _extract_output_text_from_items(output_items) or data.get("output_text") or ""
+    terminal_text = _extract_output_text_from_items(output_items) or data.get("output_text") or ""
+    # The upstream service can revise or withhold text at completion.
+    data["output_text"] = terminal_text if on_delta and terminal_text else (
+        "".join(deltas).strip() if deltas else terminal_text
     )
     return data
 
@@ -476,6 +566,7 @@ def execute_protocol_call_sync(
     effort: str = "medium",
     timeout_sec: float = 90.0,
     tool_request: tuple[str, dict, dict] | None = None,
+    on_delta=None,
 ) -> tuple[str | Mapping, float]:
     """同步执行通用多协议 HTTP 调用，返回 `(reply_text, latency_ms)`。"""
     import app.brain_config as _bc
@@ -508,16 +599,22 @@ def execute_protocol_call_sync(
         )
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         for idx, opener in enumerate(openers):
+            check_http_stop()
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             attempt_timeout = min(timeout_sec, 12.0) if (idx == 0 and len(openers) > 1) else timeout_sec
             try:
-                with opener.open(req, timeout=attempt_timeout) as resp:
-                    if active_protocol == "openai_responses":
-                        response_headers = getattr(resp, "headers", None) or {}
-                        content_type = str(response_headers.get("Content-Type") or "")
-                        data = _parse_responses_sse_or_json(resp, content_type=content_type)
-                    else:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if on_delta and active_protocol == "openai" and not payload.get("tools"):
+                    data = _chat_stream(opener.open, req, attempt_timeout, on_delta)
+                else:
+                    with opener.open(req, timeout=attempt_timeout) as resp:
+                        if active_protocol == "openai_responses":
+                            response_headers = getattr(resp, "headers", None) or {}
+                            content_type = str(response_headers.get("Content-Type") or "")
+                            data = _parse_responses_sse_or_json(
+                                resp, content_type=content_type, on_delta=None if payload.get("tools") else on_delta,
+                            )
+                        else:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if not isinstance(data, Mapping):
                     raise RuntimeError("响应 JSON 非对象格式")
@@ -534,6 +631,8 @@ def execute_protocol_call_sync(
                 clean_err = _bc.scrub_secret(err_body, api_key)
                 raise RuntimeError(f"HTTP {he.code}: {clean_err}") from he
             except (urllib.error.URLError, OSError) as net_exc:
+                if on_delta:
+                    on_delta(None)
                 last_err = net_exc
             except Exception as exc:
                 raise RuntimeError(_bc.scrub_secret(str(exc), api_key)) from exc
@@ -563,6 +662,7 @@ def iter_configured_text_brains(prefer_tier: str = "fast") -> Iterator[dict[str,
         provider_id = target.get("provider_id", "").removeprefix("custom:")
         if provider_id in providers and provider_id not in choices:
             spec = providers[provider_id]
+            target = brain_config._effective_api_target(target)
             choices[provider_id] = {**spec, "model": target.get("model") or spec["model"],
                                     "effort": target.get("effort") or "medium"}
     for provider_id in dict.fromkeys((*choices, *providers)):
@@ -771,8 +871,11 @@ class CustomApiRunner:
                                   if key not in {"use_proxy", "timeout_sec"}}
                 url, headers, payload = _bc.build_protocol_request(**request_fields)
 
+                preview = PREVIEW.get() if active_proto in ("openai", "openai_responses") else None
+
                 def send(request: dict) -> str | Mapping:
-                    return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request))[0]
+                    kwargs = preview.http_options(request, spec["api_key"]) if preview else {}
+                    return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request), **kwargs)[0]
 
                 return await run_api_tool_loop(
                     send, payload, endpoint=url, protocol=active_proto, model=spec["model"],
@@ -1180,13 +1283,41 @@ def fetch_provider_models(
         st = _bc.inspect_codex_auth_status()
         return {"ok": True, "models": st["models"], "error": ""}
 
+    if isinstance(provider_spec, Mapping) and pid and _bc.is_masked_or_keep(provider_spec.get("api_key")):
+        # A draft with a different endpoint must not inherit the stored key.
+        saved = _bc._resolve_api_credentials_for_spec(pid, config_path=config_path, env_path=env_path)
+        if any(str(spec.get(k, "")).rstrip("/") != str(saved.get(k, "")).rstrip("/")
+               for k in ("base_url", "protocol")):
+            return {"ok": False, "models": [], "error": "更换接口后请重新输入密钥"}
+    return query_model_list(spec)
+
+
+class _NoModelRedirect(urllib.request.HTTPRedirectHandler):
+    handler_order = 100
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Model endpoint redirected", headers, fp)
+
+
+def query_model_list(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Only list metadata at the credential's configured endpoint."""
+    import app.brain_config as _bc
+    from core.api_catalog import _safe_ids
+
     api_key = str(spec.get("api_key") or "").strip()
     base_url = str(spec.get("base_url") or "").strip()
     protocol = str(spec.get("protocol") or "openai").strip().lower()
     use_proxy = str(spec.get("use_proxy") or "auto").strip().lower()
-
     if not api_key:
         return {"ok": False, "models": [], "error": "请先填写 API Key 再拉取模型列表"}
+    try:
+        target = urllib.parse.urlsplit(base_url)
+        local = target.hostname in ("localhost", "127.0.0.1", "::1")
+        if (not target.hostname or target.username is not None or target.query or target.fragment
+                or target.scheme != "https" and not (local and target.scheme == "http")):
+            raise ValueError()
+    except ValueError:
+        return {"ok": False, "models": [], "error": "请使用 HTTPS 或本机接口地址"}
     if not base_url or base_url == "https://":
         return {"ok": False, "models": [], "error": "请先填写接口 Base URL"}
 
@@ -1207,30 +1338,39 @@ def fetch_provider_models(
     openers = _bc.build_smart_openers(base_url, use_proxy)
     last_err: Exception | None = None
     for idx, opener in enumerate(openers):
+        if isinstance(opener, urllib.request.OpenerDirector):
+            opener.add_handler(_NoModelRedirect())
         req = urllib.request.Request(url, headers=headers, method="GET")
         t_out = 10.0 if (idx == 0 and len(openers) > 1) else 15.0
         try:
             with opener.open(req, timeout=t_out) as resp:
-                raw_text = resp.read().decode("utf-8", errors="replace")
+                raw = resp.read(2097153)
+                if len(raw) > 2097152:
+                    raise ValueError("Model list too large")
+                raw_text = raw.decode("utf-8", errors="replace")
             data = json.loads(raw_text)
             models: list[str] = []
             if isinstance(data, Mapping):
                 if isinstance(data.get("data"), list):
                     for it in data["data"]:
-                        if isinstance(it, Mapping) and it.get("id"):
+                        if (isinstance(it, Mapping) and isinstance(it.get("id"), str)
+                                and it.get("deprecated") is not True and it.get("status") not in ("retired", "disabled")):
                             models.append(str(it["id"]).strip())
                 elif isinstance(data.get("models"), list):
                     for it in data["models"]:
                         if isinstance(it, Mapping):
+                            methods = it.get("supportedGenerationMethods")
+                            if methods is not None and "generateContent" not in methods:
+                                continue
                             mid = str(it.get("name") or it.get("id") or "").strip()
                             if mid.startswith("models/"):
                                 mid = mid[len("models/") :]
                             if mid:
                                 models.append(mid)
-            deduped = list(dict.fromkeys(models))
+            deduped = _safe_ids(name for name in models if api_key != name and (len(api_key) < 8 or api_key not in name))
             if not deduped:
                 return {"ok": False, "models": [], "error": "接口返回成功但未解析到模型列表，请手动添加模型名"}
-            return {"ok": True, "models": deduped[:120], "error": ""}
+            return {"ok": True, "models": deduped, "error": ""}
         except urllib.error.HTTPError as he:
             try:
                 body = he.read().decode("utf-8", errors="replace")[:200]

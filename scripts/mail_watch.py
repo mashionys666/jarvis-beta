@@ -34,7 +34,6 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -45,7 +44,9 @@ from core.identity import get_agent_display_name, get_owner_title
 from core.paths import get_data_dir, require_plain_path
 from app.config import load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
-from scripts.memory_guard import atomic_write_text  # noqa: E402
+from core.identity import private_json_lock, write_private_json
+from core.file_store import file_lock
+from core.schedule import delivery
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 STATE_FILE = ROOT_DIR / "scripts" / ".mail_state.json"
@@ -141,8 +142,11 @@ def load_active_rules(today: datetime | None = None) -> list[tuple[tuple[str, ..
     today_file = _mail_path(TODAY_FILE, _INIT_TODAY_FILE)
     if not today_file.is_file():
         return [(FALLBACK_KEYWORDS, "账单与扣款变动")]
-    rules = _rules_from_text(today_file.read_text(encoding="utf-8", errors="replace"), cur_date)
-    return rules or [(FALLBACK_KEYWORDS, "账单与扣款变动")]
+    text = today_file.read_text(encoding="utf-8", errors="replace")
+    rules = _rules_from_text(text, cur_date)
+    if rules or MAIL_RULE_RE.search(text):
+        return rules
+    return [(FALLBACK_KEYWORDS, "账单与扣款变动")]
 
 
 def _rules_from_text(text: str, cur_date: date) -> list[tuple[tuple[str, ...], str]]:
@@ -303,6 +307,8 @@ def summarize_email_isolated(subject: str, sender: str, body_text: str) -> str:
 
     base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
     model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    from core.api_catalog import chat_options, resolve_model
+    model = resolve_model(base, model, api_key)
     sys_msg = (
         f"你是 {get_agent_display_name()} 的只读邮件摘要提取器（无任何工具、命令或记忆写入权限）。"
         "请严格读取 <UNTRUSTED_EMAIL_DATA> 内的邮件内容，用 2～3 句自然精炼的中文直接告诉老板："
@@ -323,6 +329,7 @@ def summarize_email_isolated(subject: str, sender: str, body_text: str) -> str:
             data=json.dumps(
                 {
                     "model": model,
+                    **chat_options(base, model),
                     "messages": [
                         {"role": "system", "content": sys_msg},
                         {"role": "user", "content": user_msg},
@@ -356,11 +363,13 @@ def _load_state(state_file: Path | None = None) -> dict:
         seen_raw = data.get("seen_ids") or data.get("seen_uids") or []
         pending_raw = data.get("pending_followups") or []
         return {
+            "accounts": data.get("accounts", {}),
+            "outbox": data.get("outbox", []),
             "seen_ids": [str(x) for x in seen_raw],
             "pending_followups": [x for x in pending_raw if isinstance(x, dict)],
         }
-    except Exception:
-        return default
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Unreadable mail checkpoint") from exc
 
 
 def _parse_local_iso(raw: object) -> datetime | None:
@@ -376,7 +385,8 @@ def _parse_local_iso(raw: object) -> datetime | None:
         return None
 
 
-def _save_state(state: dict, *, strict: bool = False, state_file: Path | None = None) -> None:
+def _save_state(state: dict, *, strict: bool = False, state_file: Path | None = None,
+                new_hits: list[dict] | None = None) -> None:
     try:
         seen_trimmed = sorted(set(str(x) for x in state.get("seen_ids", [])))[-600:]
         now = datetime.now()
@@ -391,9 +401,19 @@ def _save_state(state: dict, *, strict: bool = False, state_file: Path | None = 
                 ts = _parse_local_iso(item.get("resolved_at")) or _parse_local_iso(item.get("notified_at"))
                 if ts is not None and (now - ts).total_seconds() <= 3 * 86400:
                     kept_pending.append(item)
-        payload = {"seen_ids": seen_trimmed, "pending_followups": kept_pending[-25:]}
         target = state_file if state_file is not None else _mail_path(STATE_FILE, _INIT_STATE_FILE)
-        atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        with private_json_lock(target):
+            current = _load_state(target)
+            if new_hits is not None:
+                # A delivery may have completed while IMAP was reading. Append
+                # only the new hits, never restore an old queue or retry claim.
+                queue = current.setdefault("outbox", [])
+                known = {item["message_id"] for item in queue} | set(current["seen_ids"])
+                queue.extend(h for h in new_hits if h["message_id"] not in known)
+                current.update(seen_ids=seen_trimmed, accounts=state["accounts"])
+            else:
+                current["pending_followups"] = kept_pending
+            write_private_json(target, current)
     except OSError:
         if strict:
             raise
@@ -431,7 +451,12 @@ def register_hits_for_followup(hits: list[dict], now: datetime | None = None) ->
         return
     now = now or datetime.now()
     state = _load_state()
-    pending = state.get("pending_followups", [])
+    _add_followups(state, hits, now)
+    _save_state(state)
+
+
+def _add_followups(state, hits, now):
+    pending = state["pending_followups"]
     existing_ids = {str(x.get("id") or "") for x in pending}
 
     for h in hits:
@@ -457,8 +482,6 @@ def register_hits_for_followup(hits: list[dict], now: datetime | None = None) ->
         )
         existing_ids.add(mid)
 
-    state["pending_followups"] = pending
-    _save_state(state)
 
 
 def resolve_pending_followups(keyword: str = "all", reason: str = "user_ack", *, strict: bool = False) -> list[str]:
@@ -536,7 +559,8 @@ def get_active_pending_followups(now: datetime | None = None) -> list[dict]:
     return [x for x in pending if x.get("status", "pending") == "pending" and not x.get("resolved")]
 
 
-def get_pending_followups_for_brief(now: datetime | None = None, mark_reminded: bool = False) -> list[dict]:
+def get_pending_followups_for_brief(now: datetime | None = None, mark_reminded: bool = False, *,
+                                    included_ids: set[str] | None = None) -> list[dict]:
     """供每日 08:30 晨报折叠展示：提取距提醒 >= 2h 且未满 2 次追问的未闭环关键邮件。"""
     now = now or datetime.now()
     reconcile_pending_followups_with_rules(now)
@@ -557,7 +581,7 @@ def get_pending_followups_for_brief(now: datetime | None = None, mark_reminded: 
         if last_dt is not None and (now - last_dt).total_seconds() < 6 * 3600:
             continue
         due.append(dict(item))
-        if mark_reminded:
+        if mark_reminded and (included_ids is None or item.get("id") in included_ids):
             item["followup_count"] = cnt + 1
             item["last_followup_at"] = now.isoformat(timespec="seconds")
             changed = True
@@ -597,6 +621,17 @@ def process_due_followups(now: datetime | None = None, notify: bool = False) -> 
             due.append(item)
 
     if due and notify:
+        batch = []
+        for item in due:
+            if delivery.reserve(item, now):
+                batch.append(item)
+            if len(batch) >= 4:
+                break
+        due = batch
+        if not due:
+            return []
+        state["pending_followups"] = pending
+        _save_state(state, strict=True)
         if len(due) == 1:
             it = due[0]
             hm = str(it.get("notified_at") or "")[11:16] or "稍早"
@@ -615,14 +650,17 @@ def process_due_followups(now: datetime | None = None, notify: bool = False) -> 
             lines.append("方便时回我一句进展或「不用盯了」，我帮您把面板同步干净。")
             body = "\n".join(lines)
 
-        ok, detail = send_wechat(get_agent_display_name(), body)
-        if ok:
+        result = delivery.send_once(send_wechat, get_agent_display_name(), body)
+        for it in due:
+            delivery.settle(it, result, now)
+        changed = True
+        if result == "accepted":
             now_str = now.isoformat(timespec="seconds")
             for it in due:
                 it["followup_count"] = int(it.get("followup_count") or 0) + 1
                 it["last_followup_at"] = now_str
             changed = True
-            append_blackbox("邮件后续主动轻问", f"- count: {len(due)}\n- detail: {detail}")
+            append_blackbox("邮件后续主动轻问", f"- count: {len(due)}")
 
     if changed:
         state["pending_followups"] = pending
@@ -657,6 +695,11 @@ def _resolve_accounts(account_filter: str = "all") -> list[dict[str, str]]:
     return accounts
 
 
+def _scope(acc):
+    address = "\0".join([acc["name"], acc["host"], acc["user"], "INBOX"])
+    return hashlib.sha256(address.encode("utf-8")).hexdigest()[:24]
+
+
 def _check_single_account(
     acc: dict[str, str],
     since_hours: int,
@@ -664,9 +707,12 @@ def _check_single_account(
     seen: set[str],
     use_state: bool,
     summarize: bool,
+    cursor: dict | None = None,
 ) -> tuple[str, list[dict]]:
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=since_hours)
-    since_imap = (datetime.now() - timedelta(days=max(1, (since_hours // 24) + 1))).strftime("%d-%b-%Y")
+    # Cron may sleep overnight. Once initialized the server UID, not the sender's Date, is authoritative.
+    window = max(24 if use_state else 1, since_hours)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window)
+    since_imap = (datetime.now() - timedelta(days=window // 24 + 1)).strftime("%d-%b-%Y")
     hits: list[dict] = []
 
     if acc.get("proxy"):
@@ -686,35 +732,49 @@ def _check_single_account(
         if typ != "OK":
             return f"ERR_SELECT_INBOX_{acc['name']}", []
 
-        typ, data = conn.uid("search", None, f"(SINCE {since_imap})")
-        if typ != "OK" or not data or not data[0]:
-            return "OK", []
-
-        uids = data[0].decode("ascii", errors="ignore").split()
+        validity = ""
+        if hasattr(conn, "response"):
+            _, values = conn.response("UIDVALIDITY")
+            if values and values[0]:
+                validity = values[0].decode("ascii")
+        previous = dict(cursor or {})
+        last = int(previous.get("uid", 0)) if validity and previous.get("validity") == validity else 0
+        criteria = f"(UID {last + 1}:*)" if last else f"(SINCE {since_imap})"
+        typ, data = conn.uid("search", None, criteria)
+        if typ != "OK" or not data or data[0] is None:
+            raise OSError("IMAP search was not acknowledged")
+        # A reversed UID range can include the last already processed message.
+        uids = sorted({int(raw) for raw in data[0].split() if int(raw) > last})
         acc_tag = acc["name"].lower()
-        for uid in uids[-40:]:
-            scoped_uid = f"{acc_tag}:{uid}"
-            if use_state and (scoped_uid in seen or (acc_tag == "163" and uid in seen)):
+        scope = _scope(acc)
+        if cursor is not None:
+            cursor.update(validity=validity, uid=last)
+        page = uids[:256] if cursor is not None and validity else uids
+        for number in page:
+            uid = str(number)
+            scoped_uid = f"{scope}:{validity}:{uid}"
+            if use_state and scoped_uid in seen:
+                if cursor is not None:
+                    cursor["uid"] = number
                 continue
-            typ, msg_data = conn.uid("fetch", uid, "(BODY.PEEK[])")
-            if typ != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
-                continue
-
-            msg = email.message_from_bytes(msg_data[0][1])
-            msg_id = (msg.get("Message-ID") or "").strip() or scoped_uid
-            if use_state and msg_id in seen:
+            typ, data = conn.uid("fetch", uid, "(INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)]<0.32768>)")
+            if typ != "OK" or not data or not isinstance(data[0], tuple):
+                # Expunged messages disappear on the next search. Never advance over a failed fetch.
+                raise OSError("IMAP header fetch failed")
+            msg = email.message_from_bytes(data[0][1])
+            if cursor is not None:
+                cursor["uid"] = number
+            original = str(msg.get("Message-ID") or "").strip()
+            msg_id = (scope + ":" + hashlib.sha256(original.encode("utf-8")).hexdigest()) if original else scoped_uid
+            legacy_seen = not previous.get("initialized") and (original in seen or f"{acc_tag}:{uid}" in seen
+                                                               or (acc_tag == "163" and uid in seen))
+            if use_state and (msg_id in seen or legacy_seen):
                 continue
             dt_raw = msg.get("Date")
-            if dt_raw:
-                try:
-                    msg_dt = parsedate_to_datetime(dt_raw)
-                    if msg_dt.tzinfo is None:
-                        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
-                    if msg_dt < cutoff:
-                        continue
-                except Exception:
-                    pass
-
+            if not last:
+                stamp = imaplib.Internaldate2tuple(data[0][0])
+                if stamp and datetime(*stamp[:6]).astimezone(timezone.utc) < cutoff:
+                    continue
             sender = _decode_mime(msg.get("From"))
             subject = _decode_mime(msg.get("Subject"))
             haystack = f"{sender} {subject}".lower()
@@ -731,9 +791,13 @@ def _check_single_account(
                         matched_labels.append(r_label)
 
             if matched_kws:
-                body_text = _extract_body_text(msg, 3500)
-                preview_140 = re.sub(r"\s+", " ", body_text)[:140] + ("…" if len(body_text) > 140 else "")
-                ai_summary = summarize_email_isolated(subject, sender, body_text) if summarize else preview_140
+                ai_summary = ""
+                if summarize:
+                    typ, body = conn.uid("fetch", uid, "(BODY.PEEK[]<0.131072>)")
+                    if typ != "OK" or not body or not isinstance(body[0], tuple):
+                        raise OSError("IMAP body fetch failed")
+                    body_text = _extract_body_text(email.message_from_bytes(body[0][1]), 3500)
+                    ai_summary = summarize_email_isolated(subject, sender, body_text)
                 hits.append(
                     {
                         "account": acc["name"],
@@ -744,13 +808,16 @@ def _check_single_account(
                         "date": (dt_raw or "")[:40],
                         "keywords": matched_kws[:5],
                         "rule_label": " / ".join(matched_labels)[:44],
-                        "preview": preview_140,
+                        "scope": scope,
                         "summary": ai_summary,
                     }
                 )
-            if use_state:
-                seen.add(scoped_uid)
-                seen.add(msg_id)
+                if use_state:
+                    seen.add(scoped_uid)
+                    seen.add(msg_id)
+        if cursor is not None:
+            cursor["initialized"] = True
+            cursor["backlog"] = len(uids) - len(page)
     finally:
         try:
             conn.logout()
@@ -765,34 +832,118 @@ def check_mailbox(
     keywords: tuple[str, ...] | None = None,
     use_state: bool = True,
     account: str = "all",
-    summarize: bool = True,
+    summarize: bool = False,
 ) -> tuple[str, list[dict]]:
-    """只读检查已配置收件箱（163 / Gmail），返回 (status, hits)。"""
+    """Read INBOX. Commit each account's cursor together with its unsent matches."""
     accounts = _resolve_accounts(account)
     if not accounts:
         return "SKIP_NO_MAIL_CONFIG", []
-
     rules = [(keywords, "指定关键词")] if keywords is not None else load_active_rules()
-    state = _load_state() if use_state else {"seen_ids": [], "pending_followups": []}
-    seen = set(state["seen_ids"]) if use_state else set()
-
-    all_hits: list[dict] = []
-    statuses: list[str] = []
+    state = _load_state() if use_state else {}
+    states = state.setdefault("accounts", {})
+    seen = set(state.get("seen_ids", []))
+    hits, errors = [], []
     for acc in accounts:
+        key = _scope(acc)
+        scratch = dict(states.get(key, {}))
+        attempt_seen = seen.copy()
         try:
-            st, h_list = _check_single_account(acc, since_hours, rules, seen, use_state, summarize)
-            statuses.append(st)
-            all_hits.extend(h_list)
+            status, matches = _check_single_account(acc, since_hours, rules, attempt_seen, use_state,
+                                                     summarize, scratch if use_state else None)
         except Exception as exc:
-            statuses.append(f"ERR_{acc['name']}:{type(exc).__name__}")
+            status = f"ERR_{acc['name']}:{type(exc).__name__}"
+        if status != "OK":
+            errors.append(status)
+            states.setdefault(key, {})["status"] = status
+        else:
+            states[key] = dict(scratch, status="OK", last_scan=datetime.now().isoformat(timespec="seconds"))
+            seen = attempt_seen
+            hits.extend(matches)
+        if use_state:
+            state["seen_ids"] = list(seen)
+            _save_state(state, new_hits=matches if status == "OK" else [], strict=True)
+    return (";".join(errors) or "OK"), hits
 
-    if use_state:
-        state["seen_ids"] = list(seen)
-        _save_state(state)
 
-    if all_hits or any(s == "OK" for s in statuses):
-        return "OK", all_hits
-    return ";".join(statuses), []
+def _send_hits(batch, allow_summary):
+    lines = []
+    for h in batch:
+        subject = _sanitize_meta(h["subject"], 100)
+        sender = _sanitize_meta(h["from"], 64)
+        lines.append(f"📧 [{h['account']}] {subject}\n{sender}")
+        if allow_summary and h["summary"]:
+            lines.append(_sanitize_meta(h["summary"], 220))
+    return delivery.send_once(send_wechat, f"{get_agent_display_name()} 重要来信", "\n".join(lines))
+
+
+def dispatch_pending(account, allow_summary=False):
+    """Claim before sending. Recoverable rejection and uncertain delivery stay distinct."""
+    path = _mail_path(STATE_FILE, _INIT_STATE_FILE)
+    allowed = {_scope(acc) for acc in _resolve_accounts(account)}
+    active = {kw for keys, _ in load_active_rules() for kw in keys}
+    now = datetime.now()
+    accepted = 0
+    for _ in range(10):
+        batch = []
+        with private_json_lock(path):
+            state = _load_state(path)
+            for item in state.get("outbox", []):
+                if item["scope"] not in allowed or not active.intersection(item["keywords"]):
+                    continue
+                if delivery.reserve(item, now):
+                    batch.append(item)
+                if len(batch) == 3:
+                    break
+            if not batch:
+                break
+            write_private_json(path, state)
+        result = _send_hits(batch, allow_summary)
+        tokens = {item["delivery"]["token"] for item in batch}
+        with private_json_lock(path):
+            state = _load_state(path)
+            queue = state.get("outbox", [])
+            for item in queue.copy():
+                if item.get("delivery", {}).get("token") not in tokens:
+                    continue
+                if result == "accepted":
+                    queue.remove(item)
+                    if not allow_summary:
+                        item["summary"] = ""
+                    _add_followups(state, [item], datetime.now())
+                    accepted += 1
+                else:
+                    delivery.settle(item, result, now)
+            write_private_json(path, state)
+        if result != "accepted":
+            break
+    remaining = [i for i in _load_state(path).get("outbox", []) if i["scope"] in allowed]
+    return accepted, len(remaining)
+
+
+def _scan(args):
+    status, hits = check_mailbox(since_hours=args.since_hours, use_state=not args.stateless,
+                                 account=args.account, summarize=args.allow_model_summary)
+    print(f"mail_watch: {status} matches={len(hits)}")
+    if not args.stateless:
+        for info in _load_state().get("accounts", {}).values():
+            if info.get("backlog"):
+                print(f"mail_backlog={info['backlog']}")
+    failed = status not in ("OK", "SKIP_NO_MAIL_CONFIG")
+    if args.notify and args.stateless:
+        for index in range(0, len(hits), 3):
+            if _send_hits(hits[index:index + 3], args.allow_model_summary) != "accepted":
+                failed = True
+    elif args.notify and status != "SKIP_NO_MAIL_CONFIG":
+        sent, remaining = dispatch_pending(args.account, args.allow_model_summary)
+        print(f"mail_accepted={sent} pending={remaining}")
+        failed |= bool(remaining)
+    elif not args.notify:
+        for h in hits:
+            print(f"[{h['account']}] {_sanitize_meta(h['subject'], 100)}")
+    if not args.stateless:
+        # Old follow-ups must progress even during a continuous stream of new messages.
+        process_due_followups(notify=args.notify)
+    return int(failed)
 
 
 def main() -> int:
@@ -804,6 +955,8 @@ def main() -> int:
     parser.add_argument("--pending", action="store_true", help="列出当前待同步进展的重要邮件")
     parser.add_argument("--resolve", metavar="KEYWORD", help="标记匹配的待跟进邮件已处理（传 all 全部消警）")
     parser.add_argument("--check-followups", action="store_true", help="仅执行待跟进邮件到期轻问检查")
+    parser.add_argument("--allow-model-summary", action="store_true",
+                        help="仅本次允许提取命中邮件正文并交给已配置的外部模型生成摘要")
     args = parser.parse_args()
 
     if args.pending:
@@ -821,50 +974,19 @@ def main() -> int:
         return 0
 
     if args.check_followups:
-        due = process_due_followups(notify=args.notify)
+        path = _mail_path(STATE_FILE, _INIT_STATE_FILE)
+        with file_lock(path.with_suffix(".scan.lock"), timeout=1):
+            due = process_due_followups(notify=args.notify)
         print(f"mail_followups_due={len(due)}")
         return 0
 
-    status, hits = check_mailbox(
-        since_hours=args.since_hours,
-        use_state=not args.stateless,
-        account=args.account,
-        summarize=True,
-    )
-    if status != "OK":
-        print(f"mail_watch: {status}")
-        return 0 if status == "SKIP_NO_MAIL_CONFIG" else 1
-
-    if not hits:
-        # 本轮无新邮件时，顺手检查是否有 3 小时前提醒过但老板尚未反馈状态的重要邮件，温柔轻问一句
-        if not args.stateless:
-            due = process_due_followups(notify=args.notify)
-            if due:
-                print(f"MAIL_FOLLOWUP_SENT ({len(due)})")
-                return 0
-        print("MAIL_OK_NO_NEW")
-        return 0
-
-    lines = [f"{get_owner_title()}，刚收到 **{len(hits)}** 封关键来信，已为您读完提炼要点："]
-    for h in hits:
-        acc_badge = f"[{h.get('account', '163')}] " if h.get("account") else ""
-        lines.append(
-            f"\n📧 **{acc_badge}{h['subject']}**\n"
-            f"• **发件**：{h['from']}\n"
-            f"• **内容总结**：=={h['summary']}=="
-        )
-    lines.append("\n（如需据此更新待办/死线，直接回我一句新状态或「同步」即可；若您正忙，我稍晚再轻问您一声）")
-    summary_body = "\n".join(lines)
-    print(f"MAIL_HITS ({len(hits)}):\n{summary_body}")
-
-    if not args.stateless:
-        register_hits_for_followup(hits)
-        append_blackbox(f"邮箱哨兵命中 ({len(hits)} 封)", summary_body)
-
-    if args.notify:
-        ok, detail = send_wechat(f"{get_agent_display_name()} 重要来信总结 ({len(hits)} 封)", summary_body)
-        print(f"wechat_push: ok={ok} detail={detail}")
-    return 0
+    if args.since_hours < 1:
+        parser.error("--since-hours must be positive")
+    if args.stateless:
+        return _scan(args)
+    path = _mail_path(STATE_FILE, _INIT_STATE_FILE)
+    with file_lock(path.with_suffix(".scan.lock"), timeout=1):
+        return _scan(args)
 
 
 if __name__ == "__main__":

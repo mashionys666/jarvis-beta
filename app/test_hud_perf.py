@@ -132,7 +132,6 @@ class TestHudPerfAndOrb(unittest.TestCase):
             mock.patch.object(jarvis_hud, "MobileGatewayServer"),
             mock.patch.object(jarvis_hud, "LocalWakeServer"),
             mock.patch.object(jarvis_hud, "_Win32TrayIcon"),
-            mock.patch.object(jarvis_hud.JarvisHUD, "_silent_cloud_pull"),
             mock.patch.object(jarvis_hud.JarvisHUD, "_local_reminder_ticker"),
         ):
             try:

@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 import concurrent.futures
-from functools import lru_cache
 import html
 import json
 import os
@@ -38,7 +37,8 @@ from core.arch_graph import (  # noqa: E402
 from core.cockpit_overview import cockpit_brand_name, public_slots_overview  # noqa: E402
 from core.i18n import LOCALES_DIR, _load as _load_i18n_toml, get_lang, normalize_lang  # noqa: E402
 from core.settings import tomllib  # noqa: E402
-from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir  # noqa: E402
+from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir, installed_state_dir  # noqa: E402
+from core.toolchain import rendering_overview  # noqa: E402
 from core.settings import get_cloud_host, get_worker_root  # noqa: E402
 from core.skill_guides import get_all_skill_guides  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
@@ -51,8 +51,8 @@ from core.watergate import (  # noqa: E402
 )
 from scripts.cockpit_inbox_api import build_onboarding_overview, next_reminder_time  # noqa: E402
 
-OUT_HTML = ROOT_DIR / "dashboard" / "jarvis_cockpit.html"
-BUTLER_LEDGER_DB = ROOT_DIR / "memory" / ".api_ledger.db"
+OUT_HTML = installed_state_dir(ROOT_DIR) / "dashboard" / "jarvis_cockpit.html"
+BUTLER_LEDGER_DB = installed_state_dir(ROOT_DIR) / "memory" / ".api_ledger.db"
 _ASSETS_DIR = Path(__file__).resolve().parent / "cockpit_assets"
 _STATIC_BUILD_LOCK = threading.Lock()
 
@@ -198,7 +198,8 @@ def _parse_today_highlights(today_path: Path) -> dict[str, list[dict[str, Any]]]
             m_td = re.match(r"^(?:\d+\.|[-*])\s*\[([ xX])\]\s*(.+)$", ln)
             if m_td:
                 done = m_td.group(1).lower() == "x"
-                body = _strip_agenda_markup(m_td.group(2).strip())
+                from core.todo_receipts import visible
+                body = _strip_agenda_markup(visible(m_td.group(2)).strip())
                 body = re.sub(r"\[tier:[^\]]+\]", "", body).strip()
                 date_fields = {"date": ""}
                 m_dt = _match_agenda_task_date(body)
@@ -412,8 +413,8 @@ def _read_worker_numeric_stats(env_map: dict[str, str]) -> dict[str, int | float
     return stats
 
 
-@lru_cache(maxsize=1)
-def _cached_private_names_pattern():
+def _private_names_pattern():
+    # Static snapshots can be rebuilt after the owner has changed the privacy rules.
     from scripts.privacy_scan import _compile_rule_pack
 
     return _compile_rule_pack(None)[2]
@@ -446,7 +447,7 @@ _STRICT_PAYLOAD_KEYS = frozenset({"overview", "uiStrings"})
 
 
 def _load_ui_strings() -> dict[str, dict[str, Any]]:
-    """读取 `locales/<lang>/ui.toml` 的 `cockpit` 表，复用 i18n mtime 缓存供总览舱双语热切换使用。"""
+    """读取总览舱翻译，复用 i18n 按文件更新时间维护的缓存。"""
     out: dict[str, dict[str, Any]] = {}
     for lg in _UI_LANGS:
         data = _load_i18n_toml(lg, "ui.toml")
@@ -526,6 +527,7 @@ def _read_asset(name: str) -> str:
     return (_ASSETS_DIR / name).read_text(encoding="utf-8")
 
 
+@rendering_overview()
 def build_cockpit_html(
     *, live_server: bool = False, lang: str | None = None, data_dir: Path | None = None,
     config_path: Path | None = None, env_path: Path | None = None, theme: str | None = None,
@@ -552,11 +554,13 @@ def build_cockpit_html(
     today_highlights = _parse_today_highlights(dashboard_dir / "TODAY.md")
     today_highlights["todos"].extend(_parse_today_highlights(dashboard_dir / "todos.md")["todos"])
     if not live_server:
-        private_names = _cached_private_names_pattern()
+        private_names = _private_names_pattern()
         if private_names:
             for item in today_highlights["todos"] + today_highlights["deadlines"]:
                 item["text"] = private_names.sub("…", item["text"])
     next_reminder = next_reminder_time(data_dir)
+    reminder_label = (U('overview.reminder_unavailable') if next_reminder is None else
+                      U('overview.next_reminder', time=next_reminder) if next_reminder else U('overview.no_reminder'))
 
     w_stats = _read_worker_numeric_stats(env_map)
     butler_spend = _read_ledger_month_spend_ro(BUTLER_LEDGER_DB)
@@ -636,7 +640,10 @@ def build_cockpit_html(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     model_short = slots_overview["model_short"]
     model_display = html.escape(model_short) if model_short else U("overview.no_model")
-    remaining = f"${max(0, global_oai_cap - tot_oai):.2f}"
+    show_oai_budget = has_oai_key or tot_oai > 0
+    brain_detail = U("overview.provider_settings" if model_short else "overview.choose_provider")
+    if show_oai_budget:
+        brain_detail = U("overview.remaining_quota", amount=f"${max(0, global_oai_cap - tot_oai):.2f}")
     cloud_status = U("overview.cloud_on" if has_cloud else "overview.cloud_off")
     worker_key = "worker_queue" if w_queued else "worker_idle" if worker_online else "worker_offline"
     worker_status = U(f"overview.{worker_key}", count=w_queued)
@@ -719,10 +726,11 @@ def build_cockpit_html(
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>{U('topbar.title')}</title>
 <style>
-{_read_asset('cockpit_base.css')}{render_custom_cockpit_css(data_dir)}{_read_asset('cockpit_config.css')}
+{_read_asset('cockpit_base.css')}{_read_asset('cockpit_config.css')}
 {_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_blueprint.css')}{_read_asset('cockpit_radar.css')}
 {(ROOT_DIR / 'scripts/cockpit_tour.css').read_text(encoding='utf-8')}
 </style>
+<style id="user-theme">{render_custom_cockpit_css(data_dir)}</style>
 </head>
 <body>
   <dialog id="releaseDialog"></dialog>
@@ -734,18 +742,23 @@ def build_cockpit_html(
     </div>
     <div class="kpi-strip">
       <button type="button" class="kpi-pill" id="brainPill" onclick="openDrawer('brain')">
-        <span class="kpi-val mono{' warn' if oai_tripped else ''}" id="brainPillVal">{model_display} · ${tot_oai:.2f}/${global_oai_cap:.0f}</span>
+        <span class="kpi-val mono{' warn' if show_oai_budget and oai_tripped else ''}" id="brainPillVal">{model_display}</span>
       </button>
       <button type="button" class="kpi-pill" id="todoPill" onclick="openDrawer('agenda')">
         <span class="kpi-label" data-ui="overview.agenda">{U('overview.agenda')}</span>
         <span class="kpi-val mono{' ok' if not open_todos_count else ''}" id="kpiTodosVal">{open_todos_count}</span>
       </button>
       <button type="button" class="arch-launch-btn" id="radarBellBtn" aria-controls="radarModal" aria-haspopup="dialog"{' hidden' if theme != 'sovereign' else ''}>
-        <span data-ui="radar.bell" data-pre="🔔 ">🔔 {U('radar.bell')}</span>
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l7-7M16.9 11A5 5 0 1 1 13 7.1"/><circle cx="12" cy="12" r="1"/></svg>
+        <span data-ui="radar.bell">{U('radar.bell')}</span>
         <span id="radarUnreadBadge" class="radar-unread mono" hidden></span>
       </button>
       <button type="button" class="lang-toggle" id="langToggleBtn" onclick="toggleCockpitLang()" title="中文 / English"><span class="lt {'' if is_en else 'on'}" data-lang="zh-CN">中</span><span class="lt-sep">|</span><span class="lt {'on' if is_en else ''}" data-lang="en">EN</span></button>
-      <button type="button" class="cfg-launch-btn" id="cfgLaunchBtn" onclick="openConfigCenter()" aria-label="{U('overview.settings')}" data-ui-label="overview.settings">⚙</button>
+      <button type="button" class="cfg-launch-btn" id="cfgLaunchBtn" onclick="openConfigCenter()" aria-label="{U('overview.settings')}" data-ui-label="overview.settings">
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7h3m6 0h7M4 17h7m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/>
+        </svg>
+      </button>
       <button type="button" class="guide-pill" id="tour-guide" onclick="startTour()"{' hidden' if onboarding['veteran'] else ''}>{U('overview.guide')}</button>
     </div>
   </header>
@@ -761,21 +774,25 @@ def build_cockpit_html(
     </button>
 
     <button type="button" class="node-card pos-brain" data-node="brain" onclick="openDrawer('brain', this)">
+      <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h1m3-4v8m5-13v18m5-15v12m4-8v4"/></svg>
       <span class="node-title" data-ui="overview.brain">{U('overview.brain')}</span>
       <span class="node-metric" id="nodeBrainMetric">{model_display}</span>
-      <span class="node-sub" id="nodeBrainSub">{U('overview.remaining_quota', amount=remaining)}</span>
+      <span class="node-sub" id="nodeBrainSub">{brain_detail}</span>
     </button>
     <button type="button" class="node-card pos-agenda" data-node="agenda" onclick="openDrawer('agenda', this)">
+      <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4m8-4v4M3 10h18M8 15l2.5 2.5L16 13"/></svg>
       <span class="node-title" data-ui="overview.agenda">{U('overview.agenda')}</span>
       <span class="node-metric" id="nodeAgendaMetric">{U('overview.pending', count=open_todos_count)}</span>
-      <span class="node-sub" id="nodeAgendaSub">{U('overview.next_reminder', time=next_reminder) if next_reminder else U('overview.no_reminder')}</span>
+      <span class="node-sub" id="nodeAgendaSub">{reminder_label}</span>
     </button>
     <button type="button" class="node-card pos-links" data-node="links" onclick="openDrawer('links', this)">
+      <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 7l2-2a5 5 0 0 1 7 7l-2 2M7 10l-2 2a5 5 0 0 0 7 7l2-2M9 15l6-6"/></svg>
       <span class="node-title" data-ui="overview.links">{U('overview.links')}</span>
       <span class="node-metric" id="nodeLinksMetric">{U('overview.online', on=online_channels, total=total_channels)}</span>
       <span class="node-sub" id="nodeLinksSub">{cloud_status} · {worker_status}</span>
     </button>
     <button type="button" class="node-card pos-kit" data-node="kit" onclick="openDrawer('kit', this)">
+      <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M14 17.5h7m-3.5-3.5v7"/></svg>
       <span class="node-title" data-ui="overview.toolkit">{U('overview.toolkit')}</span>
       <span class="node-metric" id="nodeKitMetric">{U('overview.enabled', count=skills_lit)}</span>
       <span class="node-sub" id="nodeKitSub">{U('overview.tool_count', count=len(ATOMIC_TOOLS))}</span>
@@ -790,7 +807,7 @@ def build_cockpit_html(
   </main>
 
   <div class="drawer-mask" id="drawerMask" onclick="closeDrawer()"></div>
-  <aside class="drawer" id="drawer" aria-hidden="true">
+  <aside class="drawer" id="drawer" aria-hidden="true" inert>
     <div class="drawer-hd">
       <div>
         <div class="drawer-title" id="drawerTitle">详情</div>

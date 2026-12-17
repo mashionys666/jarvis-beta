@@ -56,6 +56,12 @@ class ZeroFlashTests(unittest.TestCase):
                     and isinstance(call.func.value, ast.Name) and call.func.value.id in {"jarvis_proc", "subprocess"}
                     and call.func.attr in {"run", "popen", "Popen"}
                 ]
+                if rel == "scripts/remind_ctl.py":
+                    # Handoff now runs in-process. Reintroducing an external copy bypasses the signed route.
+                    self.assertFalse(calls, rel)
+                    self.assertTrue(any(isinstance(call, ast.Call) and ast.unparse(call.func) == "tick_primary_state_sync"
+                                        for call in ast.walk(tree)), rel)
+                    continue
                 self.assertTrue(calls, rel)
                 for call in calls:
                     with self.subTest(file=rel, line=call.lineno):

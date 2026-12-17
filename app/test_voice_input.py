@@ -644,7 +644,16 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(apply_corrections("星航叫NOVA、Nova", merged), "Nova叫Chief、Chief")
         path.write_text("{oops", encoding="utf-8")
         with self.assertLogs("app.voice_stt", "WARNING"):
-            self.assertEqual(load_corrections(self.root), {})
+            self.assertEqual(load_corrections(self.root, "Nova"), defaults)
+        self.assertEqual(path.read_text(encoding="utf-8"), "{oops")
+
+    def test_acronyms_are_exact_but_active_names_and_lowercase_aliases_fold(self):
+        from app.voice_stt import apply_corrections, load_corrections
+
+        path = self.root / "voice_corrections.json"
+        path.write_text(json.dumps({"ID": "identifier", "custom": "mine"}), encoding="utf-8")
+        mapping = load_corrections(self.root, "HAL")
+        self.assertEqual(apply_corrections("id ID Id CUSTOM hal", mapping), "id identifier Id mine HAL")
 
     def test_name_boundaries_and_existing_spacing(self):
         from app.voice_stt import apply_corrections, load_corrections
@@ -688,7 +697,9 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("Mira", initial)
 
         path = self.root / "voice_corrections.json"
-        path.write_text(json.dumps({"别名": "客户", "custom": "mine"}), encoding="utf-8")
+        self.assertFalse(path.exists())
+        custom = {"别名": "客户", "custom": "mine"}
+        path.write_text(json.dumps(custom), encoding="utf-8")
         records["two"] = {"agent_name": "Mira"}
         peers.write_text(json.dumps(records), encoding="utf-8")
         current_name = "Nova"
@@ -696,14 +707,16 @@ class EngineTests(unittest.TestCase):
         self.model.create_stream.return_value.result.text = "请mIrA、别名和custom来"
         sample = array("f", [0.1]) * 480
         self.assertEqual(self.provider.transcribe(sample), "请Mira、客户和mine来")
-        merged = json.loads(path.read_text(encoding="utf-8"))
+        merged = load_corrections(self.root, current_name)
         self.assertEqual(merged["Mira"], "Mira")
         self.assertEqual(merged["别名"], "客户")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), custom)
         current_name = "Jules"
-        merged["Mira"] = "客人"
-        path.write_text(json.dumps(merged), encoding="utf-8")
+        custom["Mira"] = "客人"
+        path.write_text(json.dumps(custom), encoding="utf-8")
         self.assertEqual(self.provider.transcribe(sample), "请客人、客户和mine来")
-        self.assertIn("Jules", json.loads(path.read_text(encoding="utf-8")))
+        self.assertIn("Jules", load_corrections(self.root, current_name))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), custom)
 
     @patch("app.voice_stt._NAME_HOMOPHONES", {"星桥": ("星乔", "新桥")})
     def test_private_homophones_require_a_matching_persona_or_peer(self):

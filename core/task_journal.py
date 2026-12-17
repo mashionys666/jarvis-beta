@@ -19,6 +19,7 @@ def save_task_checkpoint(
     prompt: str,
     *,
     last_step: str = "",
+    action_turn: str | None = None,
     attachments: Sequence[Path] = (),
     project_dirs: Sequence[str] = (),
     data_dir: Path | None = None,
@@ -27,6 +28,7 @@ def save_task_checkpoint(
     with file_lock(require_plain_path(path.with_suffix(".lock"))):
         write_json(path, {
             "prompt": prompt,
+            **({"action_turn": action_turn} if action_turn else {}),
             "last_step": last_step,
             "attachments": [str(attachment.absolute()) for attachment in attachments],
             "project_dirs": list(project_dirs),

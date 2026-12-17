@@ -70,17 +70,20 @@ const elements = {
   cfgBody: element(), cfgAccountConnections: element(), cfgNetProbe: probeContainer(true),
   cfgApiKeys: element(), bi_dom_key: element(), responseStyleSelect: element(), tres_codex: element(),
 };
+const inputHandlers = {};
 const document = {
-  title: '', hidden: false, documentElement: {dataset: {}}, addEventListener: noop,
+  title: '', hidden: false, documentElement: {dataset: {}},
+  addEventListener(name, fn, options) { if (options?.passive) inputHandlers[name] = fn; },
   getElementById: id => elements[id] || null,
   querySelector: () => null,
   querySelectorAll: selector => ({
     '.node-card': [brain], '[data-ui]': [elements.tabBtnRouting],
   }[selector] || []),
 };
+const motion = {...element(), matches: false};
 const context = vm.createContext({
   document, elements, fixture, location: {protocol: 'file:'},
-  window: {addEventListener: noop, devicePixelRatio: 1},
+  window: {addEventListener: noop, devicePixelRatio: 1, matchMedia: () => motion},
   getComputedStyle: () => ({getPropertyValue: () => '150, 200, 255'}),
   requestAnimationFrame: () => 1, cancelAnimationFrame: noop, translateTour: noop,
 });
@@ -256,6 +259,88 @@ assert.match(accounts.innerHTML, /连通测试/);
   assert.match(elements.cfgBody.innerHTML, /Response style/);
   assert.equal(row.querySelector('button').textContent, 'Run check');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")
+    def test_live_theme_preserves_form_keeps_partial_and_resets_on_empty(self):
+        self.run_js(r"""
+document.documentElement.dataset.theme = 'sovereign';
+elements['user-theme'] = element();
+elements.bi_dom_key.value = 'unfinished sample';
+let redraws = 0;
+context.window.syncStageAnimation = () => redraws++;
+const css = ':root[data-theme="sovereign"] { --c-g1: 215,132,69; }';
+context.getComputedStyle = () => ({
+  getPropertyValue: () => elements['user-theme'].textContent === css ? '215,132,69' : '245,166,35'
+});
+const sync = payload => evaluate('syncOverviewTheme(' + JSON.stringify(payload) + ')');
+sync({user_theme_css: css});
+assert.equal(evaluate('palette.g1'), '215,132,69');
+sync({user_theme_css: css});
+sync({recent_tool_calls: []});
+assert.equal(redraws, 1);
+assert.equal(elements['user-theme'].textContent, css);
+sync({user_theme_css: ''});
+assert.equal(redraws, 2);
+assert.equal(evaluate('palette.g1'), '245,166,35');
+assert.equal(elements.bi_dom_key.value, 'unfinished sample');
+assert.equal(document.documentElement.dataset.theme, 'sovereign');
+""")
+
+    @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")
+    def test_idle_frame_pacing_preserves_time_and_wakes_on_next_frame(self):
+        self.run_js(r"""
+evaluate('DATA.overview = {any_provider_connected: true}');
+const intervals = [];
+context.drawStage = (animate, dt) => { if (animate) intervals.push(dt); };
+for (const hz of [60, 120, 144]) {
+  evaluate('lastStageTime = null');
+  intervals.length = 0;
+  for (let tick = 0; tick < 5 * hz; tick++) context.renderFrame(tick * 1000 / hz);
+  const idle = intervals.length - 3 * hz;
+  assert(idle >= 2 * 24 && idle <= 2 * 30, 'idle count ' + idle + ' at ' + hz + 'Hz');
+  const elapsed = intervals.reduce((sum, dt) => sum + dt, 0);
+  assert(Math.abs(elapsed - 5) < .05, 'time advanced ' + elapsed);
+  let now = 5000;
+  for (const event of ['pointerover', 'pointermove', 'pointerdown', 'keydown', 'focusin', 'wheel']) {
+    // Wait for idle again, then require an immediate draw even one vsync after the last.
+    now += 3100;
+    context.renderFrame(now);
+    const count = intervals.length;
+    inputHandlers[event]();
+    context.renderFrame(now + 1000 / hz);
+    assert.equal(intervals.length, count + 1, event);
+  }
+}
+""")
+
+    @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")
+    def test_overlays_and_reduced_motion_pause_the_stage_until_visible(self):
+        self.run_js(r"""
+let requests = 0, cancellations = 0;
+context.requestAnimationFrame = () => ++requests;
+context.cancelAnimationFrame = () => ++cancellations;
+const sync = () => evaluate('syncStageAnimation()');
+evaluate('DATA.overview = {any_provider_connected: true}');
+sync();
+sync();
+assert.equal(requests, 1);
+document.querySelector = selector => selector.includes('.cfg-mask.open') ? elements.cfgMask : null;
+sync();
+assert.equal(cancellations, 1);
+assert.equal(evaluate('animReq'), null);
+motion.matches = true;
+motion.events.change();
+document.querySelector = () => null;
+sync();
+assert.equal(requests, 1);
+assert.equal(evaluate('stageFrameDrawn'), true);
+motion.matches = false;
+motion.events.change();
+assert.equal(requests, 2);
+document.hidden = true;
+sync();
+assert.equal(cancellations, 2);
 """)
 
     @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")

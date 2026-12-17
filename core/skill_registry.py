@@ -22,8 +22,9 @@ from core import skill_nodes as _nodes
 from core.i18n import get_lang, normalize_lang
 from core.paths import ROOT_DIR, get_data_dir
 from core.peer_settings import get_relay_settings
-from core.settings import LEGACY_PROXY_NAME
+from core.settings import LEGACY_PROXY_NAME, environment_for_jarvis_child
 from core.skill_nodes import SKILL_NODES, SkillField, SkillNode
+from core.wecom_recipient import push_hint, validate_update
 
 VALID_SKILL_STATES = ("LIT", "CONFIGURED", "DORMANT", "BLOCKED", "DEGRADED")
 BASE_LOCAL_TOOLS = frozenset(
@@ -180,6 +181,8 @@ def _evaluate(node: SkillNode, state: dict[str, Any], cache: dict[str, tuple[str
         probe = _valid_probe(node, state)
         if node.id == "notify.push" and _tenant_push_configured():
             res = ("LIT", [])
+        elif node.id == "notify.push" and not configured and push_hint(_nodes.val, "en"):
+            res = ("DEGRADED", [])
         elif probe is not None and probe.get("ok") is False and configured:
             res = ("DEGRADED", [])
         elif configured or (probe is not None and probe.get("ok") is True):
@@ -201,6 +204,7 @@ def is_skill_lit(skill_id: str) -> bool:
 def _view(node: SkillNode, lang: str, state: dict[str, Any], cache: dict[str, tuple[str, list[str]]]) -> dict[str, Any]:
     idx = 1 if lang == "en" else 0
     st, missing = _evaluate(node, state, cache)
+    hint = push_hint(_nodes.val, lang) if node.id in ("notify.push", "wechat.duplex") else ""
     fields: list[dict[str, Any]] = []
     for f in node.fields:
         configured = bool(_field_value(f))
@@ -220,7 +224,7 @@ def _view(node: SkillNode, lang: str, state: dict[str, Any], cache: dict[str, tu
         "id": node.id,
         "tier": node.tier,
         "title": node.title[idx],
-        "summary": node.summary[idx],
+        "summary": hint or node.summary[idx],
         "state": st,
         "lit": st == "LIT",
         "depends_on": list(node.depends_on),
@@ -263,14 +267,16 @@ def _update_env_file(path: Path, updates: dict[str, str]) -> None:
     pending = dict(updates)
     for i, raw in enumerate(lines):
         m = _ENV_KEY_RE.match(raw)
-        if m and m.group(2) in pending:
-            lines[i] = f"{m.group(1)}{m.group(2)}={_quote_env(pending.pop(m.group(2)))}"
+        if m and m.group(2) in updates:
+            key = m.group(2)
+            lines[i] = f"{m.group(1)}{key}={_quote_env(updates[key])}"
+            pending.pop(key, None)
     for k, v in pending.items():
         lines.append(f"{k}={_quote_env(v)}")
     _atomic_write(path, "\n".join(lines) + "\n")
 
 
-def save_skill_config(skill_id: str, values: dict[str, str]) -> dict[str, Any]:
+def save_skill_config(skill_id: str, values: dict[str, str], *, lang: str | None = None) -> dict[str, Any]:
     node = _find(skill_id)
     if node is None:
         return {"ok": False, "skill_id": skill_id, "error": "unknown_skill", "updated_keys": []}
@@ -285,6 +291,17 @@ def save_skill_config(skill_id: str, values: dict[str, str]) -> dict[str, Any]:
         updates[k] = sv.replace("\r", " ").replace("\n", " ").strip()
     with _STATE_LOCK:
         before = _fingerprint(node)
+        if skill_id in ("notify.push", "wechat.duplex"):
+            lang = normalize_lang(lang) if lang else get_lang()
+            error = validate_update(_nodes.val, updates, lang)
+            # Startup overrides take precedence over all dotenv files, including after IPC reload.
+            external = environment_for_jarvis_child()
+            if any(key in external and external[key] != updates[key] for key in
+                   ("WECOM_TO_USER", "WECOM_PROXY_URL") if key in updates):
+                error = ("A startup override controls this WeCom setting." if lang == "en"
+                         else "启动环境变量已指定企业微信配置，请先调整该变量。")
+            if error:
+                return {"ok": False, "skill_id": skill_id, "error": error, "updated_keys": []}
         if updates:
             _update_env_file(_env_target(), updates)
         after = _fingerprint(node)

@@ -38,6 +38,7 @@ from typing import Any
 from core import proc as jarvis_proc
 from core.file_store import file_lock, read_json, write_json
 from core.isolation_guard import (
+    ACTION_BOUNDARY_PATHS,
     CREATE_NO_WINDOW,
     Ring0IntegrityGuard,
     run_isolated_subprocess,
@@ -82,6 +83,7 @@ CRITICAL_CHARTER_PATHS: frozenset[str] = frozenset(
         "app/brain_config.py",
         "app/policy.py",
         "app/orchestrator_execution.py",
+        *ACTION_BOUNDARY_PATHS,
         "scripts/cockpit_inbox_api.py",
     }
 )

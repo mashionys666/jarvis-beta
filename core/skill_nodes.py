@@ -38,7 +38,8 @@ from core.settings import (
     get_worker_root,
     reload_settings_if_changed,
 )
-from core.toolchain import find_managed_codex_cmd, refresh_windows_path_env
+from core.toolchain import cli_present, find_managed_codex_cmd, refresh_windows_path_env
+from core.wecom_recipient import push_hint, valid_proxy
 
 Probe = Callable[[str], tuple[bool, list[dict[str, Any]], str]]
 
@@ -111,6 +112,7 @@ def _http(
     body: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 5.0,
+    allow_redirects: bool = True,
 ) -> tuple[int, Any]:
     """返回 (HTTP 状态码, JSON 或 None)；网络层失败返回 (0, None)，绝不抛出。"""
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -119,7 +121,8 @@ def _http(
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.urlopen if allow_redirects else urllib.request.build_opener(_NoRedirect()).open
+        with opener(req, timeout=timeout) as resp:
             raw = resp.read(200_000)
             code = int(resp.status)
     except urllib.error.HTTPError as e:
@@ -138,6 +141,7 @@ def _http(
 
 
 def _agy_exe_found() -> bool:
+    refresh_windows_path_env()
     if shutil.which("agy"):
         return True
     home = Path.home()
@@ -191,11 +195,17 @@ def _safe_isfile(p: Path) -> bool:
         return False
 
 
-def _codex_logged_in() -> bool:
+def _codex_exe_found() -> bool:
     if not (find_managed_codex_cmd() or shutil.which("codex") or shutil.which("codex.cmd")):
         npm = os.environ.get("APPDATA", "").strip()
         if not (npm and _safe_isfile(Path(npm) / "npm" / "codex.cmd")):
             return False
+    return True
+
+
+def _codex_logged_in() -> bool:
+    if not cli_present(_codex_exe_found):
+        return False
     auth = Path.home() / ".codex" / "auth.json"
     try:
         data = json.loads(auth.read_text(encoding="utf-8", errors="replace"))
@@ -214,8 +224,7 @@ def detect_cli_brains() -> dict[str, bool]:
         return {"agy": False, "codex": False}
     if os.environ.get("JARVIS_ASSUME_CLEAN_CLONE", "").strip() == "1":
         return {"agy": False, "codex": False}
-    refresh_windows_path_env()
-    return {"agy": _agy_exe_found() and _agy_logged_in(), "codex": _codex_logged_in()}
+    return {"agy": cli_present(_agy_exe_found) and _agy_logged_in(), "codex": _codex_logged_in()}
 
 
 def _cli_flags() -> dict[str, bool]:
@@ -320,41 +329,49 @@ def _probe_brain(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
 # ---------------------------------------------------------------------------
 
 
-def _wecom_base() -> str:
-    proxy = val("WECOM_PROXY_URL")
-    if proxy:
-        u = urlparse(proxy)
-        if u.scheme in ("http", "https") and u.netloc:
-            return f"{u.scheme}://{u.netloc}"
-    return "https://qyapi.weixin.qq.com"
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
-def _wecom_gettoken(timeout: float = 4.0) -> tuple[bool, str]:
+def _wecom_gettoken(timeout: float = 4.0, *, lang="zh-CN") -> tuple[bool, str]:
+    if hint := push_hint(val, lang):
+        return False, hint
     cid, sec = val("WECOM_CORP_ID"), val("WECOM_SECRET")
     if not (cid and sec):
         return False, "missing credentials"
     from urllib.parse import quote
 
-    url = f"{_wecom_base()}/cgi-bin/gettoken?corpid={quote(cid)}&corpsecret={quote(sec)}"
-    code, data = _http(url, timeout=timeout)
+    base = (val("WECOM_PROXY_URL") or "https://qyapi.weixin.qq.com").rstrip("/")
+    if not base or not valid_proxy(base):
+        return False, "HTTPS required"
+    headers = {}
+    if urlparse(base).hostname != "qyapi.weixin.qq.com" and (token := val("JARVIS_MOBILE_TOKEN")):
+        headers["X-Jarvis-Token"] = token
+    url = f"{base}/cgi-bin/gettoken?corpid={quote(cid)}&corpsecret={quote(sec)}"
+    code, data = _http(url, timeout=timeout, headers=headers, allow_redirects=False)
     if code == 0:
         return False, "unreachable"
-    ok = isinstance(data, dict) and data.get("errcode") == 0
-    return ok, "errcode=0" if ok else f"HTTP {code}"
+    if code != 200 or not isinstance(data, dict):
+        return False, f"HTTP {code}"
+    token = data.get("access_token")
+    ok = data.get("errcode") == 0 and isinstance(token, str) and bool(token.strip())
+    return ok, "errcode=0" if ok else _pick(lang, "未取得有效凭据。", "No valid access token received.")
 
 
 def _notify_configured() -> bool:
     return bool(val("PUSHPLUS_TOKEN")) or bool(val("SERVERCHAN_SENDKEY", "SENDKEY", "SCT_KEY")) or (
-        bool(val("WECOM_CORP_ID")) and bool(val("WECOM_SECRET"))
+        bool(val("WECOM_CORP_ID")) and not push_hint(val, "en")
     )
 
 
 def _probe_notify(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
     steps: list[dict[str, Any]] = []
     oks: list[bool] = []
-    if val("WECOM_CORP_ID") and val("WECOM_SECRET"):
+    hint = push_hint(val, lang)
+    if hint or val("WECOM_CORP_ID"):
         t0 = time.monotonic()
-        ok, d = _wecom_gettoken(4.0)
+        ok, d = _wecom_gettoken(4.0, lang=lang)
         steps.append(_step("wecom_gettoken", ok, t0, d))
         oks.append(ok)
     pp = val("PUSHPLUS_TOKEN")
@@ -376,8 +393,9 @@ def _probe_notify(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
         steps.append(_step("serverchan_tls", tls, t1, "handshake ok" if tls else "unreachable"))
         oks.append(fmt and tls)
     ok = bool(oks) and any(oks)
-    msg = _pick(lang, "推送通道可用。" if ok else "推送通道未通过探测。", "Push channel is reachable." if ok else "Push channel probe failed.")
-    return ok, steps, msg
+    msg = _pick(lang, "通道自检通过，未发送消息。" if ok else "推送通道未通过探测。",
+                "Channel check passed without sending a message." if ok else "Push channel probe failed.")
+    return ok, steps, hint if hint and not ok else msg
 
 
 _MAIL_HOSTS = {
@@ -546,19 +564,10 @@ def _run(cmd: list[str], timeout: float, cwd: Path | None = None) -> tuple[int, 
 
 
 def _probe_sync(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
-    steps: list[dict[str, Any]] = []
-    t0 = time.monotonic()
-    rc, out = _run(["git", "--version"], 4.0)
-    steps.append(_step("git_version", rc == 0, t0, out.split("\n")[0][:60] if rc == 0 else "git not found"))
-    ok = rc == 0
-    if ok:
-        t1 = time.monotonic()
-        is_repo = (ROOT_DIR / ".git").exists()
-        rc2, remotes = _run(["git", "remote", "-v"], 4.0, ROOT_DIR) if is_repo else (-1, "")
-        has_remote = rc2 == 0 and bool(remotes) or bool(val("JARVIS_MEMORY_GIT_REMOTE", "JARVIS_SYNC_REPO"))
-        steps.append(_step("git_remote", has_remote, t1, "remote configured" if has_remote else "no remote"))
-        ok = has_remote
-    return ok, steps, _pick(lang, "记忆同步链路就绪。" if ok else "记忆同步未就绪（缺 git 或远端）。", "Memory sync is ready." if ok else "Memory sync not ready (git or remote missing).")
+    now = time.monotonic()
+    summary = _pick(lang, "本机记忆工具已配置。云端授权和回执请在身份与互联中单独核对。",
+                    "Local tools configured. Verify cloud consent and delivery under Identity & Peers.")
+    return True, [_step("local_memory", True, now, summary)], summary
 
 
 def _worker_dir() -> Path:
@@ -653,7 +662,7 @@ def _probe_duplex(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
     aes = val("WECOM_ENCODING_AES_KEY", "WECOM_AES_KEY")
     steps.append(_step("aes_key_length", len(aes) == 43, t0, f"len==43: {len(aes) == 43}"))
     t0 = time.monotonic()
-    tk_ok, d = _wecom_gettoken(4.0)
+    tk_ok, d = _wecom_gettoken(4.0, lang=lang)
     steps.append(_step("wecom_gettoken", tk_ok, t0, d))
     t0 = time.monotonic()
     rok, d2 = _cloud_base_reachable(3.0)
@@ -750,7 +759,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         fields=(
             _F("DOMESTIC_API_KEY", "国内模型 API Key", "Domestic API key", ph="sk-...", secret=True, required=False, aliases=("DEEPSEEK_API_KEY",)),
             _F("DOMESTIC_BASE_URL", "国内模型 Base URL", "Domestic base URL", ph="https://api.deepseek.com", required=False),
-            _F("DOMESTIC_MODEL", "国内模型名", "Domestic model", ph="deepseek-chat", required=False),
+            _F("DOMESTIC_MODEL", "国内模型名", "Domestic model", ph="deepseek-flash", required=False),
             _F("OPENAI_API_KEY", "OpenAI API Key", "OpenAI API key", ph="sk-...", secret=True, required=False, aliases=("OPENAI_BOUNTY_API_KEY",)),
             _F("GEMINI_API_KEY", "Gemini API Key", "Gemini API key", secret=True, required=False, aliases=("GOOGLE_API_KEY", "ANTHROPIC_API_KEY")),
         ),
@@ -761,8 +770,8 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         title=("消息推送", "Push Notifications"),
         summary=("通过 PushPlus / Server酱 / 企业微信把结果推到手机。", "Push results to your phone via PushPlus, ServerChan or WeCom."),
         guide=(
-            ("任选一家：注册 PushPlus 或 Server酱，复制 Token / SendKey。", "或填写企业微信 CorpID、AgentID 与 Secret。", "保存后点击「探测」（不会给你的聊天窗发消息）。"),
-            ("Pick one: register PushPlus or ServerChan and copy the token / SendKey.", "Or fill in WeCom CorpID, AgentID and Secret.", "Save, then press Probe (it never messages your chat)."),
+            ("任选一家：注册 PushPlus 或 Server酱，复制 Token / SendKey。", "企微需填应用凭据和通讯录中自己的成员 UserID。旧版 @all 请手动改为个人账号。", "保存后探测凭据。探测不发送消息，无法确认实际送达。"),
+            ("Register for PushPlus or ServerChan and copy the token or SendKey.", "For WeCom, enter app credentials and your directory UserID. Replace legacy @all manually.", "Probe checks credentials without sending a message. Delivery is unverified."),
         ),
         fields=(
             _F("PUSHPLUS_TOKEN", "PushPlus Token", "PushPlus token", secret=True, required=False),
@@ -770,6 +779,8 @@ SKILL_NODES: tuple[SkillNode, ...] = (
             _F("WECOM_CORP_ID", "企业微信 CorpID", "WeCom CorpID", required=False),
             _F("WECOM_AGENT_ID", "企业微信 AgentID", "WeCom AgentID", required=False),
             _F("WECOM_SECRET", "企业微信 Secret", "WeCom secret", secret=True, required=False),
+            _F("WECOM_TO_USER", "企微个人收件人 UserID", "WeCom recipient UserID", required=False),
+            _F("WECOM_PROXY_URL", "企微可信 HTTPS 代理（可选）", "Trusted WeCom HTTPS proxy (optional)", required=False),
         ),
         exposed_tools=("notify_wechat",), configured=_notify_configured, probe=_probe_notify,
     ),
@@ -841,14 +852,13 @@ SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
         id="memory.sync", tier=1,
         title=("记忆同步", "Memory Sync"),
-        summary=("把记忆条目通过 Git 同步到你自己的仓库。", "Sync memory records to your own Git repository."),
+        summary=("整理本机记忆与变更回执。云端待机需单独授权。", "Manage local records. Cloud standby needs separate consent."),
         guide=(
-            ("创建一个私有 Git 仓库用于存放记忆。", "填入仓库远端地址，或将 MEMORY_SYNC_ENABLED 设为 1。", "点击「探测」检查 git 与远端。"),
-            ("Create a private Git repository for your memory.", "Enter the remote URL, or set MEMORY_SYNC_ENABLED to 1.", "Press Probe to check git and the remote."),
+            ("本机记忆可独立使用。", "在身份与互联中管理云端待机。", "以接管回执确认同步状态。"),
+            ("Local records work offline.", "Manage standby under Identity & Peers.", "Check the relay receipt."),
         ),
         fields=(
-            _F("JARVIS_MEMORY_GIT_REMOTE", "记忆仓库远端", "Memory Git remote", required=False, aliases=("JARVIS_SYNC_REPO",)),
-            _F("MEMORY_SYNC_ENABLED", "启用同步 (1/0)", "Enable sync (1/0)", ph="1", required=False),
+            _F("MEMORY_SYNC_ENABLED", "启用本机记忆工具 (1/0)", "Enable local memory tools (1/0)", ph="1", required=False),
         ),
         exposed_tools=("memory_sync",), configured=_sync_configured, probe=_probe_sync,
     ),
@@ -895,6 +905,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
             _F("WECOM_CORP_ID", "CorpID", "CorpID"),
             _F("WECOM_AGENT_ID", "AgentID", "AgentID", required=False),
             _F("WECOM_SECRET", "应用 Secret", "App secret", secret=True),
+            _F("WECOM_TO_USER", "企微个人收件人 UserID", "WeCom recipient UserID", required=False),
             _F("WECOM_CALLBACK_TOKEN", "回调 Token", "Callback token", secret=True, aliases=("WECOM_TOKEN",)),
             _F("WECOM_ENCODING_AES_KEY", "EncodingAESKey", "EncodingAESKey", secret=True, aliases=("WECOM_AES_KEY",)),
             _F("WECOM_PROXY_URL", "回调代理地址", "Callback proxy URL", required=False),

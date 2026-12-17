@@ -89,7 +89,8 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
         write_private_json(path, saved)
 
 
-def pin_relay_box_key(relay_url: str, pubkey_hex: str, *, data_dir=None) -> str:
+def pin_relay_box_key(relay_url: str, pubkey_hex: str, *, data_dir=None,
+                      require_current: bool = False, env_path: Path | None = None) -> str:
     from core.peer_crypto import normalize_relay_box_public_key
 
     relay_url = normalize_relay_url(relay_url)
@@ -98,6 +99,10 @@ def pin_relay_box_key(relay_url: str, pubkey_hex: str, *, data_dir=None) -> str:
         raise ValueError("请先配置中继地址。")
     path = _settings_path(data_dir)
     with private_json_lock(path):
+        # The cockpit may still show the previous address while a different
+        # window saves a new one. Check under the same lock as save_relay_settings.
+        if require_current and get_relay_settings(data_dir, env_path=env_path)[0] != relay_url:
+            raise ValueError("Relay address changed")
         saved = read_private_json(path, {})
         pins = saved.setdefault(_BOX_PINS, {})
         pinned = pins.get(relay_url)

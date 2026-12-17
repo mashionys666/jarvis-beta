@@ -36,17 +36,18 @@ HUD_THEMES = {
     },
     "sovereign": {
         "primary": "#F7C95C", "accent": "#E8931E", "bright": "#FFF6D6",
-        "mid": "#A85D12", "dim": "#3D2108", "halo": "#211205", "orb_bg": "#0F0803",
-        "pill_active": "#321E09", "pill_hover": "#4D2E0E",
-        "bubble_bg": "#150E07", "bubble_bd": "#6E4615", "user_bg": "#221609", "user_bd": "#E5A93B",
-        "code_bg": "#2B1B0A", "code_fg": "#FFE099",
-        "DOCK": "#0E0904", "INPUT": "#181007", "BTN": "#24180A",
-        "FG": "#FFF9EE", "FG_SOFT": "#EED6B0", "MUTED": "#A88962", "SELECT": "#633D12",
-        "send_bg": "#E8931E", "send_text": "#140B02", "send_hover": "#FCD977",
-        "voice": "#FFE8A3",
-        "danger": "#FB7185", "danger_bg": "#2A1320", "danger_hover": "#FDA4AF",
-        "tooltip_bg": "#160E06", "tooltip_border": "#7A4E16", "tooltip_fg": "#FFF3D1",
-        "scroll_thumb": "#C97D1A",
+        "mid": "#C16D41", "dim": "#493039", "halo": "#442235", "orb_bg": "#170F12",
+        "prism": "#BC9FF6", "sunset": "#FF9980",
+        "pill_active": "#392534", "pill_hover": "#4D3141",
+        "bubble_bg": "#15131D", "bubble_bd": "#59404A", "user_bg": "#2C232A", "user_bd": "#E5A93B",
+        "code_bg": "#342938", "code_fg": "#FFD69C",
+        "DOCK": "#16121B", "INPUT": "#1B1824", "BTN": "#291F29",
+        "FG": "#FFF8ED", "FG_SOFT": "#EEDDD3", "MUTED": "#BEA8B2", "SELECT": "#773F41",
+        "send_bg": "#E8931E", "send_text": "#21121A", "send_hover": "#FFE29E",
+        "voice": "#FFD5AF",
+        "danger": "#FF9083", "danger_bg": "#341721", "danger_hover": "#FFB0A6",
+        "tooltip_bg": "#221C28", "tooltip_border": "#775046", "tooltip_fg": "#FFF3D1",
+        "scroll_thumb": "#D68A58",
         "orb_hit": "#0A0602", "orb_glow_bg": "#100803", "orb_glow_voice_bg": "#120A04",
         "orb_voice_dim": "#52300C", "orb_voice_bright": "#FFFBF0",
         "orb_voice_halo": "#2B1908", "orb_voice_mid": "#E5A435",
@@ -81,8 +82,12 @@ class _HudTheme:
     def _select_theme(self, theme: str) -> None:
         self._theme_name = theme
         self.THEME = dict(HUD_THEMES[theme])
-        if theme == "standard":
-            self.THEME.update(get_custom_hud_overrides())
+        custom = get_custom_hud_overrides(theme_name=theme)
+        if custom:
+            self.THEME.update(custom)
+            # A saved palette owns both ends of the gradient, even on a creator account.
+            if theme == "sovereign":
+                self.THEME.update(prism=self.THEME["accent"], sunset=self.THEME["primary"])
         for attr, key in _THEME_ATTRIBUTES.items():
             setattr(self, attr, self.THEME[key])
 
@@ -113,7 +118,7 @@ class _HudTheme:
             self._draw_dormant_orb()
         else:
             self._orb_glow_photos = {
-                mode: _build_orb_glow_photo(self._orb_size, mode, self.THEME)
+                mode: _build_orb_glow_photo(self._orb_size, mode, self.THEME, master=self.root)
                 for mode in ("idle", "busy", "voice")
             }
             if self._visible:
@@ -139,19 +144,24 @@ class _HudTheme:
             insertbackground=t["accent"], selectbackground=self.SELECT_BG, selectforeground=self.FG,
         )
         self._action_bar.configure(bg=self.DOCK_BG)
+        self._conversation.style()
 
         def style(widget, bg, fg, hover, hover_fg, *, pressed=None, pressed_fg=None):
             widget.configure(bg=bg, fg=fg, activebackground=pressed or hover, activeforeground=pressed_fg or hover_fg)
             _bind_hover(widget, bg, hover, fg, hover_fg)
 
         for button in (self.btn_snap, self.btn_attach):
-            style(button, self.BTN_BG, self.MUTED, t["pill_active"], t["primary"],
+            style(button, self.INPUT_BG, self.FG_SOFT, t["pill_active"], t["primary"],
                   pressed=t["pill_hover"], pressed_fg=t["bright"])
         self._voice_ui.refresh()
         mode = getattr(self, "_orb_mode", None)
         if mode is not None:
             mode.refresh_controls()
-        style(self.btn_send, t["send_bg"], t["send_text"], t["send_hover"], t["send_text"])
+        from app.hud_controls import style_tools
+
+        self.btn_send.configure(bg=t["send_bg"], fg=t["send_text"],
+                                activebackground=t["send_hover"], activeforeground=t["send_text"])
+        style_tools(self)
         for button in (self.btn_new, self.btn_bb, self.btn_hide, self.btn_deck):
             fg = t["primary"] if button is self.btn_deck else self.MUTED
             style(button, self.DOCK_BG, fg, t["pill_active"], t["bright"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
@@ -52,7 +53,8 @@ def _revision(value: object) -> int:
 
 
 class OutboxDispatcher:
-    def __init__(self, db, binding, wecom):
+    def __init__(self, db, binding, wecom, vaults):
+        self._vaults = vaults
         self._db = db
         self._binding = binding
         self._wecom = wecom
@@ -60,6 +62,18 @@ class OutboxDispatcher:
         self._thread: threading.Thread | None = None
         self._closed = False
         self._upserts: dict[str, deque[float]] = {}
+
+    def _record(self, row):
+        vault = self._vaults.for_identity(row["instance_id"])
+        return vault, vault.message_name("outbox", row["item_id"], row["rev"])
+
+    def _payload(self, row):
+        if row["chunks_json"] == "@vault":
+            vault, name = self._record(row)
+            return vault.get(name)
+        blob = row["image_blob"]
+        return {"title": row["title"], "chunks": json.loads(row["chunks_json"]), "image_name": row["image_name"],
+                "image": base64.b64encode(blob).decode("ascii") if blob else None, "progress": row["progress"]}
 
     def start(self) -> None:
         with self._changed:
@@ -70,6 +84,14 @@ class OutboxDispatcher:
             # A terminated worker may have reached WeCom before recording success.
             with self._db(write=True) as conn:
                 conn.execute("UPDATE tenant_outbox SET status='uncertain' WHERE status='sending'")
+                for row in conn.execute("SELECT * FROM tenant_outbox WHERE chunks_json <> '@vault'"):
+                    vault, name = self._record(row)
+                    if vault.create().info()["status"] != "active":
+                        continue
+                    vault.put(name, self._payload(row))
+                    conn.execute("UPDATE tenant_outbox SET title='', chunks_json='@vault', image_name=NULL, "
+                                 "image_blob=NULL, progress='' WHERE instance_id=? AND item_id=?",
+                                 (row["instance_id"], row["item_id"]))
             self._thread = threading.Thread(target=self._run, name="JarvisTenantOutbox", daemon=True)
             self._thread.start()
 
@@ -109,6 +131,10 @@ class OutboxDispatcher:
         images = decode_images([data["image"]] if "image" in data else [], maximum=1)
         name, blob = images[0] if images else (None, None)
         binding = owner_binding(tenant)
+        payload = {"title": title, "chunks": json.loads(chunks_json), "image_name": name,
+                   "image": base64.b64encode(blob).decode("ascii") if blob else None, "progress": progress}
+        vault = self._vaults.for_identity(ident).create()
+        record = vault.message_name("outbox", item, rev)
         with self._changed:
             if self._closed:
                 raise OutboxRejected(503, "outbox_unavailable")
@@ -128,8 +154,7 @@ class OutboxDispatcher:
                 if (floor is not None and rev <= floor["rev"]) or (old is not None and rev < old["rev"]):
                     raise OutboxRejected(409, "outbox_stale_revision")
                 if old is not None and rev == old["rev"]:
-                    checksum_fields = ("due_ts", "title", "chunks_json", "image_name", "image_blob", "progress", "binding")
-                    if tuple(old[key] for key in checksum_fields) != (due, title, chunks_json, name, blob, progress, binding):
+                    if old["due_ts"] != due or old["binding"] != binding or self._payload(old) != payload:
                         raise OutboxRejected(409, "outbox_revision_conflict")
                     return {"item_id": item, "status": "pending"}
                 pending = conn.execute(
@@ -137,6 +162,7 @@ class OutboxDispatcher:
                 ).fetchone()[0]
                 if old is None and pending >= _MAX_PENDING:
                     raise OutboxRejected(429, "outbox_pending_limit")
+                vault.put(record, payload)
                 conn.execute(
                     """INSERT INTO tenant_outbox
                         (instance_id, item_id, plan_id, due_key, due_ts, rev, title, chunks_json,
@@ -145,8 +171,10 @@ class OutboxDispatcher:
                        ON CONFLICT(instance_id, item_id) DO UPDATE SET due_ts=excluded.due_ts, rev=excluded.rev,
                            title=excluded.title, chunks_json=excluded.chunks_json, image_name=excluded.image_name,
                            image_blob=excluded.image_blob, progress=excluded.progress, binding=excluded.binding""",
-                    (ident, item, plan, due_key, due, rev, title, chunks_json, name, blob, progress, now, binding),
+                    (ident, item, plan, due_key, due, rev, "", "@vault", None, None, "", now, binding),
                 )
+            if old:
+                vault.record(vault.message_name("outbox", item, old["rev"])).unlink(missing_ok=True)
             self._changed.notify()
         return {"item_id": item, "status": "pending"}
 
@@ -170,7 +198,11 @@ class OutboxDispatcher:
                 if revision is not None:
                     query += " AND rev<=?"
                     args += (revision,)
-                ids = [row["item_id"] for row in conn.execute(query + " RETURNING item_id", args)]
+                removed = conn.execute(query + " RETURNING item_id, rev", args).fetchall()
+            ids = [row["item_id"] for row in removed]
+            vault = self._vaults.for_identity(ident)
+            for row in removed:
+                vault.record(vault.message_name("outbox", row["item_id"], row["rev"])).unlink(missing_ok=True)
             self._changed.notify()
         return {"cancelled": len(ids), "item_ids": ids}
 
@@ -184,11 +216,17 @@ class OutboxDispatcher:
                             AND COALESCE(delivered_ts, due_ts) < ?""", (cutoff,))
             conn.execute("DELETE FROM tenant_outbox_cancel WHERE created_ts < ?", (cutoff,))
             rows = conn.execute(
-                """SELECT item_id, plan_id, due_key, delivered_ts, progress FROM tenant_outbox
+                """SELECT * FROM tenant_outbox
                     WHERE instance_id=? AND binding=? AND status='delivered' ORDER BY delivered_ts, item_id""",
                 (ident, binding),
             ).fetchall()
-        return {"receipts": [dict(row) for row in rows]}
+        receipts = []
+        for row in rows:
+            payload = self._payload(row)
+            if payload is not None:
+                meta = {field: row[field] for field in ("item_id", "plan_id", "due_key", "delivered_ts")}
+                receipts.append({**meta, "progress": payload["progress"]})
+        return {"receipts": receipts}
 
     def _claim(self, now: float):
         with self._db(write=True) as conn:
@@ -204,20 +242,25 @@ class OutboxDispatcher:
     def _send(self, row) -> None:
         def current_tenant():
             tenant = self._binding(row["instance_id"])
-            return tenant if tenant is not None and owner_binding(tenant) == row["binding"] else None
+            return tenant if tenant and not tenant.get("paused") and owner_binding(tenant) == row["binding"] else None
 
         status = "uncertain"
         try:
             if (tenant := current_tenant()) is None:
                 status = "unbound"
             else:
-                images = [(row["image_name"], row["image_blob"])] if row["image_blob"] else []
-                if push_delivery(self._wecom, tenant, json.loads(row["chunks_json"]), images, check=current_tenant):
+                payload = self._payload(row)
+                if payload is None:
+                    return
+                images = [(payload["image_name"], base64.b64decode(payload["image"]))] if payload["image"] else []
+                if push_delivery(self._wecom, tenant, payload["chunks"], images, check=current_tenant):
                     status = "delivered"
+                    vault, name = self._record(row)
+                    vault.put(name, {"progress": payload["progress"]})
         finally:
             with self._db(write=True) as conn:
                 conn.execute(
-                    """UPDATE tenant_outbox SET status=?, delivered_ts=?, image_name=NULL, image_blob=NULL, chunks_json='[]'
+                    """UPDATE tenant_outbox SET status=?, delivered_ts=?, image_name=NULL, image_blob=NULL, chunks_json='@vault'
                        WHERE instance_id=? AND item_id=? AND status='sending'""",
                     (status, time.time() if status == "delivered" else None, row["instance_id"], row["item_id"]),
                 )

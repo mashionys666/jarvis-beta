@@ -67,9 +67,10 @@ from core.arch_graph import (  # noqa: E402
 from core.i18n import get_lang, normalize_lang, set_lang  # noqa: E402
 from core.bootstrap import _instance_flags, save_icebreaker_answers, skip_onboarding
 from core.updater import apply_update, check_for_updates
-from core.paths import get_data_dir  # noqa: E402
+from core.paths import get_data_dir, installed_state_dir  # noqa: E402
 from core.settings import get_cloud_host, get_ssh_key_path  # noqa: E402
 from core.theme import resolve_theme
+from core.user_theme import RESET_FILENAME, THEME_FILENAME
 from core.upstream_radar import maybe_trigger_background_radar_check
 from app.game_guard import clear_agy_auth_breaker, detect_local_proxy_url, resolve_working_proxy_env  # noqa: E402
 from app.model_sync import get_model_tiers  # noqa: E402
@@ -87,7 +88,7 @@ from scripts.cockpit_inbox_api import (
 
 COCKPIT_HOST = "127.0.0.1"
 COCKPIT_PORT = 47295
-AUTH_FILE = ROOT_DIR / "app" / ".cockpit_auth.json"
+AUTH_FILE = installed_state_dir(ROOT_DIR / "app") / ".cockpit_auth.json"
 ICON_FILE = ROOT_DIR / "app" / "jarvis.ico"
 COOKIE_NAME = "jarvis_cockpit_sid"
 PBKDF2_ITERATIONS = 260_000
@@ -315,7 +316,7 @@ def _run_agy_login(cmd: list[str], child_env: dict[str, str], *, just_installed:
     clear_agy_auth_breaker()
     get_model_tiers(force_refresh=True)
     _refresh_static_cockpit_html_safe()
-    _set_oauth_flow("agy", "done", "Google 账号状态与可用模型已自动同步。")
+    _set_oauth_flow("agy", "done", "已更新账号状态。可用模型将在后台刷新。")
     notify_hud_identity_changed(action="RELOAD_CONFIG")
 
 
@@ -365,7 +366,7 @@ def launch_oauth_terminal(target: str) -> dict[str, Any]:
         return {
             "ok": True,
             "status": "done",
-            "message": f"已同步最新可用模型列表（当前日常快答：{tiers.get('fast')}）",
+            "message": "已请求后台刷新模型目录。若暂时无法连接，将保留上次可用的型号。",
             "tiers": tiers,
         }
 
@@ -450,6 +451,8 @@ def sync_domestic_to_ecs(*, env_path: Path = ENV_FILE, lang: str | None = None) 
     dom_key = (env_map.get("DOMESTIC_API_KEY") or "").strip()
     dom_base = (env_map.get("DOMESTIC_BASE_URL") or "https://api.deepseek.com/v1").strip()
     dom_model = (env_map.get("DOMESTIC_MODEL") or "deepseek-chat").strip()
+    from core.api_catalog import resolve_model
+    dom_model = resolve_model(dom_base, dom_model, dom_key)
 
     if not dom_key:
         return {"ok": False, "error": "本机尚未填写备用 API 密钥，请先保存后再同步云端"}
@@ -733,6 +736,7 @@ class CockpitHttpServer(ThreadingHTTPServer):
 
         data = self.effective_data_dir
         paths = (self.env_path, self.config_path, data / "memory" / ".agent_identity.json",
+                 data / THEME_FILENAME, data / RESET_FILENAME,
                  data / "dashboard" / "TODAY.md", data / "dashboard" / "todos.md", data / ".onboarded")
         with self._html_lock:
             mtimes = []
@@ -1159,7 +1163,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/update/apply":
             if self.server.auth.is_initialized() and not self._require_unlocked():
                 return
-            result = apply_update(ROOT_DIR)
+            result = apply_update(ROOT_DIR, expected_sha=body.get("remote_sha") or "")
             self._send_json(200 if result["ok"] else 409, result)
             if result["ok"] and result.get("status") == "updated":
                 self.server.schedule_update_restart()
@@ -1192,7 +1196,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             raw_values = body.get("values")
             values = raw_values if isinstance(raw_values, Mapping) else {}
             eff_lang = normalize_lang(body.get("lang") or get_lang(self.server.effective_data_dir))
-            if path == "/api/skills/save":
+            status = 200
+            if path == "/api/skills/save" or any(
+                str(v or "").strip() and "****" not in str(v) for v in values.values()
+            ):
                 res = save_skill_config_safe(
                     skill_id,
                     values,
@@ -1203,15 +1210,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 status = 200 if res.get("ok", True) else 400
                 if status == 200:
                     notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
-            else:
-                if any(str(v or "").strip() and "****" not in str(v) for v in values.values()):
-                    save_skill_config_safe(
-                        skill_id,
-                        values,
-                        data_dir=self.server.effective_data_dir,
-                        env_path=self.server.env_path,
-                        lang=eff_lang,
-                    )
+            if path == "/api/skills/probe" and status == 200:
                 res = probe_skill_safe(
                     skill_id,
                     eff_lang,
@@ -1219,7 +1218,6 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                     env_path=self.server.env_path,
                     config_path=self.server.config_path,
                 )
-                status = 200
             _refresh_static_cockpit_html_safe(self.server.config_path)
             payload = {**res, "ok": bool(res.get("ok", True) if path == "/api/skills/save" else res.get("ok"))}
             payload["skills"] = self._skills_snapshot(eff_lang)
@@ -1356,6 +1354,8 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             if pid == "domestic":
                 base_url = str(body.get("base_url") or "https://api.deepseek.com/v1").strip().rstrip("/")
                 def_model = str(body.get("default_model") or "deepseek-chat").strip() or "deepseek-chat"
+                from core.api_catalog import resolve_model
+                def_model = resolve_model(base_url, def_model)
                 env_updates["DOMESTIC_BASE_URL"] = base_url
                 env_updates["DOMESTIC_MODEL"] = def_model
                 raw_key = body.get("api_key")

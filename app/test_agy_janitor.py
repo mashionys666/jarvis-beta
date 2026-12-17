@@ -342,7 +342,7 @@ class StorageJanitorTests(JanitorSandbox, unittest.TestCase):
             ledger.close()
         before = self.ledger_path.read_bytes()
         sidecars = set(self.ledger_path.parent.iterdir())
-        launcher = ["py", "-3"] if os.name == "nt" else [sys.executable]
+        launcher = [sys.executable]  # Also works without a system Python launcher.
         result = jarvis_proc.run(
             [*launcher, str(ROOT_DIR / "jarvis_ctl.py"), "janitor", "--dry-run"],
             cwd=self.top, env=dict(os.environ, JARVIS_AUTO_BOOTSTRAP="1"),

@@ -6,11 +6,15 @@ import asyncio
 import json
 import re
 import time
-from threading import Lock
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
+from threading import Lock
 from urllib.error import HTTPError
+from uuid import uuid4
 
+from app.desktop_actions import CURRENT, NoAnswer
 from app.tool_budget import budget_tool_output, micro_compact_messages, strip_leaked_tool_markup
 from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
 from core.i18n import get_lang
@@ -35,6 +39,107 @@ _UNVERIFIED = "这项操作还没有完成。"
 _NO_REPLY = "这轮没有收到有效回复，请再试一次。"
 
 
+class TurnHandle:
+    """A desktop stop request, never a process kill or a promise of remote cancellation."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._task = None
+        self._phase = "queued"
+        self._stopped = False
+
+    @property
+    def phase(self):
+        with self._lock:
+            return self._phase
+
+    @property
+    def can_cancel(self):
+        return self.phase in ("queued", "waiting")
+
+    @property
+    def stopped(self):
+        with self._lock:
+            return self._stopped
+
+    def cancel(self) -> bool:
+        # Lock the boundary against both queue admission and the transition
+        # from the HTTP response into a potentially side-effecting tool call.
+        with self._lock:
+            if self._phase not in ("queued", "waiting"):
+                return False
+            if self._task is not None:
+                try:
+                    self._task.get_loop().call_soon_threadsafe(self._task.cancel)
+                except RuntimeError:
+                    return False
+            self._stopped = True
+            self._phase = "stopping"
+            return True
+
+    def _enter(self, phase):
+        with self._lock:
+            if self._stopped:
+                raise asyncio.CancelledError
+            self._phase = phase
+
+    def admitted(self):
+        self._enter("running")
+
+    async def run(self, turn, on_stopped):
+        with self._lock:
+            self._task = asyncio.current_task()
+            already_stopped = self._stopped
+        try:
+            if already_stopped:
+                turn.close()
+            else:
+                await turn
+        except asyncio.CancelledError:
+            if not self.stopped:
+                raise
+        finally:
+            with self._lock:
+                self._task = None
+                self._phase = "done"
+            if self.stopped:
+                on_stopped()
+
+    async def wait_for_response(self, send, request):
+        # Only the owning coroutine can offer cancellation. Other tasks may
+        # inherit its context, but must never make that coroutine interruptible.
+        if self._task is not asyncio.current_task():
+            return await asyncio.to_thread(send, request)
+
+        def transmit():
+            token = _TRANSMITTING.set(self)
+            try:
+                check_http_stop()
+                return send(request)
+            finally:
+                _TRANSMITTING.reset(token)
+
+        self._enter("waiting")
+        try:
+            return await asyncio.to_thread(transmit)
+        finally:
+            # A stop may win before the queued task.cancel reaches the loop.
+            # Recheck synchronously before parsing, retrying, or invoking tools.
+            self.admitted()
+
+
+HTTP_STOP: ContextVar[TurnHandle | None] = ContextVar("http_stop", default=None)
+_TRANSMITTING: ContextVar[TurnHandle | None] = ContextVar("transmitting", default=None)
+
+
+def check_http_stop():
+    # A blocking read can outlive the UI turn. Do not start another request
+    # or read further stream events on behalf of the abandoned turn.
+    stop = _TRANSMITTING.get()
+    if stop is not None and stop.stopped:
+        raise asyncio.CancelledError
+
+
 def clear_tool_availability_cache() -> None:
     global _cache_generation
     with _cache_lock:
@@ -46,6 +151,9 @@ def plain_api_reply(text: str) -> str:
     clean = strip_leaked_tool_markup(text)
     if _COMPLETION_CLAIM.search(clean):
         return _UNVERIFIED
+    active = CURRENT.get()
+    if not clean and active and active.supervised:
+        raise NoAnswer
     return clean or _NO_REPLY
 
 
@@ -189,6 +297,31 @@ def _compact_responses_input(items: list[dict]) -> list[dict]:
     return compacted
 
 
+def _date_readback(base, days, snapshot, lang, *, interrupted=True):
+    """Project an unchanged host result onto the local desktop only. Never display notes."""
+    from core.special_dates import manage_special_dates
+    from app.tools import _api_tool_names
+    from scripts.memory_index import redact_secrets
+
+    try:
+        if "special_dates" not in _api_tool_names(base):
+            return ""
+        data = manage_special_dates("upcoming", data_dir=base, days=days)
+        if not data.get("ok") or data != snapshot:
+            return ""
+        items = data["items"]
+        lines = [f"Local calendar · {len(items)} in the next {days} days" if lang == "en" else
+                 f"本机日历 · 未来 {days} 天共 {len(items)} 项"]
+        for item in items[:3]:
+            title = " ".join(redact_secrets(item["title"]).split())[:60]
+            lines.append(f"{item['occurrence_date']} · {title}")
+        if interrupted:
+            lines.append("Model reply interrupted." if lang == "en" else "模型答复中断，以上为本机查询结果。")
+        return "\n".join(lines)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return ""
+
+
 async def run_api_tool_loop(
     send: Callable[[dict], Mapping | str],
     payload: dict,
@@ -212,7 +345,19 @@ async def run_api_tool_loop(
         tools_available = allow_tools and expiry <= time.monotonic()
         if tools_available:
             _tools_unavailable_until.pop(key, None)
+    desktop = CURRENT.get()
     lang = get_lang(data_dir)
+    if desktop is not None:
+        desktop.api = True
+        desktop.lang = lang
+
+    async def infer(request):
+        stop = HTTP_STOP.get()
+        if (stop is not None and not executed and desktop and desktop.supervised
+                and not desktop.rows and not desktop.cli_pending):
+            return await stop.wait_for_response(send, request)
+        return await asyncio.to_thread(send, request)
+
     scope = extract_trusted_header(user_text) if tainted else user_text
     schemas = []
     allowed = set()
@@ -252,7 +397,7 @@ async def run_api_tool_loop(
             request["tools"] = [{"functionDeclarations": schemas}] if is_gemini else schemas
         try:
             try:
-                response = await asyncio.to_thread(send, request)
+                response = await infer(request)
             except Exception as exc:
                 if round_index or not schemas or not _tools_rejected(exc):
                     raise
@@ -263,7 +408,7 @@ async def run_api_tool_loop(
                 schemas = []
                 allowed.clear()
                 fallback_request = {key: value for key, value in request.items() if key != "tools"}
-                response = await asyncio.to_thread(send, fallback_request)
+                response = await infer(fallback_request)
             assistant, calls, reply = _assistant(response, protocol)
             if remaining is not None and isinstance(response, Mapping):
                 usage = response.get("usageMetadata") if is_gemini else response.get("usage")
@@ -287,6 +432,8 @@ async def run_api_tool_loop(
                 messages.append({"role": "user", "content": _CORRECTION})
                 corrected = True
                 continue
+            if not clean and desktop and desktop.supervised:
+                raise NoAnswer
             return clean or latest_confirmation or _NO_REPLY
 
         details = [_call_details(call, protocol) for call in calls]
@@ -295,6 +442,8 @@ async def run_api_tool_loop(
             break
         messages.extend(assistant_items)
         results = []
+        execute = (partial(desktop.invoke, execute_structured_tool, uuid4().hex)
+                   if desktop is not None else execute_structured_tool)
         fresh = False
         for ident, name, args in details:
             fingerprint = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
@@ -303,6 +452,8 @@ async def run_api_tool_loop(
             else:
                 fresh = True
                 if name not in allowed or args is None:
+                    if desktop is not None:
+                        desktop.hold("blocked")
                     result = {"ok": False, "message": "这项操作当前不可用，或缺少有效信息。"}
                 else:
                     now = time.monotonic()
@@ -314,11 +465,18 @@ async def run_api_tool_loop(
                         last_status_at = now
                     try:
                         result = await asyncio.to_thread(
-                            execute_structured_tool, name, args, user_text=user_text,
+                            execute, name, args, user_text=user_text,
                             tainted=tainted, data_dir=data_dir,
                         )
                     except (OSError, RuntimeError, ValueError):
                         result = {"ok": False, "message": "这项操作遇到本地执行错误。"}
+                    if desktop and desktop.supervised:
+                        desktop.readback = None
+                        if (isinstance(args, dict) and not executed and len(details) == 1
+                                and not tainted and not result.get("tainted")
+                                and result.get("ok") and name == "special_dates" and args.get("action") == "upcoming"):
+                            desktop.readback = partial(_date_readback, desktop.base, args.get("days", 45),
+                                                       result.get("data"), lang)
                     output = result.get("output")
                     if isinstance(output, str):
                         result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
@@ -341,12 +499,17 @@ async def run_api_tool_loop(
                         tainted = True
                 executed[fingerprint] = result
             results.append((ident, result))
+        if desktop is not None and desktop.uncertain:
+            # Never invite a second attempt after a possibly successful write.
+            return latest_confirmation or desktop.summary()
         if not fresh:
             break
         _with_tool_results(messages, results, protocol, call_names={ident: name for ident, name, _ in details})
 
     if latest_confirmation:
         return strip_leaked_tool_markup(latest_confirmation) or _UNVERIFIED
+    if desktop and desktop.supervised and executed:
+        raise NoAnswer
     if confirmed_write:
         return "已执行相应操作，但这轮未能生成完整回复。"
     return "这项操作未能核实完成。"

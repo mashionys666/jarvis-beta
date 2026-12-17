@@ -336,19 +336,41 @@ def propose_skill(slug: str, desc: str, body: str, *, scope: str = "runtime", re
     content = render_skill(slug, desc, body, scope)
     logs = _logs(data_dir)
     with _state_lock(logs), skill_mutation_lock(root):
-        path = require_plain_path(logs / "skill_proposals.json")
-        item, warnings = validate_skill_write(slug, content, scope, root)
-        proposals = read_json(path, [])
-        sha = _digest(content)
-        for pending in proposals:
-            if pending["status"] == "pending" and pending["scope"] == scope and pending["slug"] == slug:
-                if pending["content_sha256"] == sha:
-                    return pending
-                raise SkillProposalConflictError(f"{slug} 已有待审提案，请先处理该提案。")
-        item.update(id=uuid.uuid4().hex, status="pending", content=content, content_sha256=sha,
-                    created_at_utc=_stamp(), reason=reason, rev=1, warnings=warnings)
-        write_json(path, proposals + [item])
+        return _queue_proposal(logs, root, slug, scope, content, reason)
+
+
+def _queue_proposal(logs: Path, root: Path, slug: str, scope: str, content: str, reason: str) -> dict:
+    path = require_plain_path(logs / "skill_proposals.json")
+    item, warnings = validate_skill_write(slug, content, scope, root)
+    proposals = read_json(path, [])
+    sha = _digest(content)
+    for pending in proposals:
+        if pending["status"] == "pending" and pending["scope"] == scope and pending["slug"] == slug:
+            if pending["content_sha256"] == sha:
+                return pending
+            raise SkillProposalConflictError(f"{slug} 已有待审提案，请先处理该提案。")
+    item.update(id=uuid.uuid4().hex, status="pending", content=content, content_sha256=sha,
+                created_at_utc=_stamp(), reason=reason, rev=1, warnings=warnings)
+    write_json(path, proposals + [item])
     return item
+
+
+def stage_portable_skill(skill: Path, staged: Path, target: Path) -> None:
+    """Queue Markdown in the unpublished profile. Never write to the live runtime here."""
+    slug = validate_skill_slug(skill.parent.name)
+    if skill.stat().st_size > 256 * 1024:
+        raise ValueError("技能文件过大")
+    original = skill.read_text(encoding="utf-8")
+    meta, body = _frontmatter(original)
+    scope = _validate_scope(meta.get("scope", "workshop"))
+    _inspect_skill(slug, original, scope)
+    # Bind the reviewed Markdown to the installed runtime, without transferring
+    # old workshop privileges or mounting companion scripts.
+    desc = json.dumps(meta["description"], ensure_ascii=False)
+    content = f"---\nname: {slug}\ndescription: {desc}\nscope: runtime\n---\n{body}"
+    root = skill_roots("runtime", target)[0]
+    reason = "旧版技能迁移。仅在核对预览并批准后启用，原件和配套脚本保存在 portable-overrides。"
+    _queue_proposal(_logs(staged), root, slug, "runtime", content, reason)
 
 
 def decide_skill_proposal(proposal_id: str, action: str, *, expected_sha256: str | None = None, data_dir: Path | None = None) -> dict:

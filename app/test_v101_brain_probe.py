@@ -27,6 +27,8 @@ class ProbeClock(Clock):
 
 class BrainProbeTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(mock.patch.dict(brain_probe.os.environ, JARVIS_LIVE_LATENCY_PROBE="1"))
+        self.catalog = self.enterContext(mock.patch("core.api_catalog.schedule"))
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.clock = ProbeClock()
         self.patch(brain_probe, "time", self.clock)
@@ -46,6 +48,13 @@ class BrainProbeTests(unittest.TestCase):
 
     def patch(self, obj, name, *args, **kwargs):
         return self.enterContext(mock.patch.object(obj, name, *args, **kwargs))
+
+    def test_default_background_discovery_never_posts_a_prompt(self):
+        with mock.patch.dict(brain_probe.os.environ, JARVIS_LIVE_LATENCY_PROBE=""):
+            self.assertTrue(self.probe())
+            self.catalog.assert_called_once()
+            self.brains.assert_not_called()
+            self.opener.open.assert_not_called()
 
     def probe(self) -> bool:
         return brain_probe.probe_configured_brains(self.data)

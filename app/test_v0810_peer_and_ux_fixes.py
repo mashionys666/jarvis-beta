@@ -141,9 +141,11 @@ class DiplomaticTurnTests(PeerFixture):
 class OwnerQueueTests(PeerFixture):
     def setUp(self):
         super().setUp()
-        self.owner = dict(slot="first", instance_id="first-instance", owner_userid="first",
+        from core.identity import derive_instance_id
+        self.owner = dict(slot="first", instance_id=derive_instance_id(bytes(32)), owner_userid="first",
                           wecom_corp_id="fixture", wecom_agent_id="101")
-        self.other = dict(self.owner, slot="second", owner_userid="second", wecom_agent_id="102")
+        self.other = dict(self.owner, slot="second", owner_userid="second", wecom_agent_id="102",
+                          instance_id=derive_instance_id(bytes(range(32))))
         self.clock = 1000.0
         self.enterContext(mock.patch.object(cloud_peer_wecom, "time", SimpleNamespace(time=lambda: self.clock)))
         self.adapter = mock.Mock()

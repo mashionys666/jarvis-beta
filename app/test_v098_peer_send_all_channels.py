@@ -187,7 +187,8 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(hub.close)
 
         def dispatch(client_dir: Path, path: str, body: dict) -> dict:
-            raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            from app.relay_test_support import relay_wire
+            raw, decode = relay_wire(hub, path, body, client_dir)
             from core.identity import sign_peer_http_request
 
             hdrs = sign_peer_http_request("POST", path, raw, data_dir=client_dir)
@@ -211,7 +212,7 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
 
             hub.dispatch(DummyHandler(), "POST", path)
             self.assertEqual(captured["code"], 200, msg=str(captured))
-            return captured["payload"]
+            return decode(200, captured["payload"])[1]
 
         with (
             mock.patch.object(PeerRelayClient, "post", autospec=True) as mock_post,

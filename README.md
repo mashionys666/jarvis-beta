@@ -6,6 +6,10 @@
 
 **Jarvis OS** 是运行在你自己电脑上的个人 AI 管家系统——克制、平视、具备持久分层记忆与桌面/多端协同能力。
 
+**新电脑**　从 [GitHub Releases](https://github.com/mashionys666/jarvis-beta/releases/latest) 下载 Windows x64 安装程序。首次打开后连接自己的模型账号。换机需要单独迁移数据，下载程序不会自动带回旧电脑的记忆和凭据。
+
+**从 1.0.1 升级**　先退出托盘、总览和后台，备份原目录。默认安装可用原版「检查更新」。手改过程序或主题代码时，请将新版源码 ZIP 解压至其他目录，双击其中的 `launchers\upgrade.vbs` 并选择旧目录。出现冲突请保留原文件，勿强制覆盖。可用同一助手回退。首次升级不要把安装器指向旧源码目录。
+
 ### ⚠️ 部署前必读（前提说明）
 1. **运行环境**。Windows 10 / 11，启动器会按需安装 Python。通过 Git 克隆时需要 Git。
 2. **自备 AI 模型（BYO-AI）**。在总览窗的「账号与 API 渠道」使用自己的订阅或 API Key。连接 OpenAI / Google 官方订阅需本机具备可正常访问对应官方服务的网络环境（未安装对应官方 CLI 时可一键自动引导安装并登录）；国内直连网络环境可直接填入 DeepSeek 等合规 API Key。
@@ -26,7 +30,7 @@
 ### 核心能力与日常维护
 
 - **桌面语音输入**。点击麦克风或按住 F9 可听写中文、英文或中英混合内容，Esc 取消。首次启用需下载约 230 MB。音频在本机识别，文字插入光标处，由你确认发送。运行 `py -3 jarvis_ctl.py voice uninstall` 可移除语音组件。
-- **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)。
+- **管家互联与企业微信**。配置专属名字、六位配对和双人微信接入。见 [管家互联指南](docs/PEER_FEDERATION_GUIDE.md)和[自建服务器与个人仓](docs/SELF_HOSTED_VAULTS.md)。
 - **轻量化分层记忆**：冷启动仅按需挂载核心摘要，历史细节归入本地检索库。
 - **多模型自动路由**：按任务难度自动调度快答与深度推理模型，支持额度预警与失败自动切换。
 - **桌面 3D 悬浮窗与极简总览**：原生文件拖放、剪贴板粘图、双击收起与任务栏一键切换；微信、邮箱盯盘、飞书与独立工作分身 [Jarvis-Worker](worker/) 默认关闭，可按需在能力面板启用（复制 [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) 可扩展自定义自动化流水线）。
@@ -49,6 +53,10 @@
 
 **Jarvis OS** is a local-first personal AI butler operating system built for calm, high-signal daily collaboration.
 
+**New PC**　Download the Windows x64 installer from [Releases](https://github.com/mashionys666/jarvis-beta/releases/latest). Connect your own model account. Personal data and credentials require a separate transfer.
+
+**Upgrading 1.0.1**　Back up your installation first. Use Check for updates for a stock installation. If you edited source files, exit Jarvis, extract the new source archive separately, run `launchers/upgrade.vbs` and select the old folder. Stop on conflicts. Keep the archive for rollback. Do not install the EXE over a source checkout.
+
 ### ⚠️ Prerequisites (Bring Your Own AI)
 1. **System requirements** are Windows 10 / 11 with Python installed on demand. Git is needed to clone the repository.
 2. **Bring your own AI** and open **Accounts & API Channels** in the Overview window. OpenAI / Google subscriptions require network access to their official services (missing official CLIs can be installed with one click here); otherwise paste a direct API key such as DeepSeek.
@@ -69,7 +77,7 @@ Clone https://github.com/mashionys666/jarvis-beta.git to a local folder and run 
 ### Key Capabilities & Updates
 
 - **Desktop dictation**. Click the mic or hold F9 to dictate in English, Chinese, or both. Esc cancels. After a one-time download of about 230 MB, recognition runs locally and inserts text at the cursor for you to review and send. Remove the voice components with `py -3 jarvis_ctl.py voice uninstall`.
-- **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md).
+- **Identity & Peers**. Set your butler's name, pair by code, and connect a shared WeCom relay. See the [peer federation guide](docs/PEER_FEDERATION_GUIDE.md) and [self-hosted vaults](docs/SELF_HOSTED_VAULTS.md).
 - **Four-tier lazy memory**: minimal cold-start context with local on-demand recall.
 - **Multi-brain routing**: dispatches chat vs. deep tasks across your connected models with quota-aware fallback.
 - **Desktop 3D HUD & Minimalist Overview**: native file drag-and-drop, clipboard paste, double-click/taskbar collapse, and optional [Jarvis-Worker](worker/) pipelines (copy [worker/pipelines/custom_template.py](worker/pipelines/custom_template.py) to add custom workflows).

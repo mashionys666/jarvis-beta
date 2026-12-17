@@ -8,6 +8,7 @@ import hmac
 import http.client
 import json
 import os
+import ssl
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,9 @@ if str(ROOT_DIR) not in sys.path:
 
 from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
-from app.config import build_cold_start_prompt, format_wechat_body, load_dotenv  # noqa: E402
+from core import vault_control
+from core.i18n import get_persona_prompt
+from app.config import format_wechat_body, load_dotenv  # noqa: E402
 from app.doc_extract import (  # noqa: E402
     extract_attachment_text_bytes,
     sanitize_attachment_filename,
@@ -89,90 +92,21 @@ def _spool_worker_callback(raw_path: str, raw_body: bytes) -> bool:
     return spool_worker_callback(raw_path, raw_body, WORKER_SPOOL_DIR)
 
 
-_CLOUD_TURN_LOCK = threading.Lock()
-_CLOUD_RECENT_TURNS: deque[tuple[float, str, str]] = deque(maxlen=6)
-_CLOUD_SYNC_LOCK = threading.Lock()
-CLOUD_CONTEXT_CACHE_FILE = ROOT_DIR / "memory" / ".cloud_context_cache.json"
-CLOUD_ECS_TURNS_FILE = ROOT_DIR / "memory" / ".cloud_ecs_turns.json"
+_CLOUD_RELAY = None
 
 
-def _load_cloud_context_cache() -> dict:
-    with _CLOUD_SYNC_LOCK:
-        if not CLOUD_CONTEXT_CACHE_FILE.exists():
-            return {"working_memory": "", "recent_turns": [], "reset_after_ts": 0.0}
-        try:
-            data = json.loads(CLOUD_CONTEXT_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-        return {"working_memory": "", "recent_turns": [], "reset_after_ts": 0.0}
+def _primary_vault():
+    return _CLOUD_RELAY.primary_vault() if _CLOUD_RELAY else None
 
 
-def _save_cloud_context_cache(data: dict) -> None:
-    with _CLOUD_SYNC_LOCK:
-        try:
-            CLOUD_CONTEXT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            CLOUD_CONTEXT_CACHE_FILE.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
-
-
-def _load_ecs_turns_locked() -> list[dict]:
-    if not CLOUD_ECS_TURNS_FILE.exists():
-        return []
-    try:
-        data = json.loads(CLOUD_ECS_TURNS_FILE.read_text(encoding="utf-8", errors="replace"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
-
-
-def _append_ecs_turn(user_text: str, assistant_text: str, model: str, *, engine: str = "ecs_deepseek") -> dict:
+def _append_ecs_turn(user_text, assistant_text, model, *, engine):
     item = {
-        "uid": uuid.uuid4().hex,
-        "ts": time.time(),
-        "origin": "ecs",
-        "channel": "mobile",
-        "engine": engine,
-        "model": model or "deepseek-chat",
-        "user_text": (user_text or "").strip(),
-        "assistant_text": (assistant_text or "").strip(),
+        "uid": uuid.uuid4().hex, "ts": time.time(), "origin": "ecs", "channel": "mobile",
+        "engine": engine, "model": model, "user_text": user_text.strip()[:12000],
+        "assistant_text": assistant_text.strip()[:12000],
     }
-    with _CLOUD_SYNC_LOCK:
-        items = _load_ecs_turns_locked()
-        items.append(item)
-        if len(items) > 40:
-            items = items[-40:]
-        try:
-            CLOUD_ECS_TURNS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            CLOUD_ECS_TURNS_FILE.write_text(
-                json.dumps(items, ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+    vault_control.turns(_primary_vault(), append=item)
     return item
-
-
-def _get_ecs_turns_since(since_ts: float = 0.0) -> list[dict]:
-    with _CLOUD_SYNC_LOCK:
-        items = _load_ecs_turns_locked()
-        return [it for it in items if isinstance(it, dict) and float(it.get("ts") or 0.0) > float(since_ts)]
-
-
-def _mark_cloud_reset() -> float:
-    now_ts = time.time()
-    with _CLOUD_TURN_LOCK:
-        _CLOUD_RECENT_TURNS.clear()
-    cache = _load_cloud_context_cache()
-    cache["reset_after_ts"] = now_ts
-    cache["recent_turns"] = []
-    _save_cloud_context_cache(cache)
-    return now_ts
 
 
 _WECOM_SEEN_LOCK = threading.Lock()
@@ -337,7 +271,7 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
 
     is_reset_cmd, reset_remainder = parse_new_topic_intent(probe_text)
     if is_reset_cmd:
-        _mark_cloud_reset()
+        vault_control.turns(_primary_vault(), reset=True)
         probe_text = reset_remainder
         raw_reset, raw_remainder = parse_new_topic_intent(raw_query)
         if raw_reset:
@@ -358,7 +292,7 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
     requested_high_mode = explicit_mode if explicit_mode in _HIGH_DESKTOP_MODES else None
     requested_label = MODE_LABELS.get(requested_high_mode, "") if requested_high_mode else ""
 
-    sys_prompt = build_cold_start_prompt("", vault_cards=[], guard_alerts=[], include_agents=False)
+    sys_prompt = get_persona_prompt("cold_start_style", include_identity=False)
     sentinel_online = _SENTINEL.is_online()
     if sentinel_online:
         standby_rule = (
@@ -377,41 +311,14 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
             f"\n【严厉诚实红线：老板本条指定了 {requested_label}，但因电脑未开机，你实际上是云端应急节点，绝非 Claude / GPT / Gemini！"
             "严禁谎称“已为您切换至 Claude/GPT/Gemini”或冒充其他模型身份；请直接干脆地处理老板的任务正文，外层会自动附带实况说明。】"
         )
-    cloud_cache = _load_cloud_context_cache()
-    reset_after_ts = float(cloud_cache.get("reset_after_ts") or 0.0)
-    wm_card = str(cloud_cache.get("working_memory") or "").strip()
-    synced_block = f"\n\n--- [本机同步工作记忆卡] ---\n{wm_card}" if wm_card else ""
-
-    messages: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": sys_prompt + standby_rule + synced_block,
-        }
-    ]
-    seen_pairs: set[tuple[str, str]] = set()
-    synced_turns = cloud_cache.get("recent_turns") if isinstance(cloud_cache.get("recent_turns"), list) else []
-    ecs_persisted = _get_ecs_turns_since(reset_after_ts)
-    merged_ctx: list[dict] = [
-        it for it in [*synced_turns, *ecs_persisted]
-        if isinstance(it, dict) and float(it.get("ts") or 0.0) > reset_after_ts
-    ]
-    merged_ctx.sort(key=lambda x: float(x.get("ts") or 0.0))
-    for it in merged_ctx[-10:]:
-        u = str(it.get("user_text") or "").strip()
-        a = str(it.get("assistant_text") or "").strip()
-        if (u or a) and (u, a) not in seen_pairs:
-            seen_pairs.add((u, a))
-            messages.append({"role": "user", "content": u})
-            messages.append({"role": "assistant", "content": a})
-
-    now = time.monotonic()
-    with _CLOUD_TURN_LOCK:
-        history = [(u, a) for ts, u, a in _CLOUD_RECENT_TURNS if (now - ts) <= 7200.0]
-    for u, a in history:
-        if (u, a) not in seen_pairs:
-            seen_pairs.add((u, a))
-            messages.append({"role": "user", "content": u})
-            messages.append({"role": "assistant", "content": a})
+    vault = _primary_vault()
+    approved = vault_control.standby_context(vault, allow_memory=os.getenv("JARVIS_VAULT_ALLOW_MEMORY") == "1")
+    if approved:
+        standby_rule += "\n[Approved standby context]\n" + approved
+    messages = [{"role": "system", "content": sys_prompt + standby_rule}]
+    for item in vault_control.turns(vault)[-10:]:
+        messages.append({"role": "user", "content": item["user_text"]})
+        messages.append({"role": "assistant", "content": item["assistant_text"]})
     messages.append({"role": "user", "content": user_text})
     clamped, result = cloud_standby_brain.answer_cloud_standby(
         messages, opener=_DIRECT, owner_title=get_owner_title(), requested_label=requested_label,
@@ -419,8 +326,6 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
     if result is None:
         return clamped
     mem_user = (reset_remainder if is_reset_cmd else raw_query or user_text).strip()
-    with _CLOUD_TURN_LOCK:
-        _CLOUD_RECENT_TURNS.append((time.monotonic(), mem_user[:1200], clamped))
     _append_ecs_turn(mem_user, clamped, result.model_id, engine=f"ecs_{result.channel}")
     return clamped
 
@@ -1086,7 +991,19 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
             except Exception:
                 pass
 
+        def _reject_plain_mobile(self, clean):
+            protected = clean in {"/ask", "/mail-resolve", "/sentinel/ack", "/sentinel/status", "/sentinel/poll"}
+            proxy = clean.startswith("/wecom/") and clean != "/wecom/callback"
+            if (protected or proxy) and not isinstance(self.connection, ssl.SSLSocket):
+                self._drain_small()
+                self.close_connection = True
+                self._send_json(426, {"ok": False, "error": "HTTPS required. 请升级到 HTTPS 入口。"})
+                return True
+            return False
+
         def _verify_token(self) -> bool:
+            if not isinstance(self.connection, ssl.SSLSocket):
+                return False
             auth = (self.headers.get("Authorization") or "").strip()
             candidate = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
             if not candidate:
@@ -1136,7 +1053,9 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                 )
             except Exception:
                 return
-            if not info:
+            from scripts.cloud_vault_runtime import accepts_primary_message
+
+            if not info or not accepts_primary_message(info, os.environ):
                 return
             msg_id = str(info.get("MsgId") or "").strip()
             if msg_id:
@@ -1328,7 +1247,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
 
         def do_GET(self) -> None:
             clean = self.path.split("?", 1)[0].rstrip("/")
-            if relay.dispatch(self, "GET", clean):
+            if relay.dispatch(self, "GET", clean) or self._reject_plain_mobile(clean):
                 return
             client_ip = self.client_address[0] if self.client_address else ""
             if clean == "/health":
@@ -1397,7 +1316,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
 
         def do_POST(self) -> None:
             clean = self.path.split("?", 1)[0].rstrip("/")
-            if relay.dispatch(self, "POST", clean):
+            if relay.dispatch(self, "POST", clean) or self._reject_plain_mobile(clean):
                 return
             if clean in ("/wecom-callback", "/wecom/callback"):
                 self._handle_wecom_callback_post()
@@ -1415,36 +1334,10 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                 return
 
             if clean == "/context/sync":
-                client_ip = self.client_address[0] if self.client_address else ""
-                authed = self._verify_token()
-                guard.record_auth(client_ip, authed)
-                if not authed:
-                    self._drain_small()
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
-                    return
-                length = int(self.headers.get("Content-Length") or "0")
-                raw_b = self.rfile.read(length) if 0 < length <= 2 * 1024 * 1024 else b"{}"
-                try:
-                    req_d = json.loads(raw_b.decode("utf-8", errors="replace"))
-                    if not isinstance(req_d, dict):
-                        req_d = {}
-                except Exception:
-                    req_d = {}
-                pull_since = float(req_d.get("pull_since_ts") or 0.0)
-                if "working_memory" in req_d or "recent_turns" in req_d:
-                    existing = _load_cloud_context_cache()
-                    old_reset = float(existing.get("reset_after_ts") or 0.0)
-                    new_reset = max(old_reset, float(req_d.get("reset_after_seq_ts") or 0.0))
-                    _save_cloud_context_cache(
-                        {
-                            "working_memory": str(req_d.get("working_memory") or ""),
-                            "covered_until_seq": int(req_d.get("covered_until_seq") or 0),
-                            "recent_turns": req_d.get("recent_turns") if isinstance(req_d.get("recent_turns"), list) else [],
-                            "reset_after_ts": new_reset,
-                            "synced_at": time.time(),
-                        }
-                    )
-                self._send_json(200, {"ok": True, "ecs_turns": _get_ecs_turns_since(pull_since)})
+                from core.secure_relay import UPGRADE
+                self._drain_small()
+                self.close_connection = True
+                self._send_json(426, {"ok": False, "error": UPGRADE})
                 return
 
             if clean == "/sentinel/ack":
@@ -1574,12 +1467,12 @@ def _is_desktop_tunnel_alive() -> bool:
 def _start_reminder_ticker() -> None:
     """后台每 20 秒静默检查到期定点/周期提醒（本机离线时由云端 24h 接管推送）。"""
     def _loop() -> None:
-        from scripts.remind_ctl import tick_due_reminders
+        from scripts.cloud_vault_runtime import tick_vault_reminders
 
         while True:
             try:
-                if not _is_desktop_tunnel_alive():
-                    tick_due_reminders(notify=True)
+                # Ownership belongs to the accepted revision, independent of SSH reachability.
+                tick_vault_reminders(_primary_vault(), require_handoff=True)
             except Exception:
                 pass
             time.sleep(20)
@@ -1587,17 +1480,34 @@ def _start_reminder_ticker() -> None:
     threading.Thread(target=_loop, name="JarvisRemindTicker", daemon=True).start()
 
 
+def _refresh_cloud_models():
+    from core import api_catalog
+
+    while True:
+        api_catalog.schedule(cloud_standby_brain.discovery_specs)
+        time.sleep(api_catalog.RETRY + 5)
+
+
 def main() -> int:
+    global _CLOUD_RELAY
+    from scripts.cloud_vault_runtime import configure_private_roots
+    from scripts.notify_wechat import bind_cloud_owner
+
     load_dotenv()
+    configure_private_roots(os.environ)
+    bind_cloud_owner(os.environ.get("WECOM_TO_USER", "").strip())
     token = os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()
     if not token:
         raise RuntimeError("缺少 JARVIS_MOBILE_TOKEN")
     guard = _RateGuard()
     conn_guard = _ConnectionGuard()
     relay = PeerHub()
+    relay._ensure()
+    _CLOUD_RELAY = relay
     relay.resume_outbox()
     handler_cls = make_cloud_handler(token, guard, conn_guard, peer_hub=relay)
     _start_reminder_ticker()
+    threading.Thread(target=_refresh_cloud_models, name="CloudModelRefresh", daemon=True).start()
     _start_port(80, handler_cls)
     tls_cert = ROOT_DIR / ".tls" / "cert.pem"
     tls_key = ROOT_DIR / ".tls" / "key.pem"

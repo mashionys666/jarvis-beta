@@ -743,9 +743,12 @@ def _short_tag(model_name: str, suffix: str) -> str:
 
 
 def _has_domestic_key() -> tuple[bool, str]:
+    from core.api_catalog import DEEPSEEK, resolve_model
+
     key = get_setting(("DOMESTIC_API_KEY", "DEEPSEEK_API_KEY"))
     model = get_setting("DOMESTIC_MODEL", default="deepseek-chat")
-    return bool(key), model
+    base = get_setting(("DOMESTIC_BASE_URL", "DOMESTIC_API_BASE"), default=DEEPSEEK)
+    return bool(key), resolve_model(base, model, key)
 
 
 def _with_domestic(fallbacks: tuple[RouteDecision, ...]) -> tuple[RouteDecision, ...]:
@@ -844,6 +847,9 @@ def _target_to_route_node(target: dict | None, reason_label: str) -> RouteDecisi
     prov = str(target.get("provider_id") or target.get("provider") or "").strip()
     if not prov or prov.lower() == "none":
         return None
+    if prov not in ("agy", "codex"):
+        from app.brain_config import _effective_api_target
+        target = _effective_api_target(target)
     if prov.startswith("custom:") or (prov != "domestic" and is_direct_provider_id(prov)):
         cprov = find_custom_provider(prov, only_enabled=True)
         if cprov is None:
@@ -860,6 +866,8 @@ def _target_to_route_node(target: dict | None, reason_label: str) -> RouteDecisi
 
     eff_model = str(target.get("model") or "").strip()
     effort = str(target.get("effort") or "medium").strip().lower()
+    if prov in ("codex", "agy"):
+        eff_model = model_sync.resolve_cli_model(prov, eff_model, target.get("model_policy"))
     if prov == "domestic" and not eff_model:
         _, eff_model = _has_domestic_key()
     tag = get_provider_display_tag(prov, eff_model, effort)

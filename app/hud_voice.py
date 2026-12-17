@@ -196,8 +196,8 @@ class HudVoice:
         self.notice_job = None
 
         self.button = hud.btn_voice = tk.Button(
-            parent, text="🎤", command=hud.trigger_voice, takefocus=True, relief="flat",
-            bd=0, cursor="hand2", font=("Segoe UI Emoji", 9), padx=8, pady=4,
+            parent, text=self.text("voice_label"), command=hud.trigger_voice, takefocus=True, relief="flat",
+            bd=0, cursor="hand2", font=("Microsoft YaHei UI", 9), padx=8, pady=4,
         )
         self.button.pack(side="left", padx=(0, 6))
         self.tip = hud._tip_voice = _Tooltip(self.button, self.text("tip_voice"), theme=lambda: hud.THEME)
@@ -533,7 +533,7 @@ class HudVoice:
         t = self.hud.THEME
         if self.preview.active:
             self.preview.style(t)
-        label, status = "🎤", ""
+        label, status = self.text("voice_label"), ""
         if self.install_cancel is not None:
             status = (self.text("voice_cancelling") if self.install_cancel.is_set()
                       else self.text("voice_progress", percent=self.percent))
@@ -549,7 +549,7 @@ class HudVoice:
         elif self.notice_key:
             status = self.text(self.notice_key)
         self.tip.set_text(status or self.text("tip_voice"))
-        self.button.configure(text=label, bg=t["pill_active"] if self.source else t["BTN"],
+        self.button.configure(text=label, bg=t["pill_active"] if self.source else t["INPUT"],
                               fg=t["accent"] if self.source else t["primary"],
                               activebackground=t["pill_hover"], activeforeground=t["bright"])
         if self.source:

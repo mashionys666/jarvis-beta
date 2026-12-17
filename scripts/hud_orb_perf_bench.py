@@ -181,7 +181,6 @@ def main():
         setup.enter_context(patch.object(jarvis_hud.LocalWakeServer, "start", return_value=False))
         setup.enter_context(patch.object(jarvis_hud.JarvisHUD, "_start_peer_bridge"))
         setup.enter_context(patch.object(jarvis_hud, "should_start_mobile_gateway", return_value=False))
-        setup.enter_context(patch.object(jarvis_hud, "should_start_memory_sync", return_value=False))
         setup.enter_context(patch.object(jarvis_hud, "maybe_trigger_background_radar_check"))
         setup.enter_context(patch.object(jarvis_hud._Win32TrayIcon, "start"))
         hud = jarvis_hud.JarvisHUD(jarvis_hud.HudSettings(snip_hotkey=None), start_hidden=True)

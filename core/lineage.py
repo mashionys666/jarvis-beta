@@ -46,9 +46,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from core.addressing import persona_pattern
+from core.paths import installed_state_dir
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_SEAL_PATH = ROOT_DIR / "memory" / ".lineage_seal.bin"
+DEFAULT_SEAL_PATH = installed_state_dir(ROOT_DIR) / "memory" / ".lineage_seal.bin"
 SOVEREIGN_VAULT_DIR = Path.home() / ".jarvis_sovereign"
 DEFAULT_SOVEREIGN_ROOT_DPAPI = SOVEREIGN_VAULT_DIR / "genesis_root.dpapi"
 _SOVEREIGN_ROOT_DPAPI_ENTROPY = b"JarvisOS:SovereignRootKey:v1"

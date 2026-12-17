@@ -27,6 +27,7 @@ from core.skill_governance import SkillProposalConflictError, decide_skill_propo
 from core.skill_guides import MAX_GUIDE_IMAGE_BYTES, get_all_skill_guides, get_skill_guide, resolve_guide_image_path
 from core.theme import resolve_theme
 from core.tool_audit import recent_tool_calls
+from core.user_theme import render_custom_cockpit_css
 
 if TYPE_CHECKING:
     from scripts.cockpit_server import _CockpitRequestHandler
@@ -87,8 +88,8 @@ def build_onboarding_overview(data_dir: Path | None, *, brain_lit: bool, theme: 
     return dict(flags, brain_lit=brain_lit, veteran=veteran)
 
 
-def next_reminder_time(data_dir: Path | None = None) -> str:
-    """Return the next pending reminder's local time without its contents."""
+def next_reminder_time(data_dir: Path | None = None) -> str | None:
+    """Return a local time, empty if none, or None when the store is unreadable."""
     from scripts.remind_ctl import list_reminders
 
     now = datetime.now().astimezone()
@@ -101,8 +102,8 @@ def next_reminder_time(data_dir: Path | None = None) -> str:
                 continue
             if when >= now:
                 upcoming.append(when)
-    except (AttributeError, OSError, TypeError):
-        return ""
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
     return min(upcoming).strftime("%H:%M") if upcoming else ""
 
 
@@ -116,7 +117,10 @@ def build_public_overview_payload(
 ) -> dict[str, Any]:
     """构造免密只读概览快照，供前端对齐六档模型和剩余额度。"""
     if activity_only:
-        return {"recent_tool_calls": recent_tool_calls(data_dir or get_data_dir(auto_bootstrap=False), _PUBLIC_TOOL_NAMES)}
+        return {
+            "recent_tool_calls": recent_tool_calls(data_dir or get_data_dir(auto_bootstrap=False), _PUBLIC_TOOL_NAMES),
+            "user_theme_css": render_custom_cockpit_css(data_dir, saved_only=True),
+        }
     quota = build_agy_quota_overview(get_cached_agy_quota())
     if quota_only:
         return {"agy_quota": quota}
@@ -125,6 +129,7 @@ def build_public_overview_payload(
     out: dict[str, Any] = {
         "agent_name": cockpit_brand_name(live_server=True, data_dir=data_dir),
         "theme": theme,
+        "user_theme_css": render_custom_cockpit_css(data_dir, saved_only=True),
         "onboarding": build_onboarding_overview(data_dir, brain_lit=bool(ov["any_provider_connected"]), theme=theme),
         "release_integrity": verify_release_manifest(ROOT_DIR),
         **ov,

@@ -14,7 +14,7 @@ from pathlib import Path, PureWindowsPath
 
 from core.file_store import atomic_write_text
 from core.isolation_guard import RING0_PROTECTED_REL_PATHS
-from core.paths import ROOT_DIR, get_data_dir, require_plain_path
+from core.paths import ROOT_DIR, get_data_dir, installed_state_dir, require_plain_path
 from core.self_evolve import HARD_BLOCKED_RING0_PATHS
 from core.settings import get_setting
 from scripts.memory_index import redact_secrets
@@ -73,7 +73,7 @@ def _resolve_workspace_path(
         if raw.parts and raw.parts[0].casefold() == "workspace":
             raw = Path(*raw.parts[1:])
         return _confined_path(primary / raw, primary, blocked=_BLOCKED, must_exist=must_exist), False
-    secondary = ROOT_DIR / "workspace"
+    secondary = installed_state_dir(ROOT_DIR) / "workspace"
     for internal in (primary, secondary):
         if raw.is_relative_to(internal):
             return _confined_path(raw, require_plain_path(internal), blocked=_BLOCKED, must_exist=must_exist), False

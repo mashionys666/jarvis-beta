@@ -58,14 +58,15 @@ class PeerTests(_Instance, unittest.TestCase):
         self.addCleanup(hub.close)
 
         def post(client, path, payload, **kwargs):
-            raw = canonical_json(payload)
+            from app.relay_test_support import relay_wire
+            raw, decode = relay_wire(hub, path, payload, client.data_dir)
             status = mock.Mock()
             headers = sign_peer_http_request("POST", path, raw, data_dir=client.data_dir)
             handler = SimpleNamespace(path=path, rfile=io.BytesIO(raw), client_address=("127.0.0.1", 12345),
                                       headers={**headers, "Content-Length": str(len(raw))}, _send_json=status,
                                       _verify_token=lambda: False)
             self.assertTrue(hub.dispatch(handler, "POST", path))
-            code, result = status.call_args.args
+            code, result = decode(*status.call_args.args)
             if code != 200:
                 raise PeerRelayError(code, result["error"])
             return result
@@ -188,31 +189,21 @@ class PeerTests(_Instance, unittest.TestCase):
 
 
 class LocalStateTests(_Instance, unittest.TestCase):
-    def test_state_sync_only_prunes_unchanged_managed_vault_files(self):
-        vault = self.data / "memory" / "vault"
-        vault.mkdir(parents=True)
-        unmanaged = vault / "unmanaged.md"
-        unmanaged.write_text("cloud", encoding="utf-8")
-        keep, stale, edited = [vault / f"{name}.md" for name in ("keep", "stale", "edited")]
-        def rel(path):
-            return path.relative_to(self.data).as_posix()
-
-        initial = {rel(file): "from device" for file in (keep, stale, edited)}
-        apply_primary_state_bundle(self.data, {"rev_ms": 1, "files": initial, "vault_present": sorted(initial)})
-        edited.write_text("changed on host", encoding="utf-8")
-        reduced = {rel(keep): "still present"}
-        apply_primary_state_bundle(self.data, {"rev_ms": 2, "files": reduced})
-        self.assertTrue(stale.is_file())
+    def test_state_sync_replaces_snapshot_without_mutating_local_files(self):
+        from core.personal_vault import VaultStore
+        vault = VaultStore(self.root / "vaults").for_identity(ensure_agent_identity(self.data)["instance_id"]).create()
+        vault.policy("enable")
+        local = self.data / "memory/vault/edited.md"
+        local.parent.mkdir(parents=True)
+        local.write_text("changed on host", encoding="utf-8")
+        initial = {f"memory/vault/{name}.md": "cloud: full\nfrom device" for name in ("keep", "stale", "edited")}
+        apply_primary_state_bundle(vault, {"rev_ms": 1, "files": initial, "vault_present": sorted(initial)})
+        reduced = {"memory/vault/keep.md": "cloud: full\nstill present"}
+        apply_primary_state_bundle(vault, {"rev_ms": 2, "files": reduced})
         with self.assertRaisesRegex(ValueError, "Conflicting primary state snapshot"):
-            apply_primary_state_bundle(self.data, {"rev_ms": 2, "files": initial, "vault_present": sorted(initial)})
-        apply_primary_state_bundle(self.data, {"rev_ms": 3, "files": reduced, "vault_present": sorted(reduced)})
-        self.assertFalse(stale.exists())
-        self.assertEqual(edited.read_text(encoding="utf-8"), "changed on host")
-        self.assertEqual(unmanaged.read_text(encoding="utf-8"), "cloud")
-        state = read_private_json(self.data / "memory" / ".state_sync_server.json", {})
-        self.assertEqual(state["managed_vault_hashes"], {
-            rel(keep): hashlib.sha256(b"still present").hexdigest(),
-        })
+            apply_primary_state_bundle(vault, {"rev_ms": 2, "files": initial})
+        self.assertEqual(vault.get("mirror.json")["files"], reduced)
+        self.assertEqual(local.read_text(encoding="utf-8"), "changed on host")
 
     def test_dictation_seeds_are_dynamic_and_never_written(self):
         update_agent_profile(agent_name="Nova", data_dir=self.data)

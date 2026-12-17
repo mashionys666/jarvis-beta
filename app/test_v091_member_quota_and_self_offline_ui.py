@@ -6,20 +6,22 @@ import base64
 import json
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import tomllib
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from core import proc as jarvis_proc
 from app import peer_bridge
 from app.peer_bridge import PeerRelayClient, PeerRelayError
-from core.cloud_task_lease import OFFLINE_QUOTA_NOTICE, SLOT_PAUSED_NOTICE
+from core.cloud_task_lease import OFFLINE_KEY_REQUIRED, OFFLINE_QUOTA_NOTICE, SLOT_PAUSED_NOTICE
 from core.identity import canonical_json, ensure_agent_identity, read_private_json, sign_peer_http_request, write_private_json
 from core.peer_crypto import open_from_primary, seal_for_relay, tenant_self_offline_aad
 from core.peer_settings import save_relay_settings
@@ -107,18 +109,156 @@ class MemberOfflineTests(unittest.TestCase):
     def _member_slot(self):
         return self.hub._tenant(self.member["instance_id"])
 
+    def _grant(self, limit=1):
+        member = self.host_client.post(_ADMIN, {"action": "list"})["slots"][0]
+        return {"slot": member["slot"], "shared_offline": True,
+                "binding_id": member["binding_id"], "daily_offline_limit": limit}
+
     def _assert_redacted(self, response):
         self.assertNotIn("offline_api_key", response)
         self.assertNotIn(self.member_key, json.dumps(response))
 
-    def test_member_status_set_edit_and_clear_preserve_quota_and_credentials(self):
+    def test_legacy_limit_is_not_a_grant_and_revocation_beats_a_queued_task(self):
+        records = read_private_json(self.registry, [])
+        records[0].pop("shared_offline")
+        records[0]["daily_offline_limit"] = 40
+        write_private_json(self.registry, records)
+        cockpit = self._cockpit(self.host_dir)
+        self.assertEqual(self._local_post(cockpit, "slots/list")[1]["slots"][0]["daily_offline_limit"], 0)
+        legacy = {"slot": "member", "daily_offline_limit": 40}
+        self._reject(self.host_client, _ADMIN, {"action": "set_policy", **legacy}, 400)
+        self._reject(self.host_client, _ADMIN, {"action": "set_policy", **legacy, "shared_offline": True}, 400)
+        grant = self._grant(2)
+        self._reject(self.member_client, _ADMIN, {"action": "set_policy", **grant}, 403)
+        self._reject(self.member_client, _SELF_OFFLINE, {
+            "action": "set", "sealed_offline": self._sealed({"shared_offline": True}),
+        }, 400)
+        with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", autospec=True) as call:
+            call.return_value = SimpleNamespace(text="ok", model="provider-choice")
+            self.assertEqual(self.hub.offline(self._member_slot(), "old limit", []), OFFLINE_KEY_REQUIRED)
+            call.assert_not_called()
+            self.assertEqual(self._local_post(cockpit, "slots/policy", grant)[0], 200)
+            queued = self._member_slot()
+            self.assertTrue(self.member_client.post(_SELF_OFFLINE, {})["shared_offline"])
+            self.assertEqual(self.hub.offline(queued, "approved", []), "ok\n——provider-choice")
+            self.assertEqual(call.call_args.args[0].env["DOMESTIC_API_KEY"], self.host_key)
+            revoke = {**grant, "shared_offline": False, "daily_offline_limit": 0}
+            self.assertEqual(self._local_post(cockpit, "slots/policy", revoke)[0], 200)
+            self.assertFalse(self.member_client.post(_SELF_OFFLINE, {})["shared_offline"])
+            self.assertEqual(self.hub.offline(queued, "queued", []), OFFLINE_KEY_REQUIRED)
+            self.assertEqual(self._local_post(cockpit, "slots/policy", grant)[0], 200)
+            self.hub.offline(self._member_slot(), "second", [])
+            self.assertEqual(self.hub.offline(self._member_slot(), "over limit", []), OFFLINE_QUOTA_NOTICE)
+            self.assertEqual(call.call_count, 2)
+
+    def test_rebinding_owner_invalidates_saved_grant_and_member_key(self):
+        grant = {"action": "set_policy", **self._grant()}
+        self.host_client.post(_ADMIN, grant)
+        previous = self._member_slot()
+        rebound = cloud_peer_hub.upsert_tenant(dict(previous, owner_userid="next"), data_dir=self.relay_dir)
+        self.assertFalse(rebound["shared_offline"])
+        self.assertEqual(rebound["daily_offline_limit"], 0)
+        self._reject(self.host_client, _ADMIN, grant, 409)
+        self.assertEqual(self.hub.offline(previous, "stale", []), OFFLINE_KEY_REQUIRED)
+        self.member_client.post(_SELF_OFFLINE, {
+            "action": "set", "sealed_offline": self._sealed({"offline_api_key": self.member_key}),
+        })
+        self._reject(self.host_client, _ADMIN, {"action": "set_policy", **self._grant()}, 409)
+        previous = self._member_slot()
+        rebound = cloud_peer_hub.upsert_tenant(dict(previous, wecom_agent_id="103"), data_dir=self.relay_dir)
+        self.assertFalse(rebound["offline_api_key"])
+        self.assertFalse(rebound["shared_offline"])
+        self.assertEqual(self.hub.offline(previous, "stale", []), OFFLINE_KEY_REQUIRED)
+
+    def test_cloud_credential_redirect_never_reaches_second_endpoint(self):
+        from core.watergate import WatergateUnavailable, _post_json_with_proxy_compat
+
+        forwarded = []
+
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", "/unrelated-provider")
+                self.end_headers()
+
+            def do_GET(self):
+                forwarded.append(self.path)
+                self.send_error(403)
+
+        origin = self._serve(ThreadingHTTPServer(("127.0.0.1", 0), Redirect))
+        with self.assertRaises(WatergateUnavailable):
+            _post_json_with_proxy_compat(origin + "/chat", {"Authorization": "Bearer fixture"}, {},
+                                         provider="domestic", env={}, overseas=False, timeout_sec=3)
+        self.assertEqual(forwarded, [])
+
+    def test_standby_history_cannot_cross_owner_and_member_endpoints(self):
+        queue = self.hub._owners
+
+        def fallback(text):
+            task = queue.enqueue(self._member_slot(), {"MsgId": secrets.token_hex(6), "MsgType": "text", "Content": text})
+            queue._fallback(queue.pending[task])
+
+        with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", autospec=True) as call:
+            call.return_value = SimpleNamespace(text="ok")
+            fallback("unauthorized-turn")
+            call.assert_not_called()
+            self.host_client.post(_ADMIN, {"action": "set_policy", **self._grant(2)})
+            fallback("host-turn")
+            self.assertNotIn("unauthorized-turn", call.call_args.kwargs["system_instruction"])
+            fallback("second-host-turn")
+            self.assertIn("host-turn", call.call_args.kwargs["system_instruction"])
+            self.member_client.post(_SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed({
+                "offline_api_key": self.member_key, "offline_base_url": "https://member.invalid/v1",
+            })})
+            fallback("member-turn")
+            self.assertNotIn("host-turn", call.call_args.kwargs["system_instruction"])
+            self.assertEqual(call.call_count, 3)
+
+    def test_cannot_redirect_shared_or_member_key_to_another_origin(self):
+        self.host_client.post(_ADMIN, {"action": "set_policy", **self._grant()})
+        records = read_private_json(self.registry, [])
+        records[0].update(offline_model="old-member-model", offline_base_url="https://old.invalid/v1")
+        write_private_json(self.registry, records)
+        with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", autospec=True) as call:
+            call.return_value = SimpleNamespace(text="ok")
+            self.hub.offline(self._member_slot(), "authorized", [])
+            self.assertEqual(call.call_args.kwargs["model"], self.env["DOMESTIC_MODEL"])
+            self.assertEqual(call.call_args.args[0]._resolve_endpoint(), "https://host-model.invalid/v1/chat/completions")
+        for base in ("https://localhost/v1", "https://127.0.0.1/v1", "https://@evil.invalid", "https://a.invalid/?k=x"):
+            self._reject(self.member_client, _SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed({
+                "offline_api_key": self.member_key, "offline_base_url": base,
+            })}, 400)
+        self.member_client.post(_SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed({
+            "offline_api_key": self.member_key, "offline_base_url": "https://owned.invalid/v1",
+        })})
+        self._reject(self.host_client, _ADMIN, {
+            "action": "set_policy", "slot": "member", "offline_base_url": "https://other.invalid",
+        }, 400)
+        self._reject(self.member_client, _SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed({
+            "offline_base_url": "https://other.invalid",
+        })}, 400)
+        with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", autospec=True) as call:
+            call.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                self.hub.offline(self._member_slot(), "member failure", [])
+            call.assert_called_once()
+            env = call.call_args.args[0].env
+            self.assertNotIn(self.host_key, str(env))
+            self.assertEqual(env["DOMESTIC_API_KEY"], self.member_key)
+            self.assertEqual(env["DOMESTIC_BASE_URL"], "https://owned.invalid/v1")
+
+    def test_member_key_ends_sharing_without_erasing_usage_or_credentials(self):
         status = self.member_client.post(_SELF_OFFLINE, {})
         self.assertEqual(status["slot"], self.tenant["slot"])
-        self.assertEqual(status["daily_offline_limit"], 40)
+        self.assertEqual(status["daily_offline_limit"], 0)
+        self.assertFalse(status["shared_offline"])
         self.assertFalse(status["has_offline_api_key"])
         self.assertEqual(status["relay_box_pubkey_hex"], self.hub._box_public)
         self._assert_redacted(status)
-        self.host_client.post(_ADMIN, {"action": "set_policy", "slot": "member", "role": "codev", "daily_offline_limit": 1})
+        self.host_client.post(_ADMIN, {"action": "set_policy", **self._grant(), "role": "codev"})
         records = read_private_json(self.registry, [])
         records[0]["extension_metadata"] = {"version": 1}
         write_private_json(self.registry, records)
@@ -127,7 +267,7 @@ class MemberOfflineTests(unittest.TestCase):
         quota = self.relay_dir / "memory" / "tenants" / "member" / "offline_quota.json"
         with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", autospec=True) as call:
             call.return_value = SimpleNamespace(text="answer")
-            self.assertEqual(self.hub.offline(self._member_slot(), "shared", []), "answer\n——DeepSeek")
+            self.assertEqual(self.hub.offline(self._member_slot(), "shared", []), "answer\n——host-model")
             self.assertEqual(call.call_args.args[0].env["DOMESTIC_API_KEY"], self.host_key)
             self.assertEqual(read_private_json(quota, {})["shared"], 1)
 
@@ -137,6 +277,7 @@ class MemberOfflineTests(unittest.TestCase):
             self.assertTrue(result["has_offline_api_key"])
             self._assert_redacted(result)
             stored = read_private_json(self.registry, [])[0]
+            before.update(shared_offline=False, daily_offline_limit=0)
             self.assertEqual(stored, {**before, **payload, "offline_api_key": self.member_key})
             self.assertEqual(self.hub.offline(self._member_slot(), "own", []), "answer\n——member-model")
             transport = call.call_args.args[0]
@@ -147,11 +288,14 @@ class MemberOfflineTests(unittest.TestCase):
             self.assertEqual((usage["shared"], usage["byok"]), (1, 1))
 
             edit = {"offline_api_key": " ", "offline_base_url": "", "offline_model": ""}
+            self._reject(self.member_client, _SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed(edit)}, 400)
+            self.assertEqual(self._member_slot()["offline_base_url"], payload["offline_base_url"])
+            edit["offline_api_key"] = self.member_key
             self.member_client.post(_SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed(edit)})
             self.assertEqual(self._member_slot()["offline_api_key"], self.member_key)
             self.hub.offline(self._member_slot(), "use default standby", [])
             self.assertEqual(call.call_args.args[0]._resolve_endpoint(), "https://api.deepseek.com/v1/chat/completions")
-            self.assertEqual(call.call_args.kwargs["model"], "deepseek-chat")
+            self.assertEqual(call.call_args.kwargs["model"], "deepseek-flash")
 
             status = self.member_client.post(_SELF_OFFLINE, {"action": "status"})
             self.assertTrue(status["has_offline_api_key"])
@@ -160,7 +304,7 @@ class MemberOfflineTests(unittest.TestCase):
             self.assertFalse(result["has_offline_api_key"])
             self._assert_redacted(result)
             self.assertEqual(read_private_json(self.registry, [])[0], {**before, **dict.fromkeys(_OFFLINE_FIELDS, "")})
-            self.assertEqual(self.hub.offline(self._member_slot(), "shared again", []), OFFLINE_QUOTA_NOTICE)
+            self.assertEqual(self.hub.offline(self._member_slot(), "shared again", []), OFFLINE_KEY_REQUIRED)
             self.assertEqual(call.call_count, 3)
 
     def test_self_offline_rejects_wrong_identity_envelope_and_policy(self):
@@ -171,14 +315,15 @@ class MemberOfflineTests(unittest.TestCase):
         outsider.pair_claim(invitation["code"])
         self._reject(outsider, _SELF_OFFLINE, {}, 403, "tenant_required")
 
-        raw = canonical_json({"action": "clear"})
+        from app.relay_test_support import relay_wire
+        raw, _ = relay_wire(self.hub, _SELF_OFFLINE, {"action": "clear"}, outsider.data_dir)
         headers = sign_peer_http_request("POST", _SELF_OFFLINE, raw, data_dir=outsider.data_dir)
         headers["X-Jarvis-Id"] = self.member["instance_id"]
         request = urllib.request.Request(self.relay_url + _SELF_OFFLINE, raw, headers)
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=5)
         with caught.exception as response:
-            self.assertEqual(response.code, 403)
+            self.assertEqual(response.code, 400)
         self._reject(self.member_client, _SELF_OFFLINE, {"instance_id": self.host["instance_id"]}, 403)
 
         data = {"offline_api_key": self.member_key}
@@ -210,7 +355,7 @@ class MemberOfflineTests(unittest.TestCase):
         no_cookie = (cockpit[0], {"X-Cockpit-Req": "1"})
         self.assertEqual(self._local_post(no_cookie, "self-offline/status")[0], 401)
 
-        payload = {"offline_api_key": self.member_key, "offline_base_url": "http://member-model.invalid/v1",
+        payload = {"offline_api_key": self.member_key, "offline_base_url": "https://member-model.invalid/v1",
                    "offline_model": "member-model"}
         with mock.patch.object(peer_bridge._DIRECT, "open", wraps=peer_bridge._DIRECT.open) as opened:
             status, saved = self._local_post(cockpit, "self-offline/save", payload)
@@ -219,10 +364,13 @@ class MemberOfflineTests(unittest.TestCase):
         self.assertTrue(saved["has_offline_api_key"])
         self._assert_redacted(saved)
         self.assertEqual(saved.pop("relay_box_pubkey_hex"), self.hub._box_public)
-        outbound = [call.args[0] for call in opened.call_args_list]
+        from core.secure_relay import HELLO, open_request
+        outbound = [call.args[0] for call in opened.call_args_list if call.args[0].selector != HELLO]
         self.assertEqual([request.selector for request in outbound], [_SELF_OFFLINE, _SELF_OFFLINE])
-        self.assertEqual(json.loads(outbound[0].data), {"action": "status"})
-        wire = json.loads(outbound[1].data)
+        plain = [open_request(self.hub._box_private, _SELF_OFFLINE, self.member["instance_id"],
+                              json.loads(req.data))[0] for req in outbound]
+        self.assertEqual(plain[0], {"action": "status"})
+        wire = plain[1]
         self.assertEqual(set(wire), {"action", "sealed_offline"})
         self.assertNotIn(self.member_key.encode("utf-8"), outbound[1].data)
         aad = tenant_self_offline_aad(self.member["instance_id"], self.member["pubkey_hex"])
@@ -262,10 +410,10 @@ class MemberOfflineTests(unittest.TestCase):
         status, update = self._local_post(host_ui, "slots/policy", policy)
         self.assertEqual(status, 200)
         self.assertEqual(update["slot"]["daily_offline_limit"], 0)
-        self.assertEqual(self.hub.offline(self._member_slot(), "blocked shared", []), OFFLINE_QUOTA_NOTICE)
+        self.assertEqual(self.hub.offline(self._member_slot(), "blocked shared", []), OFFLINE_KEY_REQUIRED)
         self.member_client.post(_SELF_OFFLINE, {"action": "set", "sealed_offline": self._sealed({"offline_api_key": self.member_key})})
         with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", return_value=SimpleNamespace(text="own")) as call:
-            self.assertEqual(self.hub.offline(self._member_slot(), "allowed BYOK", []), "own\n——DeepSeek")
+            self.assertEqual(self.hub.offline(self._member_slot(), "allowed BYOK", []), "own\n——deepseek-flash")
             self.member_client.poll(True)
             task_id = self.hub._owners.enqueue(self._member_slot(), {"MsgId": "fixture-task", "MsgType": "text", "Content": "lease"})
             claimed = self.member_client.poll(True)["tasks"][0]
@@ -290,7 +438,7 @@ class MemberOfflineTests(unittest.TestCase):
             status, resumed = self._local_post(host_ui, "slots/policy", {"slot": "member", "paused": False})
             self.assertEqual(status, 200)
             self.assertFalse(resumed["slot"]["paused"])
-            self.assertEqual(self.hub.offline(self._member_slot(), "resumed BYOK", []), "own\n——DeepSeek")
+            self.assertEqual(self.hub.offline(self._member_slot(), "resumed BYOK", []), "own\n——deepseek-flash")
             self.assertEqual(call.call_count, 2)
         self.host_client.post(_ADMIN, {"action": "set_policy", "slot": "member", "role": "codev"})
         self.assertEqual(self.member_client.post(_ADMIN, {"action": "list"})["caller_role"], "codev")
@@ -299,6 +447,77 @@ class MemberOfflineTests(unittest.TestCase):
 
 
 class CockpitPanelTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for cockpit DOM test")
+    def test_quota_authorization_requires_member_confirmation_and_revokes_directly(self):
+        script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs');
+const source = fs.readFileSync('scripts/cockpit_assets/cockpit_identity.js', 'utf8');
+function element(tag) {
+  return {
+    tag, style: {}, children: [], isConnected: true,
+    setAttribute(key, value) { this[key] = value; },
+    append(...items) { for (const child of items) { child.parent = this; this.children.push(child); } },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    replaceWith(other) {
+      this.parent.children[this.parent.children.indexOf(this)] = other;
+      other.parent = this.parent;
+      this.isConnected = false;
+    },
+    find(field, value) {
+      if (this[field] === value) return this;
+      for (const child of this.children) {
+        const result = child.find(field, value);
+        if (result) return result;
+      }
+    },
+    checkValidity() { return this.valueAsNumber > 0 && this.valueAsNumber <= 500; }
+  };
+}
+const document = {getElementById: () => null, createElement: element};
+const panel = element('div'), member = element('div'), calls = [], prompts = [];
+const slot = {agent_name:'Test One', slot:'one', binding_id:'x'.repeat(32), shared_offline:false, daily_offline_limit:0};
+const uiT = (key, values) => key.endsWith('confirm') ? JSON.stringify(values) : key;
+const showCfgToast = (msg, ok) => assert.notEqual(ok, false, msg);
+let accepted = false;
+const window = {confirm: question => { prompts.push(question); return accepted; }};
+async function apiCall(path, method, body) {
+  if (path.endsWith('/list')) return {ok:true, data:{is_host:true, slots:[{...slot}]}};
+  if (path.endsWith('/status')) return {ok:true, data:{bound:true, ...slot}};
+  assert.equal(path, '/api/identity/slots/policy');
+  calls.push(body);
+  Object.assign(slot, body);
+  return {ok:true, data:{slot:{...slot}}};
+}
+const [host, self] = eval(source + '\n[mountHostSlots(panel, () => {}), mountSelfOffline(member)]');
+const submit = () => panel.find('tag','form').onsubmit({preventDefault(){}});
+(async () => {
+  await host('test');
+  await self(true);
+  assert(member.find('textContent','self_offline.status_local'));
+  await submit();
+  assert.equal(prompts.length, 0);
+  panel.find('tag','input').valueAsNumber = 3;
+  await submit();
+  assert.equal(calls.length,0);
+  assert.deepEqual(JSON.parse(prompts[0]), {name:'Test One', slot:'one', limit:3});
+  accepted = true;
+  await submit();
+  assert.deepEqual(calls[0], {slot:'one', binding_id:slot.binding_id, shared_offline:true, daily_offline_limit:3});
+  await self(true);
+  assert(member.find('textContent','self_offline.status_shared'));
+  await panel.find('textContent','member_slots.revoke').onclick();
+  assert.deepEqual(calls[1], {slot:'one', binding_id:slot.binding_id, shared_offline:false, daily_offline_limit:0});
+  slot.has_offline_api_key = true;
+  await host('test');
+  assert(!panel.find('textContent','member_slots.grant'));
+  delete slot.shared_offline;
+  await host('test');
+  assert(panel.find('textContent','member_slots.upgrade'));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = jarvis_proc.run([shutil.which("node"), "-e", script], cwd=_ROOT, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_bilingual_ui_keys_placeholders_and_compiled_panels(self):
         def placeholders(data, parent=""):
             result = {}

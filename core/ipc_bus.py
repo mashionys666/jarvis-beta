@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Any
 
 from core.lineage import dpapi_protect, dpapi_unprotect
+from core.paths import installed_state_dir
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_BUS_TOKEN_PATH = ROOT_DIR / "memory" / ".ipc_bus_token.bin"
+DEFAULT_BUS_TOKEN_PATH = installed_state_dir(ROOT_DIR) / "memory" / ".ipc_bus_token.bin"
 _TOKEN_DPAPI_ENTROPY = b"JarvisOS:IpcBusHandshakeToken:v1"
 
 MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB 单帧上限

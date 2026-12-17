@@ -4,6 +4,17 @@
 !.env.example
 .tls/
 
+# Runtime data is local. Versioned starter files live under templates/.
+/memory/
+/logs/
+/dashboard/TODAY.md
+/dashboard/jarvis_cockpit.html
+/app/voice_aliases_private.py
+/dashboard/cloud_brief.md
+/cloud_brief.md
+/vaults/
+/scratch/
+
 # 本地隔离工单原稿与本地原始对话黑匣子（严禁出本机）
 orders/*
 !orders/README.md

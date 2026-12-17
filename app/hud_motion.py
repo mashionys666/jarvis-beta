@@ -17,7 +17,7 @@ def lerp(start: float, end: float, progress: float) -> float:
     return start + (end - start) * progress
 
 
-ORB_IDLE_FPS = 24
+ORB_IDLE_FPS = 12
 ORB_ACTIVE_FPS = 30
 ORB_IDLE_PERIOD = 5.5
 ORB_ACTIVE_PERIOD = 2.2

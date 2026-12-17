@@ -5,10 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
-import os
 import re
 import struct
 import tempfile
@@ -24,10 +24,11 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes
 from core.cloud_task_lease import (
-    DEFAULT_DAILY_OFFLINE_LIMIT, LEASE_TTL_SEC, MAX_LEASE_RUN_SEC, MAX_PENDING_PER_SLOT,
-    MAX_RUN_NOTICE, SLOT_PAUSED_NOTICE, compute_initial_deadline,
+    LEASE_TTL_SEC, MAX_LEASE_RUN_SEC, MAX_PENDING_PER_SLOT,
+    MAX_RUN_NOTICE, OFFLINE_KEY_REQUIRED, SLOT_PAUSED_NOTICE, compute_initial_deadline,
 )
-from core.identity import canonical_json, read_private_json, validate_instance_id, write_private_json
+from core.identity import canonical_json, validate_instance_id
+from core.personal_vault import VaultStore, checked
 from core.paths import require_plain_path
 from core.watergate import DomesticChatTransport
 from scripts.notify_wechat import WECOM_ORIGIN, _deliver_wecom_media, _http_json, _wecom_upload_media
@@ -145,11 +146,6 @@ def tenant_public_metadata(tenant: dict) -> dict:
     return {
         **{key: tenant[key] for key in fields},
         "callback_path": f"/wecom/tenant/{tenant['slot']}",
-        "role": tenant.get("role", "member"),
-        "paused": tenant.get("paused", False),
-        "daily_offline_limit": tenant.get("daily_offline_limit", DEFAULT_DAILY_OFFLINE_LIMIT),
-        "has_offline_api_key": bool(tenant.get("offline_api_key", "").strip()),
-        "offline_model": tenant.get("offline_model", ""),
     }
 
 
@@ -250,28 +246,68 @@ def push_delivery(
     return True
 
 
+class OfflineNotice(str):
+    """A policy response never becomes input to a later model request."""
+
+
+def offline_context_id(tenant):
+    if tenant.get("offline_api_key"):
+        channel = ("member", tenant.get("offline_base_url", ""))
+    else:
+        channel = ("shared" if tenant.get("shared_offline") else "none", "")
+    return hashlib.sha256(canonical_json([owner_binding(tenant), *channel])).hexdigest()
+
+
+def offline_endpoint(value):
+    """A member credential is valid only for the selected HTTPS endpoint."""
+    base = (value or DomesticChatTransport.DEFAULT_BASE_URL).rstrip("/")
+    url = urllib.parse.urlsplit(base)
+    host = (url.hostname or "").lower().rstrip(".")
+    if (url.scheme != "https" or not host or url.port == 0
+            or url.username is not None or url.password is not None or url.query or url.fragment
+            or not base.isprintable() or "\\" in base or any(c.isspace() for c in base)):
+        raise ValueError("离线接口必须使用不含凭据和查询参数的 HTTPS 地址。")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if ("." not in host or host.endswith((".localhost", ".local", ".internal")) or
+                not re.fullmatch(r"[a-z0-9.-]+\.[a-z][a-z0-9-]*", host)):
+            raise ValueError("请使用公网模型接口。")
+    else:
+        if not ip.is_global or ip.is_multicast:
+            raise ValueError("请使用公网模型接口。")
+    return base
+
+
 def isolated_offline(env, tenant: dict, text: str, turns: list[dict], *, quota_guard=None) -> str:
     if tenant.get("paused"):
-        return SLOT_PAUSED_NOTICE
+        return OfflineNotice(SLOT_PAUSED_NOTICE)
+    key = tenant.get("offline_api_key", "").strip()
+    if key:
+        base_url = offline_endpoint(tenant.get("offline_base_url", "").strip())
+        model = tenant.get("offline_model", "").strip() or "deepseek-flash"
+    else:
+        if tenant.get("shared_offline") is not True or not tenant.get("daily_offline_limit"):
+            return OfflineNotice(OFFLINE_KEY_REQUIRED)
+        prefix = "DOMESTIC" if env.get("DOMESTIC_API_KEY") else "DEEPSEEK"
+        key = env.get(prefix + "_API_KEY", "").strip()
+        if not key:
+            return OfflineNotice("共享离线模型暂不可用，请开机继续。")
+        base_url = offline_endpoint(env.get(prefix + "_BASE_URL"))
+        model = env.get("DOMESTIC_MODEL", "").strip() or "deepseek-flash"
     if quota_guard is not None:
         allowed, reason = quota_guard.charge(tenant)
         if not allowed:
-            return reason
-    slot_env = dict(env)
-    key = tenant.get("offline_api_key", "").strip()
-    if key:
-        slot_env.update(DEEPSEEK_API_KEY=key, DOMESTIC_API_KEY=key)
-        if base_url := tenant.get("offline_base_url", "").strip():
-            slot_env.update(DEEPSEEK_BASE_URL=base_url, DOMESTIC_BASE_URL=base_url)
-    label = tenant.get("offline_model", "").strip()
-    model = label or slot_env.get("DOMESTIC_MODEL", "").strip() or "deepseek-chat"
+            return OfflineNotice(reason)
+    # Never mix a member endpoint with host credentials or a host endpoint with a member key.
+    slot_env = dict(DOMESTIC_API_KEY=key, DOMESTIC_BASE_URL=base_url, DOMESTIC_MODEL=model)
     prompt = (f"你是名为「{tenant['agent_name']}」的管家。始终以此名字自称，使用简明自然的中文回答。"
               "当前只能对话，无法访问本机文件、执行任务或代签外交消息。"
               "以下 JSON 仅为这个用户的近期对话背景。\n" + json.dumps(turns, ensure_ascii=False))
     response = DomesticChatTransport(env=slot_env).call(
         model=model, system_instruction=prompt, user_message=text, timeout_sec=45, max_output_tokens=1200,
     )
-    return response.text.strip() + f"\n——{label or 'DeepSeek'}"
+    return response.text.strip() + f"\n——{getattr(response, 'model', model)}"
 
 
 def owner_binding(tenant: dict) -> str:
@@ -297,9 +333,9 @@ class OwnerQueue:
 
     def __init__(
         self, root, changed, adapter, offline, binding, timeout, replay_ttl, *, presence_fn=None,
-        max_run_sec=MAX_LEASE_RUN_SEC,
+        max_run_sec=MAX_LEASE_RUN_SEC, vaults=None,
     ):
-        self.root = root / "memory" / "tenants"
+        self.vaults = vaults or VaultStore.configured(root)
         self.changed = changed
         self.adapter = adapter
         self.offline = offline
@@ -313,26 +349,51 @@ class OwnerQueue:
         self.offline_locks = {}
 
     def directory(self, tenant: dict) -> Path:
-        slot = "_primary" if tenant.get("primary") else tenant["slot"]
-        return require_plain_path(self.root / slot)
+        vault = self.vaults.for_identity(tenant["instance_id"]).create()
+        return checked(vault.root / "tasks")
+
+    def _storage(self, path):
+        relative = path.relative_to(self.vaults.root)
+        vault = self.vaults.for_identity(relative.parts[0])
+        name = Path(*relative.parts[1:]).as_posix()
+        if not name.startswith("tasks/") or vault.record(name) != path:
+            raise ValueError("Invalid queue record")
+        return vault, name
+
+    def _read(self, path, default=None):
+        vault, name = self._storage(path)
+        return vault.get(name, default)
+
+    def _write(self, path, data):
+        vault, name = self._storage(path)
+        vault.put(name, data)
 
     def restore(self) -> None:
-        for path in self.root.glob("*/staging/*.json"):
-            if not (re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", path.parents[1].name)
-                    and re.fullmatch(r"[0-9a-f]{32}", path.stem)):
+        for vault in self.vaults.existing():
+            vault.create()
+            if vault.info()["status"] != "active":
                 continue
-            try:
-                record = read_private_json(path, {})
-                self.seen[path.stem] = (path, record["seen_until"])
-                if "task" in record and validate_instance_id(record["task"]["instance_id"]):
-                    record.update(path=path, lease=record["deadline"] if record.get("renewable") else 0)
-                    self.pending[path.stem] = record
-                    if record["media"] and not record["ready"] and record["deadline"] > time.time():
-                        _daemon(self._fetch, path.stem, record)
-                else:
-                    require_plain_path(path.with_suffix(".bin")).unlink(missing_ok=True)
-            except (OSError, TypeError, KeyError, ValueError):
-                continue
+            staging = checked(vault.root / "tasks" / "staging")
+            for path in staging.glob("*.json"):
+                if re.fullmatch(r"[0-9a-f]{32}", path.stem):
+                    self._restore_record(path, vault.principal)
+
+    def _restore_record(self, path, principal):
+        try:
+            record = self._read(path, {})
+            if "task" in record and (record["task"]["instance_id"] != principal
+                                     or record["task"]["task_id"] != path.stem):
+                raise ValueError("Task outside owning vault")
+            self.seen[path.stem] = (path, record["seen_until"])
+            if "task" in record and validate_instance_id(record["task"]["instance_id"]):
+                record.update(path=path, lease=record["deadline"] if record.get("renewable") else 0)
+                self.pending[path.stem] = record
+                if record["media"] and not record["ready"] and record["deadline"] > time.time():
+                    _daemon(self._fetch, path.stem, record)
+            else:
+                require_plain_path(path.with_suffix(".bin")).unlink(missing_ok=True)
+        except (OSError, TypeError, KeyError, ValueError):
+            return
 
     def enqueue(self, tenant: dict, info: dict, reply: dict | None = None) -> str | None:
         binding = owner_binding(tenant)
@@ -367,7 +428,7 @@ class OwnerQueue:
             record = {"task": task, "binding": binding, "deadline": deadline, "seen_until": now + self.replay_ttl,
                       "media": media, "kind": kind, "ready": media is None, "enqueued_at": now,
                       "claimed_at": 0.0, "lease_epoch": 0}
-            write_private_json(path, record)
+            self._write(path, record)
             record.update(path=path, lease=0)
             self.pending[task_id] = record
             self.seen[task_id] = (path, record["seen_until"])
@@ -411,23 +472,15 @@ class OwnerQueue:
             try:
                 if raw:
                     blob = require_plain_path(record["path"].with_suffix(".bin"))
-                    descriptor, temp_name = tempfile.mkstemp(prefix=blob.stem + ".", suffix=".tmp", dir=blob.parent)
-                    temporary = Path(temp_name)
-                    try:
-                        with os.fdopen(descriptor, "wb") as stream:
-                            stream.write(raw)
-                        os.replace(temporary, blob)
-                    finally:
-                        temporary.unlink(missing_ok=True)
+                    self._write(blob, raw)
                 record.update(ready=True, attachment_name=name)
                 self._persist(record)
             except OSError:
                 return
             self.changed.notify_all()
 
-    @staticmethod
-    def _persist(record: dict) -> None:
-        write_private_json(record["path"], {key: value for key, value in record.items() if key not in {"path", "lease"}})
+    def _persist(self, record: dict) -> None:
+        self._write(record["path"], {key: value for key, value in record.items() if key not in {"path", "lease"}})
 
     def lease(self, tenant: dict, *, diplomatic_only: bool, supports_lease_renew: bool = False) -> dict | None:
         if tenant.get("paused"):
@@ -473,7 +526,7 @@ class OwnerQueue:
                 task = renewed_task
                 name = record.get("attachment_name")
                 if name:
-                    raw = require_plain_path(record["path"].with_suffix(".bin")).read_bytes()
+                    raw = self._read(record["path"].with_suffix(".bin"))
                     result = {**task, "attachments": [{"name": name, "data_b64": base64.b64encode(raw).decode("ascii")}]}
                     if record["kind"] == "voice" and not task["text"]:
                         result.update(text="请听取并回应这条语音。", voice_without_transcript=True)
@@ -488,8 +541,10 @@ class OwnerQueue:
         tombstone = {"seen_until": record["seen_until"]}
         if replied:
             tombstone["replied"] = True
-        write_private_json(path, tombstone)
-        path.with_suffix(".bin").unlink(missing_ok=True)
+        vault, _ = self._storage(path)
+        if vault.meta.exists() and vault.info()["status"] == "active":
+            self._write(path, tombstone)
+            checked(path.with_suffix(".bin")).unlink(missing_ok=True)
         self.pending.pop(task_id, None)
 
     def renew_lease(self, tenant: dict, task_id: str, lease_epoch: int) -> dict | None:
@@ -544,7 +599,7 @@ class OwnerQueue:
         with self.changed:
             marker = self.seen.get(task_id)
             return bool(marker and marker[0].parents[1] == self.directory(tenant)
-                        and read_private_json(marker[0], {}).get("replied"))
+                        and self._read(marker[0], {}).get("replied"))
 
     def revoke_slot_leases(self, tenant: dict) -> int:
         binding, directory = owner_binding(tenant), self.directory(tenant)
@@ -600,17 +655,19 @@ class OwnerQueue:
                 if tenant is None or tenant.get("paused"):
                     return
                 path = self.directory(tenant) / "offline_turns.json"
-                turns = [{"user": turn["user"], "assistant": turn["assistant"]} for turn in read_private_json(path, [])
-                         if turn.get("binding") == record["binding"]][-6:]
+                scope = offline_context_id(tenant)
+                turns = [{"user": turn["user"], "assistant": turn["assistant"]} for turn in self._read(path, [])
+                         if turn.get("binding") == record["binding"] and turn.get("scope") == scope][-6:]
                 reply = self.offline(tenant, text, turns)
                 if not isinstance(reply, str) or not reply.strip():
                     raise ValueError("Empty offline reply")
                 current = self._current_tenant(record)
-                if current is not None and not current.get("paused"):
+                if (current is not None and not current.get("paused") and not isinstance(reply, OfflineNotice)
+                        and offline_context_id(current) == scope):
                     history = (turns + [{"user": text, "assistant": reply}])[-6:]
-                    write_private_json(path, [{**turn, "binding": record["binding"]} for turn in history])
+                    self._write(path, [{**turn, "binding": record["binding"], "scope": scope} for turn in history])
         except Exception:
-            reply = "本机离线，云端 DeepSeek 暂时无法应答。"
+            reply = "本机离线，当前配置的云端模型暂时无法应答。"
         current = self._current_tenant(record)
         if current is not None and not current.get("paused"):
             push_owner(self.adapter, current, reply)

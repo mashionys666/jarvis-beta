@@ -176,7 +176,7 @@ class PeerRelaySetupTests(unittest.TestCase):
 
     def test_settings_notification_interrupts_retry_wait(self):
         with mock.patch("app.peer_owner_tasks.OwnerTasks"):
-            bridge = peer_bridge.PeerBridge(None)
+            bridge = peer_bridge.PeerBridge(None, data_dir=Path(self.enterContext(tempfile.TemporaryDirectory())))
         client = mock.Mock()
         client.poll.return_value = {}
         bridge.process_poll = mock.Mock(side_effect=lambda *args, **kwargs: bridge.stop())

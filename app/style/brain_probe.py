@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import suppress
@@ -84,6 +85,13 @@ def _observe(spec: dict, future: Future) -> None:
 
 def probe_configured_brains(data_dir: Path | None = None) -> bool:
     """Probe each distinct configured HTTP brain, at most once per minute per store."""
+    from app.brain_config import enabled_api_specs
+    from core.api_catalog import schedule
+
+    schedule(enabled_api_specs, data_dir=data_dir)
+    # Health/latency still learns from actual requests. Synthetic inference is opt-in.
+    if os.environ.get("JARVIS_LIVE_LATENCY_PROBE") != "1":
+        return True
     scope = Path(data_dir if data_dir is not None else get_data_dir(auto_bootstrap=False)).resolve()
     with _LOCK:
         now = time.monotonic()

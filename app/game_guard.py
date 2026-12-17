@@ -32,9 +32,10 @@ from app.cli_stream import CliResult, drain_cli_process
 from core import proc as jarvis_proc
 from core.agy_quota import is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
+from core.paths import installed_state_dir
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-LOGS_DIR = ROOT_DIR / "logs"
+LOGS_DIR = installed_state_dir(ROOT_DIR) / "logs"
 AGY_AUTH_STATE_FILE = LOGS_DIR / ".agy_auth_state.json"
 HEADLESS_BIN_DIR = LOGS_DIR / ".headless_bin"
 
@@ -926,8 +927,16 @@ async def run_agy_async(
                 on_proc(None)
 
     if streamed is not None:
+        answer = streamed.finish()
+        from app.desktop_actions import CURRENT
+        turn = CURRENT.get()
+        if turn and turn.cli_pending:
+            if streamed.failed and not streamed.work_seen and is_agy_quota_429(streamed.error):
+                await asyncio.to_thread(turn.rejected)
+            elif proc.returncode == 0 and streamed.terminal and not streamed.failed:
+                turn.cli_routing_only = streamed.routing_only
         out_str = json.dumps({
-            "response": streamed.finish(),
+            "response": answer if streamed.terminal else "",
             "conversation_id": streamed.conversation_id,
             "status": "ERROR" if streamed.failed else "OK",
         }, ensure_ascii=False)

@@ -1,19 +1,19 @@
 const TOUR_I18N = {
   'zh-CN': {
     guide:'引导', replay:'重新查看引导', update:'检查更新', close:'关闭',
-    protect:'您的所有记忆档案、API Key 与模型配置均独立存储于保护区，升级绝不覆盖。',
-    backup:'本地代码将自动备份至 build/backup_* 后升级。', apply:'立即无损更新',
+    protect:'更新只替换程序文件。记忆和账户配置留在原处，遇到无法合并的定制将暂停更新。',
+    backup:'程序改动将在更新前备份到 build/backup_*，请勿同时使用 Git 拉取。', apply:'安装更新',
     current:'已是最新版本', applied:'更新已完成，正在刷新…', offline:'请通过桌面总览入口打开实时配置舱。', owner:'当前为作者私有母仓，请通过开发流迭代并向公开仓单向导出。',
-    new_ver:'✨ 发现新版本', updating:'正在无损更新…', detail:'详情', later:'稍后',
-    updating_title:'正在无损升级…',
-    updating_msg:'正在下载并校验官方签名包，保护区记忆与密钥不受影响（约 5–15 秒）…',
+    new_ver:'✨ 发现新版本', updating:'正在更新…', detail:'详情', later:'稍后',
+    updating_title:'正在更新程序…',
+    updating_msg:'正在下载并校验官方签名包，检查本地定制并备份程序文件…',
     restarting_title:'升级完成，正在重连…',
     restarting_msg:'新版本写入完成，正在等待后台服务重启并自动刷新页面…',
     retry_apply:'重试更新'
   },
   en: {
     guide:'Guide', replay:'Replay guide', update:'Check for updates', close:'Close',
-    protect:'Your memory, API keys and model settings are protected during updates.',
+    protect:'Updates replace engine files only. Personal data stays in place. Conflicting changes stop the update.',
     backup:'Local code changes will be backed up to build/backup_* before updating.',apply:'Apply update',
     current:'Already up to date', applied:'Update complete, reloading…', offline:'Open the live cockpit from the desktop launcher.', owner:'Private author repository. Use the development and public export workflow.',
     new_ver:'✨ Update available', updating:'Updating…', detail:'Details', later:'Later',
@@ -26,9 +26,9 @@ const TOUR_I18N = {
 };
 const tourCopy = () => TOUR_I18N[CUR_LANG] || TOUR_I18N['zh-CN'];
 const tourText = (key, values) => uiT('onboarding.' + key, values);
-let tourStarted = false, tourWaiting = false, tourTimer, tourStatus = DATA.onboarding, tourRelease;
-let tourPage = '', tourQuestion = 0, tourAnswers = {}, tourRealName = '', tourSavedTitle = '';
-let tourShouldGreet = false;
+let tourStarted = false, tourWaiting = false, tourStatus = DATA.onboarding, tourRelease;
+let tourPage = '', tourAnswers = {}, tourRealName = '', tourSavedTitle = '';
+let tourShouldGreet = false, tourConfigured = false, tourApi = 'dom';
 
 function tourLabels() {
   const labels = {
@@ -49,7 +49,14 @@ function tourOverview(ov) {
   const vet = !!tourStatus?.veteran;
   const guide = document.getElementById('tour-guide');
   if (guide) guide.hidden = vet;
-  if (tourWaiting && ov.any_provider_connected) {
+  if (typeof ov.any_provider_connected === 'boolean') tourConfigured = ov.any_provider_connected;
+  if (!tourStarted && typeof location !== 'undefined' && location.hash === '#connect') {
+    tourStarted = true;
+    tourBrain();
+    return;
+  }
+  // Only a login for the requested provider may advance the guide automatically.
+  if (tourWaiting && tourWaiting !== 'api' && ov.connected_providers?.includes(tourWaiting)) {
     closeCfgModal();
     tourIcebreaker();
   } else if (!tourStarted && !vet && tourStatus?.needs_onboarding) {
@@ -59,9 +66,15 @@ function tourOverview(ov) {
   }
 }
 
-function dismissTour() {
+function stopTourWait() {
   tourWaiting = false;
-  clearInterval(tourTimer);
+  document.getElementById('tourApiNext')?.remove();
+  document.getElementById('cfgBody')?.classList.remove('tour-api', 'tour-login');
+  document.getElementById('tourLoginIntro')?.remove();
+}
+
+function dismissTour() {
+  stopTourWait();
   document.getElementById('tourPane')?.remove();
   if (tourPage === 'persona' && tourRealName) setCockpitBrand(tourRealName);
   tourPage = '';
@@ -81,7 +94,15 @@ function tourButton(parent, label, action, cls = 'cbtn') {
   btn.onclick = async () => {
     btn.disabled = true;
     try { await action(); }
-    catch (err) { showCfgToast(err.message, false); }
+    catch (err) {
+      const pane = document.getElementById('tourPane');
+      if (!pane) showCfgToast(err.message, false);
+      else {
+        const alert = pane.querySelector('[role=alert]') || tourElement('p', pane, '', 'tour-error');
+        alert.setAttribute('role', 'alert');
+        alert.textContent = err.message;
+      }
+    }
     finally { btn.disabled = false; }
   };
   return btn;
@@ -118,10 +139,10 @@ function startTour() {
   if (tourPage) dismissTour();
   tourStarted = true;
   tourAnswers = {};
-  tourQuestion = 0;
   tourSavedTitle = '';
   tourShouldGreet = false;
-  if (tourStatus?.brain_lit ?? DATA.overview.any_provider_connected) tourIcebreaker();
+  tourConfigured = !!(tourStatus?.brain_lit ?? DATA.overview.any_provider_connected);
+  if (tourConfigured) tourIcebreaker();
   else tourBrain();
 }
 
@@ -129,19 +150,20 @@ function tourBrain() {
   tourPage = 'brain';
   spotlight('#cfgLaunchBtn', tourText('brain_title'), pane => {
     tourElement('p', pane, tourText('brain_intro'));
-    if (isLive()) mountNetProbe(tourElement('div', pane), 'all', tourText('network_probe'));
     const choices = tourElement('div', pane, '', 'tour-choices');
     for (const [id, label, detail] of [
-      ['api', 'deepseek', 'deepseek_hint'],
       ['codex', 'chatgpt', 'chatgpt_hint'],
       ['agy', 'google', 'google_hint'],
+      ['api', 'deepseek', 'deepseek_hint'],
     ]) {
-      const row = tourElement('div', choices, '', 'tour-choice');
-      tourButton(row, tourText(label), () => tourConnect(id));
+      const row = tourButton(choices, '', () => tourConnect(id), 'tour-choice');
+      tourElement('strong', row, tourText(label));
       tourElement('span', row, tourText(detail));
+      tourElement('b', row, '→').setAttribute('aria-hidden', 'true');
     }
     const actions = tourElement('div', pane, '', 'tour-actions');
     tourButton(actions, tourText('brain_later'), tourIcebreaker);
+    if (isLive()) mountNetProbe(tourElement('div', pane, '', 'tour-network'), 'all', tourText('network_probe'));
     tourButton(actions, tourText('skip'), tourSkip, 'tour-close');
   });
 }
@@ -150,23 +172,96 @@ async function tourConnect(provider) {
   closeDrawer();
   activeCfgTab = 'providers';
   await ensureUnlockedThen(async () => {
-    await loadConfigStateAndOpen();
-    if (tourPage !== 'brain') return;
-    tourWaiting = true;
-    clearInterval(tourTimer);
-    tourTimer = setInterval(hydrateLiveOverview, 3000);
+    if (tourPage !== 'brain' || !await loadConfigStateAndOpen()) return;
+    stopTourWait();
+    tourWaiting = provider;
     if (provider === 'api') {
-      focusApiKeyForm();
+      tourApi = 'dom';
+      guideApiEditor();
     } else {
       const button = document.querySelector('#cfgAccountConnections [data-oauth-target="' + provider + '"]');
-      if (button && !button.disabled) await triggerOauthAction(provider, button);
+      if (CFG_STATE?.builtin_providers?.some(p => p.id === provider && p.connected)) {
+        tourConfigured = true;
+        closeCfgModal();
+        tourIcebreaker();
+      } else if (button) {
+        guideLogin();
+        if (button.disabled) return;
+        // A missing CLI needs an explicit install click. The existing OAuth poller owns progress.
+        if (CFG_STATE.cli_installed?.[provider]) await triggerOauthAction(provider, button);
+        else {
+          button.scrollIntoView({block:'center'});
+          button.focus({preventScroll:true});
+        }
+      }
     }
   });
 }
 
+function guideLogin() {
+  if (!['codex', 'agy'].includes(tourWaiting) || activeCfgTab !== 'providers') return;
+  const section = document.getElementById('cfgAccountConnections');
+  if (!section || document.getElementById('tourLoginIntro')) return;
+  // Keep the existing login controls, progress, cancellation and error actions.
+  cfgBody.classList.add('tour-login');
+  const intro = tourElement('div', cfgBody, '', 'cfg-card');
+  intro.id = 'tourLoginIntro';
+  intro.dataset.provider = tourWaiting;
+  const service = tourWaiting === 'codex' ? 'chatgpt' : 'google';
+  tourElement('h2', intro, tourText(service));
+  tourElement('p', intro, tourText(service + '_hint'), 'tour-note');
+  tourElement('p', intro, tourText(CFG_STATE.cli_installed?.[tourWaiting] ?
+    'auth_browser' : 'auth_install'), 'tour-note');
+  section.before(intro);
+  const back = tourButton(intro, tourText('change_service'), () => {
+    closeCfgModal();
+    document.querySelector('#tourPane .tour-choice')?.focus();
+  });
+  back.classList.add('tour-login-back');
+  cfgBody.scrollTop = 0;
+}
+
+// Saving a key is not evidence of provider connectivity. Do not spend user quota on save.
+function guideApiEditor() {
+  if (tourWaiting !== 'api' || activeCfgTab !== 'providers') return;
+  const form = document.getElementById('cfgApiKeys');
+  if (!form || form.querySelector('.tour-services')) return;
+  form.open = true;
+  cfgBody.classList.add('tour-api');
+  const choices = tourElement('div', form, '', 'tour-services');
+  form.querySelector('summary').after(choices);
+  const grid = form.querySelector('.cfg-grid-3');
+  const cards = Array.from(grid.children);
+  const services = [['dom','DeepSeek'], ['oai','OpenAI'], ['gem','Gemini'], ['other',tourText('other')]];
+  function choose(id, focus) {
+    tourApi = id;
+    form.dataset.api = id;
+    cards.forEach((card,i) => { card.hidden = services[i][0] !== id; });
+    Array.from(choices.children).forEach((button,i) =>
+      button.setAttribute('aria-pressed', String(services[i][0] === id)));
+    if (focus) document.getElementById('bi_' + id + '_key')?.focus({preventScroll:true});
+  }
+  services.forEach(([id,label]) => tourButton(choices, label, () => choose(id,true)));
+  choose(tourApi, true);
+  cfgBody.scrollTop = 0;
+}
+
+function offerTourContinue() {
+  if (tourWaiting !== 'api' || tourPage !== 'brain') return;
+  const footer = document.querySelector('#cfgMask .cfg-foot');
+  if (!footer || document.getElementById('tourApiNext')) return;
+  const strip = tourElement('div', footer, '', 'tour-api-next');
+  strip.id = 'tourApiNext';
+  tourElement('span', strip, tourText('saved_notice')).setAttribute('role', 'status');
+  tourButton(strip, tourText('continue'), () => { closeCfgModal(); tourIcebreaker(); }, 'cbtn pri');
+}
+
 function tourIcebreaker() {
-  tourWaiting = false;
-  clearInterval(tourTimer);
+  stopTourWait();
+  if (typeof location !== 'undefined' && location.hash === '#connect' && tourStatus?.onboarded) {
+    tourFinish();
+    return;
+  }
   tourRealName ||= cockpitAgentName();
   setCockpitBrand(tourAnswers.agent_name?.trim() || tourRealName);
   tourPage = 'persona';
@@ -176,6 +271,7 @@ function tourIcebreaker() {
 function tourAnswerField(parent, key, limit) {
   const label = tourElement('label', parent, tourText(key + '_label'), 'cfg-lbl');
   const input = tourElement('input', label, '', 'cfg-inp');
+  input.id = 'tour-' + key;
   input.maxLength = limit;
   input.value = tourAnswers[key] || '';
   input.placeholder = tourText('custom');
@@ -197,38 +293,30 @@ function tourAnswerField(parent, key, limit) {
 
 function renderTourQuestion() {
   spotlight('', tourText('persona_title'), pane => {
-    const [question, fields] = [
-      ['ask_title', [['owner_title', 16]]],
-      ['ask_name', [['agent_name', 24]]],
-      ['ask_preferences', [['focus_areas', 80], ['style', 60]]],
-    ][tourQuestion];
-    tourElement('h3', pane, tourText(question));
-    fields.forEach(([key, limit]) => tourAnswerField(pane, key, limit));
     const writable = isLive() && !tourStatus?.is_owner_repo;
-    if (tourQuestion === 2 && writable) tourElement('p', pane, tourText('save_hint'));
+    tourElement('p', pane, tourText(tourConfigured ? 'configured_intro' : 'offline_intro'));
+    const names = tourElement('div', pane, '', 'tour-names');
+    tourAnswerField(tourElement('div', names), 'owner_title', 16);
+    tourAnswerField(tourElement('div', names), 'agent_name', 24);
+    const more = tourElement('details', pane, '', 'tour-more');
+    more.open = !!(tourAnswers.focus_areas || tourAnswers.style);
+    tourElement('summary', more, tourText('more'));
+    tourAnswerField(more, 'focus_areas', 80);
+    tourAnswerField(more, 'style', 60);
+    if (writable) tourElement('p', pane, tourText('save_hint'), 'tour-note');
     const actions = tourElement('div', pane, '', 'tour-actions');
-    tourButton(actions, tourText('back'), () => {
-      if (tourQuestion === 0) {
-        setCockpitBrand(tourRealName);
-        tourBrain();
-      }
-      else { tourQuestion--; renderTourQuestion(); }
-    });
-    if (tourQuestion < 2) {
-      tourButton(actions, tourText('next'), () => { tourQuestion++; renderTourQuestion(); }, 'cbtn pri');
-    } else {
-      tourButton(actions, tourText(writable ? 'save' : 'next'), () => writable
-        ? tourPost('/api/onboarding/complete', tourAnswers, data => {
-            if (data.onboarding) tourStatus = data.onboarding;
-            tourRealName = data.agent_name;
-            tourSavedTitle = data.owner_title;
-            tourShouldGreet = true;
-            applyIdentityBrand(data.agent_name);
-            tourFinish();
-          })
-        : tourFinish(), 'cbtn pri');
-    }
+    tourButton(actions, tourText('back'), () => { setCockpitBrand(tourRealName); tourBrain(); });
     tourButton(actions, tourText('skip'), tourSkip, 'tour-close');
+    tourButton(actions, tourText(writable ? 'save' : 'next'), () => writable
+      ? tourPost('/api/onboarding/complete', tourAnswers, data => {
+          if (data.onboarding) tourStatus = data.onboarding;
+          tourRealName = data.agent_name;
+          tourSavedTitle = data.owner_title;
+          tourShouldGreet = true;
+          applyIdentityBrand(data.agent_name);
+          tourFinish();
+        })
+      : tourFinish(), 'cbtn pri');
   });
 }
 
@@ -250,13 +338,13 @@ function translateTour() {
 }
 
 function tourFinish() {
-  tourWaiting = false;
-  clearInterval(tourTimer);
+  stopTourWait();
   if (tourRealName) setCockpitBrand(tourRealName);
   tourPage = 'done';
-  spotlight('[data-node="kit"]', tourText('done_title'), pane => {
-    tourElement('p', pane, tourSavedTitle ? tourText('done_personal', { owner_title: tourSavedTitle }) : tourText('done_hint'));
+  spotlight('[data-node="kit"]', tourText(tourConfigured ? 'done_title' : 'later_title'), pane => {
+    tourElement('p', pane, !tourConfigured ? tourText('later_hint') : tourSavedTitle ? tourText('done_personal', { owner_title: tourSavedTitle }) : tourText('done_hint'));
     const actions = tourElement('div', pane, '', 'tour-actions');
+    if (!tourConfigured) tourButton(actions, tourText('connect_now'), tourBrain);
     tourButton(actions, tourText('open_hud'), () =>
       tourPost('/api/hud/wake', { onboarding_greeting: tourShouldGreet }, dismissTour), 'cbtn pri');
     tourButton(actions, tourText('stay'), dismissTour);
@@ -275,8 +363,8 @@ async function showUpdate(){
     const res=await apiCall('/api/update/check');
     const data=res.data, badge=data.release_integrity || tourRelease;
     info.textContent=[badge?.[CUR_LANG==='en'?'badge_en':'badge_zh'],data.is_author_private_repo?t.owner:data.remote_short_sha,
-      data.remote_message,data.error,(!data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
-      badge?.modified_files?.some(f=>f.endsWith('.py'))?t.backup:''].filter(Boolean).join('\n');
+      data.remote_message,data.error,data.message,(!data.message && !data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
+      (data.git_head || badge?.modified_files?.length)?t.backup:''].filter(Boolean).join('\n');
     if (data.update_available) {
       pendingUpdateInfo = data;
       tourButton(dialog, t.apply, async () => {
@@ -314,7 +402,7 @@ async function applyCockpitUpdate(infoOverride) {
   renderUpdateBubble(pendingUpdateInfo);
   let restart;
   try {
-    await tourPost('/api/update/apply', {}, () => {
+    await tourPost('/api/update/apply', {remote_sha: pendingUpdateInfo.remote_sha}, () => {
       updateStage = 'restarting';
       renderUpdateBubble(pendingUpdateInfo);
       showCfgToast(tourCopy().applied);

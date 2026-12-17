@@ -13,6 +13,7 @@ from contextlib import suppress
 from typing import NoReturn
 
 from app import game_guard
+from app.cli_stream import PREVIEW, routing_frame
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
@@ -211,6 +212,7 @@ class AgyWarmSession:
             if self._closed or not line:
                 break
             if not line.lstrip().startswith((b"{", b"[")):
+                self._routing_only = False
                 self._observe_diagnostic(line.decode("utf-8", errors="replace"))
                 continue
             try:
@@ -218,11 +220,13 @@ class AgyWarmSession:
             except (ValueError, RecursionError) as exc:
                 raise _TransportError("Antigravity 返回了无效的流式帧。") from exc
             if not isinstance(event, dict):
+                self._routing_only = False
                 continue
             kind = event.get("event") or event.get("type")
             if isinstance(kind, str):
                 nested = event.get(kind)
                 return kind, {**nested, **event} if isinstance(nested, dict) else event
+            self._routing_only = False
         if self._auth_seen:
             raise _AuthenticationError
         raise _TransportError("Antigravity 流式会话已关闭。")
@@ -303,10 +307,14 @@ class AgyWarmSession:
                 raise _AuthenticationError from exc
             raise _TransportError("无法向 Antigravity 写入消息。") from exc
 
+        self._routing_only = True
         deltas: list[str] = []
         last_progress_at = float("-inf")
         while True:
             kind, frame = await self._read_frame(idle_timeout)
+            self._routing_only &= kind != "init" and routing_frame(kind, frame)
+            if preview := PREVIEW.get():
+                preview.agy_frame(kind, frame, self._routing_only)
             if kind == "step_update":
                 self._work_seen = True
                 delta = frame.get("text_delta")
@@ -354,7 +362,10 @@ class AgyWarmSession:
         started = time.monotonic()
         self._busy = True
         self._quota_exhausted = False
+        self._routing_only = False
         self._work_seen = False
+        from app.desktop_actions import CURRENT, NoAnswer
+        active = CURRENT.get()
         sent = False
 
         async def exchange():
@@ -376,13 +387,24 @@ class AgyWarmSession:
             current = self.conversation_id
             payload, new_cards = build_payload(current if self.turn_count or current == resume_conversation_id else None,
                                                self.loaded_cards)
+            if active and active.supervised:
+                await asyncio.to_thread(active.arm_cli)
             sent = True
-            return await self._send(payload, idle_timeout, on_progress), new_cards
+            answer = await self._send(payload, idle_timeout, on_progress)
+            if active and active.supervised:
+                if not answer.strip():
+                    raise NoAnswer
+                active.cli_routing_only = self._routing_only
+            return answer, new_cards
 
         try:
             reply, new_cards = await asyncio.wait_for(exchange(), wall_timeout)
-        except _AuthenticationError:
-            self._raise_auth_failure()
+        except (AgyQuotaExhaustedError, _AuthenticationError) as exc:
+            if sent and active and active.cli_pending and not self._work_seen:
+                await asyncio.to_thread(active.rejected)
+            if isinstance(exc, _AuthenticationError):
+                self._raise_auth_failure()
+            raise
         except asyncio.TimeoutError as exc:
             message = str(exc) or "CLI wall timeout"
             if self.turn_count == 0 and not sent and time.monotonic() - started < 10.0:
@@ -397,7 +419,7 @@ class AgyWarmSession:
                 raise AgyQuotaExhaustedError() from None
             raise AgyWarmError(
                 str(exc), invalid_model=self._invalid_model,
-                retry_one_off=self.turn_count == 0 and not self._work_seen and time.monotonic() - started < 10.0,
+                retry_one_off=not sent and self.turn_count == 0 and time.monotonic() - started < 10.0,
             ) from exc
         finally:
             self._busy = False

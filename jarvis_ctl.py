@@ -352,9 +352,16 @@ def _cmd_hud(args: argparse.Namespace) -> int:
         if is_onboarding_needed():
             from app.cockpit_window import open_cockpit
 
-            info = open_cockpit()
+            try:
+                info = open_cockpit()
+            except OSError:
+                info = {"ok": False, "error": "无法打开初次配置窗口。"}
             if args.json:
                 print(json.dumps(info, ensure_ascii=False))
+            if info.get("ok") is False:
+                if not args.json:
+                    print(info.get("error") or "总览启动失败", file=sys.stderr)
+                return 11
             return 0
 
     if args.foreground:
@@ -738,9 +745,19 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 def _cmd_update(args):
     from core.paths import require_plain_path
-    from core.updater import apply_update, check_for_updates
+    from core.updater import apply_update, check_for_updates, rollback_update
 
-    if args.installation_dir or args.archive:
+    if args.wizard:
+        from launchers.update_wizard import show
+        return show(_hud_instance_exists)
+    if (args.rollback or (args.apply and args.installation_dir)) and _hud_instance_exists():
+        result = {"ok": False, "error": "请先从托盘退出 Jarvis 并关闭总览，再进行离线更新或恢复。"}
+    elif args.rollback:
+        if args.archive:
+            result = {"ok": False, "error": "--rollback cannot be combined with --archive"}
+        else:
+            result = rollback_update(args.installation_dir or ROOT_DIR)
+    elif args.installation_dir or args.archive:
         try:
             if not (args.apply and args.installation_dir and args.archive):
                 raise ValueError("--installation-dir and --archive must be used together with --apply")
@@ -751,7 +768,8 @@ def _cmd_update(args):
                 raw = source.read((128 << 20) + 1)
             if len(raw) > 128 << 20:
                 raise ValueError("Release archive exceeds size limit")
-            result = apply_update(target, archive_bytes=raw, restart_hud=False, require_signed=True)
+            result = apply_update(target, archive_bytes=raw, restart_hud=False, require_signed=True,
+                                  protect_custom=True)
         except (OSError, ValueError) as exc:
             result = {"ok": False, "error": str(exc)}
     else:
@@ -814,6 +832,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode = update.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--rollback", action="store_true", help="关闭程序后恢复最近一次升级前的程序文件")
+    mode.add_argument("--wizard", action="store_true", help="从独立的已签名过渡包启动升级与恢复助手")
     update.add_argument("--json", action="store_true")
     update.add_argument("--installation-dir", type=Path, help="Migrate a legacy installation")
     update.add_argument("--archive", type=Path, help="Signed release archive to use for the migration")

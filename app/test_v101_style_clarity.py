@@ -100,6 +100,12 @@ class RewriteTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.data = Path(directory.name)
+        # Exercise the rewrite path on clean installs without requiring a real provider.
+        # Selection and disabled/unconfigured modes are covered by test_v101_rewrite_mode.
+        self.enterContext(mock.patch.object(clarity_rewrite.text_brain, "configured_http_brains", return_value=[{
+            "provider_id": "fixture", "protocol": "openai", "base_url": "https://provider.invalid",
+            "model": "fixture-model", "api_key": "fixture-key", "use_proxy": "direct",
+        }]))
 
     def test_numeric_negation_and_risk_fidelity(self) -> None:
         original = "v1.2.3 已发布。同步失败。未确认恢复时间。风险是停机。需要你检查备份。"

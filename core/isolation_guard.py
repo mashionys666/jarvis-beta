@@ -39,12 +39,34 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from core import proc as jarvis_proc
 from core.lineage import dpapi_protect, dpapi_unprotect, verify_creator_code
+from core.paths import installed_state_dir
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_RING0_MANIFEST_PATH = ROOT_DIR / "memory" / ".ring0_manifest.bin"
-DEFAULT_RING0_AUDIT_LOG = ROOT_DIR / "logs" / "ring0_audit.jsonl"
+DEFAULT_RING0_MANIFEST_PATH = installed_state_dir(ROOT_DIR) / "memory" / ".ring0_manifest.bin"
+DEFAULT_RING0_AUDIT_LOG = installed_state_dir(ROOT_DIR) / "logs" / "ring0_audit.jsonl"
 
 CREATE_NO_WINDOW = 0x08000000
+
+# The action boundary must have the same protection as its orchestrator.
+ACTION_BOUNDARY_PATHS = (
+    "app/api_tool_loop.py",
+    "app/desktop_actions.py",
+    "app/task_assist.py",
+    "app/task_actions.py",
+    "core/agenda.py",
+    "app/config.py",
+    "core/cloud_zoning.py",
+    "scripts/memory_guard.py",
+    "scripts/build_cockpit.py",
+    "core/task_context.py",
+    "core/task_continuity.py",
+    "app/cli_stream.py",
+    "app/game_guard.py",
+    "app/tools.py",
+    "core/task_journal.py",
+    "core/todo_receipts.py",
+    "scripts/heartbeat.py",
+)
 
 # Ring-0 核心受保护文件清单（相对仓库根目录 POSIX 路径）
 RING0_PROTECTED_REL_PATHS: tuple[str, ...] = (
@@ -71,6 +93,7 @@ RING0_PROTECTED_REL_PATHS: tuple[str, ...] = (
     "app/diplomat_orchestrator.py",
     "app/brain_config.py",
     "app/http_providers.py",
+    *ACTION_BOUNDARY_PATHS,
 )
 
 # 允许透传给底层 agy / codex CLI 的安全系统与代理环境变量白名单（全大写匹配）

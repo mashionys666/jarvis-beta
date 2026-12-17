@@ -103,16 +103,14 @@ def _presentation_session(live_server: bool, developer_mode: bool) -> dict[str, 
 
 def _file(path: Path) -> Path | None:
     try:
-        plain = require_plain_path(path)
-        return plain if plain.is_file() else None
+        return require_plain_path(path) if path.is_file() else None
     except (OSError, ValueError):
         return None
 
 
 def _directory(path: Path) -> Path | None:
     try:
-        plain = require_plain_path(path)
-        return plain if plain.is_dir() else None
+        return require_plain_path(path) if path.is_dir() else None
     except (OSError, ValueError):
         return None
 

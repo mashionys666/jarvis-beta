@@ -212,13 +212,13 @@ class ProviderTests(unittest.TestCase):
                 route = router.decide_route("hello")
             self.assertEqual((route.provider, route.model), ("domestic", "local-model"))
 
-    def test_domestic_reasoner_belongs_to_official_endpoint(self):
+    def test_current_flash_alias_belongs_only_to_official_endpoint(self):
         with self._provider_fixture() as paths:
             env_file = paths["env_path"]
-            for host, expected in (("api.deepseek.com", "deepseek-reasoner"), ("example.invalid", "deepseek-chat")):
+            for host, expected in (("api.deepseek.com", "deepseek-flash"), ("example.invalid", "deepseek-chat")):
                 env_file.write_text(f"DOMESTIC_API_KEY=fixture\nDOMESTIC_BASE_URL=https://{host}/v1\n", encoding="utf-8")
                 slots = brain.build_connected_default_slots(**paths)
-                self.assertEqual(slots["fast"]["primary"]["model"], "deepseek-chat")
+                self.assertEqual(slots["fast"]["primary"]["model"], expected)
                 self.assertEqual(slots["research_deep"]["primary"]["model"], expected)
 
     def _assert_single_provider_slots(self, paths, provider, model):

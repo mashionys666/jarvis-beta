@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from core.settings import get_cloud_base_url, get_cloud_host, get_setting, get_ssh_key_path
@@ -29,7 +30,7 @@ def should_start_ssh_tunnel(*, env_file: Path | None = None, config_file: Path |
 def should_start_wake_sentinel(*, env_file: Path | None = None, config_file: Path | None = None) -> bool:
     return (
         is_skill_lit("cloud.relay")
-        and bool(get_cloud_base_url(env_file=env_file, config_file=config_file))
+        and urlsplit(get_cloud_base_url(env_file=env_file, config_file=config_file)).scheme == "https"
         and bool(_mobile_token(env_file, config_file))
     )
 

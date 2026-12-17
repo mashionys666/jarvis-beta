@@ -14,8 +14,8 @@
     font-size: 11.5px; font-weight: 700; color: var(--mut);
   }
   .lang-toggle .lt { padding: 3px 9px; border-radius: 999px; transition: all .2s; }
-  .lang-toggle .lt.on { background: linear-gradient(135deg, var(--pri), var(--acc)); color: var(--bg-deep); }
-  .lang-toggle .lt-sep { opacity: .35; }
+  .lang-toggle .lt.on { background: var(--key-fill); color: var(--bg-deep); }
+  .lang-toggle .lt-sep { display: none; }
 
   .ignition-banner {
     position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 6;

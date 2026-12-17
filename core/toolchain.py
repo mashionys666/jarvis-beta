@@ -10,10 +10,13 @@ import shutil
 import stat
 import sysconfig
 import tempfile
+import threading
+import time
 import urllib.request
 import zipfile
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 
 from core.file_store import file_lock, read_json, write_json
@@ -31,6 +34,43 @@ _MINGIT_SOURCES = (
 _MINGIT_ZIP_LIMIT = 80 * 1024 * 1024
 _MINGIT_EXTRACT_LIMIT = 256 * 1024 * 1024
 _MINGIT_EXECUTABLES = ("cmd/git.exe", "mingw64/bin/git.exe")
+
+_OVERVIEW = ContextVar("rendering_overview", default=False)
+_PRESENCE_LOCK = threading.Lock()
+_PRESENCE: dict[tuple, tuple[float, bool]] = {}
+
+
+@contextmanager
+def rendering_overview():
+    """Limit probe reuse to read-only cockpit rendering, never command execution."""
+    token = _OVERVIEW.set(True)
+    try:
+        yield
+    finally:
+        _OVERVIEW.reset(token)
+
+
+def cli_present(probe: Callable[[], object]) -> bool:
+    """Reuse only installation booleans across both languages and quick reopenings."""
+    if not _OVERVIEW.get() or os.name != "nt":
+        return bool(probe())
+
+    def key():
+        return (probe, os.getcwd(), *(os.environ.get(k, "") for k in (
+            "JARVIS_DATA_DIR", "PATH", "PATHEXT", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        )))
+
+    with _PRESENCE_LOCK:
+        saved = _PRESENCE.get(key())
+        if saved and time.monotonic() < saved[0]:
+            return saved[1]
+    present = bool(probe())
+    with _PRESENCE_LOCK:
+        if len(_PRESENCE) >= 32:
+            _PRESENCE.clear()
+        # Probes refresh the process PATH, so store against its updated value.
+        _PRESENCE[key()] = time.monotonic() + 3.0, present
+    return present
 
 
 def get_managed_toolchain_dir(data_dir: Path | str | None = None) -> Path:

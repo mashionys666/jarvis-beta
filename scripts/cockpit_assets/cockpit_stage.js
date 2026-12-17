@@ -10,6 +10,17 @@ function loadPalette() {
 
 let palette = loadPalette();
 
+// Only the local server's validated color variables are in this stylesheet.
+// Missing means an older or partial response. Empty means restore defaults.
+function syncOverviewTheme(overview) {
+  const theme = document.documentElement.dataset.theme;
+  const style = document.getElementById('user-theme');
+  const css = overview?.user_theme_css;
+  const changed = style && typeof css === 'string' && css !== style.textContent;
+  if (changed) style.textContent = css;
+  if (changed || (overview?.theme && overview.theme !== theme)) applyTheme(overview.theme || theme);
+}
+
 function applyTheme(theme) {
   const root = document.documentElement;
   const previous = root.dataset.theme;
@@ -507,18 +518,34 @@ function drawStage(animate, dt = FRAME_SECONDS) {
   }
 }
 
+const STAGE_ACTIVE_MS = 3000;
+const STAGE_IDLE_MS = 1000 / 30;
+let stageFastUntil = null;
+// Keep all timing on the browser frame clock. Input never starts a second
+// loop or wakes a paused canvas. The next scheduled frame resumes immediately.
+for (const event of ['pointermove', 'pointerdown', 'pointerover', 'focusin', 'keydown', 'wheel']) {
+  document.addEventListener(event, () => { stageFastUntil = null; }, { passive: true });
+}
+
 function renderFrame(timestamp) {
   animReq = null;
   if (document.hidden || !DATA.overview?.any_provider_connected) return;
-  const dt = lastStageTime === null ? FRAME_SECONDS : Math.min(0.05, (timestamp - lastStageTime) / 1000);
-  lastStageTime = timestamp;
-  drawStage(true, dt);
+  if (stageFastUntil === null || lastStageTime === null) stageFastUntil = timestamp + STAGE_ACTIVE_MS;
+  // Allow a millisecond of jitter at 60/120 Hz. Integrate the full elapsed
+  // interval since the last draw, including skipped vsyncs.
+  if (timestamp < stageFastUntil || timestamp - lastStageTime >= STAGE_IDLE_MS - 1) {
+    const dt = lastStageTime === null ? FRAME_SECONDS : Math.min(0.05, (timestamp - lastStageTime) / 1000);
+    lastStageTime = timestamp;
+    drawStage(true, dt);
+  }
   animReq = requestAnimationFrame(renderFrame);
 }
 
 function syncStageAnimation(redraw = false) {
   if (redraw) stageFrameDrawn = false;
-  if (!document.hidden && DATA.overview?.any_provider_connected && sw > 0 && sh > 0) {
+  const covered = document.querySelector?.('.cfg-mask.open, .arch-mask.open, dialog[open]');
+  if (!document.hidden && !covered && !reducedMotion?.matches &&
+      DATA.overview?.any_provider_connected && sw > 0 && sh > 0) {
     if (animReq === null) animReq = requestAnimationFrame(renderFrame);
     return;
   }
@@ -532,6 +559,35 @@ function syncStageAnimation(redraw = false) {
 }
 
 window.syncStageAnimation = syncStageAnimation;
+// Stop the canvas underneath full-screen overlays. Watch their own toggles only,
+// not account form mutations or particle frames, and resume on the last close.
+if (typeof MutationObserver === 'function') {
+  // Keep keyboard navigation inside the visible panel, including after re-authentication.
+  const masks = [...document.querySelectorAll('.cfg-mask')];
+  const background = document.querySelectorAll('.topbar, .stage');
+  let returnFocus = null;
+  function syncPanelFocus() {
+    const current = masks.find(mask => mask.classList.contains('open'));
+    if (current && !returnFocus) returnFocus = document.activeElement;
+    background.forEach(el => { el.inert = Boolean(current); });
+    masks.forEach(mask => { mask.inert = Boolean(current && current !== mask); });
+    if (current && !current.contains(document.activeElement)) {
+      (current.querySelector('.cfg-tab.on, input:not(:disabled)') || current.querySelector('button'))?.focus();
+    } else if (!current && returnFocus) {
+      const target = returnFocus.isConnected && !returnFocus.closest('[inert]') && returnFocus !== document.body
+        ? returnFocus : document.getElementById('cfgLaunchBtn');
+      target?.focus({ preventScroll: true });
+      returnFocus = null;
+    }
+  }
+  const observer = new MutationObserver(records => {
+    syncStageAnimation();
+    if (records.some(record => masks.includes(record.target))) syncPanelFocus();
+  });
+  for (const layer of document.querySelectorAll('.cfg-mask, .arch-mask, dialog')) {
+    observer.observe(layer, { attributeFilter: ['class', 'open'] });
+  }
+}
 document.addEventListener('visibilitychange', () => syncStageAnimation());
 window.addEventListener('resize', resizeStage);
 reducedMotion?.addEventListener?.('change', () => syncStageAnimation(true));
@@ -610,20 +666,22 @@ function refreshStageOverview() {
   const model = DATA.overview?.model_short;
   const label = model || overviewText('no_model');
   const { oaiUsed = 0, oaiCap = 0, oaiTripped } = DATA.apiBudget || {};
-  const spent = `$${oaiUsed.toFixed(2)}/$${oaiCap.toFixed(0)}`;
+  const showBudget = DATA.apiBudget?.hasOaiKey || oaiUsed > 0;
   const pending = pendingTaskCount();
   const worker = DATA.worker || {};
   const workerKey = worker.queued ? 'worker_queue' : worker.online ? 'worker_idle' : 'worker_offline';
 
-  setOverviewText('brainPillVal', `${label} · ${spent}`);
-  document.getElementById('brainPillVal')?.classList.toggle('warn', Boolean(oaiTripped));
+  setOverviewText('brainPillVal', label);
+  document.getElementById('brainPillVal')?.classList.toggle('warn', Boolean(showBudget && oaiTripped));
   setOverviewText('kpiTodosVal', pending);
   setOverviewText('brandTimeVal', String(DATA.scannedAt || '').slice(11, 16));
   setOverviewText('coreCaption', model ? overviewText('model_online', { model }) : label);
   setOverviewText('nodeBrainMetric', label);
-  setOverviewText('nodeBrainSub', overviewText('remaining_quota', { amount: `$${Math.max(0, oaiCap - oaiUsed).toFixed(2)}` }));
+  setOverviewText('nodeBrainSub', !showBudget ? overviewText(model ? 'provider_settings' : 'choose_provider') :
+    overviewText('remaining_quota', { amount: `$${Math.max(0, oaiCap - oaiUsed).toFixed(2)}` }));
   setOverviewText('nodeAgendaMetric', overviewText('pending', { count: pending }));
-  setOverviewText('nodeAgendaSub', DATA.nextReminder ? overviewText('next_reminder', { time: DATA.nextReminder }) : overviewText('no_reminder'));
+  setOverviewText('nodeAgendaSub', DATA.nextReminder === null ? overviewText('reminder_unavailable') :
+    DATA.nextReminder ? overviewText('next_reminder', { time: DATA.nextReminder }) : overviewText('no_reminder'));
   setOverviewText('nodeLinksMetric', overviewText('online', { on: DATA.onlineChannels, total: DATA.totalChannels }));
   setOverviewText('nodeLinksSub', `${overviewText(DATA.cloud?.online ? 'cloud_on' : 'cloud_off')} · ${overviewText(workerKey, { count: worker.queued })}`);
   setOverviewText('nodeKitSub', overviewText('tool_count', { count: (DATA.tools || []).length }));
@@ -786,7 +844,7 @@ function renderRouterDrawerBody(simValue = '') {
   const services = [
     ['OpenAI', budget.oaiUsed, budget.oaiCap, budget.oaiPct, budget.oaiTripped],
     ['Gemini', budget.gemUsed, budget.gemCap, budget.gemPct, budget.gemTripped]
-  ];
+  ].filter(([name, used]) => used > 0 || (name === 'OpenAI' ? budget.hasOaiKey : budget.hasGemKey));
   container.innerHTML = [
     '<div class="d-card d-row"><span class="d-name">' + esc(overviewText('routing')) + '</span>' +
       '<button type="button" class="chip-btn" onclick="openConfigCenter(DATA.overview?.any_provider_connected ? \'routing\' : \'providers\')">' +
@@ -796,7 +854,7 @@ function renderRouterDrawerBody(simValue = '') {
     '<div class="tier-mini" id="simTierGrid"></div>',
     '<div class="d-card"><div class="mono" id="simTierNote"></div></div>',
     '<div id="agyQuotaBox"></div>',
-    '<div class="sec-title">' + esc(overviewText('spend')) + '</div>'
+    services.length ? '<div class="sec-title">' + esc(overviewText('spend')) + '</div>' : ''
   ].join('') + services.map(([name, spent = 0, limit = 0, pct = 0, capped]) =>
     '<div class="d-card"><div class="d-row"><span class="d-name">' + name +
     '</span><span class="tag ' + (capped ? 'warn' : 'ok') + '">$' + spent.toFixed(2) + '/$' + limit.toFixed(0) +
@@ -896,6 +954,7 @@ function openDrawer(kind, cardEl) {
   ).join('');
   drawerMask.classList.add('open');
   drawer.classList.add('open');
+  drawer.inert = false;
   drawer.setAttribute('aria-hidden', 'false');
 
   if (inDrawer('router')) {
@@ -917,12 +976,14 @@ function closeDrawer() {
   activeDrawerKind = null;
   drawerMask?.classList.remove('open');
   drawer?.classList.remove('open');
+  if (drawer) drawer.inert = true;
   drawer?.setAttribute('aria-hidden', 'true');
   document.querySelectorAll('.node-card').forEach(c => c.classList.remove('active'));
 }
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    if (document.querySelector?.('dialog[open]')) return;
     if (document.getElementById('authMask')?.classList.contains('open')) {
       pendingUnlockCallback = null;
       document.getElementById('authMask')?.classList.remove('open');

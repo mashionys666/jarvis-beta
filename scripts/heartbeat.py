@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -27,11 +26,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
+from core.todo_receipts import marked, safe as safe_todo_path, todo_body, todo_lock, visible  # noqa: E402
 from app.config import load_dotenv  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402
-from core.settings import get_ssh_key_path  # noqa: E402
 from core.schedule.outbox_sync import claim_special_dates_alerts  # noqa: E402
 from core.schedule.special_dates_delivery import format_special_dates_alerts  # noqa: E402
 from core.special_dates import collect_due_alerts, manage_special_dates  # noqa: E402
@@ -40,9 +38,6 @@ from scripts.mail_watch import get_pending_followups_for_brief, resolve_pending_
 from scripts.memory_guard import atomic_write_text, run_memory_guard  # noqa: E402
 from scripts.memory_index import sync_index  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
-
-CREATE_NO_WINDOW = 0x08000000
-SYNC_ALLOWLIST = ("dashboard/TODAY.md", "memory/vault", "memory/inbox.md", "memory/reminders.json", "memory/special_dates.json")
 
 TODAY_FILE = get_dashboard_dir() / "TODAY.md"
 LIFE_VAULT = get_vault_dir() / "life.md"
@@ -207,7 +202,7 @@ def _is_muted_or_snoozed(line: str, today: date) -> bool:
 
 
 def _clean_summary(line: str) -> str:
-    clean = META_TTL_RE.sub("", line)
+    clean = META_TTL_RE.sub("", visible(line))
     clean = SNOOZE_RE.sub("", clean)
     clean = TIER_RE.sub("", clean)
     clean = NODUE_TAG_RE.sub("", EXPLICIT_DUE_RE.sub("", clean))
@@ -322,7 +317,7 @@ def _extract_recent_todos(today: date, *, paths: tuple[Path, ...] | None = None)
 
 
 def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = False, *,
-                        record_special_dates: bool = False) -> str:
+                        record_special_dates: bool = False, included_mail: list | None = None) -> str:
     today = today or date.today()
     todos = _extract_recent_todos(today)
     due_hits = scan_smart_deadlines(today=today, urgent_only=False)
@@ -358,6 +353,8 @@ def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = Fa
 
     pending_mails = get_pending_followups_for_brief(mark_reminded=mark_mail_reminded)
     if pending_mails:
+        if included_mail is not None:
+            included_mail.extend(item["id"] for item in pending_mails[:3])
         lines.append("\n📧 邮件进展待确认")
         for pm in pending_mails[:3]:
             subj = pm.get("subject") or pm.get("rule_label") or "重要来信"
@@ -384,22 +381,21 @@ def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = Fa
     return "\n".join(lines)
 
 
-def _add_todo_item(text: str, due: str | None = None, tier: str | None = None, *, path: Path | None = None) -> str:
-    """向 dashboard/TODAY.md 的「## 近期待办」区规范追加一条易读待办。"""
-    clean_text = text.strip()
-    if not clean_text:
-        raise ValueError("待办内容不能为空")
-    if due:
-        datetime.strptime(due, "%Y-%m-%d")
-
-    suffix_parts: list[str] = []
-    if due:
-        suffix_parts.append(due)
-    if tier in ("hard", "soft"):
-        suffix_parts.append(f"[tier:{tier}]")
-    suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
-
+def _add_todo_item(text: str, due: str | None = None, tier: str | None = None, *, path: Path | None = None, receipt_id: str = "") -> str:
+    """Write to the selected agenda. Local tool calls never append to TODAY.md."""
     tf = path if path is not None else _today_file()
+    body = todo_body(text, due, tier)
+    line_body = marked(body, receipt_id) if receipt_id else body
+    if path is not None:
+        with todo_lock(tf):
+            _insert_todo(safe_todo_path(tf), line_body)
+    else:
+        _insert_todo(tf, line_body)
+    append_blackbox("新增近期待办", f"- item: {body}")
+    return body
+
+
+def _insert_todo(tf: Path, line_body: str) -> None:
     raw_lines = tf.read_text(encoding="utf-8", errors="replace").splitlines() if tf.exists() else []
     sec_idx = -1
     for i, ln in enumerate(raw_lines):
@@ -408,7 +404,7 @@ def _add_todo_item(text: str, due: str | None = None, tier: str | None = None, *
             break
 
     if sec_idx == -1:
-        raw_lines.extend(["", "## 近期待办", f"1. [ ] {clean_text}{suffix}"])
+        raw_lines.extend(["", "## 近期待办", f"1. [ ] {line_body}"])
     else:
         insert_at = sec_idx + 1
         max_num = 0
@@ -420,82 +416,17 @@ def _add_todo_item(text: str, due: str | None = None, tier: str | None = None, *
         # 回退跳过区块末尾空行
         while insert_at > sec_idx + 1 and not raw_lines[insert_at - 1].strip():
             insert_at -= 1
-        new_line = f"{max_num + 1}. [ ] {clean_text}{suffix}"
+        new_line = f"{max_num + 1}. [ ] {line_body}"
         raw_lines.insert(insert_at, new_line)
 
     atomic_write_text(tf, "\n".join(raw_lines) + "\n")
-    append_blackbox("新增近期待办", f"- item: {clean_text}{suffix}")
-    return f"{clean_text}{suffix}"
 
 
 def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_git: bool = False) -> tuple[bool, str]:
-    """经用户确认后：先 pull --rebase 防云地漂移，再定向推送白名单记忆文件并发送微信高亮卡片。"""
-    add_targets = [rel for rel in SYNC_ALLOWLIST if (ROOT_DIR / rel).exists()]
-    pushed = False
-    git_note = "已由云端工作流同步" if skip_git else "无文件变更（跳过推送）"
-
-    if not skip_git and add_targets:
-        kw = {"cwd": str(ROOT_DIR), "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
-        if sys.platform == "win32":
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 0
-            kw["creationflags"] = CREATE_NO_WINDOW
-            kw["startupinfo"] = si
-        jarvis_proc.run(["git", "add", "--", *add_targets], **kw)
-        diff_chk = jarvis_proc.run(["git", "diff", "--cached", "--quiet"], **kw)
-        commit_ok = True
-        if diff_chk.returncode != 0:
-            msg = f"chore(memory): {action} - {detail[:40]}"
-            cm = jarvis_proc.run(["git", "commit", "-m", msg], **kw)
-            if cm.returncode != 0:
-                commit_ok = False
-                git_note = f"本地提交失败（{(cm.stderr or cm.stdout).strip()[:80]}）"
-
-        # 检查是否存在新提交或此前尚未推送的本地提交（支持中断后自愈补推）
-        ahead_chk = jarvis_proc.run(["git", "rev-list", "--count", "origin/main..HEAD"], **kw)
-        need_push = (diff_chk.returncode != 0) or (ahead_chk.returncode == 0 and int((ahead_chk.stdout or "0").strip() or "0") > 0)
-
-        if commit_ok and need_push:
-            pl = jarvis_proc.run(
-                ["git", "-c", "http.proxy=", "-c", "https.proxy=", "pull", "--rebase", "--autostash", "origin", "main"],
-                timeout=30,
-                **kw,
-            )
-            if pl.returncode != 0:
-                jarvis_proc.run(["git", "rebase", "--abort"], **kw)
-                git_note = f"云端合并冲突已中止（{(pl.stderr or pl.stdout).strip()[:70]}）"
-            else:
-                ps = jarvis_proc.run(
-                    ["git", "-c", "http.proxy=", "-c", "https.proxy=", "push", "origin", "main"],
-                    timeout=30,
-                    **kw,
-                )
-                ecs_key = get_ssh_key_path()
-                rem_chk = jarvis_proc.run(["git", "remote"], **kw)
-                has_ecs = "ecs" in (rem_chk.stdout or "").splitlines()
-                ecs_ok = False
-                if has_ecs and ecs_key and ecs_key.is_file():
-                    ecs_env = os.environ.copy()
-                    ecs_env["GIT_SSH_COMMAND"] = f'ssh -i "{ecs_key.as_posix()}" -o StrictHostKeyChecking=no -o ConnectTimeout=8'
-                    ps_ecs = jarvis_proc.run(["git", "push", "ecs", "main"], timeout=20, env=ecs_env, **kw)
-                    ecs_ok = ps_ecs.returncode == 0
-
-                if ps.returncode == 0 or ecs_ok:
-                    pushed = True
-                    if ecs_ok and ps.returncode == 0:
-                        git_note = "已秒级同步云端节点 + GitHub 备份"
-                    elif ecs_ok:
-                        git_note = "已秒级同步云端节点"
-                    else:
-                        git_note = "已同步至 GitHub 云端"
-                else:
-                    git_note = f"云端推送失败（{(ps.stderr or ps.stdout).strip()[:80]}）"
-
-    append_blackbox("待办/记忆变动同步", f"- action: {action}\n- detail: {detail}\n- sync: {git_note}")
-
+    """Record a local change and optionally send its receipt. skip_git is a legacy no-op."""
+    append_blackbox("待办/记忆变动", f"- action: {action}\n- notify: {notify}")
     if not notify:
-        return pushed, git_note
+        return True, "已在本机记录"
 
     body = "\n".join(
         [
@@ -503,12 +434,10 @@ def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_g
             "\n🔔 变动详情",
             f"• **操作类型**：=={action}==",
             f"• **具体内容**：**{detail}**",
-            f"• **云端状态**：{git_note}",
-            "\n（云端侦察兵已按最新清单接管盯盘，无需您额外操作）",
         ]
     )
     ok, wechat_detail = send_wechat(f"{get_agent_display_name()} 提醒：{action}", body)
-    return ok, f"git={git_note} | wechat={wechat_detail}"
+    return ok, f"wechat={wechat_detail}"
 
 
 def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *, local_only: bool = False) -> list[str]:
@@ -519,6 +448,22 @@ def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *,
     if target_date:
         datetime.strptime(target_date, "%Y-%m-%d")  # 校验日期格式
 
+    with todo_lock(_local_todo_file()):
+        touched = _edit_todos(kw, mode, target_date, local_only)
+
+    if touched:
+        append_blackbox(f"提醒策略调整 ({mode})", "\n".join(f"- {t}" for t in touched))
+    if mode == "ack" and not local_only:
+        try:
+            result = manage_special_dates("ack", data_dir=_dd(), target=keyword, due_only=True)
+        except ValueError:
+            pass
+        else:
+            touched.append(result["title"])
+    return touched
+
+
+def _edit_todos(kw: str, mode: str, target_date: str | None, local_only: bool) -> list[str]:
     touched: list[str] = []
     for _label, path in (("死线", _local_todo_file()),) if local_only else _tracked_files():
         if not path.exists():
@@ -529,7 +474,7 @@ def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *,
         for line in lines:
             s = line.strip()
             is_item = s.startswith("-") or bool(re.match(r"^\d+\.\s", s))
-            if is_item and kw in s.lower() and "[x]" not in s.lower():
+            if is_item and kw in visible(s).lower() and "[x]" not in s.lower():
                 updated = line
                 if mode == "ack":
                     if not re.search(r"\[ack\]", updated, re.IGNORECASE):
@@ -563,6 +508,8 @@ def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *,
 
                 if updated != line:
                     changed = True
+                    # A material edit must not transfer an earlier disclosure grant.
+                    updated = re.sub(r" <!--jv-view:[a-f0-9]{64}:(?:context|cloud|both)-->", "", updated)
                     touched.append(f"{path.name}: {_clean_summary(updated)}")
                 new_lines.append(updated)
             else:
@@ -570,16 +517,6 @@ def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *,
 
         if changed:
             atomic_write_text(path, "\n".join(new_lines) + "\n")
-
-    if touched:
-        append_blackbox(f"提醒策略调整 ({mode})", "\n".join(f"- {t}" for t in touched))
-    if mode == "ack" and not local_only:
-        try:
-            result = manage_special_dates("ack", data_dir=_dd(), target=keyword, due_only=True)
-        except ValueError:
-            pass
-        else:
-            touched.append(result["title"])
     return touched
 
 
@@ -631,8 +568,8 @@ def main() -> int:
     parser.add_argument("--tier", choices=("hard", "soft"), default=None, help="配合 --add-todo 使用的硬/软目标级别")
     parser.add_argument("--local-todos", action="store_true", help="只读写本地待办列表，无同步或邮件操作")
     parser.add_argument("--list-todos", action="store_true", help="查看当前本地待办")
-    parser.add_argument("--sync-change", action="store_true", help="定向同步待办/记忆到 GitHub 并推微信变动提醒")
-    parser.add_argument("--skip-git", action="store_true", help="配合 --sync-change 仅发微信回执（供云端工作流使用）")
+    parser.add_argument("--sync-change", action="store_true", help="为待办或记忆变动发送微信回执，不提交个人数据")
+    parser.add_argument("--skip-git", action="store_true", help="兼容旧调用，所有模式均不再运行 Git")
     parser.add_argument("--action", default="待办变动", help="变动类型（如：新增待办 / 调整提醒 / 新增记忆）")
     parser.add_argument("--detail", default="", help="自然口语化的变动摘要")
     args = parser.parse_args()
@@ -645,7 +582,11 @@ def main() -> int:
         return 0
 
     if args.add_todo:
-        added = _add_todo_item(args.add_todo, due=args.due, tier=args.tier, path=_local_todo_file() if args.local_todos else None)
+        added = _add_todo_item(
+            args.add_todo, due=args.due, tier=args.tier,
+            path=_local_todo_file() if args.local_todos else None,
+            receipt_id=os.environ.get("JARVIS_LOCAL_TODO_RECEIPT", "") if args.local_todos else "",
+        )
         print(f"todo_added={added}")
         if args.sync_change:
             ok, info = sync_memory_and_notify(args.action or "新增待办", args.detail or added, notify=True, skip_git=args.skip_git)
@@ -671,9 +612,13 @@ def main() -> int:
             load_dotenv()
             proxy_base = os.environ.get("WECOM_PROXY_URL", "").strip().rstrip("/")
             mob_tok = os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()
-            if proxy_base and mob_tok and "/wecom" in proxy_base:
+            if proxy_base.lower().startswith("https://") and mob_tok and "/wecom" in proxy_base:
                 import json as _json
                 import urllib.request as _ureq
+
+                class _NoRedirect(_ureq.HTTPRedirectHandler):
+                    def redirect_request(self, *args, **kwargs):
+                        return None
 
                 ecs_root = proxy_base.split("/wecom", 1)[0]
                 req = _ureq.Request(
@@ -682,7 +627,7 @@ def main() -> int:
                     headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {mob_tok}"},
                     method="POST",
                 )
-                with _ureq.build_opener(_ureq.ProxyHandler({})).open(req, timeout=5) as resp:
+                with _ureq.build_opener(_ureq.ProxyHandler({}), _NoRedirect()).open(req, timeout=5) as resp:
                     rdata = _json.loads(resp.read().decode("utf-8", errors="replace"))
                     cloud_cnt = int(rdata.get("resolved") or 0)
         except Exception:
@@ -721,13 +666,17 @@ def main() -> int:
         parser.error("--local-todos 需要指定待办动作")
 
     if args.brief:
-        body = build_morning_brief(mark_mail_reminded=bool(args.notify),
+        included_mail = []
+        body = build_morning_brief(included_mail=included_mail,
                                    record_special_dates=bool(args.notify and not args.stateless))
-        print(body)
-        if args.notify:
-            ok, detail = send_wechat(f"{get_agent_display_name()} 每日晨报", body)
-            print(f"wechat_push: ok={ok} detail={detail}")
-        return 0
+        if not args.notify:
+            print(body)
+            return 0
+        ok, _ = send_wechat(f"{get_agent_display_name()} 每日晨报", body, single_recipient=True)
+        if ok and included_mail and not args.stateless:
+            get_pending_followups_for_brief(mark_reminded=True, included_ids=set(included_mail))
+        print(f"wechat_push: ok={ok}")
+        return 0 if ok else 1
 
     should_notify, findings = run_heartbeat(stateless=args.stateless, urgent_only=args.urgent_only)
     if not should_notify:
@@ -735,12 +684,14 @@ def main() -> int:
         return 0
 
     body = "\n".join(f"• {item}" for item in findings)
-    print("JARVIS_HEARTBEAT_ALERT:\n" + body)
+    if not args.notify:
+        print("JARVIS_HEARTBEAT_ALERT:\n" + body)
     if args.notify:
         notice = "紧急死线加密提醒" if args.urgent_only else "智能临期提醒"
         title = f"{get_agent_display_name()} {notice}"
-        ok, detail = send_wechat(title, body)
-        print(f"wechat_push: ok={ok} detail={detail}")
+        ok, _ = send_wechat(title, body, single_recipient=True)
+        print(f"wechat_push: ok={ok}")
+        return 0 if ok else 1
     return 0
 
 

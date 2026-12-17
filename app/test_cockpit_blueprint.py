@@ -134,6 +134,9 @@ class TestArchitectureProjection(BlueprintFixture):
 
     def test_static_agenda_masks_names_from_local_privacy_rules(self) -> None:
         today = self.write_fixture("dashboard/TODAY.md", "## 待办\n- [ ] Follow up with Example Private Contact\n")
+        with mock.patch("scripts.privacy_scan.load_local_rules", return_value={}):
+            previous = html_data(build_cockpit_html(lang="en", **self.options))
+        self.assertEqual(previous["today"]["todos"][0]["text"], "Follow up with Example Private Contact")
         with mock.patch("scripts.privacy_scan.load_local_rules", return_value={"strict_terms": ["Example Private Contact"]}):
             static = html_data(build_cockpit_html(lang="en", **self.options))
             live = html_data(build_cockpit_html(lang="en", live_server=True, theme="standard", **self.options))

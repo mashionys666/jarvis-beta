@@ -175,7 +175,10 @@ class RewriteModeTests(unittest.TestCase):
 
 class RewriteModeUiTests(unittest.TestCase):
     def test_bilingual_copy_and_setting_order_in_rebuilt_html(self) -> None:
-        html = (ROOT / "dashboard" / "jarvis_cockpit.html").read_text(encoding="utf-8")
+        from scripts.build_cockpit import build_cockpit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            html = build_cockpit(data_dir=Path(tmp)).read_text(encoding="utf-8")
         self.assertRegex(html, r"\$\{renderResponseStyle\(\)\}\s+\$\{renderRewriteMode\(\)\}")
         self.assertIn('for="rewriteModeSelect"', html)
         self.assertIn('id="rewriteModeStatus" role="status"', html)

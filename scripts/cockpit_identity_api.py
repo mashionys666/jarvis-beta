@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import os
+import re
 import secrets
 import string
 import sys
@@ -18,18 +19,23 @@ from core.identity import (
 from core.peer_crypto import seal_for_relay, tenant_credentials_aad, tenant_self_offline_aad
 from core.peer_protocol import tenant_slot_for_instance, valid_tenant_slot
 from core.peer_settings import get_relay_settings, normalize_relay_url, save_relay_settings
+from scripts.cockpit_vault_api import VAULT_ROUTE, vault_request
 
 _SLOTS_LIST = "/api/identity/slots/list"
+_RELAY_PIN = "/api/identity/relay-pin"
 _SLOTS_POLICY = "/api/identity/slots/policy"
 _SELF_OFFLINE_STATUS = "/api/identity/self-offline/status"
 _SELF_OFFLINE_SAVE = "/api/identity/self-offline/save"
 _RELAY_SLOTS = "/api/diplomat/admin/slots"
 _RELAY_SELF_OFFLINE = "/api/tenant/self-offline"
 _OFFLINE_FIELDS = ("offline_api_key", "offline_base_url", "offline_model")
-_OFFLINE_STATUS_FIELDS = ("slot", "paused", "daily_offline_limit", "has_offline_api_key", "offline_base_url", "offline_model")
+_OFFLINE_STATUS_FIELDS = ("slot", "paused", "daily_offline_limit", "shared_offline", "has_offline_api_key",
+                          "offline_base_url", "offline_model")
 
 _TENANT_ROUTES = {"/api/identity/tenant/" + action for action in ("prepare", "upsert", "test-push")}
 _ROUTES = {
+    ("POST", _RELAY_PIN),
+    ("POST", VAULT_ROUTE),
     *(("POST", path) for path in (_SLOTS_LIST, _SLOTS_POLICY, _SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE)),
     *(("POST", path) for path in _TENANT_ROUTES),
     ("POST", "/api/identity/peer/ping"),
@@ -155,14 +161,21 @@ def _slots(path: str, body: dict, data_dir, env_path) -> dict:
             raise
         return {"is_host": True, "slots": result.get("slots", [])} if result.get("caller_role") == "founder" else hidden
 
-    if body.keys() - {"slot", "paused", "daily_offline_limit"} or not valid_tenant_slot(body.get("slot")):
+    if (body.keys() - {"slot", "paused", "daily_offline_limit", "shared_offline", "binding_id"}
+            or not valid_tenant_slot(body.get("slot"))):
         raise ValueError("Invalid slot policy")
+    if "binding_id" in body and not re.fullmatch("[0-9a-f]{32}", str(body["binding_id"])):
+        raise ValueError("Invalid member binding")
+    if "shared_offline" in body and (type(body["shared_offline"]) is not bool or "binding_id" not in body):
+        raise ValueError("Choose one member before sharing")
     if "paused" in body and type(body["paused"]) is not bool:
         raise ValueError("Paused must be a boolean")
     if "daily_offline_limit" in body:
         limit = body["daily_offline_limit"]
         if type(limit) is not int or not 0 <= limit <= 500:
             raise ValueError("Daily offline limit must be an integer between 0 and 500")
+    if bool(body.get("daily_offline_limit")) != (body.get("shared_offline") is True):
+        raise ValueError("Positive quota requires explicit sharing")
     client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
     return client.post(_RELAY_SLOTS, {"action": "set_policy", **body}, timeout=10)
 
@@ -194,18 +207,58 @@ def _self_offline(path: str, body: dict, data_dir, env_path) -> dict:
     return {"bound": True, **{field: result[field] for field in fields if field in result}}
 
 
+def _relay_pin(body, data_dir, env_path):
+    """Inspect or set a local trust anchor. Never discover keys from an untrusted endpoint."""
+    from core.peer_crypto import normalize_relay_box_public_key
+    from core.peer_settings import pin_relay_box_key
+    from core.secure_relay import pinned_key
+
+    fields = {"action", "relay_url"}
+    importing = body.get("action") == "pin"
+    if importing:
+        fields.update(("verified_public", "confirm"))
+    if (body.keys() != fields or body.get("action") not in ("status", "pin")
+            or (importing and body["confirm"] is not True)):
+        return 400, {"ok": False, "error": "invalid_request"}
+    try:
+        url = get_relay_settings(data_dir, env_path=env_path)[0]
+        if not url or body["relay_url"] != url:
+            return 409, {"ok": False, "error": "address_changed"}
+        public = pinned_key(url, data_dir)
+        if importing:
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+
+            if public:
+                return 409, {"ok": False, "error": "already_pinned"}
+            verified = normalize_relay_box_public_key(body["verified_public"])
+            # Reject low-order keys before recording an immutable pin.
+            X25519PrivateKey.generate().exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(verified)))
+            public = pin_relay_box_key(url, verified, data_dir=data_dir, require_current=True, env_path=env_path)
+            notify_hud_identity_changed(data_dir)
+        return 200, {"ok": True, "relay_url": url, "public": public}
+    except (ValueError, TypeError, OSError, AttributeError):
+        return 400, {"ok": False, "error": "invalid_pin"}
+
+
 def handle_identity_api(request, path: str) -> bool:
     method = request.command
     if (method, path) not in _ROUTES:
         return False
     if not request._check_host_and_origin(require_csrf_header=True):
         return True
-    if request.server.auth.is_initialized() and not request._require_unlocked():
+    protected = (VAULT_ROUTE, _RELAY_PIN, _SLOTS_LIST, _SLOTS_POLICY, _SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE)
+    if (path in protected or request.server.auth.is_initialized()) and not request._require_unlocked():
         return True
     request.server.touch_activity(clear_window_closed=True)
     data_dir, env_path = request.server.effective_data_dir, request.server.env_path
     body = request._read_json_body() if method == "POST" else {}
     if body is None:
+        return True
+    if path == VAULT_ROUTE:
+        request._send_json(*vault_request(body, data_dir))
+        return True
+    if path == _RELAY_PIN:
+        request._send_json(*_relay_pin(body, data_dir, env_path))
         return True
     try:
         if method == "GET":

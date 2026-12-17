@@ -13,7 +13,7 @@ from core import self_evolve
 from core.addressing import persona_pattern, strip_address_prefix
 from core.isolation_guard import Ring0IntegrityGuard
 from core.triage_guard import extract_trusted_header
-from core.user_theme import THEME_SPEC_PATTERN
+from core.user_theme import THEME_SPEC_PATTERN, get_data_dir_for_root, theme_color
 
 if TYPE_CHECKING:
     from app.orchestrator_helpers import _ChannelState
@@ -71,6 +71,8 @@ _COLOR_WISH = re.compile(
     r"(?:(?:desktop|hud|cockpit)(?:\s+and\s+(?:desktop|hud|cockpit))?\s+)?"
     r"(?:theme|colou?r scheme)\s+to\s+)"
     "[\"'“‘「『]?" rf"(?P<spec>{THEME_SPEC_PATTERN})" "[\"'”’」』]?"
+    rf"(?:\s*(?:搭配|配|加|和|与|\+|with|and|to)\s*[\"'“‘「『]?(?P<accent>{THEME_SPEC_PATTERN})"
+    r"[\"'”’」』]?\s*(?:渐变|点缀|混搭|gradient|accents?)?)?"
     rf"(?:色?系|主题|配色|皮肤)?的?(?:[,，、]\s*(?:{_THEME_SURFACES})(?:等等|等)?)?$",
     re.IGNORECASE,
 )
@@ -78,12 +80,18 @@ _RESET_WISH = re.compile(rf"^(?:请(?:你)?|帮我|给我)?\s*(?:{_RESTORE_THEME
                          re.IGNORECASE)
 
 
-def _theme_spec(request: str) -> str | None:
+def _theme_spec(request: str) -> dict[str, str] | None:
     command = strip_address_prefix(request).rstrip("。！？!? .")
     if _RESET_WISH.fullmatch(command):
-        return "default"
+        return {"action": "reset"}
     match = _COLOR_WISH.fullmatch(command)
-    return match["spec"] if match else None
+    if not match:
+        return None
+    primary = theme_color(match["spec"])
+    if match["accent"]:
+        accent = theme_color(match["accent"])
+        return {"color": primary, "accent": accent} if primary and accent else None
+    return {"color": primary} if primary else {"action": "reset"}
 
 
 _PRESENTATION_FILES = {
@@ -123,7 +131,15 @@ def _read_intent(prompt: str) -> tuple[str, str]:
     if slash := re.match(r"^/evolve(?:\s+|$)", header, re.IGNORECASE):
         return "wish", header[slash.end():].strip()
     request = strip_address_prefix(header).replace("\\", "/")
-    if _theme_spec(request) or _THEME_WISH.search(request) or persona_pattern(_EDIT_WISH).search(request):
+    if _theme_spec(request):
+        return "wish", header
+    if _THEME_WISH.search(request):
+        # Let the active model choose the two colors for an open-ended palette request.
+        if (re.search(r"渐变|混搭|搭配|双色|混色|点缀|gradient|accents?", request, re.I)
+                and not re.search(_THEME_STRUCTURE + r"|layout|fonts?|animation", request, re.I)):
+            return "", ""
+        return "wish", header
+    if persona_pattern(_EDIT_WISH).search(request):
         return "wish", header
     return "", ""
 
@@ -168,9 +184,13 @@ class EvolutionBridge:
             return None
         if intent == "wish" and (spec := _theme_spec(goal)):
             try:
-                from scripts.theme_ctl import customize_theme
+                from app.tools import execute_structured_tool
 
-                return await asyncio.to_thread(customize_theme, spec, root_dir=self.repo_root or self_evolve.ROOT_DIR)
+                result = await asyncio.to_thread(
+                    execute_structured_tool, "theme_customize", spec,
+                    data_dir=get_data_dir_for_root(self.repo_root or self_evolve.ROOT_DIR),
+                )
+                return result["output"] if result["ok"] else result["message"]
             except (OSError, ValueError):
                 return "主题配色保存失败。"
         if session.name != "desktop":

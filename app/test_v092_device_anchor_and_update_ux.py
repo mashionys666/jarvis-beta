@@ -138,14 +138,15 @@ class RelayDeviceLimitTests(unittest.TestCase):
 
     def request(self, data_dir, operation, payload):
         path = "/api/diplomat/" + operation
-        raw = canonical_json(payload)
+        from app.relay_test_support import relay_wire
+        raw, decode = relay_wire(self.hub, path, payload, data_dir)
         headers = {"Content-Length": str(len(raw)), **sign_peer_http_request("POST", path, raw, data_dir=data_dir)}
         send = mock.Mock()
         handler = SimpleNamespace(path=path, headers=headers, rfile=io.BytesIO(raw), client_address=("127.0.0.1", 0),
                                   _send_json=send, _verify_token=lambda: False)
         self.assertTrue(self.hub.dispatch(handler, "POST", path))
         send.assert_called_once()
-        return send.call_args.args
+        return decode(*send.call_args.args)
 
     def call(self, data_dir, operation, **fields):
         return self.request(data_dir, operation, {"card": make_peer_card(data_dir=data_dir), **fields})
@@ -219,7 +220,7 @@ class OfflineQuotaDeviceTests(unittest.TestCase):
     def test_shared_quota_follows_the_device_across_slots(self):
         with tempfile.TemporaryDirectory() as temporary:
             guard = OfflineQuotaGuard(Path(temporary))
-            old = {"slot": "old", "device_fp": FP, "daily_offline_limit": 2}
+            old = {"slot": "old", "device_fp": FP, "shared_offline": True, "daily_offline_limit": 2}
             new = {**old, "slot": "new"}
             self.assertEqual(guard.charge(old), (True, ""))
             self.assertEqual(guard.charge(new), (True, ""))
@@ -232,10 +233,10 @@ class OfflineQuotaDeviceTests(unittest.TestCase):
     def test_existing_slot_usage_carries_forward_when_fingerprint_is_learned(self):
         with tempfile.TemporaryDirectory() as temporary:
             guard = OfflineQuotaGuard(Path(temporary))
-            slot = {"slot": "existing", "daily_offline_limit": 1}
+            slot = {"slot": "existing", "shared_offline": True, "daily_offline_limit": 1}
             self.assertTrue(guard.charge(slot)[0])
             self.assertFalse(guard.charge({**slot, "device_fp": FP})[0])
-            self.assertFalse(guard.charge({"slot": "replacement", "daily_offline_limit": 1, "device_fp": FP})[0])
+            self.assertFalse(guard.charge({**slot, "slot": "replacement", "device_fp": FP})[0])
 
 
 _COCKPIT_HARNESS = r"""

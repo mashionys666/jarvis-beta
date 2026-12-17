@@ -90,7 +90,7 @@ def _lerp_hex(c1: str, c2: str, t: float) -> str:
     return f"#{int(r1 + (r2 - r1) * t):02X}{int(g1 + (g2 - g1) * t):02X}{int(b1 + (b2 - b1) * t):02X}"
 
 
-def _build_orb_glow_photo(size: int, mode: str, theme: str | dict = "standard"):
+def _build_orb_glow_photo(size: int, mode: str, theme: str | dict = "standard", *, master=None):
     """Pre-render the glow for the current theme and activity."""
     try:
         from PIL import Image, ImageDraw, ImageFilter, ImageTk
@@ -123,7 +123,7 @@ def _build_orb_glow_photo(size: int, mode: str, theme: str | dict = "standard"):
 
         # Leave rear particles visible outside the glow.
         glow.putalpha(mask)
-        return ImageTk.PhotoImage(glow)
+        return ImageTk.PhotoImage(glow, master=master)
     except Exception:
         return None
 
@@ -406,6 +406,26 @@ def dx_dy_kern(kx, ky, kern):
     )
 
 
+def _load_particle_math():
+    """Tiny element-wise kernels don't need a per-CPU OpenBLAS pool.
+
+    The desktop initializes this layer before starting its workers. Respect an
+    existing user limit and restore the environment before launching any CLI.
+    """
+    import os
+    import sys
+
+    limit = "OPENBLAS_NUM_THREADS"
+    initialize = "numpy" not in sys.modules and limit not in os.environ
+    if initialize:
+        os.environ[limit] = "1"
+    try:
+        import numpy  # noqa: F401
+    finally:
+        if initialize:
+            os.environ.pop(limit, None)
+
+
 class _LayeredParticleOrb:
     """真透明 Win32 UpdateLayeredWindow 粒子星核渲染引擎（内部半分辨率双线性超采 + 零 Tk 重绘闪烁）."""
 
@@ -423,7 +443,7 @@ class _LayeredParticleOrb:
         *,
         theme: str | dict = "standard",
     ) -> None:
-        import numpy as np  # noqa: F401
+        _load_particle_math()
         from PIL import Image, ImageDraw  # noqa: F401
 
         _ensure_win32_sigs()
@@ -473,7 +493,6 @@ class _LayeredParticleOrb:
 
         # 按需分配的缓冲与 GDI 句柄（隐藏即释放）
         self._buf = None
-        self._compact_buffers = False
         self._bg_cached = None
         self._bg_cache_key: tuple[int | float, ...] | None = None
         self._out_bgra = None
@@ -521,23 +540,21 @@ class _LayeredParticleOrb:
         self._hit_color = np.array(bgr(self.THEME["orb_hit"]), dtype=np.float32)
         accent = np.array(bgr(self.THEME["accent"]), dtype=np.float32)
         self._unread_color = accent * 0.72 + accent.mean() * 0.28
+        self._peach = np.array(bgr(self.THEME.get("sunset", self.THEME["accent"])), dtype=np.float32)
+        self._prism = np.array(bgr(self.THEME.get("prism", self.THEME["voice"])), dtype=np.float32)
+        self._tail = np.linspace(0, 1, 166, dtype=np.float32)
         self._bg_cache_key = None
 
-    def _ensure_buffers(self, *, compact=False) -> None:
-        if self._buf is not None and compact == self._compact_buffers:
+    def _ensure_buffers(self) -> None:
+        if self._buf is not None:
             return
-        self._compact_buffers = compact
         import numpy as np
         from PIL import Image, ImageDraw
 
         s = self.size
-        if compact:
-            # Contiguous color planes avoid broadcasting across interleaved pixels.
-            self._buf = np.zeros((4, s, s), dtype=np.float32).transpose(1, 2, 0)
-            self._bg_cached = self._buf.copy(order="K")
-        else:
-            self._buf = np.zeros((s, s, 4), dtype=np.float32)
-            self._bg_cached = np.zeros((s, s, 4), dtype=np.float32)
+        # Share the contiguous color planes across full and compact rendering.
+        self._buf = np.zeros((4, s, s), dtype=np.float32).transpose(1, 2, 0)
+        self._bg_cached = self._buf.copy(order="K")
         self._bg_cache_key = None
         if self._hdc_mem is not None:
             return
@@ -765,17 +782,45 @@ class _LayeredParticleOrb:
         if not np.any(ok):
             return
         colors = bgr_a[ok]
-        if self._compact_buffers:
-            centers = yi[ok] * s + xi[ok]
-            indices = (centers[:, None] + (dy * s + dx)).ravel()
-            for channel in range(4):
-                weights = (colors[:, channel, None] * kflat).ravel()
-                np.add.at(buf[..., channel].ravel(), indices, weights)
-        else:
-            xs = xi[ok, None] + dx[None, :]
-            ys = yi[ok, None] + dy[None, :]
-            w = colors[:, None, :] * kflat[None, :, None]
-            np.add.at(buf, (ys.ravel(), xs.ravel()), w.reshape(-1, 4))
+        centers = yi[ok] * s + xi[ok]
+        indices = (centers[:, None] + (dy * s + dx)).ravel()
+        for channel in range(4):
+            weights = (colors[:, channel, None] * kflat).ravel()
+            np.add.at(buf[..., channel].ravel(), indices, weights)
+
+    def _light_path(self, buf, phase, mode, elapsed, front, hot):
+        """Two foreshortened particle trails. Converge on send, open on first
+        text, and dissipate once on completion. No extra windows or timers."""
+        import numpy as np
+
+        t = self._tail
+        writing = mode == "writing"
+        fade = 1 - min(1.0, elapsed / .78) if mode == "done" else 1.0
+        spread = min(1.0, elapsed / .85)
+        # Stretch the trailing arc after the first clause, keeping its head
+        # on the same trajectory. It dissipates in place after the last one.
+        lift = (.5 - .5*math.cos(spread * math.pi)) if writing else 0
+        theta = phase * .49 - (1.93 + .47*lift) * t
+        radius = .39 + (.055 * (1-spread) ** 3 if mode == "wait" else 0)
+        if mode == "done":
+            radius += .07 * (1-fade)
+        if writing:
+            radius += .045 * math.sin(spread * math.pi)
+        center = self.size * .5
+        for side, hue in ((1, front), (-1, self._prism)):
+            spin = side * .53 + .17 * math.sin(phase * .32)
+            angle = theta + (math.pi if side < 0 else 0)
+            z = np.sin(angle)
+            a = radius * self.size * (1 + .048 * z)
+            x, y = a * np.cos(angle), a * z * (.58 - .19 * lift)
+            u, v = math.cos(spin), math.sin(spin)
+            px, py = center + u*x - v*y, center + v*x + u*y
+            color = np.empty((len(t), 4), dtype=np.float32)
+            color[:, :3] = hue + (hot - hue) * np.maximum(0, 1-t[:, None]*12)
+            color[:, 3] = 1
+            color *= ((1-t)**1.7 * (.74 + .22 * z) * fade)[:, None]
+            self._splat(buf, px, py, color, 0)
+            self._splat(buf, px[:7], py[:7], color[:7] * .73, 2)
 
     def step_particles(self, active: bool) -> None:
         self.model.step_all(
@@ -793,10 +838,11 @@ class _LayeredParticleOrb:
         *,
         compact=None,
         decorate=None,
+        signal=None,
     ) -> None:
         import numpy as np
 
-        self._ensure_buffers(compact=compact is not None)
+        self._ensure_buffers()
         model = self.model
         buf = self._buf
         s = self.size
@@ -827,6 +873,13 @@ class _LayeredParticleOrb:
             ring_scale = 0.5 * (inner_scale + scale)
             scale *= 1.0 + 0.06 * amount
 
+        # Slightly widen the live neural mesh, without clipping the outer particles
+        # or changing the footprint of the pinned orb.
+        presence = 1.0 if compact is None else 1.0 - amount
+        inner_scale *= 1.0 + .25 * presence
+        ring_scale *= 1.0 + .17 * presence
+        core_gain *= 1.0 + .22 * presence
+
         # Quantize the halo so consecutive frames can reuse the same background.
         halo_mix = 0.18 + 0.17 * math.sin(pulse_phase * 1.1)
         cache_key = (int(round(vb * 20.0)), bool(busy), round(halo_mix, 2))
@@ -834,7 +887,7 @@ class _LayeredParticleOrb:
             cache_key = (cache_key[0], round(halo_mix * 40), round(activity * 50),
                          round(core_gain * 40), round(amount * 50), round(compact.unread_tint * 20))
         if self._bg_cache_key != cache_key:
-            glow_boost = 1.0 + 0.25 * activity
+            glow_boost = 1.0 + 0.25 * activity + 0.17 * presence
             bg = self._bg_cached
             halo = (c_halo + (c_mid - c_halo) * halo_mix) * (0.28 * glow_boost)
             core = c_hot * (0.34 * glow_boost * core_gain)
@@ -842,23 +895,17 @@ class _LayeredParticleOrb:
             np.multiply(self._base_glow, 0.34 * glow_boost, out=alpha)
             alpha += self._core_bloom * (0.42 * core_gain)
             # Add the hit disk behind the halo so low-opacity gaps accept mouse input.
-            if compact is None:
-                np.multiply(self._base_glow[..., None], halo, out=bg[..., :3])
-                bg[..., :3] += self._core_bloom[..., None] * core
-                extra_alpha = self._hit_alpha * (1.0 - np.clip(alpha, 0.0, 1.0))
-                bg[..., :3] += extra_alpha[..., None] * self._hit_color
-            else:
-                extra_alpha, scratch = self._tmp_a, self._tmp_m
-                np.clip(alpha, 0.0, 1.0, out=extra_alpha)
-                np.subtract(1.0, extra_alpha, out=extra_alpha)
-                np.multiply(self._hit_alpha, extra_alpha, out=extra_alpha)
-                for channel, (hue, bloom, hit) in enumerate(zip(halo, core, self._hit_color)):
-                    plane = bg[..., channel]
-                    np.multiply(self._base_glow, hue, out=plane)
-                    np.multiply(self._core_bloom, bloom, out=scratch)
-                    plane += scratch
-                    np.multiply(extra_alpha, hit, out=scratch)
-                    plane += scratch
+            extra_alpha, scratch = self._tmp_a, self._tmp_m
+            np.clip(alpha, 0.0, 1.0, out=extra_alpha)
+            np.subtract(1.0, extra_alpha, out=extra_alpha)
+            np.multiply(self._hit_alpha, extra_alpha, out=extra_alpha)
+            for channel, (hue, bloom, hit) in enumerate(zip(halo, core, self._hit_color)):
+                plane = bg[..., channel]
+                np.multiply(self._base_glow, hue, out=plane)
+                np.multiply(self._core_bloom, bloom, out=scratch)
+                plane += scratch
+                np.multiply(extra_alpha, hit, out=scratch)
+                plane += scratch
             alpha += extra_alpha
             self._bg_cache_key = cache_key
         np.copyto(buf, self._bg_cached)
@@ -900,19 +947,23 @@ class _LayeredParticleOrb:
                 wdraw.ellipse((cx - wr, cy - wr, cx + wr, cy + wr), outline=wa, width=1)
 
         w_u8 = np.frombuffer(wimg.tobytes(), dtype=np.uint8).reshape(s, s)
-        if compact is None:
-            nz_y, nz_x = np.nonzero(w_u8)
-            if nz_y.size:
-                wv = w_u8[nz_y, nz_x].astype(np.float32) * (1.0 / 255.0)
-                buf[nz_y, nz_x, :3] += wv[:, None] * c_front
-                buf[nz_y, nz_x, 3] += wv * 0.85
+        pixels = w_u8.ravel()
+        indices = np.flatnonzero(pixels)
+        wv = pixels[indices].astype(np.float32) * (1.0 / 255.0)
+        # Only tint the sparse wire pixels. Keep the gold core and the
+        # established voice/compact palettes independent of the reply effect.
+        if compact is None and vb < 1:
+            tilt = ((indices % s) + (indices // s) - s) * (1.55 / s)
+            mix = np.clip(tilt, 0, .87).astype(np.float32) * (1 - vb)
+            warmth = np.clip(-tilt, 0, .87).astype(np.float32) * (1 - vb)
+            for channel, strength in enumerate(c_front):
+                value = strength + mix * (self._prism[channel] - strength)
+                value += warmth * (self._peach[channel] - strength)
+                buf[..., channel].ravel()[indices] += wv * value * 1.22
+            buf[..., 3].ravel()[indices] += wv
         else:
-            pixels = w_u8.ravel()
-            indices = np.flatnonzero(pixels)
-            wv = pixels[indices].astype(np.float32) * (1.0 / 255.0)
-            for channel, strength in enumerate((*c_front, 0.85)):
-                plane = buf[..., channel].ravel()
-                plane[indices] += wv * strength
+            for channel, strength in enumerate((*c_front, .85)):
+                buf[..., channel].ravel()[indices] += wv * strength
 
         # 3. 贴入中层神经网粒子（按深度调整尺寸和主题渐变）
         net_z = np.clip((nz + 1.0) * 0.5, 0.0, 1.0)
@@ -923,6 +974,18 @@ class _LayeredParticleOrb:
             + np.maximum((net_z[:, None] - 0.75) / 0.25, 0.0) * (c_hot - c_front)
         )
         net_col[:, 3] = 0.20 + net_z * 0.72
+        if signal is not None and signal[1] < .76 and compact is None:
+            # A single wave travels across the actual projected nodes. No
+            # full-frame filter and no animation job once the event has passed.
+            mode, elapsed = signal
+            travel = elapsed / .76
+            distance = np.hypot(nx-cx, ny-cy) / inner_scale
+            crest = (1-travel if mode == "wait" else travel) * 1.36 - .16
+            weight = np.maximum(0, 1 - np.abs(distance-crest) * 4.4)
+            flare = np.empty_like(net_col)
+            flare[:, :3] = self._prism if mode == "writing" else c_hot
+            flare[:, 3] = 1
+            self._splat(buf, nx, ny, flare * (weight * .86)[:, None], 2)
         back_m = net_z < 0.62
         front_m = ~back_m
         if np.any(back_m):
@@ -982,6 +1045,11 @@ class _LayeredParticleOrb:
         da = (0.14 + dnz * 0.68) * tw
         dust_col = np.empty((len(dpx), 4), dtype=np.float32)
         dust_col[:, :3] = c_front + (c_hot - c_front) * dnz[:, None]
+        if compact is None and vb < 1:
+            tint = np.clip((dpx + dpy - s) / (s * .43), 0, 1) * (1 - vb)
+            dust_col[:, :3] += (self._prism - dust_col[:, :3]) * tint[:, None]
+            if signal is not None:
+                self._light_path(buf, pulse_phase, *signal, c_front, c_hot)
         dust_col[:, 3] = da * model._dust_sz
         d_near = dnz > 0.68
         d_far = ~d_near
@@ -992,28 +1060,19 @@ class _LayeredParticleOrb:
 
         # 7. 原生 1:1 预乘 BGRA32 原位转换并提交 Win32 DWM 合成（无缩放模糊）
         alpha = buf[..., 3]
-        if compact is None:
-            np.clip(buf, 0.0, 1.0, out=buf)
-            np.max(buf[..., :3], axis=-1, out=self._tmp_m)
-        else:
-            np.maximum(buf[..., 0], buf[..., 1], out=self._tmp_m)
-            np.maximum(self._tmp_m, buf[..., 2], out=self._tmp_m)
-            np.minimum(self._tmp_m, 1.0, out=self._tmp_m)
+        np.maximum(buf[..., 0], buf[..., 1], out=self._tmp_m)
+        np.maximum(self._tmp_m, buf[..., 2], out=self._tmp_m)
+        np.minimum(self._tmp_m, 1.0, out=self._tmp_m)
         self._tmp_m *= 0.94
         np.maximum(alpha, self._tmp_m, out=alpha)
-        if compact is None:
-            np.minimum(buf[..., :3], alpha[..., None], out=buf[..., :3])
-            buf *= 255.0
-            np.copyto(self._out_bgra, buf, casting="unsafe")
-        else:
-            np.minimum(alpha, 1.0, out=alpha)
-            multiplier = self._compact_fade(s, amount) if amount else 255.0
-            for channel in range(4):
-                plane = buf[..., channel]
-                if channel < 3:
-                    np.minimum(plane, alpha, out=plane)
-                plane *= multiplier
-                np.copyto(self._out_bgra[..., channel], plane, casting="unsafe")
+        np.minimum(alpha, 1.0, out=alpha)
+        multiplier = self._compact_fade(s, amount) if compact is not None and amount else 255.0
+        for channel in range(4):
+            plane = buf[..., channel]
+            if channel < 3:
+                np.minimum(plane, alpha, out=plane)
+            plane *= multiplier
+            np.copyto(self._out_bgra[..., channel], plane, casting="unsafe")
         if decorate is not None:
             decorate(self._out_bgra)
 
@@ -1260,7 +1319,16 @@ class _HudOrbAnimation:
             self._orb_overlay.step_particles(active=active)
         try:
             self._sync_orb_position()
+            signal = None
+            if getattr(getattr(self, "_conversation", None), "motion", False):
+                now = time.monotonic()
+                stream = getattr(self, "_reply_stream", None)
+                if stream:
+                    signal = ("writing" if stream.received else "wait", now - (stream.received or stream.started))
+                elif now - getattr(self, "_reply_flash", 0) < .78:
+                    signal = ("done", now - self._reply_flash)
             self._orb_overlay.render_and_blit(
+                signal=signal,
                 angle_y=self._angle_y,
                 angle_x=self._angle_x,
                 pulse_phase=self._pulse_phase,
@@ -1294,6 +1362,10 @@ class _HudOrbAnimation:
         t_render0 = time.perf_counter()
         self._render_orb_frame(animate=True, active=active)
         render_ms = (time.perf_counter() - t_render0) * 1000.0
+
+        if self._busy:
+            if panel := getattr(self, "_conversation", None):
+                panel.activity(self._pulse_phase)
 
         # 思考态时每 8 帧轻量刷新状态指示点，并在超过 8 秒时温和提示
         if active and self._frame_count % 8 == 0:

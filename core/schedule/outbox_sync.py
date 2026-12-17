@@ -312,6 +312,12 @@ def prebake_upcoming_plans(
             return 0
         _LAST_PREBAKE[base] = check
     try:
+        from core.state_sync import _local_only
+        from core.peer_settings import get_relay_settings
+
+        # A known server address alone is not consent to upload tomorrow's agenda.
+        if _local_only(base) or (client is None and get_relay_settings(base)[1] is not True):
+            return 0
         relay = _client(base, client)
         if relay is None or should_stop():
             return 0
@@ -348,7 +354,10 @@ def prebake_upcoming_plans(
             count += 1
         except PeerRelayError as exc:
             # A timeout or server error can leave a committed item. Hold it until a receipt.
-            if reservation and (exc.status in {400, 401, 403, 404, 413, 429} or (
+            # 426 can also mean a damaged reply to a committed sealed request.
+            # Only a failure before the transport key was set proves no handoff.
+            before_handshake = exc.status == 426 and getattr(relay, "_transport_key", False) is None
+            if reservation and (before_handshake or exc.status in {400, 401, 403, 404, 413, 429} or (
                 exc.status == 409 and str(exc) == "outbox_stale_revision"
             )):
                 try:

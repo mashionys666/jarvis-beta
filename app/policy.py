@@ -41,6 +41,7 @@ from app.brain_config import _find_codex_cmd as find_codex_cmd  # noqa: E402
 from app.router import OrchestraBranch  # noqa: E402
 from app.tool_budget import strip_leaked_tool_markup  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
+from core.paths import installed_state_dir  # noqa: E402
 from core import (  # noqa: E402
     AgentTask,
     ApiWatergate,
@@ -58,7 +59,7 @@ from core import (  # noqa: E402
 )
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
 
-BUTLER_LEDGER_PATH = ROOT_DIR / "memory" / ".api_ledger.db"
+BUTLER_LEDGER_PATH = installed_state_dir(ROOT_DIR) / "memory" / ".api_ledger.db"
 BUTLER_DEFAULT_GEMINI_BUDGET_USD = 28.0
 BUTLER_DEFAULT_OPENAI_BUDGET_USD = 12.0
 

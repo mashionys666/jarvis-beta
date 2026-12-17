@@ -19,7 +19,7 @@ from core import lineage
 from core.addressing import strip_address_prefix
 from core.contracts import ContextFirewall
 from core.i18n import get_lang, normalize_lang
-from core.isolation_guard import Ring0IntegrityGuard
+from core.isolation_guard import ACTION_BOUNDARY_PATHS, Ring0IntegrityGuard
 from core.paths import ROOT_DIR, is_safe_project_workspace as is_safe_project_workspace, safe_project_workspace_dirs
 from core.triage_guard import extract_trusted_project_paths
 
@@ -214,6 +214,7 @@ def _format_attachment_prompt(attachments: list[Path], project_dirs: Sequence[st
 
 
 PROTECTED_CORE_FILES = (
+    *(ROOT_DIR / rel for rel in ACTION_BOUNDARY_PATHS),
     ROOT_DIR / "AGENTS.md",
     ROOT_DIR / "memory" / "rules.md",
     ROOT_DIR / "memory" / "profile.md",
@@ -314,6 +315,7 @@ class _ChannelState:
         self.last_actual_reason: str = ""
         self.last_route: RouteDecision | None = None
         self.last_turn_interrupted = False
+        self.unresolved_action: str | None = None
         self.last_slot = "fast"
         self.topic_seq = 0
         self.last_topic_key = "topic:0"

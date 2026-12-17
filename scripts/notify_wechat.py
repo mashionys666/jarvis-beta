@@ -3,7 +3,7 @@ r"""
 Jarvis OS — 个人微信推送器（企业微信、租户中继与 PushPlus）
 
 消息发送到个人微信聊天列表：
-1. 企业微信自建应用 + 个人微信插件（WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET，支持可选 WECOM_PROXY_URL）
+1. 企业微信自建应用 + 个人微信插件（WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET / WECOM_TO_USER，支持可选 WECOM_PROXY_URL）
    - 适合固定 IP 云服务器；若在 GitHub Actions 动态 IP 下触发 errcode 60020，自动无缝降级到 PushPlus。
 2. PushPlus 推送加（PUSHPLUS_TOKEN）
    - 微信扫码关注公众号获取 Token，可用于动态 IP 环境。
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import os
 import re
@@ -35,8 +36,17 @@ from core.addressing import persona_aliases
 from core.identity import canonical_json, get_agent_display_name
 from core.peer_settings import get_relay_settings
 from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_images, encode_file, encode_image, validate_chunks
+from core.wecom_recipient import recipient_error
 
 WECOM_ORIGIN = "https://qyapi.weixin.qq.com"
+_RECIPIENT_ERROR = "WECOM_CONFIG_ERR: Set one WeCom recipient (WECOM_TO_USER)"
+_cloud_owner = None
+
+
+def bind_cloud_owner(owner):
+    """Pin delivery to the identity verified at service startup, including after dotenv reloads."""
+    global _cloud_owner
+    _cloud_owner = owner
 
 def _strip_rich_tags(body: str) -> str:
     """企业微信纯文本通道：剥离 ==/!!/** 轻量高亮标记，保持纯文本整洁。"""
@@ -89,18 +99,28 @@ def _render_wechat_html(body: str, image_url: str = "", file_url: str = "", file
     )
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_HTTPS = urllib.request.build_opener(_NoRedirect())
+
+
 def _http_json(url: str, payload: dict | None = None, timeout: int = 15, extra_headers: dict[str, str] | None = None) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers: dict[str, str] = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _HTTPS.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
 def _wecom_proxy_headers(api_base: str) -> dict[str, str]:
     """当通过自建云端固定 IP 网关转发企业微信请求时，自动附带鉴权头防公网盗刷。"""
+    if urllib.parse.urlsplit(api_base).scheme != "https":
+        raise ValueError("WECOM_PROXY_URL requires HTTPS")
     if urllib.parse.urlsplit(api_base).hostname == urllib.parse.urlsplit(WECOM_ORIGIN).hostname:
         return {}
     tok = os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()
@@ -125,7 +145,7 @@ def _wecom_upload_media(api_base: str, token: str, media_type: str, file_path: P
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}", **p_hdrs},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with _HTTPS.open(req, timeout=45) as resp:
         res = json.loads(resp.read().decode("utf-8", errors="replace"))
     if res.get("errcode", 0) != 0:
         raise RuntimeError(f"WECOM_UPLOAD_ERR({res.get('errcode')}): {res.get('errmsg', '')}")
@@ -203,19 +223,45 @@ def send_wecom_app(
     corp_id = os.environ.get("WECOM_CORP_ID", "").strip()
     agent_id = os.environ.get("WECOM_AGENT_ID", "").strip()
     secret = os.environ.get("WECOM_SECRET", "").strip()
-    to_user = os.environ.get("WECOM_TO_USER", "@all").strip() or "@all"
-    api_base = os.environ.get("WECOM_PROXY_URL", WECOM_ORIGIN).strip().rstrip("/")
+    to_user = os.environ.get("WECOM_TO_USER", "").strip()
+    if _cloud_owner is not None:
+        from scripts.cloud_vault_runtime import primary_owner
+        try:
+            matched = _cloud_owner and primary_owner(os.environ) == _cloud_owner
+        except ValueError:
+            matched = False
+        if not matched:
+            return False, "Cloud owner changed, restart with verified settings"
+        to_user = _cloud_owner
+    api_base = (os.environ.get("WECOM_PROXY_URL", "").strip() or WECOM_ORIGIN).rstrip("/")
 
     if not (corp_id and agent_id and secret):
         return False, "SKIP_NO_WECOM_CONFIG"
+    if recipient_error(to_user, os.environ.get("WECOM_ALLOW_USER", "")):
+        return False, _RECIPIENT_ERROR
 
     try:
+        if urllib.parse.urlsplit(api_base).scheme != "https":
+            return False, "WECOM_CONFIG_ERR: WECOM_PROXY_URL requires HTTPS"
         p_hdrs = _wecom_proxy_headers(api_base)
         q = urllib.parse.urlencode({"corpid": corp_id, "corpsecret": secret})
-        tok_resp = _http_json(f"{api_base}/cgi-bin/gettoken?{q}", extra_headers=p_hdrs)
+        # This GET cannot have delivered the message. Once a message POST may
+        # have started, a timeout must instead be treated as a lost receipt.
+        try:
+            tok_resp = _http_json(f"{api_base}/cgi-bin/gettoken?{q}", extra_headers=p_hdrs)
+        except urllib.error.HTTPError as exc:
+            if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                return False, "WECOM_TOKEN_ERR: request rejected"
+            return False, "WECOM_PRE_SEND_UNAVAILABLE"
+        except (OSError, http.client.HTTPException, ValueError):
+            return False, "WECOM_PRE_SEND_UNAVAILABLE"
+        if not isinstance(tok_resp, dict):
+            return False, "WECOM_PRE_SEND_UNAVAILABLE"
         if tok_resp.get("errcode") != 0:
-            return False, f"WECOM_TOKEN_ERR({tok_resp.get('errcode')}): {tok_resp.get('errmsg', '')}"
-        token = tok_resp["access_token"]
+            return False, f"WECOM_TOKEN_ERR({tok_resp.get('errcode')})"
+        token = tok_resp.get("access_token")
+        if not isinstance(token, str) or not token.strip():
+            return False, "WECOM_PRE_SEND_UNAVAILABLE"
 
         clean_body = _strip_rich_tags(body).strip()
         # 独立对话中的助手回复直接发送正文。
@@ -234,7 +280,11 @@ def send_wecom_app(
         for chunk in all_chunks:
             msg_payload["text"] = {"content": chunk}
             send_resp = _http_json(f"{api_base}/cgi-bin/message/send?access_token={token}", payload=msg_payload, extra_headers=p_hdrs)
-            if send_resp.get("errcode", 0) != 0:
+            if type(send_resp.get("errcode")) is not int:
+                return False, "UNCERTAIN: malformed WeCom acknowledgment"
+            if send_resp.get("invaliduser") or send_resp.get("unlicenseduser"):
+                return False, "WECOM_SEND_ERR: recipient rejected"
+            if send_resp["errcode"] != 0:
                 return False, f"WECOM_SEND_ERR({send_resp.get('errcode')}): {send_resp.get('errmsg', '')}"
 
         for path in attachments:
@@ -245,7 +295,7 @@ def send_wecom_app(
                 return False, detail
         return True, "WECOM_OK"
     except Exception as exc:
-        return False, f"WECOM_EXC: {exc}"
+        return False, f"WECOM_EXC: {type(exc).__name__}"
 
 
 def send_pushplus(
@@ -281,7 +331,9 @@ def send_pushplus(
                 "template": "html",
             },
         )
-        if resp.get("code") == 200:
+        if not isinstance(resp, dict) or type(resp.get("code")) is not int:
+            return False, "UNCERTAIN: malformed PushPlus acknowledgment"
+        if resp["code"] == 200:
             return True, "PUSHPLUS_OK"
         return False, f"PUSHPLUS_ERR({resp.get('code')}): {resp.get('msg', '')}"
     except Exception as exc:
@@ -387,17 +439,19 @@ def send_wechat(
     errors: list[str] = []
 
     recipient = os.environ.get("WECOM_TO_USER", "").strip()
-    direct_recipient = not single_recipient or (
-        recipient.casefold() != "@all" and bool(re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", recipient))
-    )
+    direct_recipient = _cloud_owner is not None or not recipient_error(recipient, os.environ.get("WECOM_ALLOW_USER", ""))
     if direct_recipient:
         ok, msg = send_wecom_app(title, body, image_path=image_path, file_path=file_path)
         if ok:
             return True, msg
+        if single_recipient and msg != "SKIP_NO_WECOM_CONFIG":
+            return False, msg
         if msg != "SKIP_NO_WECOM_CONFIG":
             errors.append(msg)
 
     primary_configured = all(os.environ.get(key, "").strip() for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET"))
+    if primary_configured and not direct_recipient:
+        errors.append(_RECIPIENT_ERROR)
     proxy = os.environ.get("WECOM_PROXY_URL", WECOM_ORIGIN).strip() or WECOM_ORIGIN
     try:
         proxy_requires_token = urllib.parse.urlsplit(proxy).hostname != urllib.parse.urlsplit(WECOM_ORIGIN).hostname
@@ -407,6 +461,8 @@ def send_wechat(
         ok, detail = _send_tenant_push(title, body, image_path=image_path, file_path=file_path)
         if ok:
             return True, detail
+        if detail and single_recipient:
+            return False, detail
         if detail:
             errors.append(detail)
 
@@ -415,6 +471,10 @@ def send_wechat(
         suffix = f" (降级自: {errors[0]})" if errors else ""
         return True, msg2 + suffix
     if msg2 != "SKIP_NO_PUSHPLUS_CONFIG":
+        if single_recipient:
+            # A configuration warning for an unused channel cannot tell us
+            # whether PushPlus accepted this request.
+            return False, msg2
         errors.append(msg2)
 
     if not errors:

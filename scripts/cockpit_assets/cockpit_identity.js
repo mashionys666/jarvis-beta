@@ -4,14 +4,14 @@ const IDENTITY_COPY = {
     tenant:'启用独立企业微信桥接', save:'保存', saved:'已保存身份与互联设置', peers:'可信管家',
     alias:'让对方看到的称呼（选填）', create:'生成配对码', code:'六位配对码', claim:'确认配对',
     paired:'配对成功', waiting:'配对码五分钟内有效', expired:'配对码已过期', empty:'还没有已配对的管家',
-    remove:'移除', loading:'正在读取本机身份', relayHint:'http://<服务器IP>:18443',
+    remove:'移除', loading:'正在读取本机身份', relayHint:'https://relay.example.org',
   },
   en: {
     identity:'Butler identity', name:'Butler name', owner:'Owner title', id:'Instance ID', key:'Public key', relay:'Relay origin',
     tenant:'Enable the dedicated WeCom bridge', save:'Save', saved:'Identity and peer settings saved', peers:'Trusted peers',
     alias:'Your name as shown to peers (optional)', create:'Create code', code:'Six-digit pairing code', claim:'Pair',
     paired:'Peer paired', waiting:'This code expires in five minutes', expired:'This code has expired', empty:'No paired peers yet',
-    remove:'Remove', loading:'Loading local identity', relayHint:'http://<server-ip>:18443',
+    remove:'Remove', loading:'Loading local identity', relayHint:'https://relay.example.org',
   },
 };
 
@@ -102,8 +102,194 @@ function setIdentityPanelVisible(panel, visible) {
   panel.style.display = visible ? '' : 'none';
 }
 
-function mountHostSlots(panel) {
-  const t = key => uiT(`member_slots.${key}`);
+function mountRelayPinControls(panel, address, onPinned) {
+  const t = (key, values) => uiT(`relay_pin.${key}`, values);
+  let revision = 0;
+  let savedUrl = '';
+
+  function draw(url, publicKey, current) {
+    const pinned = Boolean(publicKey);
+    const summary = identityElement('summary', 'd-name', t(pinned ? 'ready' : 'title'));
+    const form = identityElement('form', '');
+    const label = identityElement('label', 'cfg-lbl', url);
+    const field = identityElement('textarea', 'cfg-inp mono');
+    field.setAttribute('aria-label', t('title'));
+    field.rows = 3;
+    field.spellcheck = false;
+    field.autocomplete = 'off';
+    field.readOnly = pinned;
+    field.value = publicKey || '';
+    label.append(field);
+    const button = identityElement('button', pinned ? 'cbtn' : 'cbtn pri', t(pinned ? 'copy' : 'pin'));
+    button.type = 'submit';
+    const status = identityElement('p', 'cfg-lbl', t(pinned ? 'help_host' : 'help_member'));
+    status.setAttribute('role', 'status');
+    form.append(label, status, button);
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (current !== revision || address.value !== url || button.disabled || !panel.isConnected) return;
+      if (pinned) {
+        return identityAction(button, async () => {
+          try {
+            await navigator.clipboard.writeText(publicKey);
+          } catch (_) {
+            field.focus();
+            field.select();
+            if (!document.execCommand('copy')) throw new Error(t('copy_failed'));
+          }
+          showCfgToast(t('copied'));
+        });
+      }
+      const key = field.value.trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(key)) {
+        status.textContent = t('invalid_pin');
+        field.focus();
+        return;
+      }
+      if (!window.confirm(t('confirm', { url, key }))) return;
+      return identityAction(button, () => refresh(url, key));
+    };
+    panel.replaceChildren(summary, form);
+    panel.open = !pinned;
+  }
+
+  async function refresh(url, key = null) {
+    const current = ++revision;
+    savedUrl = url;
+    panel.replaceChildren();
+    setIdentityPanelVisible(panel, false);
+    if (!url || !panel.isConnected || address.value !== url) return;
+    const request = key
+      ? { action: 'pin', relay_url: url, verified_public: key, confirm: true }
+      : { action: 'status', relay_url: url };
+    try {
+      const { ok, data } = await apiCall('/api/identity/relay-pin', 'POST', request);
+      if (current !== revision || !panel.isConnected || address.value !== url) return;
+      if (!ok && key) {
+        showCfgToast(t(['invalid_pin', 'already_pinned', 'address_changed'].includes(data.error)
+          ? data.error : 'unavailable'), false);
+        return refresh(url);
+      }
+      if (!ok || data.relay_url !== url || (key && data.public !== key)) throw new Error();
+      draw(url, data.public, current);
+      setIdentityPanelVisible(panel, true);
+      if (key) {
+        showCfgToast(t('saved'));
+        onPinned();
+      }
+    } catch (_) {
+      if (current !== revision || !panel.isConnected) return;
+      panel.replaceChildren(identityElement('summary', 'cfg-lbl', t('unavailable')));
+      setIdentityPanelVisible(panel, true);
+    }
+  }
+
+  address.addEventListener('input', () => { void refresh(savedUrl); });
+  return refresh;
+}
+
+function mountVaultControls(panel) {
+  const t = (key, values) => uiT(`cloud_vault.${key}`, values);
+  let revision = 0;
+  let busy = false;
+
+  function drawVault(vault) {
+    const row = identityElement('div', 'cfg-row cfg-setting-item');
+    const label = identityElement('div', 'cfg-setting-label');
+    label.append(identityElement('strong', 'd-name mono', vault.slot),
+      identityElement('span', vault.status === 'active' ? 'tag ok' : 'tag warn', t(vault.status)));
+    const stamp = vault.updated_at
+      ? t('updated', { time: new Date(vault.updated_at * 1000).toLocaleString(CUR_LANG) })
+      : t('never');
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let size = vault.bytes, unit = 0;
+    while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+    const amount = size.toLocaleString(CUR_LANG, { maximumFractionDigits: 1 });
+    const metadata = identityElement('span', 'cfg-inline-status', `${amount} ${units[unit]} · ${stamp}`);
+    metadata.title = `${vault.bytes.toLocaleString(CUR_LANG)} B`;
+    row.append(label, metadata);
+    return row;
+  }
+
+  function draw(data, error) {
+    panel.replaceChildren();
+    const header = identityElement('div', 'cfg-row');
+    const title = identityElement('div', 'cfg-setting-label');
+    title.append(identityElement('h2', 'd-name', t('title')));
+    const reload = identityElement('button', 'cbtn', uiT('member_slots.refresh'));
+    reload.type = 'button';
+    reload.onclick = () => update('status');
+    header.append(title, reload);
+    panel.append(header);
+    if (error) {
+      const message = identityElement('p', 'cfg-lbl', t(error));
+      message.setAttribute('role', 'status');
+      panel.append(message);
+      return;
+    }
+    const toggle = identityElement('button', data.enabled ? 'cbtn ok' : 'cbtn', t(data.enabled ? 'on' : 'off'));
+    toggle.type = 'button';
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', t('title'));
+    toggle.setAttribute('aria-checked', String(data.enabled));
+    toggle.onclick = () => update(data.enabled ? 'disable' : 'enable');
+    title.append(toggle);
+    if (data.local_only) {
+      const notice = identityElement('p', 'cfg-lbl', t('local_only'));
+      notice.setAttribute('role', 'status');
+      panel.append(notice);
+    }
+    const actions = identityElement('div', 'cfg-row');
+    const clear = identityElement('button', 'cbtn danger', t('clear'));
+    clear.type = 'button';
+    clear.onclick = () => {
+      if (window.confirm(t('confirm'))) return update('clear');
+    };
+    actions.append(identityElement('span', 'cfg-inline-status', t('retention', { days: data.retention_days })), clear);
+    panel.append(identityElement('p', 'cfg-lbl', t('hint')), actions,
+      identityElement('h3', 'd-name', t('members')));
+    for (const vault of data.vaults) panel.append(drawVault(vault));
+    if (!data.vaults.length) panel.append(identityElement('p', 'cfg-lbl', t('empty')));
+  }
+
+  function hide() {
+    ++revision;
+    busy = false;
+    setIdentityPanelVisible(panel, false);
+    panel.replaceChildren();
+  }
+
+  async function update(action) {
+    if (busy || !panel.isConnected) return;
+    busy = true;
+    const current = ++revision;
+    for (const button of panel.querySelectorAll('button')) button.disabled = true;
+    const body = action === 'clear' ? { action, confirm: true } : { action };
+    try {
+      const { ok, status, data } = await apiCall('/api/identity/vault', 'POST', body);
+      if (current !== revision || !panel.isConnected) return;
+      if (status === 403) return hide();
+      if (!ok) draw(null, status === 426 ? 'upgrade' : 'unavailable');
+      else {
+        draw(data);
+        if (action === 'clear') showCfgToast(t('cleared'));
+      }
+      setIdentityPanelVisible(panel, true);
+    } catch (_) {
+      if (current === revision && panel.isConnected) {
+        draw(null, 'unavailable');
+        setIdentityPanelVisible(panel, true);
+      }
+    } finally {
+      if (current === revision) busy = false;
+    }
+  }
+
+  return isHost => isHost ? update('status') : hide();
+}
+
+function mountHostSlots(panel, refreshVault) {
+  const t = (key, values) => uiT(`member_slots.${key}`, values);
   let relayUrl = '';
   let revision = 0;
 
@@ -116,48 +302,64 @@ function mountHostSlots(panel) {
       identityElement('span', slot.online ? 'tag ok' : 'tag dim', t(slot.online ? 'online' : 'offline')),
       identityElement('span', slot.paused ? 'tag warn' : 'tag blue', t(slot.paused ? 'paused' : 'active'))
     );
-    const byok = identityElement('p', 'cfg-lbl', t(slot.has_offline_api_key ? 'byok_yes' : 'byok_no'));
+    const supported = typeof slot.shared_offline === 'boolean' && Boolean(slot.binding_id);
+    const shared = supported && slot.shared_offline;
+    const badge = !supported ? 'upgrade' : slot.has_offline_api_key ? 'byok_yes' : shared ? 'sharing' : 'byok_no';
+    const byok = identityElement('p', 'cfg-lbl', t(badge, { limit: slot.daily_offline_limit }));
     const controls = identityElement('div', 'cfg-row');
     const label = identityElement('label', 'cfg-lbl', t('quota_label'));
     const limit = identityElement('input', 'cfg-inp');
     Object.assign(limit, {
-      type: 'number', name: 'daily_offline_limit', min: '0', max: '500', step: '1', required: true, value: slot.daily_offline_limit
+      type: 'number', name: 'daily_offline_limit', min: '1', max: '500', step: '1', required: true,
+      value: shared ? slot.daily_offline_limit : '', placeholder: '1–500'
     });
     label.append(limit);
-    const save = identityElement('button', 'cbtn pri', t('save'));
+    const save = identityElement('button', 'cbtn pri', t(shared ? 'save' : 'grant'));
     save.type = 'submit';
+    const revoke = identityElement('button', 'cbtn danger', t('revoke'));
+    revoke.type = 'button';
     const pause = identityElement('button', 'cbtn', t(slot.paused ? 'resume_btn' : 'pause_btn'));
     pause.type = 'button';
     const actions = identityElement('div', 'cfg-row');
-    actions.append(save, pause);
-    controls.append(label, actions);
+    const canGrant = supported && !slot.has_offline_api_key && !slot.paused;
+    if (canGrant) {
+      controls.append(label);
+      actions.append(save);
+    }
+    if (shared) actions.append(revoke);
+    actions.append(pause);
+    controls.append(actions);
     row.append(name, byok, controls);
 
     async function update(policy) {
       const url = relayUrl;
-      save.disabled = pause.disabled = limit.disabled = true;
+      save.disabled = revoke.disabled = pause.disabled = limit.disabled = true;
       try {
-        const result = await identityRequest('slots/policy', { slot: slot.slot, ...policy });
+        const binding = supported ? { binding_id: slot.binding_id } : {};
+        const result = await identityRequest('slots/policy', { slot: slot.slot, ...binding, ...policy });
         if (!panel.isConnected || url !== relayUrl) return;
         showCfgToast(t('saved'));
         if (row.isConnected) {
           ++revision;
-          const updated = drawSlot(result.slot);
-          if ('paused' in policy) updated.elements.daily_offline_limit.value = limit.value;
-          row.replaceWith(updated);
+          row.replaceWith(drawSlot(result.slot));
         } else {
           await refresh(url);
         }
       } catch (error) {
         if (row.isConnected) showCfgToast(error.message, false);
       } finally {
-        save.disabled = pause.disabled = limit.disabled = false;
+        save.disabled = revoke.disabled = pause.disabled = limit.disabled = false;
       }
     }
     row.onsubmit = event => {
       event.preventDefault();
-      void update({ daily_offline_limit: limit.valueAsNumber });
+      if (!canGrant || save.disabled || !limit.checkValidity()) return;
+      const daily = limit.valueAsNumber;
+      if (window.confirm(t('confirm', { name: slot.agent_name, slot: slot.slot, limit: daily }))) {
+        return update({ shared_offline: true, daily_offline_limit: daily });
+      }
     };
+    revoke.onclick = () => update({ shared_offline: false, daily_offline_limit: 0 });
     pause.onclick = () => update({ paused: !slot.paused });
     return row;
   }
@@ -165,6 +367,7 @@ function mountHostSlots(panel) {
   async function refresh(url) {
     const current = ++revision;
     if (url !== relayUrl || !url) {
+      refreshVault(false);
       setIdentityPanelVisible(panel, false);
       panel.replaceChildren();
     }
@@ -174,6 +377,7 @@ function mountHostSlots(panel) {
       const result = await identityRequest('slots/list', {});
       if (current !== revision || !panel.isConnected) return;
       panel.replaceChildren();
+      void refreshVault(result.is_host === true);
       setIdentityPanelVisible(panel, result.is_host === true);
       if (result.is_host !== true) return;
       const header = identityElement('div', 'cfg-row');
@@ -190,7 +394,10 @@ function mountHostSlots(panel) {
         panel.append(identityElement('p', 'cfg-lbl', t('empty')));
       }
     } catch (error) {
-      if (current === revision && panel.isConnected) showCfgToast(error.message, false);
+      if (current === revision && panel.isConnected) {
+        refreshVault(false);
+        showCfgToast(error.message, false);
+      }
     }
   }
 
@@ -217,7 +424,9 @@ function mountSelfOffline(panel) {
       showStatus(t('unbound'));
       return;
     }
-    showStatus((result.has_offline_api_key ? t('status_byok') : t('status_shared', { limit: result.daily_offline_limit }))
+    const statusKey = typeof result.shared_offline !== 'boolean' ? 'upgrade'
+      : result.has_offline_api_key ? 'status_byok' : result.shared_offline ? 'status_shared' : 'status_local';
+    showStatus(t(statusKey, { limit: result.daily_offline_limit })
       + (result.paused ? t('status_paused') : ''));
 
     const form = identityElement('form', '');
@@ -238,7 +447,7 @@ function mountSelfOffline(panel) {
       type: 'text', name: 'offline_base_url', maxLength: 256, value: result.offline_base_url || '', placeholder: 'https://api.deepseek.com/v1'
     });
     const model = field(t('model'), {
-      type: 'text', name: 'offline_model', maxLength: 128, value: result.offline_model || '', placeholder: 'deepseek-chat'
+      type: 'text', name: 'offline_model', maxLength: 128, value: result.offline_model || '', placeholder: 'deepseek-flash'
     });
     const actions = identityElement('div', 'cfg-row');
     const save = identityElement('button', 'cbtn pri', t('save'));
@@ -267,6 +476,11 @@ function mountSelfOffline(panel) {
     }
     form.onsubmit = event => {
       event.preventDefault();
+      if (!key.value.trim() && baseUrl.value.trim() !== (result.offline_base_url || '')) {
+        showCfgToast(t('reenter'), false);
+        key.focus();
+        return;
+      }
       void update({ offline_api_key: key.value, offline_base_url: baseUrl.value, offline_model: model.value }, 'saved');
     };
     clear.onclick = () => update({ clear: true }, 'cleared');
@@ -465,10 +679,13 @@ async function renderIdentityTab() {
         </form>
       </div>
     </div>
+    <details class="cfg-card" data-relay-pin hidden></details>
     <details class="cfg-card" data-wecom-wizard></details>
+    <div class="cfg-card" data-host-vault hidden style="display:none; margin-top:10px"></div>
     <div class="cfg-card" data-host-slots hidden style="display:none; margin-top:10px"></div>
     <div class="cfg-card" data-self-offline hidden style="display:none; margin-top:10px"></div>`;
-  const refreshHostSlots = mountHostSlots(section.querySelector('[data-host-slots]'));
+  const refreshVault = mountVaultControls(section.querySelector('[data-host-vault]'));
+  const refreshHostSlots = mountHostSlots(section.querySelector('[data-host-slots]'), refreshVault);
   const refreshSelfOffline = mountSelfOffline(section.querySelector('[data-self-offline]'));
   const refreshWizard = mountFamilyWeComWizard(section.querySelector('[data-wecom-wizard]'), state.peers,
     () => void refreshHostSlots(state.relay_url));
@@ -481,6 +698,11 @@ async function renderIdentityTab() {
   const profile = section.querySelector('form[data-peer-profile]');
   const bridge = profile.elements.tenant_bridge_enabled;
   const updateSelfOffline = () => refreshSelfOffline(Boolean(state.relay_url) && bridge.checked);
+  const refreshPin = mountRelayPinControls(section.querySelector('[data-relay-pin]'), profile.elements.relay_url, () => {
+    void refreshHostSlots(state.relay_url);
+    void updateSelfOffline();
+  });
+  void refreshPin(state.relay_url);
   bridge.onchange = updateSelfOffline;
   void refreshHostSlots(state.relay_url);
   void updateSelfOffline();
@@ -498,6 +720,7 @@ async function renderIdentityTab() {
     const bridgeChanged = state.tenant_bridge_enabled !== saved.state.tenant_bridge_enabled;
     state.relay_url = saved.state.relay_url;
     state.tenant_bridge_enabled = saved.state.tenant_bridge_enabled;
+    void refreshPin(state.relay_url);
     if (relayChanged) void refreshHostSlots(state.relay_url);
     if (relayChanged || bridgeChanged) void updateSelfOffline();
     refreshWizard(state.peers, relayChanged);

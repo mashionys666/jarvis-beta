@@ -13,6 +13,7 @@ from tkinter import font as tkfont
 from unicodedata import combining, east_asian_width
 
 from app.config import load_dotenv, preview_reply, reply_blocks
+from app.hud_history import BubbleRow, ChatScrolling, fit_last_line, reading_anchor
 from app.hud_motion import GRID, HudAnimation, mix_color
 from core.bg_tasks import drain_bg_notifications
 from core.i18n import format_text, get_lang, normalize_lang, t as _i18n_t
@@ -28,12 +29,14 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "send": "发送 ↵",
         "act_new": "新话题",
         "act_deck": "总览",
-        "welcome": "欢迎，{owner_title}。我还没有连接 AI 服务。\n打开总览舱，接好大脑，我们就能开始对话了。",
-        "connect_brain": "⚡ 打开总览舱 · 1 分钟点亮大脑",
+        "welcome": "欢迎，{owner_title}。我还没有连接 AI 服务。\n连接订阅账号或填入 API 密钥，就可以开始对话。",
+        "conversation": "对话",
+        "fold_chat": "收起",
+        "connect_brain": "连接订阅账号或 API",
         "act_bb": "黑匣子",
         "act_hide": "后台挂起",
         "act_quit": "退出 ×",
-        "status_default": "AUTO · 在线",
+        "status_default": "AUTO · 已配置",
         "status_unconfigured": "待接入",
         "copy_selected": "复制选中内容",
         "copy_message": "复制整条内容",
@@ -90,11 +93,13 @@ HUD_TEXTS: dict[str, dict[str, str]] = {
         "act_new": "New Topic",
         "act_deck": "Cockpit",
         "welcome": "Welcome, {owner_title}. I haven’t connected to an AI provider yet.\nOpen the Cockpit to connect one, and we can begin.",
-        "connect_brain": "⚡ Open Cockpit · Connect your AI in 1 minute",
+        "conversation": "Chat",
+        "fold_chat": "Fold",
+        "connect_brain": "Connect an account or API",
         "act_bb": "Blackbox",
         "act_hide": "Hide",
         "act_quit": "Quit ×",
-        "status_default": "AUTO · Online",
+        "status_default": "AUTO · Configured",
         "status_unconfigured": "Awaiting setup",
         "copy_selected": "Copy selection",
         "copy_message": "Copy entire message",
@@ -572,7 +577,7 @@ class ChatBubble:
     def has_reader(self) -> bool:
         if self.role != "jarvis":
             return False
-        if self.images:
+        if self.images or len(self.reader_text) > 4096:
             return True
         from core.render.study_reader import needs_study_reader
 
@@ -584,10 +589,20 @@ class ChatBubble:
 
     @property
     def display_text(self) -> str:
-        return preview_reply(self.text) if self.collapsible and not self.expanded else self.text
+        # The preview is capped at 650 characters. Leave space for lookahead
+        # and CRLF, without scanning a growing transcript on every update.
+        return preview_reply(self.text[:1024]) if self.collapsible and not self.expanded else self.text
+
+    def layout_key(self) -> tuple:
+        # A collapsed long reply can grow without changing the visible text.
+        # Reader and copy actions consult the live bubble, including its tail.
+        stable_preview = (self.role == "jarvis" and not self.expanded and len(self.text) > 1024
+                          and len(self.reader_text) > 4096)
+        content = (self.text[:1024],) if stable_preview else (self.text, self.raw_markdown)
+        return self.role, content, self.meta, self.expanded, self.images
 
 
-class _HudChatWidgets:
+class _HudChatWidgets(ChatScrolling):
     """Render the HUD controls and scrolling chat bubbles."""
 
     def _draw_ctrl_pill(self) -> None:
@@ -670,27 +685,45 @@ class _HudChatWidgets:
     def _on_input_modified(self, _event: tk.Event) -> None:
         if self.input_text.edit_modified():
             self.input_text.edit_modified(False)
-            self._sync_input_height()
+            self._schedule_input_height()
+
+    def _schedule_input_height(self):
+        # Text modifications and resize notifications often arrive in the same Tk turn.
+        if not getattr(self, "_input_measure_job", None):
+            self._input_measure_job = self.input_text.after_idle(self._sync_input_height)
 
     def _sync_input_height(self, force: bool = False) -> None:
-        display_lines = None if self._placeholder_active else self.input_text.count("1.0", "end", "displaylines")
-        target_lines = max(1, min(4, display_lines[0] if display_lines else 1))
-
+        entry = self.input_text
+        if getattr(self, "_input_measure_job", None):
+            entry.after_cancel(self._input_measure_job)
+            self._input_measure_job = None
+        if self._placeholder_active:
+            target_lines = 1
+        else:
+            # Limit work to the first screenful, even on pasted multi-page documents.
+            end = entry.index("1.0 + 4 display lines")
+            lines = entry.count("1.0", end, "displaylines")
+            target_lines = max(1, min(4, lines[0] if lines else 1))
+            if getattr(self, "_startup_mode", "") == "recover" and entry.compare("end-1c", ">", "1.0"):
+                self._dismiss_startup_actions()
         if force or target_lines != self._input_lines:
             self._input_lines = target_lines
-            self.input_text.configure(height=target_lines)
-            self.dock_inner.update_idletasks()
-            self._dock_height = max(58, self.dock_inner.winfo_reqheight() + 22)
+            entry.configure(height=target_lines)
+            # Avoid recursively processing all pending widget work during a keystroke.
+            self._dock_height = (max(entry.winfo_reqheight() + 4, self.prompt_glyph.winfo_reqheight())
+                                 + self._input_buttons.winfo_reqheight() + 36)
             self.dock_canvas.configure(height=self._dock_height)
             self._draw_input_dock()
         if not self._placeholder_active:
-            self.input_text.see("insert")
+            entry.see("insert")
 
     def _on_progress(self, text: str) -> None:
-        if self._busy:
+        if self._busy and self._reply_stream is not None:
             self._slow_hint_shown = True
             self._status_text = text
             self._draw_status_badge()
+            if self._reply_stream.preview is not None:
+                return
             if not self._bubbles or self._bubbles[-1].role != "thinking" or self._bubbles[-1].text != text:
                 self._add_bubble("thinking", text, "")
 
@@ -766,7 +799,7 @@ class _HudChatWidgets:
             self._retheme(self._theme_name)
 
     @staticmethod
-    def _bind_readonly_bubble(widget: tk.Text, text: str, lang: str) -> None:
+    def _bind_readonly_bubble(widget: tk.Text, bubble: ChatBubble, lang: str) -> None:
         def copy(value: str) -> None:
             widget.clipboard_clear()
             widget.clipboard_append(value)
@@ -790,7 +823,7 @@ class _HudChatWidgets:
 
         menu = tk.Menu(widget, tearoff=False)
         menu.add_command(label=hud_text("copy_selected", lang), command=copy_selected)
-        menu.add_command(label=hud_text("copy_message", lang), command=lambda: copy(text))
+        menu.add_command(label=hud_text("copy_message", lang), command=lambda: copy(bubble.reader_text))
 
         def open_menu(event: tk.Event) -> str:
             menu.entryconfigure(0, state="normal" if widget.tag_ranges("sel") else "disabled")
@@ -851,10 +884,13 @@ class _HudChatWidgets:
             return
         size = (int(event.width), int(event.height))
         if size != self._last_chat_size:
-            self._render_bubbles()
+            old_height = self._last_chat_size[1]
+            end = getattr(self, "_chat_content_height", 0)
+            following = end <= self.chat_canvas.canvasy(0) + old_height + 1
+            self._render_bubbles(scroll_to_bottom=following)
 
     def _render_bubbles(self, scroll_to_bottom: bool = False, _relayout_attempt: int = 0) -> None:
-        if self._rendering_bubbles:
+        if self._rendering_bubbles or getattr(self, "_quitting", False):
             return
         self._rendering_bubbles = True
         try:
@@ -865,46 +901,65 @@ class _HudChatWidgets:
     def _render_bubbles_impl(self, scroll_to_bottom: bool = False, _relayout_attempt: int = 0) -> None:
         self._cancel_bubble_relayout()
         c = self.chat_canvas
-        old_top = c.canvasy(0)
-        for w in self._bubble_widgets:
-            try:
-                w.destroy()
-            except Exception:
-                pass
-        self._bubble_widgets.clear()
-        self._thinking_widget = None
-        c.delete("all")
-
         # 窗口尚未完成首次映射时先延后到映射后重排，避免 1px 宽度导致逐字折行撑爆气泡
         if not c.winfo_ismapped() or c.winfo_width() < 100:
             if _relayout_attempt < 5 and self._visible:
                 self._bubble_relayout_job = self.root.after(
                     50,
                     lambda sb=scroll_to_bottom, att=_relayout_attempt + 1: (
-                        self._visible and self._render_bubbles(scroll_to_bottom=sb, _relayout_attempt=att)
+                        self._visible and self._render_bubbles(scroll_to_bottom=sb and self._chat_following(),
+                                                              _relayout_attempt=att)
                     ),
                 )
             return
 
         t = self.THEME
-        cw = max(380, c.winfo_width())
-        ch = max(220, c.winfo_height())
+        cw, ch = c.winfo_width(), c.winfo_height()
+        old_top = max(0, int(c.canvasy(0)))
+        if getattr(self, "_history_canvas", None) is not c:
+            self._history_canvas, self._chat_rows = c, {}
+            self._latest_button = None
+            self._bind_history_keys(c)
+        previous = self._chat_rows
+        layout = cw, self._ui_lang, t.copy()
+        live = getattr(getattr(self, "_reply_stream", None), "preview", None)
+        bubbles = self._bubbles
+        if live is not None:
+            bubbles = [b for b in bubbles if b.role != "thinking"]
+            question = self._reply_stream.question
+            index = next((i + 1 for i, b in enumerate(bubbles) if b is question), len(bubbles))
+            bubbles.insert(index, live)
+        snapshots = {id(b): (layout, "live" if b is live else b.layout_key()) for b in bubbles}
+        anchor = reading_anchor(previous, snapshots, old_top)
+        kept = {}
+        self._chat_strips = []
+        for key, row in previous.items():
+            if row.snapshot == snapshots.get(key) and not _relayout_attempt:
+                kept[key] = row
+            else:
+                c.delete(row.tag)
+                for widget in row.widgets:
+                    widget.destroy()
+        self._thinking_widget = None
+        self._bubble_widgets.clear()
         self._last_chat_size = (int(c.winfo_width()), int(c.winfo_height()))
         # 将临时测高窗口放在当前可见视口顶部，防止长对话滚动后 (0, 0) 离屏导致 winfo_width()==1 反复重排
         vis_y = max(0, int(c.canvasy(0)))
 
-        max_text_w = int(cw * 0.84)
+        max_text_w = min(int(cw * .9), cw - 48)
         pad_x = 2 * GRID
         pad_y = GRID
-        footer_h = 22
-        table_font = tkfont.Font(root=c, family="Consolas", size=9)
-        table_cell_width = max(1, table_font.measure("0" * 10) / 10)
+        footer_h = 28
+        table_cell_width = None
 
         # 第一遍：构造只读 Text 并强制同步折行测算真实像素高度（彻底杜绝长回复截断）
-        measured: list[tuple[ChatBubble, tk.Text, int, int, int, int, bool]] = []
-        total_h = 12
+        pending = []
+        measured = {}
+        total_h = 12 + sum(row.height + 12 for row in kept.values())
         needs_relayout = False
-        for b in self._bubbles:
+        for b in bubbles:
+            if id(b) in kept:
+                continue
             is_user = b.role == "user"
             is_err = b.role == "error"
             is_think = b.role == "thinking"
@@ -917,14 +972,16 @@ class _HudChatWidgets:
 
             # 估算水平气泡宽（为粗体/行内代码留足横向余量）
             display_text = b.display_text
-            plain_probe = display_text.replace("**", "").replace("`", "")
-            tmp_id = c.create_text(0, 0, text=plain_probe, font=("Microsoft YaHei UI", 10), width=max_text_w, anchor="nw")
-            bbox = c.bbox(tmp_id)
-            c.delete(tmp_id)
-            est_w = (bbox[2] - bbox[0]) if bbox else 120
-            est_h = (bbox[3] - bbox[1]) if bbox else 24
             has_reader = b.has_reader
-            tw = max_text_w if has_reader else max(110, min(max_text_w, est_w + 26))
+            tw, est_h = max_text_w, 24
+            if b is not live and not has_reader and len(display_text) < 1024:
+                plain_probe = display_text.replace("**", "").replace("`", "")
+                tmp_id = c.create_text(0, 0, text=plain_probe, font=("Microsoft YaHei UI", 10), width=max_text_w, anchor="nw")
+                bbox = c.bbox(tmp_id)
+                c.delete(tmp_id)
+                if bbox:
+                    tw = min(max_text_w, max(110, bbox[2] - bbox[0] + 26))
+                    est_h = bbox[3] - bbox[1]
 
             txt_w = tk.Text(
                 c,
@@ -937,8 +994,8 @@ class _HudChatWidgets:
                 highlightthickness=0,
                 wrap="char",
                 spacing1=2,
-                spacing2=3,
-                spacing3=2,
+                spacing2=6,
+                spacing3=4,
                 font=("Microsoft YaHei UI", 10),
                 cursor="xterm",
                 exportselection=True,
@@ -958,41 +1015,79 @@ class _HudChatWidgets:
             if is_user or is_err or is_think:
                 txt_w.insert("1.0", display_text)
             else:
+                if "|" in display_text and table_cell_width is None:
+                    table_font = tkfont.Font(root=c, family="Consolas", size=9)
+                    table_cell_width = max(1, table_font.measure("0" * 10) / 10)
                 _insert_markdown_text(
                     txt_w, display_text, images=b.images, image_width=tw - 4,
-                    table_columns=max(8, int((tw - 8) / table_cell_width)),
+                    table_columns=max(8, int((tw - 8) / (table_cell_width or 1))),
                     on_reader=(lambda bubble=b: self._open_bubble_reader(bubble)) if has_reader else None,
                 )
-            self._bind_readonly_bubble(txt_w, b.reader_text, self._ui_lang)
+            self._bind_readonly_bubble(txt_w, b, self._ui_lang)
+            self._bind_history_keys(txt_w)
             txt_w.bind("<MouseWheel>", self._on_chat_wheel)
-            self._bubble_widgets.append(txt_w)
 
             # 放在可见区 (0, vis_y) 以使 Canvas 立即下发真实像素宽度，再用 -update 同步测高
-            win_id = c.create_window(0, vis_y, window=txt_w, width=tw, anchor="nw")
+            win_id = c.create_window(0, vis_y, window=txt_w, width=tw, height=8, anchor="nw", tags=f"row-{id(b)}")
+            pending.append((b, txt_w, win_id, tw, est_h, has_reader))
+
+        # One geometry flush for the new rows, even after a width change.
+        if pending:
             c.update_idletasks()
+        adjusted = False
+        for index, (b, txt_w, win_id, tw, est_h, has_reader) in enumerate(pending):
+            if b is live or has_reader or tw != max_text_w or txt_w.winfo_width() < tw - 12:
+                continue
+            fitted = fit_last_line(txt_w, tw, cw - pad_x * 2 - 12)
+            if fitted != tw:
+                c.itemconfigure(win_id, width=fitted)
+                pending[index] = (b, txt_w, win_id, fitted, est_h, has_reader)
+                adjusted = True
+        if adjusted:
+            c.update_idletasks()
+        for b, txt_w, win_id, tw, est_h, has_reader in pending:
             actual_w = txt_w.winfo_width()
             if actual_w >= tw - 12:
                 try:
                     ypix_raw = txt_w.tk.call(txt_w._w, "count", "-update", "-ypixels", "1.0", "end")
-                    dlines_raw = txt_w.tk.call(txt_w._w, "count", "-update", "-displaylines", "1.0", "end")
-                    ypix_val = int(ypix_raw) if ypix_raw else 0
-                    dlines_val = int(dlines_raw) if dlines_raw else 1
-                    th = max(26, ypix_val + 8, dlines_val * 22 + 6, est_h + 10)
-                except Exception:
+                    th = max(26, int(ypix_raw) + 8)
+                except (tk.TclError, ValueError, TypeError):
                     th = max(26, int(est_h * 1.25) + 14)
             else:
                 # 兜底：若子控件尚未拿到真实像素宽，直接按 canvas 测高估算并延后精确重排一次
                 th = max(26, int(est_h * 1.25) + 14)
                 needs_relayout = True
 
+            if b is live:
+                line = int(c.tk.call("font", "metrics", txt_w.cget("font"), "-linespace"))
+                th = (line + 6) * 4 + 8
+                txt_w.yview_moveto(1)
             bh = th + pad_y * 2 + footer_h
-            measured.append((b, txt_w, win_id, tw, th, bh, has_reader))
+            measured[id(b)] = (txt_w, win_id, tw, th, bh, has_reader)
             total_h += bh + 12
 
+        if panel := getattr(self, "_conversation", None):
+            panel.measure(total_h + 8)
         y = max(GRID, ch - total_h)
 
         # 第二遍：定位绘制圆角气泡并移动 Text 控件就位
-        for b, txt_w, win_id, tw, th, bh, has_reader in measured:
+        self._chat_rows = {}
+        for b in bubbles:
+            key = id(b)
+            if key in kept:
+                row = kept[key]
+                if y != row.top:
+                    c.move(row.tag, 0, y - row.top)
+                    row.top = y
+                self._chat_rows[key] = row
+                self._bubble_widgets.extend(row.widgets)
+                if b.role == "thinking":
+                    self._thinking_widget = row.widgets[0]
+                y += row.height + 12
+                continue
+            txt_w, win_id, tw, th, bh, has_reader = measured[key]
+            row = self._chat_rows[key] = BubbleRow(b, snapshots[key], y, bh, [txt_w])
+            self._bubble_widgets.append(txt_w)
             is_user = b.role == "user"
             is_err = b.role == "error"
             is_think = b.role == "thinking"
@@ -1003,33 +1098,33 @@ class _HudChatWidgets:
                 bx1 = bx2 - bw
                 by1 = y
                 by2 = by1 + bh
-                bg_fill, bd_col = t["user_bg"], t["user_bd"]
+                bg_fill = bd_col = t["user_bg"]
             else:
-                bw = max(tw + pad_x * 2, 320 if b.collapsible else 196)
+                bw = min(cw - 12, max(tw + pad_x * 2, 354 if b.collapsible or has_reader else 264))
                 bx1 = 6
                 bx2 = bx1 + bw
                 by1 = y
                 by2 = by1 + bh
                 bg_fill = t["danger_bg"] if is_err else t["bubble_bg"]
-                bd_col = t["danger"] if is_err else (t["accent"] if is_think else t["bubble_bd"])
+                bd_col = t["danger"] if is_err else bg_fill
 
-            bg_id = _draw_rounded_rect(c, bx1, by1, bx2, by2, r=16, fill=bg_fill, outline=bd_col, width=1.3)
+            bg_id = _draw_rounded_rect(c, bx1, by1, bx2, by2, r=28, fill=bg_fill, outline=bd_col,
+                                       width=1.3, tags=row.tag)
             c.tag_lower(bg_id)
-            if not is_user:
-                accent_bar = t["danger"] if is_err else t["accent"]
-                c.create_line(bx1 + 3, by1 + 14, bx1 + 3, by2 - 14, fill=accent_bar, width=2.4)
-
             c.coords(win_id, bx1 + pad_x, by1 + pad_y)
-            c.itemconfigure(win_id, width=tw, height=th)
+            if th > 12000:
+                row.strip = (win_id, bx1 + pad_x, pad_y, th - 8)
+            else:
+                c.itemconfigure(win_id, height=th)
             c.tag_raise(win_id)
             if is_think:
                 self._thinking_widget = txt_w
 
             # 底部微标 + 一键复制按钮
             if is_user:
-                c.create_text(bx2 - pad_x, by2 - 12, text=b.meta, fill=t["MUTED"], font=("Microsoft YaHei UI", 7), anchor="e")
+                c.create_text(bx2 - pad_x, by2 - 17, text=b.meta, fill=t["MUTED"], font=("Microsoft YaHei UI", 8), anchor="e", tags=row.tag)
             else:
-                c.create_text(bx1 + pad_x, by2 - 12, text=b.meta, fill=t["MUTED"], font=("Microsoft YaHei UI", 7), anchor="w")
+                footer_offset = 0
                 if not is_think:
                     copy_btn = tk.Button(
                         c,
@@ -1041,15 +1136,16 @@ class _HudChatWidgets:
                         relief="flat",
                         bd=0,
                         cursor="hand2",
-                        font=("Microsoft YaHei UI", 7),
+                        font=("Microsoft YaHei UI", 8),
                         padx=5,
                         pady=0,
                     )
-                    copy_btn.configure(command=lambda raw=b.reader_text, btn=copy_btn: self._copy_to_clipboard(raw, btn))
+                    copy_btn.configure(command=lambda bubble=b, btn=copy_btn: self._copy_to_clipboard(bubble.reader_text, btn))
                     copy_btn.bind("<MouseWheel>", self._on_chat_wheel)
                     _bind_hover(copy_btn, bg_fill, bg_fill, t["MUTED"], t["primary"])
                     self._bubble_widgets.append(copy_btn)
-                    c.create_window(bx2 - pad_x + 2, by2 - 12, window=copy_btn, anchor="e")
+                    row.widgets.append(copy_btn)
+                    c.create_window(bx2 - pad_x + 2, by2 - 17, window=copy_btn, anchor="e", tags=row.tag)
                     footer_offset = copy_btn.winfo_reqwidth()
                     if b.collapsible:
                         toggle_btn = tk.Button(
@@ -1058,33 +1154,71 @@ class _HudChatWidgets:
                             command=lambda bubble=b: self._toggle_bubble(bubble),
                             bg=bg_fill, fg=t["primary"],
                             activebackground=bg_fill, activeforeground=t["FG"],
-                            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 7),
+                            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 8),
                             padx=5, pady=0,
                         )
                         toggle_btn.bind("<MouseWheel>", self._on_chat_wheel)
                         _bind_hover(toggle_btn, bg_fill, bg_fill, t["primary"], t["bright"])
                         self._bubble_widgets.append(toggle_btn)
-                        c.create_window(bx2 - pad_x - footer_offset, by2 - 12, window=toggle_btn, anchor="e")
+                        row.widgets.append(toggle_btn)
+                        c.create_window(bx2 - pad_x - footer_offset, by2 - 17, window=toggle_btn, anchor="e", tags=row.tag)
                         footer_offset += toggle_btn.winfo_reqwidth()
                     if has_reader:
                         reader_btn = tk.Button(
                             c, text=hud_text("study_reader_action", self._ui_lang),
                             command=lambda bubble=b: self._open_bubble_reader(bubble),
                             bg=bg_fill, fg=t["primary"], activebackground=bg_fill, activeforeground=t["FG"],
-                            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 7), padx=5, pady=0,
+                            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 8), padx=5, pady=0,
                         )
                         reader_btn.bind("<MouseWheel>", self._on_chat_wheel)
                         _bind_hover(reader_btn, bg_fill, bg_fill, t["primary"], t["bright"])
                         self._bubble_widgets.append(reader_btn)
-                        c.create_window(bx2 - pad_x - footer_offset - 2, by2 - 12, window=reader_btn, anchor="e")
+                        row.widgets.append(reader_btn)
+                        c.create_window(bx2 - pad_x - footer_offset - 2, by2 - 17, window=reader_btn, anchor="e", tags=row.tag)
+                        footer_offset += reader_btn.winfo_reqwidth() + 2
+                # Keep long route labels clear of the controls and their copied state.
+                meta_font = ("Microsoft YaHei UI", 8)
+                available = bw - 2 * pad_x - footer_offset - 30
+                meta = ("Live draft" if self._ui_lang == "en" else "生成中 · 预览") if b is live else b.meta
+                if c.tk.call("font", "measure", meta_font, meta) > available:
+                    low, high = 0, len(meta)
+                    while low < high:
+                        mid = (low + high + 1) // 2
+                        if c.tk.call("font", "measure", meta_font, meta[:mid] + "…") <= available:
+                            low = mid
+                        else:
+                            high = mid - 1
+                    meta = meta[:low] + "…" if low else ""
+                c.create_text(bx1 + pad_x, by2 - 17, text=meta, fill=t["MUTED"], font=meta_font,
+                              anchor="w", tags=row.tag)
 
-            if time.monotonic() - b.appeared_at < 0.12:
+            if panel and not panel.opened:
+                for widget in row.widgets:
+                    widget.configure(takefocus=False)
+            if (not is_think and key not in previous and (not panel or panel.motion)
+                    and time.monotonic() - b.appeared_at < 0.12):
                 _fade_bubble(c, bg_id, txt_w, bg_fill, bd_col)
             y = by2 + 12
 
-        content_h = max(ch, y + 10)
-        self._chat_overflow = (y + 10) > ch
+        self._chat_strips = [row for row in self._chat_rows.values() if row.strip]
+        if anchor:
+            row = self._chat_rows[anchor[0]]
+            offset = anchor[1]
+            if row.height < previous[anchor[0]].height:
+                offset = min(offset, max(0, row.height - ch))
+            old_top = row.top + offset
+        content_h = self._chat_content_height = max(ch, y + 10)
+        self._chat_overflow = content_h > ch
         c.configure(scrollregion=(0, 0, cw, content_h))
+        # A fresh answer taller than the viewport should start at the first
+        # line. Once the user scrolls, keep their chosen reading anchor.
+        if panel and scroll_to_bottom and self._bubbles:
+            last = self._bubbles[-1]
+            row = self._chat_rows[id(last)]
+            if (last.role == "jarvis" and id(last) not in previous and
+                    row.height > panel.box[3] - 88):
+                scroll_to_bottom = False
+                old_top = max(0, row.top - GRID)
         c.yview_moveto(1.0 if scroll_to_bottom else max(0, old_top) / content_h)
         first, last = c.yview()
         self._on_chat_yscroll(str(first), str(last))
@@ -1092,63 +1226,7 @@ class _HudChatWidgets:
             self._bubble_relayout_job = self.root.after(
                 60,
                 lambda sb=scroll_to_bottom, att=_relayout_attempt + 1: (
-                    self._visible and self._render_bubbles(scroll_to_bottom=sb, _relayout_attempt=att)
+                    self._visible and self._render_bubbles(scroll_to_bottom=sb and self._chat_following(),
+                                                          _relayout_attempt=att)
                 ),
             )
-
-    def _bind_chat_scrollbar(self) -> None:
-        scrollbar = self.chat_scroll_canvas
-        self._scroll_drag_offset = None
-        scrollbar.bind("<ButtonPress-1>", self._press_chat_scrollbar)
-        scrollbar.bind("<B1-Motion>", self._drag_chat_scrollbar)
-        scrollbar.bind("<ButtonRelease-1>", self._release_chat_scrollbar)
-        scrollbar.bind("<MouseWheel>", self._on_chat_wheel)
-        scrollbar.bind("<Configure>", lambda _event: self._on_chat_yscroll(*self.chat_canvas.yview()))
-
-    def _press_chat_scrollbar(self, event: tk.Event) -> None:
-        metrics = getattr(self, "_chat_scroll_metrics", None)
-        if metrics is None:
-            return
-        _, _, y0, y1, _ = metrics
-        on_thumb = y0 - 4 <= event.y <= y1 + 4
-        self._scroll_drag_offset = event.y - y0 if on_thumb else (y1 - y0) / 2
-        if not on_thumb:
-            self._drag_chat_scrollbar(event)
-
-    def _drag_chat_scrollbar(self, event: tk.Event) -> None:
-        metrics = getattr(self, "_chat_scroll_metrics", None)
-        if metrics is None or self._scroll_drag_offset is None:
-            return
-        first, last, y0, y1, track_h = metrics
-        travel = track_h - (y1 - y0)
-        if travel > 0:
-            progress = (event.y - self._scroll_drag_offset - 8) / travel
-            self.chat_canvas.yview_moveto(max(0.0, min(1.0, progress)) * (1.0 - (last - first)))
-
-    def _release_chat_scrollbar(self, _event: tk.Event) -> None:
-        self._scroll_drag_offset = None
-
-    def _on_chat_yscroll(self, first: str, last: str) -> None:
-        sc = self.chat_scroll_canvas
-        sc.delete("all")
-        self._chat_scroll_metrics = None
-        f0, f1 = float(first), float(last)
-        visible = f1 - f0
-        sc.configure(cursor="hand2" if visible < 0.999 else "")
-        if visible >= 0.999:
-            return
-        track_h = max(40, sc.winfo_height()) - 16
-        thumb_h = min(track_h, max(24, visible * track_h))
-        y0 = 8 + f0 / (1 - visible) * (track_h - thumb_h)
-        y1 = y0 + thumb_h
-        self._chat_scroll_metrics = f0, f1, y0, y1, track_h
-        sc.create_rectangle(0, 0, 12, sc.winfo_height(), outline="", fill=self.THEME["orb_bg"])
-        sc.create_line(6, 8, 6, 8 + track_h, fill=self.THEME["halo"], width=2, capstyle="round")
-        sc.create_line(6, y0, 6, y1, fill=self.THEME["scroll_thumb"], width=4, capstyle="round")
-
-    def _on_chat_wheel(self, event: tk.Event) -> None:
-        if not self._chat_overflow:
-            return
-        steps = int(-1 * (event.delta / 120)) * 2
-        if steps:
-            self.chat_canvas.yview_scroll(steps * 24, "units")

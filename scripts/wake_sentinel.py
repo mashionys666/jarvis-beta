@@ -26,12 +26,17 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core import proc as jarvis_proc
-from core.paths import JARVIS_CTL, ROOT_DIR
+from core.paths import JARVIS_CTL, ROOT_DIR, installed_state_dir
 DEFAULT_PROXY_PORT = 7890
 DEFAULT_HUD_IPC_PORT = 47291
 DEFAULT_GATEWAY_PORT = 47292
 
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
@@ -39,7 +44,7 @@ CREATE_NO_WINDOW = 0x08000000
 
 def _load_env_map(env_path: Path | None = None) -> dict[str, str]:
     """Minimal stdlib .env parser (avoids importing heavy packages)."""
-    target = env_path or (ROOT_DIR / ".env")
+    target = env_path or (installed_state_dir(ROOT_DIR) / ".env")
     loaded: dict[str, str] = {}
     if not target.exists():
         return loaded
@@ -295,6 +300,9 @@ def main() -> int:
     if not cloud_base:
         _append_wake_log("Wake Sentinel skipped", "- Wake Sentinel skipped: cloud base URL not configured")
         return 0
+    if urllib.parse.urlsplit(cloud_base).scheme != "https":
+        _append_wake_log("Wake Sentinel skipped", "- HTTPS required for token authentication")
+        return 1
     host_name = socket.gethostname()
     poll_url = f"{cloud_base}/sentinel/poll?host={urllib.parse.quote(host_name)}"
     ack_url = f"{cloud_base}/sentinel/ack"

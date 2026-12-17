@@ -1,11 +1,4 @@
-"""Jarvis 官方模型目录自动发现与分层对齐器。
-
-策略定调：
-- 日常极速默认：Gemini 4 Hydrogen (Low)
-- 调研 / 多模态 / 常规学术与综合主力：Gemini 4 Carbon (Medium/High) + Gemini 4 Neon (High)
-- 业务逻辑编码 / 批量重度耗 Token 苦力：GPT 6.2 (gpt-6.2-sol / gpt-6.2-astra)
-- 顶配王牌（仅用户显式点名或极难场景动用）：Claude Opus 5.5 (High/Medium)
-"""
+"""Local CLI model metadata. Routing never waits for a catalog subprocess."""
 
 from __future__ import annotations
 
@@ -13,13 +6,21 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
-CACHE_FILE = Path(__file__).resolve().parent / ".model_catalog.json"
-TTL_SEC = 24 * 3600
-CREATE_NO_WINDOW = 0x08000000
+from core.file_store import write_json
+from core.paths import installed_state_dir
+
+CACHE_FILE = installed_state_dir(Path(__file__).resolve().parent) / ".model_catalog.json"
+TTL_SEC = 6 * 3600
+_RETRY_SEC = 900
+_refresh_lock = threading.Lock()
+_last_attempt = 0.0
+_last_good_codex = None
+_pending_write = None
 
 DEFAULT_TIERS = {
     "fast": "Gemini 4 Hydrogen (Low)",
@@ -62,38 +63,82 @@ def _find_agy_exe() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
-def _version_key(name: str) -> tuple[float, ...]:
-    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", name)]
-    return tuple(nums) if nums else (0.0,)
+def _version_key(name: str) -> tuple[int, ...]:
+    # A minor version can have more than one digit (6.10 follows 6.9).
+    return tuple(int(x) for x in re.findall(r"\d+", name[:160])) or (0,)
 
 
 def _pick_best(models: list[str], patterns: tuple[str, ...], effort_tag: str) -> str | None:
     suffix = f"({effort_tag})"
     for pat in patterns:
-        cands = [m for m in models if pat in m.lower() and m.endswith(suffix)]
+        cands = [m for m in models if pat in m.lower() and m.endswith(suffix) and _stable(m)]
         if cands:
             cands.sort(key=_version_key, reverse=True)
             return cands[0]
     return None
 
 
-def _probe_codex_models() -> list[str]:
-    """从本机 ~/.codex/models_cache.json 自动发现最新可用 GPT 模型代号。"""
-    mc = Path.home() / ".codex" / "models_cache.json"
-    if not mc.exists():
-        return []
+def _stable(name: str) -> bool:
+    return not re.search(r"(?i)(?:^|[._ -])(?:preview|beta|alpha|experimental|exp|rc\d*|deprecated|legacy)(?:[._ -]|$)", name)
+
+
+def _stamp(path: Path):
     try:
-        data = json.loads(mc.read_text(encoding="utf-8", errors="replace"))
-        items = data.get("models") if isinstance(data, dict) else None
-        if not isinstance(items, list):
-            return []
-        return [str(m.get("slug") or "") for m in items if isinstance(m, dict) and m.get("slug")]
-    except Exception:
+        st = path.stat()
+        if 0 < st.st_size <= 16 * 1024 * 1024:
+            return st.st_mtime_ns, st.st_size, st.st_ino
+    except OSError:
+        pass
+    return None
+
+
+def _read(path: Path) -> dict:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _labels(rows, provider):
+    if not isinstance(rows, list) or len(rows) > 1024:
         return []
+    pattern = (r"[a-zA-Z0-9][\w.-]{0,127}" if provider == "codex"
+               else r"(?:Gemini|Claude|GPT|Grok|Qwen|DeepSeek)[ ._-][\w. :()/-]{1,119}")
+    return list(dict.fromkeys(name for name in rows if isinstance(name, str)
+                              and re.fullmatch(pattern, name, re.ASCII | re.I)))
+
+
+def codex_home() -> Path:
+    configured = os.environ.get("CODEX_HOME", "")
+    return Path(configured) if configured and Path(configured).is_absolute() else Path.home() / ".codex"
+
+
+@lru_cache(maxsize=3)
+def _read_codex(path: Path, stamp) -> list[str]:
+    # Store only names, never Codex's instructions or auth data.
+    rows = _read(path).get("models")
+    if not isinstance(rows, list):
+        return []
+    return _labels([m.get("slug") for m in rows if isinstance(m, dict)
+                    and m.get("visibility", "list") not in ("hide", "hidden", "none")
+                    and not m.get("disabled") and not m.get("deprecated")], "codex")
+
+
+def _probe_codex_models() -> list[str]:
+    global _last_good_codex
+    path = codex_home() / "models_cache.json"
+    stamp = _stamp(path)
+    rows = _read_codex(path, stamp) if stamp else []
+    if rows:
+        _last_good_codex = (path, rows)
+    # The CLI can be rewriting its file while a slower AGY refresh is in flight.
+    last = _last_good_codex
+    return list(last[1]) if last and last[0] == path else []
 
 
 def _pick_best_codex(slugs: list[str], variant: str) -> str | None:
-    cands = [s for s in slugs if s.startswith("gpt-") and variant in s.lower()]
+    cands = [s for s in slugs if re.fullmatch(r"gpt-\d+(?:\.\d+)*-" + re.escape(variant), s)]
     if cands:
         cands.sort(key=_version_key, reverse=True)
         return cands[0]
@@ -168,10 +213,12 @@ def _derive_tiers(models: list[str], codex_slugs: list[str] | None = None) -> di
             tiers["write_high"] = cl_high
 
     if codex_slugs:
-        g_go = _pick_best_codex(codex_slugs, "sol")
+        generic = max((slug for slug in codex_slugs if re.fullmatch(r"gpt-\d+(?:\.\d+)*", slug)),
+                      key=_version_key, default=None)
+        g_go = _pick_best_codex(codex_slugs, "sol") or generic
         g_deep = _pick_best_codex(codex_slugs, "astra") or g_go
-        if g_go:
-            tiers["gpt_go"] = g_go
+        if g_go or g_deep:
+            tiers["gpt_go"] = g_go or g_deep
         if g_deep:
             tiers["gpt_deep"] = g_deep
     return tiers
@@ -186,52 +233,93 @@ def probe_agy_models() -> list[str]:
     if not exe:
         return []
     try:
-        _rc, out, err = run_agy_sync(
-            [exe, "--model", "__jarvis_catalog_probe__", "-p", "x"],
-            timeout=8.0,
-        )
-        raw = (err or "") + "\n" + (out or "")
+        rc, out, _ = run_agy_sync([exe, "models"], timeout=25.0)
     except Exception:
         return []
+    if rc != 0 or not out or len(out) > 256 * 1024:
+        return []
+    # AGY emits either one display label per line or tab-separated ID and label.
+    out = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    return _labels([line.split("\t")[-1].strip().lstrip("•* ") for line in out.splitlines()], "agy")
 
-    models: list[str] = []
-    capture = False
-    for line in raw.splitlines():
-        s = line.strip()
-        if s.lower().startswith("available models:"):
-            capture = True
-            continue
-        if capture:
-            if not s:
-                break
-            if "(" in s and ")" in s:
-                models.append(s)
-    return models
+
+@lru_cache(maxsize=3)
+def _read_catalog(path: Path, stamp):
+    entry = _read(path) if stamp else {}
+    age = entry.get("agy_updated_at", entry.get("updated_at", 0))
+    return (_labels(entry.get("models"), "agy"), _labels(entry.get("codex_models"), "codex"),
+            age if type(age) in (float, int) else 0)
+
+
+def _refresh(path: Path, discover_agy: bool):
+    try:
+        fresh = probe_agy_models() if discover_agy else []
+        old, previous_codex, last = _read_catalog(path, _stamp(path))
+        codex = _probe_codex_models() or previous_codex
+        if not fresh and codex == previous_codex:
+            return
+        models = fresh or old
+        now = time.time()
+        write_json(path, {"updated_at": now, "agy_updated_at": now if fresh else last,
+                          "models": models, "codex_models": codex, "tiers": _derive_tiers(models, codex)})
+    except (OSError, RuntimeError, ValueError):
+        # Discovery is best-effort. Never replace a good directory with a failed probe.
+        pass
+    finally:
+        _refresh_lock.release()
+
+
+def _catalog(force=False, path=None):
+    global _last_attempt, _pending_write
+    path = path if path is not None else CACHE_FILE
+    agy, saved, last = _read_catalog(path, _stamp(path))
+    codex = _probe_codex_models() or saved
+    now = time.time()
+    stale = not agy or not 0 <= now - last < TTL_SEC
+    discover_agy = force or (stale and not 0 <= now - _last_attempt < _RETRY_SEC)
+    pending = _pending_write
+    write = codex != saved and not (pending and pending[:2] == (path, codex)
+                                   and 0 <= now - pending[2] < _RETRY_SEC)
+    if (os.environ.get("JARVIS_TEST_MODE") != "1" and (discover_agy or write)
+            and _refresh_lock.acquire(blocking=False)):
+        if discover_agy:
+            _last_attempt = now
+        if write:
+            _pending_write = (path, codex, now)
+        try:
+            threading.Thread(target=_refresh, args=(path, discover_agy),
+                             name="JarvisModelCatalog", daemon=True).start()
+        except RuntimeError:
+            _refresh_lock.release()
+    return agy, codex
+
+
+def cli_models(provider: str, path=None) -> list[str]:
+    agy, codex = _catalog(path=path)
+    return list(codex if provider == "codex" else agy)
+
+
+def resolve_cli_model(provider: str, model: str, policy=None, *, available=None) -> str:
+    """Only advance the numeric version. Preserve family, variant and AGY's effort suffix."""
+    if not model or len(model) > 128 or policy == "pinned" or not _stable(model):
+        return model
+    available = cli_models(provider) if available is None else available
+    if not available or (policy != "auto" and model in available):
+        # Older custom slots have no pin flag. Respect the choice while it is still offered.
+        return model
+    if provider == "codex":
+        # Reuse the same snapshot and version rules for CLI and API model IDs.
+        from core.api_catalog import resolve_model
+
+        return resolve_model("", model, policy=policy, ids=available)
+    version = re.search(r"\d+(?:\.\d+)*", model)
+    if not version or not re.fullmatch(r"\d{1,2}(?:\.\d{1,3})*", version.group()):
+        return model
+    template = re.compile(re.escape(model[:version.start()]) + r"\d{1,2}(?:\.\d{1,3})*"
+                          + re.escape(model[version.end():]), re.I)
+    newer = (m for m in available if template.fullmatch(m) and _version_key(m) > _version_key(model))
+    return max(newer, key=_version_key, default=model)
 
 
 def get_model_tiers(force_refresh: bool = False) -> dict[str, str]:
-    now = time.time()
-    if not force_refresh and CACHE_FILE.exists():
-        try:
-            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-            if (now - float(data.get("updated_at", 0))) < TTL_SEC and data.get("tiers"):
-                raw_models = data.get("models") if isinstance(data.get("models"), list) else []
-                raw_codex = data.get("codex_models") if isinstance(data.get("codex_models"), list) else None
-                cached = _derive_tiers(raw_models, raw_codex) if raw_models else dict(DEFAULT_TIERS)
-                cached.update(data["tiers"])
-                return cached
-        except Exception:
-            pass
-
-    models = probe_agy_models()
-    codex_slugs = _probe_codex_models()
-    tiers = _derive_tiers(models, codex_slugs)
-    if models or codex_slugs:
-        try:
-            CACHE_FILE.write_text(
-                json.dumps({"updated_at": now, "models": models, "codex_models": codex_slugs, "tiers": tiers}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-    return tiers
+    return _derive_tiers(*_catalog(force_refresh))

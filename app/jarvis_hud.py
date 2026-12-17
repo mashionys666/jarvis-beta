@@ -44,7 +44,7 @@ from app.hud_orb_mode import FULL_ALPHA, HudOrbMode  # noqa: E402
 from app.hud_widgets import (  # noqa: E402
     HUD_TEXTS, ChatBubble, _HudChatWidgets,
     _INLINE_MD_RE as _INLINE_MD_RE,
-    _bind_hover, _draw_rounded_rect,
+    _draw_rounded_rect,
     _insert_markdown_text as _insert_markdown_text,
     _make_startup_pill,
     _tray_label as _tray_label,
@@ -75,13 +75,14 @@ from app.hotkey import GlobalHotkeyListener, SnipHotkeyManager, force_foreground
 from app.mobile_gateway import MobileGatewayServer  # noqa: E402
 from app.peer_hud import PeerHud  # noqa: E402
 from app.screen_context import capture_foreground_context, capture_screen_snapshot  # noqa: E402
+from app import hud_composer  # noqa: E402
 from app.snip_capture import SnipController  # noqa: E402
 from app.style.brain_probe import start_background_probe  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
 from core import proc  # noqa: E402
 from core.bootstrap import is_onboarding_needed  # noqa: E402
-from core.daemons import should_start_memory_sync, should_start_mobile_gateway  # noqa: E402
+from core.daemons import should_start_mobile_gateway  # noqa: E402
 from core.i18n import (  # noqa: E402
     get_lang, normalize_lang, set_lang,
     t as _i18n_t,  # noqa: F401
@@ -112,11 +113,16 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._surface_click = _ClickGesture()
         self._floating_position: tuple[int, int] | None = None
         self._busy = False
+        self._reply_stream = None
+        self._pending_streams = []
+        self._topic_epoch = 0
+        self._reply_flash = 0.0
         self._angle_y = 0.0
         self._angle_x = 0.35
         self._pulse_phase = 0.0
         self._frame_count = 0
         self._anim_job: str | None = None
+        self._last_draft = None
         self._placeholder_active = False
         self._entry_focused = False
         self._bubbles: list[ChatBubble] = []
@@ -182,10 +188,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         ico_path = Path(__file__).with_name("jarvis.ico") if self._theme_name == "standard" else None
         icon_image = self._apply_theme_icons()
 
-        self._width = 1160
-        self._height = 660
         self._position_floating()
-        self._orb_size = min(368, max(290, self._height - 290))
+        self._orb_size = min(418, self._stage_layout.dock, max(192, self._height - 224))
 
         try:
             self._orb_overlay = _LayeredParticleOrb(
@@ -202,7 +206,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         except Exception:
             self._orb_overlay = None
             for _mode in ("idle", "busy", "voice"):
-                self._orb_glow_photos[_mode] = _build_orb_glow_photo(self._orb_size, _mode, self.THEME)
+                self._orb_glow_photos[_mode] = _build_orb_glow_photo(self._orb_size, _mode, self.THEME, master=self.root)
 
         self._orb_mode = HudOrbMode(self)
         self._toggle_anim = HudAnimation(self.root)
@@ -251,11 +255,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 self.mobile_gateway.start()
         except Exception:
             self.mobile_gateway = None
-        try:
-            if should_start_memory_sync():
-                threading.Thread(target=self._silent_cloud_pull, name="JarvisCloudPull", daemon=True).start()
-        except Exception:
-            pass
         if not _is_test_runtime():
             threading.Thread(target=self._local_reminder_ticker, name="JarvisLocalScheduler", daemon=True).start()
 
@@ -320,30 +319,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             else:
                 self.show_window()
 
-    @staticmethod
-    def _silent_cloud_pull() -> None:
-        """后台静默同步 GitHub 云端待办变更（防云地漂移，全屏游戏期间不拉起 git 子进程）。"""
-        if is_fullscreen_or_game_active()[0]:
-            return
-        try:
-            r = proc.run(
-                ["git", "-c", "http.proxy=", "-c", "https.proxy=", "pull", "--rebase", "--autostash", "origin", "main"],
-                cwd=str(ROOT_DIR),
-                capture_output=True,
-                text=True,
-                timeout=20,
-                creationflags=0x00004000,
-            )
-            if r.returncode != 0:
-                proc.run(
-                    ["git", "rebase", "--abort"],
-                    cwd=str(ROOT_DIR),
-                    capture_output=True,
-                    timeout=5,
-                )
-        except Exception:
-            pass
-
     def _local_reminder_ticker(self) -> None:
         from app.plan_scheduler import run_local_scheduler
 
@@ -372,6 +347,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
     def _drain_ui_queue(self) -> None:
         if self._quitting:
             return
+        # Give input and painting a turn between bursts of background callbacks.
+        until = time.monotonic() + 0.008
         while True:
             try:
                 fn, args = self._ui_queue.get_nowait()
@@ -381,12 +358,33 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 fn(*args)
             except Exception:
                 tray_logger().exception("HUD callback failed: %s", fn)
+            if self._quitting:
+                return
+            if time.monotonic() >= until:
+                break
         if not self._orb_mode.suspended:
             self._poll_language_change()
-        self._orb_mode.tick()
+            if self._reply_stream:
+                try:
+                    self._reply_stream.flush(self)
+                except tk.TclError:
+                    tray_logger().exception("HUD preview failed")
+        try:
+            self._orb_mode.tick()
+            self._orb_poll_failed = False
+        except Exception:
+            # Never let a failed desktop poll strand all future replies in the queue.
+            if not getattr(self, "_orb_poll_failed", False):
+                tray_logger().exception("HUD desktop poll failed")
+            self._orb_poll_failed = True
         if not self._quitting:
             final_pending = getattr(self, "_voice_ui", None) and self._voice_ui.pending
-            delay = 250 if self._orb_mode.suspended else 12 if final_pending else 80
+            if self._orb_mode.suspended:
+                delay = 250
+            elif final_pending or not self._ui_queue.empty():
+                delay = 12
+            else:
+                delay = 32 if self._busy and self._visible and not self._orb_mode.compact else 80
             self._ui_pump_job = self.root.after(delay, self._drain_ui_queue)
 
     def _poll_language_change(self) -> None:
@@ -420,15 +418,21 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         eff = normalize_lang(lang) if lang else get_lang()
         old = getattr(self, "_ui_lang", eff)
         self._ui_lang = eff
+        if panel := getattr(self, "_conversation", None):
+            panel.labels()
         if getattr(self, "_startup_mode", None):
             if self._startup_mode == "welcome" and self._bubbles and self._bubbles[0].text == hud_text("welcome", old):
                 self._bubbles[0].text = hud_text("welcome", eff)
                 self._render_bubbles()
             self._render_startup_actions()
+        if getattr(self, "_attachments", None):
+            self._render_attachments()
         if hasattr(self, "_orb_mode"):
             self._orb_mode.refresh_controls()
         for attr, key in (
             ("btn_send", "send"),
+            ("btn_snap", "snip_label"),
+            ("btn_attach", "file_label"),
             ("btn_new", "act_new"),
             ("btn_deck", "act_deck"),
             ("btn_bb", "act_bb"),
@@ -457,6 +461,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 tip._text = hud_text(key, eff)
         if hasattr(self, "_voice_ui"):
             self._voice_ui.refresh()
+        if hasattr(self, "_send_cap"):
+            from app.hud_controls import draw_send_cap
+
+            draw_send_cap(self)
+            self._schedule_input_height()
         known_status = {hud_text(k, lg) for lg in HUD_TEXTS for k in ("status_default", "status_unconfigured", "busy_hint")}
         if self._status_text in known_status:
             self._status_text = hud_text("busy_hint", eff) if self._slow_hint_shown and self._busy else self._idle_status_text()
@@ -560,14 +569,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._last_interact_mono = time.monotonic()
 
     def _position_floating(self) -> None:
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        w = min(self._width, max(860, sw - 40))
-        h = min(self._height, max(540, sh - 72))
-        self._width, self._height = w, h
-        x = max(24, sw - w - 36)
-        y = max(32, sh - h - 68)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        from app.hud_stage import initial_stage
+
+        frame = self._stage_layout = initial_stage(self.root)
+        self._width, self._height = frame.width, frame.height
+        self.root.geometry(f"{frame.width}x{frame.height}+{frame.x}+{frame.y}")
 
     def _build_ui(self) -> None:
         build_hud_layout(self)
@@ -580,11 +586,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         w = c.winfo_width() if c.winfo_ismapped() else int(c.cget("width"))
         h = max(56, self._dock_height, int(c.cget("height")))
         t = self.THEME
-        outer_bd = t["dim"] if self._entry_focused else t["halo"]
-        inner_bd = t["accent"] if self._entry_focused else t["bubble_bd"]
+        border = t["mid"] if self._entry_focused else t["bubble_bd"]
         self.prompt_glyph.configure(fg=t["bright"] if self._entry_focused else t["primary"])
-        _draw_rounded_rect(c, 1, 1, w - 1, h - 1, r=20, fill=CHROMA_KEY, outline=outer_bd, width=1.2, tags="dock_bg")
-        _draw_rounded_rect(c, 3, 3, w - 3, h - 3, r=18, fill=self.INPUT_BG, outline=inner_bd, width=1.5, tags="dock_bg")
+        _draw_rounded_rect(c, 1, 1, w - 2, h - 2, r=34, fill=self.INPUT_BG, outline=border,
+                           width=1, tags="dock_bg")
+        from app.hud_controls import light_rail
+
+        light_rail(c, t, w-44, 22, 1, "dock_bg", active=self._entry_focused)
         c.tag_lower("dock_bg")
         c.coords(self.dock_win_id, DOCK_INSET, h // 2)
         c.itemconfigure(self.dock_win_id, width=max(1, w - 2 * DOCK_INSET))
@@ -610,7 +618,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if not self._visible:
             self.show_window()
         self._mark_interact()
-        attached = video_rejected = False
+        attached = video_rejected = rejected = False
         for path in paths:
             try:
                 suffix = path.suffix.lower()
@@ -622,64 +630,35 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 elif suffix in DROP_FILE_EXTS and path.is_file():
                     self._add_attachment(path)
                 else:
+                    rejected = True
                     continue
                 attached = True
             except (OSError, ValueError):
+                rejected = True
                 continue
         if attached:
             self._clear_placeholder()
             self.input_text.focus_force()
+        if rejected:
+            self._add_bubble("error", hud_text("drop_unavailable", self._ui_lang), self._now_hm())
         if video_rejected:
             self._add_bubble("jarvis", hud_text("drop_video_unavailable", self._ui_lang), self._now_hm())
 
     def _add_attachment(self, path: Path, project_dir: Path | None = None) -> None:
         if path.exists() and path not in self._attachments:
+            if self._startup_mode in {"starters", "recover"}:
+                self._dismiss_startup_actions()
             self._attachments[path] = project_dir
             self._render_attachments()
 
     def _remove_attachment(self, path: Path) -> None:
         if path in self._attachments:
             del self._attachments[path]
+            self._snap_ctx_map.pop(path, None)
             self._render_attachments()
 
     def _render_attachments(self) -> None:
-        for w in self.attach_bar.winfo_children():
-            w.destroy()
-        if not self._attachments:
-            self.attach_bar.pack_forget()
-            return
-        self.attach_bar.pack(fill="x", before=self.dock_canvas, pady=(0, 6))
-        t = self.THEME
-        for p in self._attachments:
-            icon = "🖼" if p.suffix.lower() in IMAGE_EXTS else "📄"
-            label = p.name if len(p.name) <= 22 else p.name[:19] + "…"
-            chip_cv = tk.Canvas(self.attach_bar, height=26, bg=CHROMA_KEY, highlightthickness=0, bd=0)
-            chip_cv.pack(side="left", padx=(0, 6))
-            inner = tk.Frame(chip_cv, bg=t["pill_active"])
-            tk.Label(
-                inner, text=f"{icon} {label}", bg=t["pill_active"], fg=t["bright"], font=("Microsoft YaHei UI", 8)
-            ).pack(side="left")
-            rm_btn = tk.Button(
-                inner,
-                text=" ×",
-                command=lambda target=p: self._remove_attachment(target),
-                bg=t["pill_active"],
-                fg=self.MUTED,
-                activebackground=t["pill_active"],
-                activeforeground=self.DANGER,
-                relief="flat",
-                bd=0,
-                cursor="hand2",
-                font=("Segoe UI Bold", 8),
-            )
-            rm_btn.pack(side="left")
-            _bind_hover(rm_btn, t["pill_active"], t["pill_active"], self.MUTED, self.DANGER)
-            inner.update_idletasks()
-            cw = inner.winfo_reqwidth() + 18
-            ch = max(26, inner.winfo_reqheight() + 6)
-            chip_cv.configure(width=cw, height=ch)
-            _draw_rounded_rect(chip_cv, 1, 1, cw - 1, ch - 1, r=ch // 2, fill=t["pill_active"], outline=t["mid"], width=1.1)
-            chip_cv.create_window(cw // 2, ch // 2, window=inner, anchor="center")
+        hud_composer.render_attachments(self)
 
     def _on_paste(self, _event: tk.Event):
         """智能粘贴：支持直接粘贴系统截图（Win+Shift+S / 微信截图）与资源管理器复制的文件；否则正常粘文字。"""
@@ -690,7 +669,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             clip = ImageGrab.grabclipboard()
             if isinstance(clip, Image.Image):
                 ATTACH_DIR.mkdir(parents=True, exist_ok=True)
-                fname = f"clip_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                fname = f"clip_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
                 save_path = ATTACH_DIR / fname
                 clip.save(save_path, format="PNG")
                 prune_attachment_cache(ATTACH_DIR, protected_paths=(*self._attachments, save_path))
@@ -760,11 +739,25 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._startup_mode is None:
             bar.pack_forget()
             return
+        if self._startup_mode == "recover":
+            bar.pack(fill="x", before=self.dock_canvas, padx=DOCK_INSET, pady=(0, 6))
+            pill = _make_startup_pill(bar, hud_text("restore_draft", self._ui_lang),
+                                      lambda: hud_composer.restore(self), self.THEME, stretch=False)
+            pill.grid(row=0, column=0, sticky="w")
+            if not self._brain_lit:
+                connect = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang),
+                                             lambda: self.open_cockpit(connect=True), self.THEME, stretch=False)
+                if pill.winfo_reqwidth() + connect.winfo_reqwidth() + 48 <= self._dock_width:
+                    connect.grid(row=0, column=1, sticky="w", padx=6)
+                else:
+                    connect.grid(row=1, column=0, sticky="w", pady=(4, 0))
+            return
         starters = self._startup_mode == "starters"
         gap = 3 if starters else 0
         bar.pack(fill="x", before=self.dock_canvas, padx=DOCK_INSET - gap, pady=(0, 6))
         if not starters:
-            pill = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang), self.open_cockpit, self.THEME, stretch=False)
+            pill = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang),
+                                      lambda: self.open_cockpit(connect=True), self.THEME, stretch=False)
             pill.grid(row=0, column=0, sticky="w")
             return
         veteran = self._theme_name == "sovereign" or not is_onboarding_needed()
@@ -779,12 +772,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def _dismiss_startup_actions(self) -> None:
         if self._startup_mode:
-            self._startup_mode = None
+            self._startup_mode = None if self._brain_lit else "welcome"
             self._render_startup_actions()
 
     def _add_bubble(
         self, role: str, text: str, meta: str, *, raw_markdown: str | None = None,
         images: list[Path | str] | tuple[Path | str, ...] | None = None,
+        before: ChatBubble | None = None,
     ) -> None:
         if role == "user":
             self._dismiss_startup_actions()
@@ -793,12 +787,17 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             Path(path) for path in (images or ()) if isinstance(path, (Path, str)) and path
         ) if isinstance(images, (list, tuple)) else ()
         raw = raw_markdown if isinstance(raw_markdown, str) else None
-        self._bubbles.append(ChatBubble(role=role, text=text, meta=meta, raw_markdown=raw, images=image_paths,
-                                        appeared_at=time.monotonic()))
+        index = next((i for i, b in enumerate(self._bubbles) if b is before), len(self._bubbles))
+        self._bubbles.insert(index, ChatBubble(role=role, text=text, meta=meta, raw_markdown=raw, images=image_paths,
+                                               appeared_at=time.monotonic()))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]
         if self._visible and not self._orb_mode.compact:
-            self._render_bubbles(scroll_to_bottom=role == "user" or self.chat_canvas.yview()[1] >= 0.999)
+            self._render_bubbles(scroll_to_bottom=role == "user" or self._chat_following())
+            if panel := getattr(self, "_conversation", None):
+                panel.incoming(role)
+        elif role in ("jarvis", "error") and (panel := getattr(self, "_conversation", None)) and panel.dismissed:
+            panel.incoming(role, animate=False)
 
     def _init_ipc_bus(self) -> None:
         """启动 Win32 命名管道 + DPAPI 令牌鉴权本地控制总线（兼容测试态沙箱隔离）。"""
@@ -815,6 +814,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
             def _on_bus_control(params: dict) -> dict:
                 act = str((params or {}).get("action") or "WAKE").strip().upper()
+                if act == "PREPARE_UPDATE":
+                    if self._busy or self.orchestrator._any_busy():
+                        return {"ok": False, "action": act}
+                    self._handle_ipc_command("QUIT")
+                    return {"ok": True, "action": act}
                 self._handle_ipc_command(act, reload_theme=act == "RELOAD_CONFIG" and (params or {}).get("reload_theme") is True)
                 return {"ok": True, "action": act}
 
@@ -862,6 +866,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._busy_since_mono = 0.0
             self._slow_hint_shown = False
         self._busy = busy
+        if not busy and (panel := getattr(self, "_conversation", None)):
+            panel.activity()
         self._sync_orb_activity()
         self._draw_status_badge()
 
@@ -969,6 +975,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._collapse_on_double_click()
         elif not self._drag_moved and focus_on_tap and self._visible and not self._minimizing:
             self.activate_window()
+        if self._drag_moved:
+            self._conversation.reflow()
+            self._orb_mode.position = None
         self._drag_moved = False
 
     def _on_double_click(self, event: tk.Event) -> None:
@@ -1059,7 +1068,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._draw_ctrl_pill()
         self._draw_ctrl_toggle()
         self._sync_input_height(force=True)
-        self._render_bubbles(scroll_to_bottom=True)
+        self._render_bubbles(scroll_to_bottom=self._chat_following())
+        if self._bubbles and not self._conversation.dismissed:
+            self._conversation.incoming("restore", animate=activate)
 
     def _finish_full_window(self, *, activate: bool) -> None:
         if self._orb_overlay is not None:
@@ -1077,6 +1088,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._drag_origin = None
         self._surface_click.reset()
         self._stop_anim()
+        self._conversation.settle()
         self._cancel_bubble_relayout()
         self._set_ctrl_expanded(False)
         self._syncing_taskbar = True
@@ -1135,44 +1147,96 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         attachments = list(self._attachments)
         if not prompt and not attachments:
             return
+        draft = hud_composer.Draft.capture(self, prompt, attachments)
         if not self._placeholder_active:
             self.input_text.delete("1.0", "end")
+            self.input_text.edit_reset()
         project_dirs = tuple(path for path in self._attachments.values() if path is not None)
         self._attachments.clear()
         self._render_attachments()
         self._sync_input_height()
-        self._submit_text(prompt, attachments, project_dirs=project_dirs)
+        self._submit_text(prompt, attachments, project_dirs=project_dirs, draft=draft)
 
-    def _submit_text(self, prompt: str, attachments: list[Path], *, project_dirs: tuple[Path, ...] = ()) -> None:
+    def _submit_text(self, prompt: str, attachments: list[Path], *, project_dirs: tuple[Path, ...] = (),
+                     draft: hud_composer.Draft | None = None) -> None:
+        from app.hud_stream import ReplyStream
+
+        epoch = getattr(self, "_topic_epoch", 0)
+        stream = ReplyStream()
+        self._pending_streams.append(stream)
+        self._reply_stream = self._pending_streams[0]
+        draft = self._last_draft = draft or hud_composer.Draft.capture(self, prompt, attachments)
         att_tags = " ".join(f"[{'🖼' if p.suffix.lower() in IMAGE_EXTS else '📄'}{p.name}]" for p in attachments)
         bubble_show = f"{prompt}\n{att_tags}".strip() if att_tags else prompt
         self._add_bubble("user", bubble_show, f"{self._now_hm()} · {self.owner_title}")
+        stream.question = self._bubbles[-1]
         self._busy_since_mono = time.monotonic()
         self._slow_hint_shown = False
+        if panel := getattr(self, "_conversation", None):
+            panel.activity()
         ctx_hints = [self._snap_ctx_map.pop(p) for p in attachments if p in self._snap_ctx_map]
         full_prompt = "\n".join([*ctx_hints, prompt]).strip() if ctx_hints else prompt
         event_id = self._orb_mode.request_started(prompt.partition("\n")[0])
-        self.orchestrator.submit(
+        # A late error must never offer the wrong turn (or cross a topic reset).
+        def failed(err, before):
+            self._on_reply_error(err, before=before)
+            if (draft is self._last_draft and not self._attachments
+                    and (self._placeholder_active or not self.input_text.get("1.0", "end-1c"))):
+                self._startup_mode = "recover"
+                self._render_startup_actions()
+
+        def finish(result, error=False, stopped=False):
+            if epoch != self._topic_epoch or stream not in self._pending_streams:
+                self._orb_mode.discard_request(event_id)
+                return
+            index = self._pending_streams.index(stream)
+            self._pending_streams.pop(index)
+            before = self._pending_streams[index].question if index < len(self._pending_streams) else None
+            self._reply_stream = self._pending_streams[0] if self._pending_streams else None
+            self._conversation.activity()
+            if stopped:
+                self._orb_mode.discard_request(event_id)
+                message = ("Stopped waiting. A sent request may still run on the server."
+                           if self._ui_lang == "en" else "已停止等待。已发出的请求可能仍在服务端运行。")
+                self._add_bubble("jarvis", message, self._now_hm(), before=before)
+                return
+            if not error and self._visible:
+                self._reply_flash = time.monotonic()
+            handler = (lambda err: failed(err, before)) if error else (
+                lambda text: self._on_reply_done(text, before=before))
+            self._orb_mode.finish_request(event_id, handler, result, error)
+
+        stream.handle = self.orchestrator.submit(
             full_prompt,
-            on_done=lambda txt: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_done, txt),
-            on_error=lambda err: self._post_ui(self._orb_mode.finish_request, event_id, self._on_reply_error, err, True),
+            on_stopped=lambda: self._post_ui(finish, None, False, True),
+            on_partial=stream.publish,
+            on_done=lambda txt: self._post_ui(finish, txt),
+            on_error=lambda err: self._post_ui(finish, err, True),
             attachments=attachments,
             project_dirs=project_dirs,
             scope_prompt=prompt,
         )
 
-    def _on_reply_done(self, text: str) -> None:
+    def _on_reply_done(self, text: str, *, before=None) -> None:
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
+        receipt = getattr(text, "action_summary", None)
+        meta = f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}"
+        if receipt == "":
+            meta += " · " + ("No write receipt" if self._ui_lang == "en" else "无写入回执")
+        label = "Action receipts" if getattr(self, "_ui_lang", "") == "en" else "操作回执"
         self._add_bubble(
-            "jarvis", text, f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}",
-            raw_markdown=getattr(text, "raw_markdown", None), images=getattr(text, "images", None),
+            "jarvis", text, label if receipt and receipt == text else meta,
+            raw_markdown=getattr(text, "raw_markdown", None), images=getattr(text, "images", None), before=before,
         )
+        if receipt and receipt != text:
+            self._add_bubble("jarvis", receipt, label, before=before)
 
-    def _on_reply_error(self, err: str) -> None:
+    def _on_reply_error(self, err: str, *, before=None) -> None:
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
-        self._add_bubble("error", hud_text("reply_error", err=err), f"{self._now_hm()} · {hud_text('logged')}")
+        self._add_bubble("error", hud_text("reply_error", err=err),
+                         f"{self._now_hm()} · {hud_text('logged')}", before=before)
 
     def _present_peer_card(self, text: str) -> None:
         self._orb_mode.present_peer_card(text)
@@ -1189,10 +1253,21 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]
         if self._visible:
-            self._render_bubbles(scroll_to_bottom=self.chat_canvas.yview()[1] >= 0.999)
+            self._render_bubbles(scroll_to_bottom=self._chat_following())
+            if panel := getattr(self, "_conversation", None):
+                panel.incoming("jarvis")
 
     def trigger_reset(self) -> None:
+        self._topic_epoch = getattr(self, "_topic_epoch", 0) + 1
+        self._reply_stream = None
+        self._pending_streams = []
         self._bubbles.clear()
+        if panel := getattr(self, "_conversation", None):
+            panel.dismissed = False
+            panel.activity()
+        self._last_draft = None
+        if getattr(self, "_startup_mode", "") == "recover":
+            self._dismiss_startup_actions()
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
         self._add_bubble("jarvis", hud_text("reset_bubble"), f"{self._now_hm()} · {hud_text('new_session')}")
@@ -1201,13 +1276,15 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_done=None,
         )
 
-    def open_cockpit(self) -> None:
+    def open_cockpit(self, *, connect=False) -> None:
         """直接调用原生感桌面总览窗口启动壳打开总览页。"""
         def _bg_open() -> None:
             try:
                 from app.cockpit_window import open_cockpit
 
-                open_cockpit()
+                result = open_cockpit(connect=True) if connect else open_cockpit()
+                if result.get("ok") is False:
+                    raise RuntimeError(result.get("error") or hud_text("act_deck", self._ui_lang))
             except Exception as exc:
                 self._post_ui(self._add_bubble, "error", f"总览窗打开失败：{exc}", f"{self._now_hm()} · 本地错误")
 
@@ -1227,6 +1304,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._quitting:
             return
         self._quitting = True
+        # Native teardown can pump pending Tk geometry and delayed transcript events.
+        self._visible = False
+        self._cancel_bubble_relayout()
         self._voice_ui.close()
         if self.snip_hotkey:
             self.snip_hotkey.stop()
@@ -1241,7 +1321,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._cancel_withdraw()
         self._orb_mode.close()
         self._toggle_anim.cancel()
-        self._cancel_bubble_relayout()
+        self._conversation.settle()
         if self._syscmd_hook is not None:
             self._syscmd_hook.detach()
         if getattr(self, "_drop_target", None) is not None:

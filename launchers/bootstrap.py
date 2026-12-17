@@ -34,6 +34,7 @@ _COMMANDS = {
     "hidden": (("hud", "--hidden"),),
     "sentinel": (("sentinel", "--foreground"),),
     "worker": (("worker", "daemon"),),
+    "upgrade": (("update", "--wizard"),),
 }
 
 
@@ -141,7 +142,7 @@ def _install(publish, python: Path, requirements: str, fingerprint: str) -> None
 def _launch(python: Path, mode: str, *, first_run: bool = False) -> None:
     commands = _COMMANDS["all" if first_run and mode in {"all", "hud", "wake", "cockpit"} else mode]
     for args in commands:
-        if mode in {"sentinel", "worker"}:
+        if mode in {"sentinel", "worker", "upgrade"}:
             from core.paths import find_pythonw
 
             jarvis_proc.popen([find_pythonw(), str(ROOT_DIR / JARVIS_CTL), *args], cwd=ROOT_DIR,

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import tkinter as tk
 
+from app.hud_composer import bind_editor
 from app.hud_motion import GRID
+from app.hud_stage import ConversationPanel
 from app.hud_voice import HudVoice
 from app.hud_widgets import _Tooltip, hud_text
 
@@ -19,19 +21,8 @@ def build_hud_layout(self) -> None:
     stage = tk.Frame(self.root, bg=CHROMA_KEY)
     stage.pack(fill="both", expand=True)
 
-    # 同轴几何：440x440 真透明粒子星核中心 X == 底部输入舱中心 X，回复流紧邻星核右侧
-    dock_left = 2 * GRID
-    self._dock_width = min(680, max(500, int(self._width * 0.59)))
-    orb_col_w = self._orb_size + GRID
-    dock_cx = dock_left + self._dock_width // 2
-    left_spacer_w = max(GRID, dock_cx - orb_col_w // 2)
-
-    # === 底部区域优先 pack（side="bottom"）：按 _dock_width 锁定宽度，星核居中其正上方 ===
-    bottom_area = tk.Frame(stage, bg=CHROMA_KEY)
-    bottom_area.pack(side="bottom", fill="x", pady=(4, 14))
-
-    dock_holder = tk.Frame(bottom_area, bg=CHROMA_KEY, width=self._dock_width)
-    dock_holder.pack(side="left", padx=(dock_left, 0))
+    self._dock_width = self._stage_layout.dock
+    dock_holder = tk.Frame(stage, bg=CHROMA_KEY, width=self._dock_width)
     self._startup_bar = tk.Frame(dock_holder, bg=CHROMA_KEY)
 
     # 附件胶囊条（有粘贴图片或选文件时动态显示在输入舱上方）
@@ -50,7 +41,7 @@ def build_hud_layout(self) -> None:
     self.prompt_glyph = tk.Label(
         self.dock_inner, text="✦", bg=self.INPUT_BG, fg=t["primary"], font=("Segoe UI", 11)
     )
-    self.prompt_glyph.pack(side="left", anchor="center", padx=(0, GRID))
+
 
     self.input_text = tk.Text(
         self.dock_inner,
@@ -67,13 +58,14 @@ def build_hud_layout(self) -> None:
         wrap="none",
         spacing1=2,
         spacing3=2,
-        font=("Microsoft YaHei UI", 10),
+        font=("Microsoft YaHei UI", 11),
         undo=True,
+        maxundo=100,
     )
     self.input_text.bind("<Return>", self._on_return_key)
     self.input_text.bind("<Shift-Return>", self._on_shift_return)
     self.input_text.bind("<<Modified>>", self._on_input_modified)
-    self.input_text.bind("<Configure>", lambda _e: self._sync_input_height())
+    self.input_text.bind("<Configure>", lambda _e: self._schedule_input_height())
     self.input_text.bind("<<Paste>>", self._on_paste)
     self.input_text.bind("<Control-V>", self._on_paste)
     self.input_text.bind("<Control-Shift-S>", lambda _e: self.capture_active_screen())
@@ -81,18 +73,20 @@ def build_hud_layout(self) -> None:
     self.input_text.bind("<Escape>", self._on_escape)
     self.input_text.bind("<FocusIn>", self._on_entry_focus_in)
     self.input_text.bind("<FocusOut>", self._on_entry_focus_out)
+    bind_editor(self)
 
-    # 输入舱右侧按钮列：📷 抓屏 | 📎 附件 | 🎙 语音 | 发送 ↵
+    # Keep long input and tool actions on separate rows.
     btn_group = tk.Frame(self.dock_inner, bg=self.INPUT_BG)
     self._input_buttons = btn_group
     # Reserve space for the controls before the text field fills the remaining width.
-    btn_group.pack(side="right", anchor="center", padx=(GRID, 0))
+    btn_group.pack(side="bottom", fill="x", pady=(8, 0))
+    self.prompt_glyph.pack(side="left", anchor="center", padx=(4, GRID))
     self.input_text.pack(side="left", anchor="center", fill="x", expand=True, pady=2)
 
     self.btn_snap = tk.Button(
         btn_group,
-        text="📷",
-        command=self.capture_active_screen,
+        text=hud_text("snip_label", self._ui_lang),
+        command=self.trigger_snip,
         bg=self.BTN_BG,
         fg=self.MUTED,
         activebackground=t["pill_hover"],
@@ -100,16 +94,17 @@ def build_hud_layout(self) -> None:
         relief="flat",
         bd=0,
         cursor="hand2",
-        font=("Segoe UI Emoji", 9),
+        font=("Microsoft YaHei UI", 9),
         padx=8,
         pady=4,
     )
-    self.btn_snap.pack(side="left", padx=(0, GRID))
+    self.btn_snap.pack(side="left", padx=(0, 5))
+    self.btn_snap.bind("<Button-3>", lambda _e: self.capture_active_screen())
     self._tip_snap = tooltip(self.btn_snap, hud_text("tip_snapshot"))
 
     self.btn_attach = tk.Button(
         btn_group,
-        text="📎",
+        text=hud_text("file_label", self._ui_lang),
         command=self.pick_files,
         bg=self.BTN_BG,
         fg=self.MUTED,
@@ -118,7 +113,7 @@ def build_hud_layout(self) -> None:
         relief="flat",
         bd=0,
         cursor="hand2",
-        font=("Segoe UI Emoji", 9),
+        font=("Microsoft YaHei UI", 9),
         padx=8,
         pady=4,
     )
@@ -127,32 +122,22 @@ def build_hud_layout(self) -> None:
 
     self._voice_ui = HudVoice(self, btn_group)
 
+    self._send_cap = tk.Canvas(btn_group, bd=0, highlightthickness=0, cursor="hand2")
+    self._send_cap.pack(side="right")
     self.btn_send = tk.Button(
-        btn_group,
+        self._send_cap,
         text=hud_text("send"),
         command=self._submit_from_input,
         relief="flat",
         bd=0,
         cursor="hand2",
-        font=("Microsoft YaHei UI", 8, "bold"),
-        padx=12,
-        pady=5,
+        font=("Microsoft YaHei UI", 9, "bold"),
+        padx=4,
+        pady=3,
     )
-    self.btn_send.pack(side="left")
     self._tip_send = tooltip(self.btn_send, hud_text("tip_send"))
 
-    # === 上部主舞台：左侧透明垫片 + 居中大尺寸 3D 粒子星核 + 右侧全高回复气泡流 ===
-    top_area = tk.Frame(stage, bg=CHROMA_KEY)
-    top_area.pack(side="top", fill="both", expand=True, padx=(0, 14), pady=(10, 4))
-
-    # 左侧透明占位垫片：使星核中心 X 严格对齐底部输入舱中心 X
-    left_spacer = tk.Frame(top_area, bg=CHROMA_KEY, width=left_spacer_w)
-    left_spacer.pack(side="left", fill="y")
-    left_spacer.pack_propagate(False)
-
-    # 视觉中心列：顶部折叠控制槽位 -> 居中大号 3D 粒子星核 (368x368) -> 状态铭牌 + 展开开关
-    left_col = tk.Frame(top_area, bg=CHROMA_KEY, width=orb_col_w)
-    left_col.pack(side="left", fill="y", padx=(0, 14))
+    left_col = tk.Frame(stage, bg=CHROMA_KEY)
     left_col.pack_propagate(False)
     self._left_col = left_col
 
@@ -253,12 +238,14 @@ def build_hud_layout(self) -> None:
     self.orb_canvas.pack(expand=True, pady=(0, 2))
     self._bind_drag_surface(self.orb_canvas, double_click=True)
     self.orb_canvas.bind("<ButtonPress-3>", lambda _e: self._toggle_ctrl_bar())
-    self.orb_canvas.bind("<Configure>", lambda _e: self._draw_dormant_orb())
+    def sync_anchor(_event):
+        self._sync_orb_position()
+        self._draw_dormant_orb()
+    self.orb_canvas.bind("<Configure>", sync_anchor)
 
-    # 右侧列：全高悬浮圆角聊天气泡流 + 极细冰蓝滚动指示轨
-    right_col = tk.Frame(top_area, bg=CHROMA_KEY)
-    right_col.pack(side="left", fill="both", expand=True)
-
+    self._conversation = ConversationPanel(self, stage, dock_holder, title_bar)
+    right_col = self._conversation.body
+    dock_holder.bind("<Configure>", lambda _e: self._conversation.layout())
     self.chat_scroll_canvas = tk.Canvas(
         right_col, width=12, bg=CHROMA_KEY, highlightthickness=0, bd=0
     )

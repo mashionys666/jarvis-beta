@@ -6,12 +6,15 @@ import asyncio
 import inspect
 import os
 import threading
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 
 from app.api_evolve_editor import edit_worktree_via_api, has_configured_api_coding_brain
 from app.brain_config import inspect_agy_status, inspect_codex_auth_status
 from app.orchestrator_helpers import _ChannelState
+from app.cli_stream import PREVIEW, ReplyPreview, preview_allowed
+from app.api_tool_loop import HTTP_STOP, TurnHandle
 from app.router import OrchestraBranch, RouteDecision, domestic_model_label
 from app.self_evolve_bridge import EvolutionBridge, EvolutionCodingBackendMissingError
 from app.transcript import format_turn
@@ -20,9 +23,76 @@ from core.agy_quota import mark_agy_bucket_exhausted_429
 from core.identity import get_owner_title
 from core.orchestra import AgentTask
 from core.task_journal import save_task_checkpoint
+from app import desktop_actions
+from app.config import VALID_MODES
 
 
 class _OrchestratorExecution:
+    async def _apply_inner_session_ctl(self, ch: _ChannelState, ctl: dict[str, str | None]) -> None:
+        """执行内层大脑通过 `session_ctl` 或 `[SESSION_CTL:...]` 提交的受控状态切换。"""
+        act = str(ctl.get("action") or "")
+        if act == "reset_topic":
+            await self._destroy_channel(ch, "内层大脑 session_ctl：新话题翻篇", sweep_done=True)
+            return
+
+        if act == "set_mode":
+            ch.clear_routing_context()
+            target_m = str(ctl.get("mode") or "auto").strip().lower()
+            target_e = ctl.get("effort")
+            if target_m == "auto":
+                ch.sticky_mode = None
+                ch.sticky_high_tier = False
+                ch.sticky_effort = "low" if str(target_e or "").strip().lower() == "low" else None
+                if ch.name == "desktop":
+                    self._mode = "auto"
+                    self._emit_mode("auto")
+            else:
+                ch.sticky_mode = target_m
+                ch.sticky_effort = str(target_e).lower() if target_e else None
+                ch.sticky_high_tier = ch.sticky_effort in ("high", "xhigh")
+                hud_m = "claude" if target_m == "sonnet" else target_m
+                if ch.name == "desktop" and hud_m in VALID_MODES:
+                    self._mode = hud_m
+                    self._emit_mode(hud_m)
+
+    def submit(
+        self,
+        user_text: str,
+        on_done: Callable[[str], None],
+        on_error: Callable[[str], None],
+        attachments: list[Path] | None = None,
+        channel: str = "desktop",
+        *,
+        on_partial: Callable[[str], None] | None = None,
+        on_stopped: Callable[[], None] | None = None,
+        voice_without_transcript: bool = False,
+        scope_prompt: str | None = None,
+        project_dirs: Sequence[str | Path] = (),
+        background_plan: bool = False,
+    ) -> TurnHandle | None:
+        stop = None
+        if background_plan:
+            from app.style.delivery import finalize_channel_delivery
+
+            def deliver(reply):
+                on_done(finalize_channel_delivery(
+                    reply, channel=channel, data_dir=self._journal_data_dir(), scheduled_prompt=user_text,
+                ))
+
+            turn = self._run_scheduled_turn(user_text, deliver, on_error, channel)
+        else:
+            if channel == "desktop" and on_stopped is not None:
+                stop = TurnHandle()
+            turn = self._handle_submit(
+                user_text, on_done, on_error, attachments or [], channel=channel, stop=stop,
+                voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
+                project_dirs=tuple(project_dirs), on_partial=on_partial,
+            )
+            if stop:
+                turn = stop.run(turn, on_stopped)
+        asyncio.run_coroutine_threadsafe(turn, self._loop)
+        return stop
+
     async def _run_scheduled_turn(self, prompt: str, on_done, on_error, channel: str) -> None:
         import app.backends as _b
 
@@ -351,6 +421,8 @@ class _OrchestratorExecution:
         style_policy: TurnStylePolicy | None = None,
         retry_round: int = 0,
         allow_tools: bool = True,
+        on_partial: Callable[[str], None] | None = None,
+        stop: TurnHandle | None = None,
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
@@ -365,6 +437,15 @@ class _OrchestratorExecution:
         can_load_history = include_history and not game_active and not getattr(ch, "pending_ledger_reset", False)
         ch_prefix = "iPhone · " if ch.name == "mobile" else ""
         scope_prompt = prompt if scope_prompt is None else scope_prompt
+        preview_ok = (
+            on_partial is not None and ch.name == "desktop"
+            and not (tainted or attachments or guard_alerts or vault_cards or drawer_context or game_active
+                     or getattr(ch, "active_project_dirs", ()) or ch.orchestra_handoff)
+            and preview_allowed(user_text if user_text is not None else scope_prompt)
+        )
+        if on_partial and ch.name == "desktop" and retry_round:
+            with suppress(Exception):
+                on_partial("")
         handoff_ctx = recent_handoff
         if ch.orchestra_handoff:
             orch_Digest = "\n".join(
@@ -401,14 +482,24 @@ class _OrchestratorExecution:
             if ch.name != "desktop" or game_active or not checkpoint_allowed or not task_prompt.strip():
                 return False
             try:
+                active = desktop_actions.CURRENT.get()
                 save_task_checkpoint(
                     task_prompt, last_step=last_step, attachments=attachments,
+                    action_turn=active.key if active and active.rows else None,
                     project_dirs=getattr(ch, "active_project_dirs", ()), data_dir=self._journal_data_dir(),
                 )
             except (OSError, ValueError) as exc:
                 _b.append_blackbox("中断检查点写入失败", f"- error: `{type(exc).__name__}`")
                 return False
             return True
+
+        def interrupted():
+            active = desktop_actions.CURRENT.get()
+            # Only an unsubmitted or read-only turn is resumable from its prompt.
+            # A side effect has its own recovery marker and must not be replayed.
+            if active and active.supervised and not active.rows and not active.cli_pending:
+                if not save_progress():
+                    active.keep_receipt = True
 
         for idx, route in enumerate(chain):
             if route.provider == "agy" and (agy_auth_expired or agy_offline_seen) and idx > 0:
@@ -505,7 +596,8 @@ class _OrchestratorExecution:
                             route_handoff, _ = self._ensure_ledger().build_seed_context(ch.name, max_recent_tokens=4000)
                         except Exception:
                             route_handoff = ""
-                    if isinstance(runner, (_b.DomesticOpenAIRunner, _b.CustomApiRunner)):
+                    direct_api = isinstance(runner, (_b.DomesticOpenAIRunner, _b.CustomApiRunner))
+                    if direct_api:
                         params = inspect.signature(runner.ask).parameters
                         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
                         for k, v in (
@@ -521,17 +613,29 @@ class _OrchestratorExecution:
                     if isinstance(runner, _b.OpenAIWatergateRunner) and style_policy:
                         if "max_output_tokens" in inspect.signature(runner.ask).parameters:
                             runner_kwargs["max_output_tokens"] = style_policy.max_output_tokens
-                    reply = await runner.ask(
-                        call_prompt,
-                        route,
-                        vault_cards,
-                        guard_alerts,
-                        attachments=attachments,
-                        recent_handoff=route_handoff,
-                        **runner_kwargs,
-                    )
+                    preview = None
+                    if preview_ok and isinstance(runner, (_b.AgyRunner, _b.DomesticOpenAIRunner, _b.CustomApiRunner)):
+                        preview = ReplyPreview(on_partial)
+                    token = PREVIEW.set(preview)
+                    stop_token = HTTP_STOP.set(stop if direct_api and not retry_round else None)
+                    final = ""
+                    try:
+                        reply = await runner.ask(
+                            call_prompt, route, vault_cards, guard_alerts,
+                            attachments=attachments, recent_handoff=route_handoff, **runner_kwargs,
+                        )
+                        final = reply if isinstance(reply, str) else ""
+                    finally:
+                        HTTP_STOP.reset(stop_token)
+                        PREVIEW.reset(token)
+                        if preview:
+                            preview.close(final)
+
                     if ch.orchestra_handoff:
                         ch.orchestra_handoff.clear()
+                active = desktop_actions.CURRENT.get()
+                if active and active.supervised and (not isinstance(reply, str) or not reply.strip()):
+                    raise desktop_actions.NoAnswer
                 if route.provider == "agy":
                     self._last_auth_warn_ts = 0.0
                     self._next_dream_retry_mono = 0.0
@@ -561,10 +665,27 @@ class _OrchestratorExecution:
                             reply = f"{reply}\n（顺带提醒，{get_owner_title(self._journal_data_dir())}：{_b.AGY_REAUTH_HINT}）"
                 return reply, route
             except asyncio.CancelledError:
-                if _b.time.monotonic() - turn_started > _b.CLI_MIDTASK_THRESHOLD_SEC:
-                    save_progress()
+                if not (stop and stop.stopped):
+                    interrupted()
+                raise
+            except desktop_actions.NoAnswer:
+                interrupted()
                 raise
             except Exception as exc:
+                active = desktop_actions.CURRENT.get()
+                if active and active.supervised and (active.rows or active.cli_pending or isinstance(exc, TimeoutError)):
+                    # Startup can time out before the CLI receives anything. Reuse only a
+                    # distinct configured backup. Do not treat an unknown delivery as a retry.
+                    if (isinstance(exc, TimeoutError) and not (active.rows or active.cli_pending or active.api)
+                            and route.provider in ("agy", "codex", "domestic") and idx + 1 < len(chain)
+                            and (route.provider, route.model) != (chain[idx+1].provider, chain[idx+1].model)):
+                        last_err = exc
+                        continue
+                    interrupted()
+                    raise desktop_actions.NoAnswer from exc
+                if active and active.rows:
+                    # A second provider cannot safely replay an operation already handed off.
+                    return active.summary(), route
                 last_err = exc
                 if route.provider == "agy" and getattr(exc, "status_code", None) == 429:
                     quota_group = "3p" if "claude" in (route.model or "").lower() else "gemini"

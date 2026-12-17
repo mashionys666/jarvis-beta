@@ -171,21 +171,45 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertEqual(res["steps"][LEGACY_PROXY_NAME], "launched_port_ready")
         self.assertEqual(res["steps"]["hud"], "ports_ready")
 
-    def test_http_handler_poll_status_and_ack_roundtrip(self) -> None:
+    def test_https_handler_poll_status_and_ack_roundtrip(self) -> None:
+        import ipaddress
+        import ssl
+        from datetime import datetime, timedelta, timezone
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
         from http.server import ThreadingHTTPServer
         import urllib.request
 
         handler_cls = cloud_node.make_cloud_handler("test-tok", cloud_node._RateGuard())
         srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+        now = datetime.now(timezone.utc)
+        san = x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
+        cert = (x509.CertificateBuilder().issuer_name(name).subject_name(name).serial_number(1)
+                .public_key(key.public_key()).not_valid_before(now - timedelta(minutes=5))
+                .not_valid_after(now + timedelta(hours=1)).add_extension(san, critical=False)
+                .sign(key, hashes.SHA256()))
+        pem = serialization.Encoding.PEM
+        (root / "cert.pem").write_bytes(cert.public_bytes(pem))
+        (root / "key.pem").write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
+                                                         serialization.NoEncryption()))
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(root / "cert.pem", root / "key.pem")
+        srv.socket = server.wrap_socket(srv.socket, server_side=True)
+        context = ssl.create_default_context(cafile=str(root / "cert.pem"))
         port = srv.server_address[1]
         t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
         t_srv.start()
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
         ack_holder: dict = {}
 
         def _client() -> None:
             req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/sentinel/poll?host=TEST-PC",
+                f"https://127.0.0.1:{port}/sentinel/poll?host=TEST-PC",
                 headers={"Authorization": "Bearer test-tok"},
                 method="GET",
             )
@@ -196,7 +220,7 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
             if cmd:
                 body = json.dumps({"id": cmd["id"], "ok": True, "steps": {"hud": "ports_ready"}}).encode("utf-8")
                 ack_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/sentinel/ack",
+                    f"https://127.0.0.1:{port}/sentinel/ack",
                     data=body,
                     headers={"Authorization": "Bearer test-tok", "Content-Type": "application/json"},
                     method="POST",
@@ -213,7 +237,7 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
                 time.sleep(0.02)
 
             st_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/sentinel/status",
+                f"https://127.0.0.1:{port}/sentinel/status",
                 headers={"Authorization": "Bearer test-tok"},
                 method="GET",
             )

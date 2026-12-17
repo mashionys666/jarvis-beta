@@ -17,8 +17,9 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from app import config
+from app import config, desktop_actions
 from app.api_tool_loop import plain_api_reply, run_api_tool_loop
+from app.cli_stream import PREVIEW
 from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
 from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy, codex_windows_exec_args
@@ -256,6 +257,9 @@ class AgyRunner:
     ) -> str:
         import app.backends as _b
 
+        game_on, game_reason = _b.is_fullscreen_or_game_active()
+        if game_on:
+            raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Antigravity CLI ({game_reason})。")
         refresh_windows_path_env()
         exe = _b._find_agy_exe()
         if not exe:
@@ -341,6 +345,9 @@ class AgyRunner:
                 else:
                     if epoch != self._reset_epoch:
                         raise asyncio.CancelledError
+                    active = desktop_actions.CURRENT.get()
+                    if active and active.supervised and not answer.strip():
+                        raise desktop_actions.NoAnswer
                     self._remember_conversation(conv_id, key)
                     self._loaded_cards.update(new_card_hashes)
                     self._active_in_ram = True
@@ -416,6 +423,7 @@ class AgyRunner:
             if epoch == self._reset_epoch:
                 self._remember_conversation(conv, key)
 
+        active = desktop_actions.CURRENT.get()
         try:
             rc, out, err = await _b.run_agy_async(
                 cmd, payload.encode("utf-8"), cwd=Path(cwd), env=child_env,
@@ -427,6 +435,8 @@ class AgyRunner:
             result = _b.CliResult("agy", track_conversation)
             result.feed(out.encode("utf-8"))
             answer = result.finish()
+            if active and active.supervised and not result.terminal:
+                raise desktop_actions.NoAnswer
         finally:
             if reported_id:
                 keep_session = epoch == self._reset_epoch and self._conversation_id == reported_id
@@ -442,6 +452,8 @@ class AgyRunner:
 
         if result.failed:
             raise RuntimeError(f"Antigravity ({route.tag}) 执行失败。")
+        if active and active.supervised and not answer.strip():
+            raise desktop_actions.NoAnswer
         self._loaded_cards.update(new_cards)
         self._active_in_ram = True
         return answer or "已完成，无额外输出。"
@@ -628,6 +640,9 @@ class CodexRunner:
                     except Exception:
                         pass
 
+        active = desktop_actions.CURRENT.get()
+        if active and active.supervised and not out.strip():
+            raise desktop_actions.NoAnswer
         self._active = True
         self._recent_turns.append((prompt, out))
         if len(self._recent_turns) > 3:
@@ -684,6 +699,7 @@ class CodexRunner:
                         except ProcessLookupError:
                             pass
 
+                active = desktop_actions.CURRENT.get()
                 result = _b.CliResult("codex")
                 await _b.drain_cli_process(
                     proc, payload.encode("utf-8"), result.feed, lambda _: None,
@@ -692,6 +708,10 @@ class CodexRunner:
                 out = result.finish()
                 if proc.returncode != 0 or result.failed:
                     raise RuntimeError(f"GPT ({route.tag}) 失败（exit={proc.returncode}）。")
+                if active and active.supervised and not result.terminal:
+                    if final_file.is_file() and (final := final_file.read_text(encoding="utf-8").strip()):
+                        return final
+                    raise desktop_actions.NoAnswer
                 if not result.answer.strip() and final_file.is_file():
                     return final_file.read_text(encoding="utf-8").strip() or out
                 return out
@@ -731,8 +751,13 @@ class DomesticOpenAIRunner:
 
     def _call_sync(
         self, url: str, api_key: str, model: str, messages: list[dict], *, tools: list[dict] | None = None,
+        on_delta=None,
     ) -> dict:
-        payload = {"model": model, "messages": messages, "temperature": 0.4}
+        from core.api_catalog import chat_options, resolve_model
+
+        resolved = resolve_model(url, model)
+        payload = {"model": resolved, "messages": messages, "temperature": 0.4,
+                   **chat_options(url, resolved, reasoning=model == "deepseek-reasoner" and not tools)}
         limit = _DOMESTIC_OUTPUT_LIMIT.get()
         if limit is not None:
             payload["max_tokens"] = limit
@@ -748,6 +773,9 @@ class DomesticOpenAIRunner:
             },
             method="POST",
         )
+        if on_delta and not tools:
+            from app.http_providers import _chat_stream
+            return _chat_stream(urllib.request.urlopen, req, 60, on_delta)
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         return data
@@ -810,8 +838,12 @@ class DomesticOpenAIRunner:
                 messages.append({"role": "assistant", "content": a})
         messages.append({"role": "user", "content": user_turn_msg})
 
+        preview = PREVIEW.get()
+
         def send(request: dict) -> dict:
             kwargs = {"tools": request["tools"]} if "tools" in request else {}
+            if preview:
+                kwargs.update(preview.http_options(request, api_key))
             token = _DOMESTIC_OUTPUT_LIMIT.set(request.get("max_tokens"))
             try:
                 return self._call_sync(url, api_key, model, request["messages"], **kwargs)

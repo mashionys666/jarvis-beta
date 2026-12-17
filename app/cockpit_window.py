@@ -184,6 +184,7 @@ def open_cockpit(
     ensure_server: bool = True,
     prefer_webview: bool = True,
     block_webview: bool = False,
+    connect: bool = False,
 ) -> dict[str, Any]:
     """统一打开 Jarvis 总览桌面窗口：
     1. 自动确保 `127.0.0.1:47295` 本机服务在线；
@@ -191,6 +192,8 @@ def open_cockpit(
     3. 否则自动寻找 Edge / Chrome 以 `--app=http://127.0.0.1:47295` 无地址栏独立应用窗平滑拉起。
     """
     target_url = (url or f"http://{DEFAULT_COCKPIT_HOST}:{int(port)}").strip()
+    if connect and url is None:
+        target_url += "/#connect"
     if ensure_server and url is None and not ensure_cockpit_server(port):
         return {"ok": False, "url": target_url, "server_ready": False, "error": "总览舱本机服务未能启动，请检查端口或重试。"}
 

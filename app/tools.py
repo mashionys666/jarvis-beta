@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
@@ -67,8 +68,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="theme_customize",
-        purpose="设置桌面 HUD 和总览舱的标准主题，可选预设或指定颜色；default 恢复默认配色",
-        command='py -3 scripts/theme_ctl.py [--preset pink|light_pink|purple|green|amber|red|default | --color "#RRGGBB"]',
+        purpose="设置桌面 HUD 和总览舱当前主题的主色和可选点缀色，default 恢复当前主题的默认配色",
+        command='py -3 scripts/theme_ctl.py [--preset pink|light_pink|purple|green|blue|gold|amber|red|default | --color "#RRGGBB"] [--accent "#RRGGBB"]',
     ),
     AtomicTool(
         name="persona_customize",
@@ -88,7 +89,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="memory_sync",
-        purpose="归档/清空夜间 Dream 待审记忆（inbox.md），或更新 vault 胶囊后推送双端并发微信回执",
+        purpose="归档/清空夜间 Dream 待审记忆（inbox.md），或记录本机记忆变更并按授权发送回执",
         command='py -3 scripts/dream_consolidate.py [--approve-inbox | --clear-inbox] 或 py -3 scripts/heartbeat.py --sync-change --action "<变动类型>" --detail "<摘要>"',
     ),
     AtomicTool(
@@ -147,8 +148,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="timer_remind",
-        purpose="分钟级倒计时、定点闹钟与周期提醒（弥补 todo_manage 仅管按日死线的缺口），支持本机与云端 24h 准点推微信",
-        command='py -3 scripts/remind_ctl.py [--add "<内容>" --at "<+25m|21:30|2026-12-12 14:00|fri@17:30|workday@09:00>" --sync | --list | --cancel "<ID或词>" --sync]',
+        purpose="定点、倒计时和周期提醒默认保存在本机。用户明确授权云托管时才加 --cloud，收到接管回执后才可承诺关机投递",
+        command='py -3 scripts/remind_ctl.py [--add "<内容>" --at "<+25m|21:30|2026-12-12 14:00|fri@17:30|workday@09:00>" [--cloud] | --list | --cancel "<ID或词>" | --local "<ID>"]',
     ),
     AtomicTool(
         name="memory_recall",
@@ -187,9 +188,9 @@ PURPOSE_EN: dict[str, str] = {
     "media_craft": "Create an animated GIF, spoken WAV, or tone WAV in workspace/media. Use the returned path to attach it.",
     "persona_customize": "View, update, or reset conversational style at the user’s request. For set, pass only the traits that should change.",
     "peer_ping": "Check a paired peer’s presence and optionally verify it with an encrypted handshake.",
-    "theme_customize": "Set a preset or hex color for the standard desktop HUD and Cockpit theme. Use default to reset.",
+    "theme_customize": "Set a preset or hex color and optional accent for the active HUD and Cockpit theme. Use default to reset.",
     "todo_manage": "Full to-do and important-mail follow-up lifecycle (add / acknowledge / mute / snooze / defer / clear confirmed mail), synced to the cloud with a highlighted push receipt",
-    "memory_sync": "Archive or clear nightly Dream review items (inbox.md), or update vault capsules and push to both ends with a receipt",
+    "memory_sync": "Archive or clear nightly Dream review items (inbox.md), or record a local change and request an authorized notification",
     "notify_wechat": "Send the boss highlighted text, HD images or files of any format over WeChat (python-docx/openpyxl/python-pptx/fpdf2/Pillow are installed locally, and the built-in image-generator subagent can render HD images for free)",
     "feishu_doc": "Create Feishu cloud docs (auto-share and Markdown formatting), read the full text or append edits",
     "feishu_send_or_drive": "Send HD images, files or messages natively to the boss's dedicated Feishu bot chat, or archive uploads to Feishu Drive",
@@ -199,7 +200,7 @@ PURPOSE_EN: dict[str, str] = {
     "plan_schedule": _PLAN_PURPOSE_EN,
     "special_dates": _SPECIAL_DATES_PURPOSE_EN,
     "peer_send": "List paired butlers, stage a draft for a recipient, or confirm/cancel the active pending draft when the user approves or aborts in conversation. Keep the emitted marker verbatim on the last line.",
-    "timer_remind": "Minute-level countdowns, fixed-time alarms and recurring reminders (fills the gap of todo_manage handling day-level deadlines only), local and cloud 24h on-time pushes",
+    "timer_remind": "Local timers and recurring reminders. Use --cloud only with explicit consent. Offline delivery requires a takeover receipt.",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
     "skill_forge": "Propose proven day-to-day workflows for the boss to review, record hits on mounted skills, and save pitfalls for existing skills",
     "pc_control": "Whitelisted local PC control: routine actions run directly (status / remote screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown); risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
@@ -270,10 +271,11 @@ def render_tool_schema(
     en = eff == "en"
     if api_mode or mode == "api":
         lead = (
-            "[Use only the structured functions supplied by the API. Ask the user to confirm a pending operation with its code.]"
-            if en else "【使用 API 提供的结构化工具。遇到待确认操作，请向用户展示确认码并等待确认。】"
+            "[Only functions attached to this request are available. With none, you can only reply in text. Report pending confirmations with their code.]"
+            if en else "【本轮能力以实际附带的函数为准。未附带函数时只能回复文字。操作待确认时请展示确认码。】"
         )
-        lines = [lead, *(f"- {name} · {get_tool_display_name(name, eff)}" for name in sorted(_api_tool_names()))]
+        # The transport prunes schemas per request and may drop all tools on fallback.
+        lines = [lead]
         if hint := build_unlit_skill_hint(user_text, eff):
             lines.append(hint)
         return "\n".join(lines)
@@ -400,18 +402,19 @@ TOOL_SPECS = {
         "core/cloud_standby_brain.py", ("云端顶班模型", "Cloud standby model"),
         ("查询或切换云端关机顶班主模型（GLM / DeepSeek），仅主节点管家可用。", PURPOSE_EN["cloud_standby_ctl"]),
         {"status": (), "switch": ("target",)},
-        {"target": _enum("Target cloud standby model.", "glm", "glm-5.3", "glm-5.3-flash", "deepseek", "deepseek-chat")},
+        {"target": _enum("Target cloud standby model.", "glm", "glm-5.3", "glm-5.3-flash", "deepseek", "deepseek-flash", "deepseek-chat")},
         tier="L2",
     ),
     "theme_customize": ToolSpec(
         "scripts/theme_ctl.py",
         ("自定义主题", "Customize theme"),
-        ("设置桌面 HUD 和总览舱的标准主题。set 只填写 preset 或 color 其中之一。",
-         "Set the standard HUD and Cockpit theme. For set, supply exactly one of preset or color."),
+        ("设置桌面 HUD 和总览舱的当前主题。主色用 preset 或 color 二选一，混色时可加 accent。reset 仅恢复当前主题。",
+         "Set the active HUD and Cockpit theme. Give a preset or color, optionally with an accent. Reset affects only the active theme."),
         {"set": (), "reset": ()},
         {"preset": _enum("Named theme preset.", "pink", "sakura", "rose", "light_pink", "soft_pink",
-                         "purple", "violet", "green", "emerald", "mint", "orange", "amber", "red", "crimson", "default"),
-         "color": _text("Custom #RRGGBB color.", limit=7, pattern=r"^#[0-9A-Fa-f]{6}$")},
+                         "purple", "violet", "green", "emerald", "mint", "orange", "amber", "blue", "gold", "red", "crimson", "default"),
+         "color": _text("Custom #RRGGBB color.", limit=7, pattern=r"^#[0-9A-Fa-f]{6}$"),
+         "accent": _text("Optional #RRGGBB accent.", limit=7, pattern=r"^#[0-9A-Fa-f]{6}$")},
     ),
     "todo_manage": ToolSpec(
         "scripts/heartbeat.py",
@@ -468,10 +471,12 @@ TOOL_SPECS = {
     "timer_remind": ToolSpec(
         "scripts/remind_ctl.py",
         ("定时提醒", "Timers"),
-        ("新增、查看或取消本机定时提醒。", "Add, list or cancel local timers."),
-        {"add": ("content", "at"), "list": (), "cancel": ("target",)},
+        ("本机定时提醒。仅在用户要求关机托管并确认时使用 cloud。", "Local timers. Request cloud hosting only with explicit consent."),
+        {"add": ("content", "at"), "list": (), "cancel": ("target",), "local": ("target",)},
         {"content": _text("Reminder text."), "at": _text("Time schedule such as +25m, 21:30, 2026-12-12 14:00 or fri@17:30.", limit=64),
-         "target": _KEYWORD, "all": {"type": "boolean", "description": "Include completed timers when listing."}},
+         "target": _KEYWORD, "all": {"type": "boolean", "description": "Include completed timers when listing."},
+         "cloud": {"type": "boolean", "description": "Request cloud delivery for this timer. Requires confirmation."},
+         "confirmation_code": _CODE},
     ),
     "memory_drawer": ToolSpec(
         "app/memory_tree.py",
@@ -578,9 +583,10 @@ _OPTIONAL_FIELDS = {
     ("media_craft", "tone"): ("pattern", "duration_ms", "filename"),
     ("persona_customize", "set"): (*PERSONA_CHOICES, "custom_notes"),
     ("peer_ping", "probe"): ("peer", "handshake"),
-    ("theme_customize", "set"): ("preset", "color"),
+    ("theme_customize", "set"): ("preset", "color", "accent"),
     ("todo_manage", "add"): ("date", "tier"),
     ("timer_remind", "list"): ("all",),
+    ("timer_remind", "add"): ("cloud", "confirmation_code"),
     ("special_dates", "add"): ("calendar", "kind", "relation", "year", "leap_month", "lead_days", "note"),
     ("special_dates", "upcoming"): ("days",),
     ("special_dates", "mute_holiday"): ("muted",),
@@ -884,16 +890,6 @@ def _single_line(*values: str) -> None:
 
 
 def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tuple[list[str], tuple[Path, ...]]:
-    if name == "theme_customize":
-        from core.user_theme import RESET_FILENAME, THEME_FILENAME
-
-        for path in (THEME_FILENAME, RESET_FILENAME, ".custom_theme.lock", "dashboard"):
-            _data_path(base, path)
-        if action == "reset":
-            return ["--preset=default"], ()
-        if len(args) != 1:
-            raise ValueError("请选择一个主题预设或一种颜色。")
-        return _options(args, ("preset", "color")), ()
     if name == "todo_manage":
         if action == "ack-mail":
             if args["keyword"].strip().casefold() in {"all", "*", "全部", "邮件"}:
@@ -924,9 +920,12 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
     if name == "timer_remind":
         _data_path(base, "memory/reminders.json")
         if action == "add":
-            return _options(args, ("at",)) + [f"--add={args['content']}"], ()
+            flags = ["--cloud"] if args.get("cloud") is True else []
+            return _options(args, ("at",)) + flags + [f"--add={args['content']}"], ()
         if action == "list":
             return (["--list", "--all"] if args.get("all") else ["--list"]), ()
+        if action == "local":
+            return [f"--local={args['target']}"], ()
         return [f"--cancel={args['target']}"], ()
     if name == "memory_drawer":
         _data_path(base, "memory/drawers", check_children=action == "record")
@@ -1029,6 +1028,8 @@ def _approval_preview(name: str, action: str, args: dict, files: tuple[Path, ...
         return f"创建飞书文档「{clip(args['title'], 60)}」" + (f"，正文「{content}」" if content else "")
     if name == "feishu_doc":
         return f"向飞书文档「{_doc_id(args['doc'])}」追加「{clip(args['content'])}」"
+    if name == "timer_remind":
+        return f"将提醒「{clip(args['content'])}」和时间「{clip(args['at'])}」交给云端投递"
     if name == "memory_sync":
         return "清空本地待审记忆"
     if action == "send-text":
@@ -1112,8 +1113,15 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
     )
 
 
+def is_read_action(name: str, action: str, args: dict) -> bool:
+    return (name, action) in _READ_ACTIONS or (
+        name == "pc_control" and action in {"proxy", "uu"} and args.get("value") == "status"
+    )
+
+
 def execute_structured_tool(
-    name: str, arguments: dict | str, *, user_text: str = "", tainted: bool = False, data_dir: Path | str | None = None
+    name: str, arguments: dict | str, *, user_text: str = "", tainted: bool = False, data_dir: Path | str | None = None,
+    todo_token: str = "", still_active: Callable[[], bool] | None = None,
 ) -> dict:
     """Validate and run a registered tool with an argument vector and the API safety boundary."""
     if not isinstance(name, str) or name not in _api_tool_names(data_dir):
@@ -1122,24 +1130,36 @@ def execute_structured_tool(
         action, args = _call_arguments(name, arguments)
     except (TypeError, ValueError):
         return _tool_result("error", "工具参数无效。")
-    read_only = (name, action) in _READ_ACTIONS or (
-        name == "pc_control" and action in {"proxy", "uu"} and args.get("value") == "status"
-    )
+    read_only = is_read_action(name, action, args)
     if tainted and (not read_only or name in {"feishu_doc", "peer_ping"}):
         return _tool_result("blocked", "当前上下文含不受信任的内容，请用新的用户消息发起操作。")
     if name == "pc_control" and action == "confirm" and not _user_confirmed(args["code"], user_text):
         return _tool_result("blocked", "请在当前消息中提供电脑操作的确认码。")
 
     with _DISPATCH_LOCK:
+        # A cancelled or disabled desktop write may have waited behind another tool.
+        if still_active is not None and not read_only:
+            if name not in _api_tool_names(data_dir) or not still_active():
+                return _tool_result("blocked", "本轮授权已失效。")
         started = None
+        needs_confirmation = False
         try:
             base = require_plain_path(Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False))
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
-            if name in {"persona_customize", "peer_ping", "local_workspace", "media_craft", "special_dates", "cloud_standby_ctl"}:
+            if name in {"theme_customize", "persona_customize", "peer_ping", "local_workspace", "media_craft", "special_dates", "cloud_standby_ctl"}:
                 started = time.monotonic()
-                if name == "persona_customize":
+                if name == "theme_customize":
+                    # Use the live session's palette. A new interpreter may have a different identity.
+                    from scripts.theme_ctl import customize_theme
+
+                    if action == "set" and ("preset" in args) == ("color" in args):
+                        raise ValueError("请选择一个主题预设或一种颜色。")
+                    _data_path(base, "dashboard")
+                    spec = "default" if action == "reset" else args.get("preset") or args["color"]
+                    data = customize_theme(spec, accent=args.get("accent"), data_dir=base)
+                elif name == "persona_customize":
                     data = customize_persona(action, data_dir=base, **args)
                 elif name == "cloud_standby_ctl":
                     from app.peer_bridge import PeerRelayError
@@ -1168,7 +1188,10 @@ def execute_structured_tool(
                     from app.peer_bridge import probe_peer_status
 
                     data = probe_peer_status(args.get("peer", ""), handshake=args.get("handshake", True), data_dir=base)
-                result = _tool_result("success", "工具已执行。", data=data)
+                if name == "theme_customize":
+                    result = _tool_result("success", "工具已执行。", output=data, returncode=0)
+                else:
+                    result = _tool_result("success", "工具已执行。", data=data)
                 if name == "local_workspace":
                     result["tainted"] = (
                         read_only and (name, action) not in _TRUSTED_READ_ACTIONS and bool(data.get("external"))
@@ -1183,8 +1206,13 @@ def execute_structured_tool(
                 key: value for key, value in os.environ.items() if key.upper() in allowed_env
             }
             env.update(JARVIS_DATA_DIR=str(base), JARVIS_AUTO_BOOTSTRAP="0", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+            if todo_token and (name, action) == ("todo_manage", "add"):
+                env["JARVIS_LOCAL_TODO_RECEIPT"] = todo_token
             argv, files = _tool_argv(name, action, args, base, env)
-            if (name, action) in _CONFIRM_ACTIONS:
+            needs_confirmation = (name, action) in _CONFIRM_ACTIONS and (
+                name != "timer_remind" or args.get("cloud") is True
+            )
+            if needs_confirmation:
                 gate = _approval(name, action, args, base, env, argv, files, user_text)
                 if gate is not None:
                     return gate
@@ -1205,7 +1233,7 @@ def execute_structured_tool(
             result = _process_output(name, action, process, read_only)
         if started is not None:
             tier = "read" if read_only else "write"
-            if (name, action) in _CONFIRM_ACTIONS or (name == "pc_control" and action in _PC_HIGH_RISK | {"prepare", "confirm"}):
+            if needs_confirmation or (name == "pc_control" and action in _PC_HIGH_RISK | {"prepare", "confirm"}):
                 tier = "confirm"
             record_tool_call(base, tool=name, tier=tier, duration_ms=round((time.monotonic() - started) * 1000), ok=result["ok"])
         return result

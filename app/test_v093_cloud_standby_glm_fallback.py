@@ -70,11 +70,13 @@ class StandbyInferenceTests(unittest.TestCase):
         self.env = _provider_env()
         self.enterContext(mock.patch.dict(os.environ, {**self.env, "JARVIS_DATA_DIR": str(self.data_dir)}))
         self.enterContext(mock.patch.object(cloud_node, "load_dotenv"))
-        self.enterContext(mock.patch.object(cloud_node, "build_cold_start_prompt", return_value="请用中文回复。"))
-        self.enterContext(mock.patch.object(cloud_node, "_CLOUD_RECENT_TURNS", deque(maxlen=6)))
-        self.enterContext(mock.patch.object(cloud_node, "CLOUD_CONTEXT_CACHE_FILE", self.data_dir / "cache.json"))
-        self.turns_file = self.data_dir / "turns.json"
-        self.enterContext(mock.patch.object(cloud_node, "CLOUD_ECS_TURNS_FILE", self.turns_file))
+        from core.identity import derive_instance_id
+        from core.personal_vault import VaultStore
+        vault = VaultStore(self.data_dir / "vaults").for_identity(derive_instance_id(bytes(32))).create()
+        vault.policy("enable")
+        self.turns_file = vault.record("turns.json")
+        self.enterContext(mock.patch.object(cloud_node, "_primary_vault", return_value=vault))
+        self.enterContext(mock.patch.object(cloud_node, "get_persona_prompt", return_value="请用中文回复。"))
         self.enterContext(mock.patch.object(cloud_node._SENTINEL, "is_online", return_value=True))
         self.open = self.enterContext(mock.patch.object(cloud_node._DIRECT, "open"))
         self.monotonic = self.enterContext(mock.patch.object(brain.time, "monotonic", return_value=100.0))
@@ -359,10 +361,8 @@ class StandbyRelayTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, self.env),
             mock.patch.object(cloud_node, "load_dotenv"),
-            mock.patch.object(cloud_node, "build_cold_start_prompt", return_value=""),
-            mock.patch.object(cloud_node, "_CLOUD_RECENT_TURNS", deque(maxlen=6)),
-            mock.patch.object(cloud_node, "CLOUD_CONTEXT_CACHE_FILE", self.cloud / "cache.json"),
-            mock.patch.object(cloud_node, "CLOUD_ECS_TURNS_FILE", self.cloud / "turns.json"),
+            mock.patch.object(cloud_node, "get_persona_prompt", return_value=""),
+            mock.patch.object(cloud_node, "_primary_vault", side_effect=self.hub.primary_vault),
             mock.patch.object(cloud_node._DIRECT, "open") as opener,
         ):
             opener.return_value = _chat("DeepSeek 回复。")

@@ -9,7 +9,7 @@ shell.CurrentDirectory = root
 mode = "all"
 If WScript.Arguments.Count > 0 Then mode = LCase(WScript.Arguments(0))
 Select Case mode
-    Case "all", "hud", "wake", "cockpit", "hidden", "sentinel", "worker"
+    Case "all", "hud", "wake", "cockpit", "hidden", "sentinel", "worker", "upgrade"
     Case Else
         WScript.Quit 2
 End Select

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sqlite3
+import ssl
 import tempfile
 import threading
 import time
@@ -20,7 +21,7 @@ from pathlib import Path
 from core.cloud_standby_brain import get_cloud_brain_status, set_cloud_brain_preference
 from core.cloud_task_lease import (
     DEFAULT_DAILY_OFFLINE_LIMIT, VALID_TENANT_ROLES, LatePushDeduplicator, OfflineQuotaGuard,
-    SLOT_PAUSED_NOTICE, is_presence_online, last_presence_timestamp,
+    OFFLINE_KEY_REQUIRED, SLOT_PAUSED_NOTICE, is_presence_online, last_presence_timestamp,
 )
 from core.device_anchor import VALID_DEVICE_FP_RE
 from core.identity import (
@@ -29,6 +30,8 @@ from core.identity import (
     verify_peer_http_request, write_private_json,
 )
 from core.paths import get_data_dir, require_plain_path
+from core import secure_relay, vault_control
+from core.personal_vault import VaultStore, external_root
 from core.state_sync import apply_primary_state_bundle
 from core.peer_crypto import (
     load_relay_box_key, open_from_primary, tenant_credentials_aad, tenant_self_offline_aad,
@@ -39,11 +42,11 @@ from core.peer_protocol import (
 )
 from core.triage_guard import extract_trusted_header
 from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_file, decode_images, trim_message, validate_chunks
-from core.watergate import DomesticChatTransport
 from scripts.cloud_peer_outbox import OutboxDispatcher, OutboxRejected
 from scripts.cloud_peer_wecom import (
     OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
-    probe_tenant_wecom_app, push_delivery, push_owner, tenant_public_metadata,
+    OfflineNotice, offline_context_id, offline_endpoint, probe_tenant_wecom_app, push_delivery, push_owner,
+    tenant_public_metadata,
 )
 
 _OWNER = re.compile(r"[^\s|,;\x00-\x1f\x7f]{1,128}")
@@ -61,6 +64,7 @@ _WECOM = "/wecom/tenant/"
 _TENANT_MANAGEMENT = {"tenant/info", "tenant/upsert", "tenant/test-push"}
 _TENANT_POLICY = {
     "role": "member", "paused": False, "daily_offline_limit": DEFAULT_DAILY_OFFLINE_LIMIT,
+    "shared_offline": False,
     "offline_api_key": "", "offline_base_url": "", "offline_model": "",
 }
 _SELF_OFFLINE_FIELDS = ("offline_api_key", "offline_base_url", "offline_model")
@@ -94,7 +98,8 @@ CREATE INDEX IF NOT EXISTS device_fp_seen_idx ON device_identities(device_fp, fi
 def _storage(data_dir=None, env=None) -> Path:
     env = os.environ if env is None else env
     explicit = data_dir if data_dir is not None else env.get("JARVIS_CLOUD_DATA_DIR", "").strip()
-    return get_identity_data_dir(explicit) if explicit else require_plain_path(get_identity_data_dir() / "cloud_peer")
+    default = Path.home() / ".local" / "share" / "jarvis" if os.name == "nt" else Path("/var/lib/jarvis")
+    return external_root(explicit or default / "relay")
 
 
 def _single_owner(value: str) -> bool:
@@ -138,6 +143,7 @@ def _normalize_policy(tenant: dict) -> dict:
     policy = {key: tenant.get(key, default) for key, default in _TENANT_POLICY.items()}
     if (not isinstance(policy["role"], str) or policy["role"] not in VALID_TENANT_ROLES
             or type(policy["paused"]) is not bool or type(policy["daily_offline_limit"]) is not int
+            or type(policy["shared_offline"]) is not bool
             or not 0 <= policy["daily_offline_limit"] <= 500):
         raise ValueError("Invalid slot policy")
     for key, limit in (("offline_api_key", 256), ("offline_base_url", 256), ("offline_model", 128)):
@@ -145,6 +151,9 @@ def _normalize_policy(tenant: dict) -> dict:
         if not isinstance(value, str) or len(value) > limit or (value and not value.isprintable()):
             raise ValueError("Invalid offline settings")
         policy[key] = value.strip()
+    # Old releases assigned positive limits automatically. Only explicit grants survive.
+    if not policy["shared_offline"] or policy["offline_api_key"] or not policy["daily_offline_limit"]:
+        policy.update(shared_offline=False, daily_offline_limit=0)
     return policy
 
 
@@ -161,7 +170,7 @@ def list_tenants(data_dir=None) -> list[dict]:
     return tenants
 
 
-def upsert_tenant(tenant, *, data_dir=None, preserve_slot_owner=False) -> dict:
+def upsert_tenant(tenant, *, data_dir=None, preserve_slot_owner=False, vaults=None) -> dict:
     root = _storage(data_dir)
     path = root / "memory" / "cloud_tenants.json"
     record = _normalize_tenant(tenant, default_corp=os.environ.get("WECOM_CORP_ID", "").strip())
@@ -172,18 +181,29 @@ def upsert_tenant(tenant, *, data_dir=None, preserve_slot_owner=False) -> dict:
             raise ValueError("Slot already registered with another spelling")
         if previous and preserve_slot_owner and previous["instance_id"] != record["instance_id"]:
             raise WeComSetupError("回调路径已被另一位管家使用，无法绑定这个实例。")
-        if previous:
-            if tenant.get("created_at") is None:
-                record["created_at"] = previous["created_at"]
-            for field in _TENANT_POLICY.keys() - tenant.keys():
+        if previous and tenant.get("created_at") is None:
+            record["created_at"] = previous["created_at"]
+        if previous and owner_binding(previous) == owner_binding(record):
+            for field in _TENANT_POLICY:
                 record[field] = previous[field]
-            if "device_fp" not in tenant and record["instance_id"] == previous["instance_id"]:
+            if "device_fp" not in tenant:
                 record["device_fp"] = previous["device_fp"]
+        else:
+            # A slot can be reused. A new principal or WeCom owner never inherits a key or grant.
+            record.update(_TENANT_POLICY)
+            if previous and previous["paused"]:
+                record["paused"] = True
         remaining = [item for item in existing if item["slot"] != record["slot"]]
         app_fields = ("wecom_corp_id", "wecom_agent_id")
         if any(item["instance_id"] == record["instance_id"] or all(item[key] == record[key] for key in app_fields)
                for item in remaining):
             raise ValueError("Instance or WeCom app belongs to another tenant")
+        store = vaults or VaultStore.configured(root)
+        vault = store.for_identity(record["instance_id"]).create()
+        if previous and previous["instance_id"] != record["instance_id"]:
+            store.for_identity(previous["instance_id"]).create().policy("freeze")
+        if record["paused"] or vault.info()["status"] == "frozen":
+            vault.policy("freeze" if record["paused"] else "thaw")
         write_private_json(path, sorted([*remaining, record], key=lambda item: item["slot"]))
     return record
 
@@ -198,6 +218,8 @@ def remove_tenant(slot, *, data_dir=None) -> bool:
         remaining = [item for item in existing if item["slot"] != slot]
         if len(remaining) == len(existing):
             return False
+        departing = next(item for item in existing if item["slot"] == slot)
+        VaultStore.configured(root).for_identity(departing["instance_id"]).create().policy("freeze")
         write_private_json(path, remaining)
     return True
 
@@ -237,17 +259,22 @@ class PeerHub:
     ):
         self.env = os.environ if env is None else env
         self.data_dir = _storage(data_dir, self.env)
+        self.vaults = VaultStore.configured(self.data_dir, self.env)
         host = host_data_dir if host_data_dir is not None else data_dir
         self.host_data_dir = require_plain_path(Path(host)) if host is not None else get_data_dir(auto_bootstrap=False)
         self.wecom = TenantWeCom() if wecom is None else wecom
         quota = OfflineQuotaGuard(self.data_dir)
 
         def standby(tenant, text, turns):
-            env = self.env
-            if tenant.get("offline_api_key"):
-                env = {**env, "DOMESTIC_BASE_URL": DomesticChatTransport.DEFAULT_BASE_URL,
-                       "DOMESTIC_MODEL": "deepseek-chat"}
-            return isolated_offline(env, tenant, text, turns, quota_guard=quota)
+            # Check the current binding and reserve a request before releasing the policy lock.
+            with private_json_lock(self.data_dir / "memory" / "cloud_tenants.json"):
+                current = self._tenant(tenant["instance_id"])
+                if current is None or offline_context_id(current) != offline_context_id(tenant):
+                    return OfflineNotice(OFFLINE_KEY_REQUIRED)
+                allowed, reason = quota.charge(current)
+            if not allowed:
+                return OfflineNotice(reason)
+            return isolated_offline(self.env, current, text, turns)
 
         self.offline = offline or standby
         self.poll_timeout = max(0, min(poll_timeout, 22))
@@ -266,8 +293,8 @@ class PeerHub:
         self._bound_primary = self._primary() if not self._configured_primary() and self._ledger.is_file() else None
         self._owners = OwnerQueue(self.data_dir, self._changed, self.wecom, self.offline, self._binding,
                                   max(0, min(task_timeout, 120)), ENVELOPE_TTL,
-                                  presence_fn=self._is_instance_online)
-        self._outbox = OutboxDispatcher(self._db, self._binding, self.wecom)
+                                  presence_fn=self._is_instance_online, vaults=self.vaults)
+        self._outbox = OutboxDispatcher(self._db, self._binding, self.wecom, self.vaults)
 
     def resume_outbox(self) -> None:
         """Restore existing due work at service startup, even before a desktop reconnects."""
@@ -303,8 +330,22 @@ class PeerHub:
             self._box_private, self._box_public = load_relay_box_key(self.data_dir)
             with self._db() as conn:
                 conn.executescript(_SCHEMA)
+            with self._db(write=True) as conn:
+                for row in conn.execute("SELECT msg_id, receiver, envelope FROM messages "
+                                        "WHERE envelope IS NOT NULL AND envelope <> '@vault'"):
+                    message = json.loads(row["envelope"])
+                    if message["kind"] not in CONTROL_KINDS and message["to_id"] == row["receiver"]:
+                        vault = self.vaults.for_identity(row["receiver"]).create()
+                        if vault.info()["status"] == "active":
+                            vault.put(vault.message_name("inbox", row["msg_id"]), message)
+                            conn.execute("UPDATE messages SET envelope='@vault' WHERE msg_id=?", (row["msg_id"],))
             with self._changed:
+                for tenant in self._secondaries():
+                    member = self.vaults.for_identity(tenant["instance_id"]).create()
+                    if tenant["paused"] and member.info()["status"] != "frozen":
+                        member.policy("freeze")
                 self._owners.restore()
+                self.vaults.expire()
             self._thread = threading.Thread(target=self._maintain, name="JarvisPeerRelay", daemon=True)
             self._thread.start()
 
@@ -328,6 +369,7 @@ class PeerHub:
                         conn.execute("DELETE FROM device_identities WHERE last_seen <= ?", (now - 30 * 86400,))
                         conn.execute("""DELETE FROM cards WHERE id NOT IN (SELECT id FROM primary_binding)
                                         AND id NOT IN (SELECT issuer FROM invites) AND id NOT IN (SELECT owner FROM pairs)""")
+                    self.vaults.expire(now)
                     next_purge = now + 60
                 with self._changed:
                     wake = min(self._owners.sweep(), next_purge)
@@ -409,7 +451,7 @@ class PeerHub:
                 changed = True
         return changed
 
-    def _authenticate(self, handler, method, route, data, raw) -> tuple[str, str, dict | None]:
+    def _authenticate(self, handler, method, route, data, raw, *, legacy=False) -> tuple[str, str, dict | None]:
         instance_id = handler.headers.get("X-Jarvis-Id", "")
         if not validate_instance_id(instance_id) or (
             route not in _TENANT_MANAGEMENT and data.get("instance_id", instance_id) != instance_id
@@ -424,7 +466,11 @@ class PeerHub:
             device_fp = data.get("device_fp")
             if device_fp is not None and (not isinstance(device_fp, str) or not VALID_DEVICE_FP_RE.fullmatch(device_fp)):
                 raise _Rejected(400, "invalid_device_fp")
-        identity = self._tenant(instance_id) or (None if route == "push" else self._card(instance_id) or card)
+        identity = self._tenant(instance_id) or (None if route == "push" else self._card(instance_id))
+        # A signed self-description can only bootstrap V2, never a legacy identity.
+        if legacy and not identity:
+            raise _Rejected(426, secure_relay.UPGRADE)
+        identity = identity or card
         if not identity or not verify_peer_http_request(
             handler.headers, method, handler.path, raw, identity["pubkey_hex"], self._nonces
         ):
@@ -497,6 +543,7 @@ class PeerHub:
                 self._changed.notify_all()
         result = {"role": "primary" if bind else "tenant" if tenant else "peer", "card": card}
         if bind:
+            self.vaults.for_identity(instance_id).create()
             self._bound_primary = instance_id
             result["relay_box_pubkey_hex"] = self._box_public
         return result
@@ -531,6 +578,8 @@ class PeerHub:
                                             aad=tenant_credentials_aad(primary, instance_id, key))
         except ValueError as exc:
             raise _Rejected(400, str(exc)) from None
+        if _TENANT_POLICY.keys() & (credentials.keys() | data.keys()):
+            raise _Rejected(400, "invalid_binding_policy")
         owner = credentials.get("owner_userid", "")
         if not isinstance(owner, str):
             raise _Rejected(400, "请填写有效的 UserID。")
@@ -545,13 +594,11 @@ class PeerHub:
         tenant["owner_userid"] = probe_tenant_wecom_app(tenant, owner)
         if not _single_owner(tenant["owner_userid"]):
             raise _Rejected(400, "企业微信返回的成员 UserID 无效。请在向导中手动填写接收人的 UserID。")
-        provided = {**credentials, **data}
-        policy = {key: provided[key] for key in _TENANT_POLICY.keys() & provided.keys()}
         updates = {key: value for key, value in tenant.items() if key not in _TENANT_POLICY and key != "device_fp"}
         try:
             with self._changed:
-                saved = upsert_tenant({**updates, **policy, "created_at": None},
-                                      data_dir=self.data_dir, preserve_slot_owner=True)
+                saved = upsert_tenant({**updates, "created_at": None},
+                                      data_dir=self.data_dir, preserve_slot_owner=True, vaults=self.vaults)
                 if saved["paused"]:
                     self._owners.revoke_slot_leases(saved)
         except WeComSetupError:
@@ -566,6 +613,7 @@ class PeerHub:
             "slot": record["slot"],
             "paused": bool(record.get("paused", False)),
             "daily_offline_limit": int(record.get("daily_offline_limit", DEFAULT_DAILY_OFFLINE_LIMIT)),
+            "shared_offline": record.get("shared_offline") is True,
             "has_offline_api_key": bool(record.get("offline_api_key")),
             "offline_base_url": record.get("offline_base_url", ""),
             "offline_model": record.get("offline_model", ""),
@@ -593,13 +641,16 @@ class PeerHub:
                 payload = open_from_primary(self._box_private, data.get("sealed_offline"), aad=aad)
                 if payload.keys() - updates.keys():
                     raise _Rejected(400, "invalid_self_offline_fields")
-                updates = {field: str(payload.get(field, "")).strip() for field in updates}
+                if not all(isinstance(value, str) for value in payload.values()):
+                    raise _Rejected(400, "invalid_self_offline_fields")
+                updates = {field: payload.get(field, "").strip() for field in updates}
+                base_url = offline_endpoint(updates["offline_base_url"])
+                if not updates["offline_api_key"] and base_url != offline_endpoint(current["offline_base_url"]):
+                    raise _Rejected(400, "更换离线接口地址时，请重新填写 API Key。")
                 updates["offline_api_key"] = updates["offline_api_key"] or current["offline_api_key"]
                 if not updates["offline_api_key"]:
                     raise _Rejected(400, "请填写有效的离线 API Key。")
-                base_url = updates["offline_base_url"]
-                if base_url and not base_url.startswith(("https://", "http://")):
-                    raise _Rejected(400, "离线接口地址必须以 https:// 或 http:// 开头。")
+                updates.update(shared_offline=False, daily_offline_limit=0)
                 _normalize_policy({**current, **updates})
 
             records = read_private_json(path, [])
@@ -629,8 +680,8 @@ class PeerHub:
                 raise _Rejected(400, "invalid_slot_action")
             if role != "founder":
                 raise _Rejected(403, "founder_required")
-            # Existing relay admins can still set optional legacy fields. Cockpit sends only pause and quota.
-            if set(data) - ({"action", "slot", "instance_id"} | _TENANT_POLICY.keys()):
+            if set(data) - {"action", "slot", "instance_id", "role", "paused", "binding_id",
+                            "daily_offline_limit", "shared_offline"}:
                 raise _Rejected(400, "invalid_slot_policy")
             slot = data.get("slot")
             if not valid_tenant_slot(slot):
@@ -643,20 +694,33 @@ class PeerHub:
                                and item["instance_id"] == eligible["instance_id"]), None)
                 if target is None:
                     raise _Rejected(404, "slot_unavailable")
+                if "binding_id" in data and data["binding_id"] != owner_binding(target):
+                    raise _Rejected(409, "成员绑定已改变，请刷新后再操作。")
+                if data.get("shared_offline") is True:
+                    if ("binding_id" not in data or type(data.get("daily_offline_limit")) is not int
+                            or not 1 <= data["daily_offline_limit"] <= 500):
+                        raise _Rejected(400, "invalid_offline_grant")
+                    if target["paused"] or target["offline_api_key"] or data.get("paused"):
+                        raise _Rejected(409, "暂停中或已自备 Key 的成员不能使用共享额度。")
+                elif data.get("daily_offline_limit", 0) != 0:
+                    raise _Rejected(400, "请为指定成员明确授权后再设置共享额度。")
                 target.update(_normalize_policy({**target, **data}))
                 write_private_json(path, existing)
             if target["paused"]:
                 self._owners.revoke_slot_leases(target)
+            vault = self.vaults.for_identity(target["instance_id"]).create()
+            vault.policy("freeze" if target["paused"] else "thaw")
             return {"slot": self._admin_slot(target)}
 
     def _admin_slot(self, tenant: dict) -> dict:
-        metadata = tenant_public_metadata(tenant)
         fields = ("slot", "instance_id", "agent_name", "role", "paused", "daily_offline_limit",
-                  "has_offline_api_key", "offline_model")
+                  "offline_model", "shared_offline")
         presence = self._presence.get(tenant["instance_id"], {})
         now = time.time()
         last = last_presence_timestamp(presence)
-        return {**{key: metadata[key] for key in fields},
+        return {**{key: tenant[key] for key in fields},
+                "has_offline_api_key": bool(tenant["offline_api_key"]),
+                "binding_id": owner_binding(tenant),
                 "online": is_presence_online(presence, now),
                 "age_sec": round(max(0.0, now - last), 1) if last else None,
                 "inflight": int(presence.get("inflight", 0))}
@@ -675,14 +739,30 @@ class PeerHub:
                 raise _Rejected(400, str(exc)) from None
         raise _Rejected(400, "invalid_request")
 
-    def _state_sync(self, instance_id: str, data: dict) -> dict:
+    def primary_vault(self, instance_id=None):
         primary = self._primary()
-        if (primary is None or instance_id != primary or self._tenant(instance_id) is not None
-                or any(tenant["instance_id"] == instance_id for tenant in list_tenants(self.data_dir))):
+        if (not primary or (instance_id is not None and instance_id != primary)
+                or any(t["instance_id"] == primary for t in list_tenants(self.data_dir))):
+            return None
+        return self.vaults.for_identity(primary).create()
+
+    def _private_state(self, operation, instance_id, data):
+        vault = self.primary_vault(instance_id)
+        if vault is None:
             raise _Rejected(403, "primary_only")
+        if operation == "primary/vault":
+            with self._changed:
+                return vault_control.control(vault, data, list_tenants(self.data_dir))
+        if operation == "primary/context":
+            if set(data) != {"since"} or type(data["since"]) not in (float, int) or data["since"] < 0:
+                raise _Rejected(400, "invalid_request")
+            return {"ecs_turns": vault_control.turns(vault, since=data["since"])}
         if set(data) == {"check"} and data["check"] is True:
-            return {"primary": True}
-        return apply_primary_state_bundle(self.host_data_dir, data)
+            from core.state_sync import primary_sync_status
+            return primary_sync_status(vault)
+        if not vault.info()["enabled"]:
+            raise _Rejected(409, "standby_disabled")
+        return apply_primary_state_bundle(vault, data, network=True)
 
     def _pair(self, handler, route: str, instance_id: str, card: dict | None, data: dict) -> dict:
         if route == "pair/remove":
@@ -813,19 +893,37 @@ class PeerHub:
                 ).fetchone():
                     self._owners.settled(instance_id, task["reply_to"])
                     continue
-                query = "SELECT envelope FROM messages WHERE receiver=? AND expires>? AND envelope IS NOT NULL"
+                query = "SELECT msg_id, envelope FROM messages WHERE receiver=? AND expires>? AND envelope IS NOT NULL"
                 if control_only:
                     query += " AND kind='PONG'"
                 row = conn.execute(query + " ORDER BY kind IN ('PING', 'PONG') DESC LIMIT 1", (instance_id, now)).fetchone()
+                ready = bool(task or row or time.monotonic() >= deadline or self._closed)
+                if ready and not control_only:
+                    pending = conn.execute("SELECT 1 FROM pairs WHERE owner=? AND seen=0 LIMIT 1",
+                                           (instance_id,)).fetchone()
             remaining = deadline - time.monotonic()
-            if task or row or remaining <= 0 or self._closed:
-                result = {"tasks": [], "envelopes": [json.loads(row["envelope"])] if row else []}
+            if ready:
+                messages = []
+                if row:
+                    if row["envelope"] == "@vault":
+                        vault = self.vaults.for_identity(instance_id)
+                        if vault.info()["status"] == "active":
+                            message = vault.get(vault.message_name("inbox", row["msg_id"]))
+                            if message and message.get("to_id") == instance_id and message.get("msg_id") == row["msg_id"]:
+                                messages.append(message)
+                    else:
+                        message = json.loads(row["envelope"])
+                        if message.get("kind") in CONTROL_KINDS and message.get("to_id") == instance_id:
+                            messages.append(message)
+                result = {"tasks": [], "envelopes": messages}
+                if not control_only:
+                    result["cards_pending"] = pending is not None
                 if task:
                     relay = ensure_agent_identity(self._relay_dir)
                     result.update(relay_id=relay["instance_id"], relay_pubkey_hex=relay["pubkey_hex"])
                     result["tasks"] = [{**task, "sig": sign_identity_payload(task, data_dir=self._relay_dir)}]
                 return result
-            self._changed.wait(remaining)
+            self._changed.wait(max(0, remaining))
 
     def _lease_renew(self, instance_id: str, data: dict) -> dict:
         task_id, epoch = data.get("task_id"), data.get("lease_epoch")
@@ -927,6 +1025,8 @@ class PeerHub:
                                    (msg_id, instance_id, time.time())).rowcount
             if not updated:
                 raise _Rejected(404, "message_unavailable")
+        vault = self.vaults.for_identity(instance_id)
+        vault.record(vault.message_name("inbox", msg_id)).unlink(missing_ok=True)
         return {}
 
     def _send(self, instance_id: str, pubkey: str, envelope: dict) -> dict:
@@ -955,11 +1055,16 @@ class PeerHub:
                     (msg_id, reply_to, recipient, instance_id, now),
                 ).rowcount:
                     raise _Rejected(409, "consult_unavailable")
+                if not control:
+                    vault = self.vaults.for_identity(recipient).create()
+                    if vault.info()["status"] != "active":
+                        raise _Rejected(403, "slot_paused")
+                    vault.put(vault.message_name("inbox", msg_id), envelope)
                 conn.execute("""INSERT INTO messages(msg_id,sender,sender_name,receiver,kind,expires,digest,envelope,wecom_binding)
                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                              (msg_id, instance_id, envelope["from_name"], recipient, kind,
                               now + CONTROL_TTL if control else min(now, envelope["ts"]) + ENVELOPE_TTL,
-                              digest, wire.decode("utf-8"),
+                              digest, wire.decode("utf-8") if control else "@vault",
                               owner_binding(tenant) if tenant and not control else None))
         if reply_to:
             try:
@@ -1074,6 +1179,24 @@ class PeerHub:
             threading.Thread(target=push_owner, args=(self.wecom, tenant, "没有唯一可回复的协商，请核对对方名称。"),
                              daemon=True).start()
 
+    def _legacy_tls(self, handler, operation, data):
+        """Temporary overlap for signed V1 clients. Never create a binding or accept a state upload."""
+        if operation not in {"inbox", "ack", "send", "presence", "poll", "reply", "lease_renew",
+                             "register-self", "pair/status"}:
+            return False
+        if not isinstance(getattr(handler, "connection", None), ssl.SSLSocket) or "v" in data:
+            return False
+        # In V1 only a peer-signed PING/PONG has an inner box. _send validates its
+        # exact schema, signature and active pairing. Never reinterpret a V2 wrapper.
+        if "box" in data and not (operation == "send" and data.get("kind") in CONTROL_KINDS):
+            return False
+        # 1.0.1 posts its signed card before every poll and may acknowledge received cards.
+        if operation == "pair/status" and (not isinstance(data.get("card"), dict)
+                                           or data.keys() - {"card", "include_seen", "received"}):
+            return False
+        until = self.env.get("JARVIS_V1_TLS_UNTIL", "")
+        return bool(isinstance(until, str) and re.fullmatch("[0-9]{10}", until) and time.time() < int(until))
+
     def dispatch(self, handler, method: str, path: str) -> bool:
         route = path.split("?", 1)[0].rstrip("/")
         if route.startswith(_WECOM):
@@ -1082,9 +1205,23 @@ class PeerHub:
             except (OSError, sqlite3.Error):
                 handler._send_text(503, "temporarily_unavailable")
             return True
+        if route == secure_relay.HELLO:
+            if method != "POST":
+                handler._send_json(405, {"ok": False, "error": "method_not_allowed"})
+                return True
+            try:
+                if _body(handler, 32) != b"{}":
+                    raise _Rejected(400, "invalid_handshake")
+                self._ensure()
+                handler._send_json(200, {"ok": True, "v": secure_relay.VERSION, "public": self._box_public})
+            except _Rejected as exc:
+                handler._send_json(exc.status, {"ok": False, "error": exc.error})
+            except (ValueError, OSError, sqlite3.Error):
+                handler._send_json(503, {"ok": False, "error": "unavailable"})
+            return True
         tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline"} | _OUTBOX
         diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
-                           "primary/cloud-brain", "pair/create", "pair/claim", "pair/status", "pair/remove"} | _TENANT_MANAGEMENT
+                           "primary/cloud-brain", "primary/vault", "primary/context", "pair/create", "pair/claim", "pair/status", "pair/remove"} | _TENANT_MANAGEMENT
         if route not in ({_TENANT + op for op in tenant_routes} | {_DIPLOMAT + op for op in diplomat_routes}):
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
@@ -1093,7 +1230,8 @@ class PeerHub:
                 raise _Rejected(405, "method_not_allowed")
             limits = {"send": _SEND_LIMIT, "primary/state-sync": 512 * 1024,
                       "reply": MAX_BODY_BYTES, "push": MAX_BODY_BYTES, "outbox/upsert": MAX_BODY_BYTES}
-            raw = _body(handler, limits.get(operation, 64 * 1024))
+            limit = limits.get(operation, 64 * 1024)
+            raw = _body(handler, 4 * ((limit + 2) // 3) + 1024)
             try:
                 data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
             except (ValueError, RecursionError):
@@ -1102,16 +1240,30 @@ class PeerHub:
                 raise
             if not isinstance(data, dict):
                 raise _Rejected(400, "invalid_json_body")
-            if operation == "push" and len(raw) > 16 * 1024 and not data.keys() & {"chunks", "image", "images", "file"}:
-                raise _Rejected(413, "body_too_large")
-            if operation != "push":
+            legacy = data.get("v") != secure_relay.VERSION or "box" not in data
+            if legacy:
+                if method != "POST" or not self._legacy_tls(handler, operation, data):
+                    raise _Rejected(426, secure_relay.UPGRADE)
                 self._ensure()
+            else:
+                if operation != "push":
+                    self._ensure()
+                elif not hasattr(self, "_box_private"):
+                    with self._init_lock:
+                        self._box_private, self._box_public = load_relay_box_key(self.data_dir)
+                data, reply_key = secure_relay.open_request(
+                    self._box_private, handler.path, handler.headers.get("X-Jarvis-Id", ""), data,
+                )
+            size = len(canonical_json(data))
+            if size > limit or (operation == "push" and size > 16 * 1024
+                                and not data.keys() & {"chunks", "image", "images", "file"}):
+                raise _Rejected(413, "body_too_large")
             try:
-                instance_id, key, card = self._authenticate(handler, method, operation, data, raw)
+                instance_id, key, card = self._authenticate(handler, method, operation, data, raw, legacy=legacy)
             except _Rejected as exc:
                 if operation == "primary/cloud-brain" and exc.status == 403:
                     raise _Rejected(403, _CLOUD_BRAIN_FORBIDDEN) from None
-                if operation == "primary/state-sync" and exc.status == 403:
+                if operation.startswith("primary/") and exc.status == 403:
                     raise _Rejected(403, "primary_only") from None
                 raise
             if route.startswith(_TENANT):
@@ -1137,8 +1289,8 @@ class PeerHub:
                 result = self._admin_slots(instance_id, data)
             elif operation == "primary/cloud-brain":
                 result = self._cloud_brain(instance_id, data)
-            elif operation == "primary/state-sync":
-                result = self._state_sync(instance_id, data)
+            elif operation.startswith("primary/"):
+                result = self._private_state(operation, instance_id, data)
             elif operation == "push":
                 result = self._push(tenant, data)
             elif operation == "ack":
@@ -1146,12 +1298,18 @@ class PeerHub:
             elif operation == "send":
                 result = self._send(instance_id, key, data)
             elif operation == "register-self":
-                result = self._register(handler, instance_id, card, data.get("device_fp"))
+                if legacy:
+                    # Already authenticated against the stored key. Never rotate the old binding here.
+                    role = "primary" if self._primary() == instance_id else "tenant" if self._tenant(instance_id) else "peer"
+                    result = {"card": card, "role": role, "relay_box_pubkey_hex": self._box_public}
+                else:
+                    result = self._register(handler, instance_id, card, data.get("device_fp"))
             elif operation in _TENANT_MANAGEMENT:
                 result = self._manage_tenant(operation, instance_id, data)
             else:
                 result = self._pair(handler, operation, instance_id, card, data)
-            handler._send_json(200, {"ok": True, **result})
+            response = {"ok": True, **result}
+            handler._send_json(200, response if legacy else secure_relay.seal_reply(reply_key, raw, response))
         except _Rejected as exc:
             handler._send_json(exc.status, {"ok": False, "error": exc.error})
         except OutboxRejected as exc:

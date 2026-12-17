@@ -2,7 +2,7 @@
 
 ## 1. 准备云节点与企业微信
 
-- 准备一台公网云节点，部署 Jarvis 云服务。下文用 `http://203.0.113.10:18443`（绑定域名时推荐配为 `https://...`）表示你的中继地址。入口需要允许约 22 秒的长轮询和最大 36 MiB 的请求体（所有跨端请求均附带 Ed25519 签名、时间戳与防重放随机数）。
+- 先按[自建服务器与个人仓](SELF_HOSTED_VAULTS.md)初始化节点。以下示例使用 HTTPS。为密文留出至少 64 MiB 请求上限，并允许约 22 秒长轮询。
 - 在企业微信管理后台的「我的企业 → 微信插件」启用插件。两位成员各自用普通微信扫码关注，并在插件内开启接收应用消息。管理员按团队需要允许插件里的回复功能。
 - 现有主应用继续使用原回调和主电脑的 SSH 反向通道。需要接收其他管家转交的消息时，在云端设置 `JARVIS_PRIMARY_INSTANCE_ID` 为主电脑的身份号。主应用使用原有 `WECOM_CORP_ID`、`WECOM_AGENT_ID`、`WECOM_SECRET` 和指定一位成员的 `WECOM_ALLOW_USER`。
 
@@ -10,13 +10,21 @@
 
 1. 将公开版仓库的源码压缩包交给对方。解压后双击 `启动 Jarvis.vbs`，或在 Windows 运行 `py -3 jarvis_ctl.py install`。
 2. 在首次认识的「管家名字」填入想用的名字，例如「星桥」。也可在总览舱「设置 → 身份与互联」更名并设置称呼。复制身份号和公钥，供云节点登记。
-3. 两台电脑都在「身份与互联」填入同一个中继地址（如 `http://203.0.113.10:18443` 或 `https://...`）。第二台在云端登记后勾选「启用独立企业微信桥接」。主电脑保留现有接入，桌面运行时会接收外交收件箱。部署也可通过 `JARVIS_PEER_RELAY_URL` 和 `JARVIS_TENANT_BRIDGE=1` 预设，驾驶舱保存值对本实例优先。
+3. 两台电脑都在「身份与互联」填入同一个中继地址（如 `https://relay.example.org`）。第二台在云端登记后勾选「启用独立企业微信桥接」。主电脑保留现有接入，桌面运行时会接收外交收件箱。部署也可通过 `JARVIS_PEER_RELAY_URL` 和 `JARVIS_TENANT_BRIDGE=1` 预设，驾驶舱保存值对本实例优先。
 
 ```powershell
 py -3 jarvis_ctl.py identity --set-name 星桥 --set-title Boss
 ```
 
 改名会更新界面与对话，自此仍使用同一个 `JV-…` 身份号。请备份所在机器的实例数据。Windows 正常模式的私钥由该系统用户保护。
+
+### 旧 HTTP 中继升级
+
+优先改用具有可信证书的 HTTPS。保留 HTTP 地址时，先升级中继和桌面端，旧版的明文请求无法继续使用。若升级后「身份与互联」提示「核对中继公钥」，请按以下步骤连接。
+
+1. 管理员在已固定该中继公钥的电脑上解锁驾驶舱，展开「中继公钥已固定」，点击「复制中继公钥」。通过双方信任的其他渠道将中继地址和公钥交给成员。无需分享账号凭据、私钥或 API Key。
+2. 成员解锁驾驶舱，保存相同地址，在「核对中继公钥」粘贴完整的 64 位十六进制中继公钥，点击「核对并固定」，核实地址和公钥后确认。请勿使用前面登记的管家身份公钥或 HTTP 页面自行提供的值。
+3. 固定只在本机生效。后续连接会核对中继身份。若没有可信公钥或连接提示不匹配，请联系管理员核实。此页面无法覆盖已有记录。
 
 ## 3. 给第二位成员绑定独立应用
 
@@ -27,8 +35,14 @@ py -3 jarvis_ctl.py identity --set-name 星桥 --set-title Boss
 py -3 jarvis_ctl.py tenant add --slot second-member --instance-id INSTANCE_ID --pubkey PUBLIC_KEY_HEX --name 星桥 --owner-userid MEMBER_ID --corp-id CORP_ID --agent-id AGENT_ID
 ```
 
-3. 在新应用中填写 `http://203.0.113.10:18443/wecom/tenant/second-member`、该应用的 Token 与 EncodingAESKey。按企业微信提示配置可信 IP，然后验证回调。云端独立校验应用与成员，发送也使用这组应用凭据。
-4. 在对方普通微信里的应用栏发一条测试消息。桌面长轮询由对方电脑主动发起。桌面离线时，云端配置的 DeepSeek 可按该应用的独立历史回复文字消息。云节点复用 `DOMESTIC_API_KEY` 和 `DOMESTIC_MODEL` 设置。
+3. 在新应用中填写 `https://relay.example.org/wecom/tenant/second-member`、该应用的 Token 与 EncodingAESKey。按企业微信提示配置可信 IP，然后验证回调。云端独立校验应用与成员，发送也使用这组应用凭据。
+4. 在对方普通微信里的应用栏发一条测试消息。桌面长轮询由对方电脑主动发起，消息转交本身不调用模型。
+
+**离线应答默认关闭。** 成员可在「身份与互联」配置自己的离线 API Key。密钥加密传输到中继服务器，服务器需要保存并使用它，请仅使用可信中继。更换接口地址时需重新填写对应的密钥。自备接口故障不会改用主节点的密钥。
+
+主节点可以在「已接入成员云端管控」选定一名未配置离线 Key 的成员，填入每日次数并确认「授权共享」。共享应答使用主节点的模型账户，实际费用取决于每次用量。次数按 UTC 零点（北京时间 08:00）重置。点击「撤销共享」可阻止新的共享请求，已提交的请求仍可能产生费用。
+
+旧版已有次数设置不算授权。换绑成员或应用、改用自备 Key 都会取消共享。清除自备 Key 后，若需共享应重新授权。
 
 `tenant list` 查看登记状态，`tenant remove --slot second-member` 撤销通道。云服务与登记命令应使用相同的 `JARVIS_CLOUD_DATA_DIR`。默认使用实例目录下的 `cloud_peer/`，凭据与隔离队列位于该目录的 `memory/`。
 
@@ -41,6 +55,9 @@ py -3 jarvis_ctl.py tenant add --slot second-member --instance-id INSTANCE_ID --
 
 ### English quick reference
 
+- Offline chat is off by default. Members can save a personal key on a trusted relay. The host can explicitly share a daily allowance per member and revoke it. Limits reset at midnight UTC. Legacy limits do not grant access. Adding a personal key ends sharing, and a failed request never switches to the host's key.
+
 - Set a display name in the first-run Icebreaker or **Settings → Identity & Peers**, then share the instance ID and public key with the relay admin for WeCom onboarding.
 - Put both devices on the same HTTPS relay. Enable the tenant bridge on the device with the dedicated WeCom app. Pair in the cockpit with a six-digit code.
+- For an existing HTTP relay, upgrade both ends first. On an already pinned device, unlock **Identity & Peers → Relay public key pinned** and use **Copy relay public key**. Share the address and key through a trusted channel. Members should save the same address and use **Verify relay public key** to compare and pin all 64 hexadecimal digits. Never trust a key from an HTTP page. If a connection reports a mismatch, contact the administrator. This page cannot replace an existing pin.
 - Try `send the agenda to Friday` followed by `send`. Received peer mail appears in the desktop inbox. Consult replies are signed by the recipient's device. TLS protects traffic in transit and the relay processes messages to push them to WeCom.

@@ -222,6 +222,7 @@ def _remote(context: dict, deadline: float) -> SemanticIntent | None:
 def classify_turn_intent(
     utterance: str, *, current_mode: str = "auto", last_route_summary=None, recent_dialogue=None,
     has_attachments: bool = False, attachments: Sequence[Path] = (), allow_network_in_test: bool = False,
+    desktop_turn: bool = False,
 ) -> SemanticIntent:
     deadline = time.monotonic() + _DEADLINE_SECONDS
     clean = router._strip_system_wrapper(utterance)
@@ -231,6 +232,14 @@ def classify_turn_intent(
     fallback = _heuristic(local_text, last_route_summary, has_attachments, trusted_header=env.trusted_header)
     if env.force_local_only:
         return fallback
+    if desktop_turn:
+        # Local controls already have a trusted leading instruction. A helper
+        # cannot improve a fixed text destination or authorize a session mutation.
+        if not has_attachments and (current_mode != "auto" or fallback.action != "route"):
+            return fallback
+        recent_dialogue = None
+        slot = last_route_summary.get("slot") if isinstance(last_route_summary, Mapping) else None
+        last_route_summary = {"slot": slot} if slot in _SLOTS else None
     if _is_test_runtime() and not allow_network_in_test:
         return fallback
     if (not env.sanitized_text or env.trusted_header.startswith("/")

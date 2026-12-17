@@ -6,4 +6,3 @@
 <!-- Format: - [ ] YYYY-MM-DD Task (hard deadline) -->
 
 ## Active Todos
-1. [ ] Explore Jarvis OS HUD & Holographic Cockpit

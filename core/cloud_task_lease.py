@@ -19,11 +19,13 @@ LEASE_TTL_SEC = 45.0
 LEASE_RENEW_INTERVAL_SEC = 15.0
 MAX_LEASE_RUN_SEC = 600.0
 MAX_PENDING_PER_SLOT = 6
-DEFAULT_DAILY_OFFLINE_LIMIT = 40
+DEFAULT_DAILY_OFFLINE_LIMIT = 0
+PRIMARY_DAILY_OFFLINE_LIMIT = 40
 VALID_TENANT_ROLES = frozenset({"member", "codev"})
 OFFLINE_QUOTA_NOTICE = (
     "本机当前离线，且今日云端共享顶班额度已达上限，请开启电脑或为该槽位配置独立离线 API Key。"
 )
+OFFLINE_KEY_REQUIRED = "电脑当前离线。请开机继续，或在管理面板配置自己的离线 API Key。"
 SLOT_PAUSED_NOTICE = "该管家云端槽位已由总部暂停服务。"
 MAX_RUN_NOTICE = "任务在本机执行已超过 10 分钟上限，已释放队列；如需继续请在桌面端查看。"
 
@@ -52,15 +54,22 @@ class OfflineQuotaGuard:
         self.root = require_plain_path(Path(data_dir) / "memory" / "tenants")
 
     def charge(self, tenant: dict) -> tuple[bool, str]:
+        if tenant.get("paused"):
+            return False, SLOT_PAUSED_NOTICE
         slot = "_primary" if tenant.get("primary") else tenant["slot"]
         directory = require_plain_path(self.root / slot)
         if directory.parent != self.root:
             raise ValueError("Invalid offline quota slot")
         path = directory / "offline_quota.json"
         byok = bool(tenant.get("offline_api_key", "").strip())
-        limit = 300 if byok else int(tenant.get("daily_offline_limit", DEFAULT_DAILY_OFFLINE_LIMIT))
-        if limit <= 0:
-            return False, OFFLINE_QUOTA_NOTICE
+        if byok:
+            limit = 300
+        elif tenant.get("primary") is True:
+            limit = PRIMARY_DAILY_OFFLINE_LIMIT
+        else:
+            limit = tenant.get("daily_offline_limit")
+            if tenant.get("shared_offline") is not True or type(limit) is not int or not 1 <= limit <= 500:
+                return False, OFFLINE_KEY_REQUIRED
         paths = [path]
         device_fp = tenant.get("device_fp")
         if not byok and isinstance(device_fp, str) and VALID_DEVICE_FP_RE.fullmatch(device_fp):

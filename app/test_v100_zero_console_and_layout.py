@@ -211,6 +211,7 @@ class LayoutTests(unittest.TestCase):
         archive_file.write_bytes(archive_bytes.getvalue())
         stdout = io.StringIO()
         with (
+            patch.object(jarvis_ctl, "_hud_instance_exists", return_value=False),
             patch.object(updater, "verify_release_manifest",
                          side_effect=lambda root: release.verify_release_manifest(root, pubkey_hex=self.key_hex)),
             contextlib.redirect_stdout(stdout),

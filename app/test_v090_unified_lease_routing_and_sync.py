@@ -24,6 +24,7 @@ from app.peer_bridge import PeerRelayClient, PeerRelayError
 from app.peer_owner_tasks import OwnerTasks
 from core import cloud_task_lease as leases, state_sync
 from core.identity import canonical_json, ensure_agent_identity, sign_peer_http_request
+from core.peer_crypto import seal_for_relay, tenant_self_offline_aad
 from core.peer_protocol import make_peer_card
 from core.peer_settings import save_relay_settings
 from scripts import cloud_peer_hub, cloud_peer_wecom, heartbeat, mail_watch
@@ -52,7 +53,8 @@ class _SignedClient(PeerRelayClient):
 
     def post(self, path, payload, *, timeout=35):
         self.calls.append((path, payload.copy()))
-        raw = canonical_json(payload)
+        from app.relay_test_support import relay_wire
+        raw, decode = relay_wire(self.hub, path, payload, self.data_dir)
         headers = sign_peer_http_request("POST", path, raw, data_dir=self.data_dir)
         handler = SimpleNamespace(
             headers={**headers, "Content-Length": str(len(raw))}, path=path, rfile=io.BytesIO(raw),
@@ -60,7 +62,7 @@ class _SignedClient(PeerRelayClient):
         )
         if not self.hub.dispatch(handler, "POST", path):
             raise AssertionError(f"Unexpected route {path}")
-        status, reply = handler._send_json.call_args.args
+        status, reply = decode(*handler._send_json.call_args.args)
         if status != 200:
             raise PeerRelayError(status, reply["error"])
         return reply
@@ -224,12 +226,20 @@ class LeaseAndStateTests(unittest.TestCase):
         self._reject(self.member, _ADMIN, {"action": "list"}, 403, "founder_or_codev_required")
         self.assertEqual(self.founder.post(_ADMIN, {"action": "list"})["caller_role"], "founder")
         key = secrets.token_hex(16)
-        updated = self.founder.post(_ADMIN, {
-            "action": "set_policy", "slot": self.tenant["slot"], "role": "codev", "daily_offline_limit": 1,
+        creds = {
             "offline_api_key": key, "offline_model": "tenant-model", "offline_base_url": "https://offline.invalid/v1",
+        }
+        self._reject(self.founder, _ADMIN, {"action": "set_policy", "slot": "member", **creds}, 400, "invalid_slot_policy")
+        aad = tenant_self_offline_aad(self.tenant["instance_id"], self.tenant["pubkey_hex"])
+        self.member.post("/api/tenant/self-offline", {
+            "action": "set", "sealed_offline": seal_for_relay(self.hub._box_public, creds, aad=aad),
+        })
+        updated = self.founder.post(_ADMIN, {
+            "action": "set_policy", "slot": self.tenant["slot"], "role": "codev",
         })["slot"]
         self.assertTrue(updated["has_offline_api_key"])
-        self.assertEqual(updated["daily_offline_limit"], 1)
+        self.assertFalse(updated["shared_offline"])
+        self.assertEqual(updated["daily_offline_limit"], 0)
         self.assertEqual(updated["offline_model"], "tenant-model")
         visible = self.member.post(_ADMIN, {"action": "list"})
         self.assertEqual(visible["caller_role"], "codev")
@@ -256,14 +266,14 @@ class LeaseAndStateTests(unittest.TestCase):
     def test_offline_quota_and_tenant_owned_transport(self):
         quota = leases.OfflineQuotaGuard(self.relay)
         host_key, member_key = secrets.token_hex(16), secrets.token_hex(16)
-        env = {"DOMESTIC_API_KEY": host_key, "DOMESTIC_MODEL": "deepseek-chat"}
-        shared = {**self.tenant, "daily_offline_limit": 1}
+        env = {"DOMESTIC_API_KEY": host_key, "DOMESTIC_MODEL": "deepseek-flash"}
+        shared = {**self.tenant, "shared_offline": True, "daily_offline_limit": 1}
         own = {**shared, "offline_api_key": member_key, "offline_model": "dedicated",
                "offline_base_url": "https://offline.invalid/v1"}
         with mock.patch.object(cloud_peer_wecom.DomesticChatTransport, "call", autospec=True) as call:
             call.return_value = SimpleNamespace(text="answered")
             offline = cloud_peer_wecom.isolated_offline
-            self.assertEqual(offline(env, shared, "one", [], quota_guard=quota), "answered\n——DeepSeek")
+            self.assertEqual(offline(env, shared, "one", [], quota_guard=quota), "answered\n——deepseek-flash")
             fresh_guard = leases.OfflineQuotaGuard(self.relay)
             self.assertEqual(offline(env, shared, "two", [], quota_guard=fresh_guard), leases.OFFLINE_QUOTA_NOTICE)
             self.assertEqual(offline(env, own, "three", [], quota_guard=quota), "answered\n——dedicated")
@@ -274,8 +284,8 @@ class LeaseAndStateTests(unittest.TestCase):
             self.assertEqual(env["DOMESTIC_API_KEY"], host_key)
             self.assertEqual(offline(env, {**shared, "paused": True}, "four", [], quota_guard=quota),
                              leases.SLOT_PAUSED_NOTICE)
-            self.assertEqual(offline(env, {**self.second_tenant, "daily_offline_limit": 1}, "five", [], quota_guard=quota),
-                             "answered\n——DeepSeek")
+            other = {**self.second_tenant, "shared_offline": True, "daily_offline_limit": 1}
+            self.assertEqual(offline(env, other, "five", [], quota_guard=quota), "answered\n——deepseek-flash")
             self.assertEqual(call.call_count, 3)
 
     def test_wal_and_poll_capacity(self):
@@ -298,22 +308,26 @@ class LeaseAndStateTests(unittest.TestCase):
         mail_path = _write_text(self.host, "scripts/.mail_state.json", json.dumps({
             "pending_followups": [{"subject": "conference mail", "matched_rule": "ccai_conf", "status": "pending"}],
         }))
-        payload = {"rev_ms": 10, "files": {"dashboard/TODAY.md": "## 待办\n", "memory/vault/finance.md": "- 到期"}}
+        from core.vault_control import ROUTE
+        self.founder.post(ROUTE, {"action": "enable"})
+        payload = {"rev_ms": 10, "files": {"dashboard/TODAY.md": "- [ ] trip 2027-01-01 [cloud]",
+                                           "memory/vault/finance.md": "cloud: full\n- 到期"}}
         for caller in (self.member, self.second, _SignedClient(self.base / "unknown", self.hub)):
             self._reject(caller, _SYNC, payload, 403, "primary_only")
         self.assertFalse((self.host / "dashboard/TODAY.md").exists())
         self.assertEqual(self.founder.post(_SYNC, payload), {"ok": True, "applied": 2, "rev_ms": 10})
         for rel, content in payload["files"].items():
-            self.assertEqual((self.host / rel).read_text(encoding="utf-8"), content)
+            self.assertFalse((self.host / rel).exists())
+            self.assertEqual(self.hub.primary_vault().get("mirror.json")["files"][rel], content)
         item = json.loads(mail_path.read_text(encoding="utf-8"))["pending_followups"][0]
-        self.assertEqual(item["resolved_reason"], "rule_removed_or_muted")
+        self.assertEqual(item["status"], "pending")
         self.assertEqual(tenant_file.read_text(encoding="utf-8"), "tenant only")
         self.assertFalse((self.relay / "dashboard/TODAY.md").exists())
         self._reject(self.founder, _SYNC, {"rev_ms": 11, "files": {
             "dashboard/TODAY.md": "changed", "../escape.md": "external",
         }}, 400, "invalid_request")
         self._reject(self.founder, _SYNC, {"rev_ms": 9, "files": {"dashboard/TODAY.md": "stale"}}, 400, "invalid_request")
-        self.assertEqual((self.host / "dashboard/TODAY.md").read_text(encoding="utf-8"), "## 待办\n")
+        self.assertEqual(self.hub.primary_vault().get("mirror.json")["files"], payload["files"])
         self.assertFalse((self.base / "escape.md").exists())
 
     def test_desktop_sync_skips_unchanged_state_and_never_uploads_secondary_files(self):
@@ -323,7 +337,8 @@ class LeaseAndStateTests(unittest.TestCase):
         _write_text(self.founder.data_dir, "memory/vault/INDEX.md", "index")
         _write_text(self.founder.data_dir, "memory/profile.md", "private profile")
         first_digest, bundle = state_sync.collect_primary_state_bundle(self.founder.data_dir)
-        self.assertEqual(bundle["vault_present"], ["memory/vault/INDEX.md"])
+        self.assertEqual(bundle["vault_present"], [])
+        self.founder.post("/api/diplomat/primary/vault", {"action": "enable"})
         self.assertNotIn("memory/profile.md", bundle["files"])
         tick = state_sync.tick_primary_state_sync
         self.assertTrue(tick(data_dir=self.founder.data_dir, client=self.founder, min_interval_sec=0))
@@ -331,11 +346,11 @@ class LeaseAndStateTests(unittest.TestCase):
         self.assertEqual(self.founder.calls[-1][1]["digest"], first_digest)
         before = len(self.founder.calls)
         self.assertFalse(tick(data_dir=self.founder.data_dir, client=self.founder, min_interval_sec=0))
-        self.assertEqual(len(self.founder.calls), before)
-        _write_text(self.founder.data_dir, "dashboard/TODAY.md", "## changed\n")
+        self.assertEqual(self.founder.calls[before:], [(_SYNC, {"check": True})])
+        _write_text(self.founder.data_dir, "dashboard/TODAY.md", "- [ ] changed 2027-02-01 [cloud]")
         self.assertFalse(tick(data_dir=self.founder.data_dir, client=self.founder, min_interval_sec=600))
         self.assertTrue(tick(data_dir=self.founder.data_dir, client=self.founder, min_interval_sec=0))
-        self.assertEqual((self.host / "dashboard/TODAY.md").read_text(encoding="utf-8"), "## changed\n")
+        self.assertIn("changed", self.hub.primary_vault().get("mirror.json")["files"]["dashboard/TODAY.md"])
         self.assertFalse(tick(data_dir=self.member.data_dir, client=self.member, min_interval_sec=0))
         self.assertEqual(self.member.calls, [(_SYNC, {"check": True})])
         self.assertFalse(tick(data_dir=self.member.data_dir, client=self.member, min_interval_sec=0))

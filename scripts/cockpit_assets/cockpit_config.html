@@ -11,11 +11,11 @@
 
   <!-- 模型与账号配置中心 -->
   <div class="cfg-mask" id="cfgMask">
-    <div class="cfg-panel">
+    <div class="cfg-panel" role="dialog" aria-modal="true" aria-labelledby="cfgTitle">
       <div class="cfg-hd">
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
           <div>
-            <div style="font-size:16px;font-weight:700;color:var(--cyan);" data-ui="overview.settings">设置</div>
+            <div id="cfgTitle" style="font-size:16px;font-weight:700;color:var(--cyan);" data-ui="overview.settings">设置</div>
           </div>
           <div class="cfg-tabs">
             <button class="cfg-tab on" id="tabBtnProviders" data-ui="accounts.tab" onclick="switchCfgTab('providers')">账号与 API 渠道</button>

@@ -29,6 +29,7 @@ from core.paths import (  # noqa: E402
     get_data_dir,
     get_memory_dir,
     get_vault_dir,
+    installed_state_dir,
 )
 from core.settings import (  # noqa: E402
     get_thesis_dir,
@@ -38,11 +39,11 @@ from core.settings import (  # noqa: E402
 
 APP_DIR = Path(__file__).resolve().parent
 ATTACH_DIR = get_attachment_cache_dir(get_data_dir(auto_bootstrap=False))
-ENV_FILE = ROOT_DIR / ".env"
+ENV_FILE = installed_state_dir(ROOT_DIR) / ".env"
 
 
 def _resolve_extra_workspace() -> Path:
-    return get_thesis_dir() or (ROOT_DIR / "workspace")
+    return get_thesis_dir() or (installed_state_dir(ROOT_DIR) / "workspace")
 
 
 THESIS_DIR = _resolve_extra_workspace()
@@ -123,7 +124,12 @@ def _read_agents_with_local(max_lines: int = 85) -> list[str]:
     if agents_md:
         blocks.extend(["\n--- AGENTS.md ---", agents_md])
     seen: set[Path] = set()
-    for cand in (ROOT_DIR / "AGENTS.local.md", get_data_dir(auto_bootstrap=False) / "AGENTS.local.md"):
+    data = get_data_dir(auto_bootstrap=False)
+    roots = [ROOT_DIR]
+    if os.environ.get("JARVIS_INSTALLED") == "1":
+        roots.append(data / "portable-overrides")
+    for directory in (*roots, data):
+        cand = directory / "AGENTS.local.md"
         try:
             key = cand.resolve()
         except OSError:
@@ -226,12 +232,19 @@ def _assemble_cold_start(
         contents = _read_text_safe(path, max_lines)
         if path.name == "rules.md":
             contents = "\n".join(line for line in contents.splitlines() if not _LEGACY_TONE.search(line))
-        semi_blocks.extend([f"\n--- {path.as_posix()}{label} ---", contents])
+        if api_mode and not contents.strip():
+            continue
+        source = path.name if api_mode else path.as_posix()
+        semi_blocks.extend([f"\n--- {source}{label} ---", contents])
+    from core.agenda import cold_summary
+    if summary := cold_summary(data_dir):
+        semi_blocks.append("\n--- Local agenda (data) ---\n" + summary)
     if guard_alerts:
         semi_blocks.append(f"\n【记忆超限自检告警】：{'; '.join(guard_alerts)}（请顺手或择机压缩冗余）")
     if vault_cards:
         for fname, content in vault_cards:
-            semi_blocks.extend([f"\n--- [按需加载胶囊] {(vault_dir / fname).as_posix()} ---", content])
+            source = Path(fname).name if api_mode else (vault_dir / fname).as_posix()
+            semi_blocks.extend([f"\n--- [按需加载胶囊] {source} ---", content])
     if recent_handoff:
         semi_blocks.extend(["\n--- [近期工作记忆与对话衔接（请自然承接，勿当作新认识）] ---", recent_handoff])
 

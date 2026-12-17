@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, MutableMapping
@@ -22,6 +21,7 @@ if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core.device_anchor import load_anchored_identity, resolve_identity_anchor_path, save_anchored_identity
+from core.file_store import atomic_write_text
 from core.paths import get_data_dir, require_plain_path
 
 DEFAULT_AGENT_NAME = "J.A.R.V.I.S."
@@ -55,15 +55,8 @@ def read_private_json(path: Path, default):
 def write_private_json(path: Path, value) -> None:
     path = require_plain_path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(canonical_json(value) + b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_name, path)
-    finally:
-        Path(temp_name).unlink(missing_ok=True)
+    # Use the existing bounded Windows sharing-violation retry for the rename only.
+    atomic_write_text(path, canonical_json(value).decode("utf-8") + "\n")
 
 
 @contextmanager

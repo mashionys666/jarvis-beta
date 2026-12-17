@@ -165,6 +165,13 @@ def get_data_dir(*, auto_bootstrap: bool = True) -> Path:
     return inst
 
 
+def installed_state_dir(portable_dir: Path) -> Path:
+    """Redirect legacy writable paths only for the per-user Windows application."""
+    if os.environ.get("JARVIS_INSTALLED") == "1":
+        return get_data_dir(auto_bootstrap=False)
+    return portable_dir
+
+
 def get_dashboard_dir(data_dir: Path | None = None) -> Path:
     return (data_dir or get_data_dir()) / "dashboard"
 

@@ -88,9 +88,18 @@ class LowPowerTests(unittest.TestCase):
         self.assertEqual((loaded.poll_seconds, loaded.game_sustain_seconds), (5, 5))
 
     def test_hud_suspension_keeps_services_and_queues_unread_for_explicit_wake(self):
+        # Game suspension can outlast the foreground game's fullscreen window.
+        for fullscreen in (True, False):
+            with self.subTest(fullscreen=fullscreen), patch(
+                "app.hud_orb_mode.win32.fullscreen_busy", return_value=fullscreen
+            ):
+                self._check_explicit_wake(fullscreen)
+
+    def _check_explicit_wake(self, fullscreen):
         with tempfile.TemporaryDirectory() as folder:
             data = Path(folder)
             hud = Mock(_ui_lang="en", _visible=True, _minimizing=False)
+            hud._peer_tooltip.return_value = "Ready"
             with patch("app.hud_orb_mode.get_data_dir", return_value=data):
                 mode = HudOrbMode(hud)
             mode.pinned, mode.position = True, (-80, 100)
@@ -116,7 +125,8 @@ class LowPowerTests(unittest.TestCase):
                 mode.wake_or(hud.activate_window)
             restore.assert_called_once()
             hud.activate_window.assert_not_called()
-            hud._tray.set_suspended_tooltip.assert_called_with(None)
+            expected_tooltip = None if fullscreen else "Ready · 3 unread alerts"
+            hud._tray.set_suspended_tooltip.assert_called_with(expected_tooltip)
             self.assertEqual(mode.position, (-80, 100))
             self.assertEqual(mode._badge.count, 3)
 

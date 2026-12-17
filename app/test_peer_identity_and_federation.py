@@ -343,6 +343,7 @@ class FederationTests(_Sandbox):
         self._wait_for(lambda: any("first offline" in row[3] for row in self.wecom.outbox))
         self.assertEqual(self._callback(content="second offline"), 200)
         self._wait_for(lambda: len(self.offline_history) == 2)
+        self._wait_for(lambda: any("second offline" in row[3] for row in self.wecom.outbox))
         first, second = self.offline_history
         self.assertEqual(first, ("second-member", "first offline", []))
         self.assertIn("first offline", json.dumps(second[2], ensure_ascii=False))

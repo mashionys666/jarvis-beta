@@ -1,6 +1,7 @@
 """Desktop orb transitions, pointer gestures, unread events, and HUD integration."""
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from hashlib import sha256
 import logging
@@ -201,6 +202,7 @@ class HudOrbMode:
         self.position = tuple(position) if isinstance(position, list) and len(position) == 2 and all(
             type(value) is int and abs(value) < 2**30 for value in position
         ) else None
+        self._follow_on_expand = self.position is not None
         self._dpi = 96
         self._surface: OrbSurface | None = None
         self._drag = OrbDrag()
@@ -244,6 +246,7 @@ class HudOrbMode:
     def watching(self) -> bool:
         hud = self.hud
         return (not self.suspended and not self.compact and hud._visible and not hud._minimizing
+                and getattr(getattr(hud, "_conversation", None), "opened", True) is not False
                 and hud.chat_canvas.winfo_viewable() and hud.chat_canvas.yview()[1] >= 0.999
                 and win32.foreground_is(hud._get_hwnd()))
 
@@ -362,6 +365,8 @@ class HudOrbMode:
             hud._cancel_withdraw()
             hud._stop_anim()
             hud._cancel_bubble_relayout()
+            if panel := getattr(hud, "_conversation", None):
+                panel.settle()
             hud._voice_ui.finish_on_hide()
             origin = self._full_frame() if previous == "full" else None
             if origin is not None:
@@ -378,6 +383,12 @@ class HudOrbMode:
             # Prepare the existing mapped widgets behind the orb; native show preserves focus.
             hud._prepare_full_window(activate=False, alpha=self._transition.frame.alpha)
             origin = None
+            if previous == "orb" and self._follow_on_expand:
+                frame = self._transition.frame
+                if panel := getattr(hud, "_conversation", None):
+                    panel.reflow(orb_center=(frame.x + frame.size // 2, frame.y + frame.size // 2))
+                    self.root.update_idletasks()
+                self._follow_on_expand = False
             target = self._full_frame()
         self._save()
         self._transition.move(to_orb, target, origin=origin)
@@ -462,12 +473,21 @@ class HudOrbMode:
         if self._transition.state != "orb":
             return
         now = time.monotonic()
-        point = win32.cursor_position()
-        self._hover.step(now, self._drag.start is None and self._surface.hovered(point))
+        try:
+            point = win32.cursor_position()
+            hovered = self._drag.start is None and self._surface.hovered(point)
+            down = self._drag.start is not None and win32.left_button_down()
+            self._pointer_failed = False
+        except (OSError, ctypes.ArgumentError):
+            if not getattr(self, "_pointer_failed", False):
+                _LOG.exception("Could not sample the floating orb pointer")
+            self._pointer_failed = True
+            point, hovered, down = None, False, False
+        self._hover.step(now, hovered)
         if self._drag.start is not None:
             # A background HWND can lose drag messages when the cursor leaves its hit region.
             if point is not None:
-                if win32.left_button_down():
+                if down:
                     self._pointer("move", point)
                 else:
                     self._pointer("release", point)
@@ -477,7 +497,10 @@ class HudOrbMode:
             return
         self._topmost.tick(self._surface.hwnd)
         active = self._motion.target or self._motion.activity > 0 or self._badge.pulse > 0
-        fps = ORB_ACTIVE_FPS if active else ORB_IDLE_FPS
+        # The small, unattended sphere can coast. Its simulation advances by
+        # elapsed time, and hover, drag and notification pulses wake it up.
+        engaged = self._drag.start is not None or self._hover.entered is not None or self._hover.opacity
+        fps = ORB_ACTIVE_FPS if active or engaged else ORB_IDLE_FPS
         period = 1 / fps
         deadline = (self._frame_deadline or now) + period
         rendered = time.monotonic()
@@ -488,8 +511,13 @@ class HudOrbMode:
         if self._transition.state != "orb":
             return
         frame = self._place(*(point or self.position), dpi=dpi)
+        if point is not None:
+            if frame == self._transition.frame:
+                return
+            self._follow_on_expand = True
         self._transition.frame = frame
-        self._paint(frame)
+        if point is None or not self._surface.move_to(frame.x, frame.y, frame.size):
+            self._paint(frame)
 
     def _pointer(self, action, point) -> None:
         if action == "cancel":
@@ -525,6 +553,8 @@ class HudOrbMode:
             self._save()
 
     def display_changed(self) -> None:
+        if panel := getattr(self.hud, "_conversation", None):
+            panel.reflow()
         if self._transition.state == "orb":
             self._reposition()
             self._save()
@@ -689,7 +719,7 @@ class HudOrbMode:
             return False
         self._sync_alert_visibility(animate=True, fullscreen=fullscreen)
         if self.status_voice.enabled and not (self.dnd or fullscreen):
-            if self.background:
+            if self.background or (kind == "alarm" and self.compact):
                 tray = getattr(self.hud, "_tray", None)
                 self._alerts.note(kind, name, time.monotonic(), self.hud._ui_lang,
                                   None if tray is None else tray.notify)
@@ -716,6 +746,11 @@ class HudOrbMode:
         self.status_voice.request_started(event_id)
         self._request_names[event_id] = task
         return event_id
+
+    def discard_request(self, event_id: str) -> None:
+        """Release a superseded turn without notifying in the new conversation."""
+        self.status_voice.request_finished(event_id)
+        self._request_names.pop(event_id, None)
 
     def finish_request(self, event_id: str, handler, result, failed=False) -> None:
         if not self.status_voice.request_finished(event_id):
@@ -749,7 +784,7 @@ class HudOrbMode:
         if now >= self._next_background_poll:
             self._next_background_poll = now + 0.8
             self._poll_background(now)
-        if self.background and self.status_voice.enabled and not (self.dnd or fullscreen):
+        if (self.background or self.compact) and self.status_voice.enabled and not (self.dnd or fullscreen):
             tray = getattr(self.hud, "_tray", None)
             self._alerts.flush(now, self.hud._ui_lang, None if tray is None else tray.notify)
         else:
@@ -786,10 +821,11 @@ class HudOrbMode:
             event_id = item.get("id") or ""
             text = item.get("text", "")
             raw = item.get("raw_markdown", "")
-            if not (isinstance(raw, str) and isinstance(text, str)):
+            if not (isinstance(event_id, str) and isinstance(raw, str) and isinstance(text, str)):
                 continue
-            completion = raw.startswith("# ") and raw != text
-            if not completion and not self.suspended:
+            alarm = event_id.startswith("alarm:")
+            completion = not alarm and raw.startswith("# ") and raw != text
+            if not (completion or alarm or self.suspended):
                 continue
             title = raw.split("\n", 1)[0][2:].strip() if completion else ""
             line = text.split("\n", 1)[0].strip()
@@ -803,8 +839,8 @@ class HudOrbMode:
             if key in self._background_seen:
                 continue
             display_id = key if event_id else f"{key}:{stamp.st_mtime_ns}"
-            self.note_message(display_id, watching=watching, kind="task" if completion else "message",
-                              name=title, created=now - age)
+            kind = "alarm" if alarm else "task" if completion else "message"
+            self.note_message(display_id, watching=watching, kind=kind, name=title, created=now - age)
         self._background_seen = current
 
     def close(self) -> None:

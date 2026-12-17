@@ -1,0 +1,126 @@
+"""Cloud service storage configuration and in-memory reminder processing."""
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+from core.cloud_zoning import DATES, REMINDERS
+from core.identity import private_json_lock
+from core.schedule.reminder_handoff import PROTOCOL, fence
+from core.personal_vault import VaultStore, external_root
+
+
+def primary_owner(env):
+    from scripts.cloud_peer_hub import _single_owner
+
+    allowed = env.get("WECOM_ALLOW_USER", "").strip()
+    target = env.get("WECOM_TO_USER", "").strip()
+    owner = allowed or target
+    if not _single_owner(owner) or target not in ("", "@all", owner):
+        raise ValueError("Configure one matching WeCom owner and destination before enabling cloud callbacks")
+    return owner
+
+
+def accepts_primary_message(info, env):
+    try:
+        owner = primary_owner(env)
+    except ValueError:
+        return False
+    corp = env.get("WECOM_CORP_ID", "").strip()
+    agent = env.get("WECOM_AGENT_ID", "").strip()
+    return bool(corp and agent and info.get("FromUserName") == owner
+                and info.get("ToUserName") == corp and info.get("AgentID") == agent)
+
+
+def configure_private_roots(env):
+    if env.get("WECOM_AGENT_ID", "").strip() and env.get("WECOM_CORP_ID", "").strip():
+        env["WECOM_TO_USER"] = primary_owner(env)
+    default = Path.home() / ".local" / "share" / "jarvis" if os.name == "nt" else Path("/var/lib/jarvis")
+    roots = []
+    for setting, name in (("JARVIS_DATA_DIR", "runtime"), ("JARVIS_CLOUD_DATA_DIR", "relay"),
+                          ("JARVIS_VAULT_ROOT", "vaults")):
+        path = external_root(env.get(setting) or default / name)
+        env[setting] = str(path)
+        roots.append(path)
+    store = VaultStore.configured(roots[1], env)
+    roots.append(store.keys)
+    for i, path in enumerate(roots):
+        if any(path.is_relative_to(other) or other.is_relative_to(path) for other in roots[:i]):
+            raise ValueError("Runtime, relay, vaults and keys must be disjoint")
+    if os.name != "nt":
+        os.umask(0o077)
+    for path in roots:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            path.chmod(0o700)
+
+
+def _due_dates(text, today):
+    from core.special_dates import _next_occurrence
+
+    for item in json.loads(text)["items"]:
+        occurrence = _next_occurrence(dict(item, kind="custom", year=0), today)
+        if occurrence and (occurrence - today).days in item["lead_days"]:
+            yield {"text": f"{item['title']} · {occurrence.isoformat()}"}
+
+
+def _rows(state, now):
+    """Keep per-date acknowledgments together with the encrypted cursor across publications."""
+    files = state["files"]
+    if "reminder_cursor" not in state:
+        state["reminder_cursor"] = json.loads(files.get(REMINDERS, "[]"))
+    day = now.date().isoformat()
+    cursor = state.get("date_cursor")
+    if DATES in files and now.hour >= 8 and cursor != day:
+        if not isinstance(cursor, dict) or cursor.get("day") != day:
+            alerts = _due_dates(files[DATES], now.date())
+            state["date_cursor"] = {"day": day, "items": [dict(a, fire_at=day) for a in alerts]}
+        return state["reminder_cursor"] + state["date_cursor"]["items"]
+    return state["reminder_cursor"]
+
+
+def tick_vault_reminders(vault, *, now=None, notify=True, require_handoff=False):
+    """Claim one occurrence at a time. Never hold the vault lock over a network call."""
+    from scripts.remind_ctl import advance_reminders, finish_delivery, is_due, reserve_reminder, send_reminder
+
+    if not vault:
+        return []
+    now = (now or datetime.now()).replace(microsecond=0)
+    due = []
+    while True:
+        with private_json_lock(vault.meta):
+            if not vault.info()["enabled"]:
+                return due
+            state = vault.get("mirror.json", {})
+            if not state.get("files"):
+                return due
+            if require_handoff and state.get("handoff") != PROTOCOL:
+                return due
+            rows = _rows(state, now)
+            if not notify:
+                due, _, changed = advance_reminders(rows, now)
+                if changed:
+                    vault.put("mirror.json", state)
+                return due
+            for row in rows:
+                if is_due(row, now) and (token := reserve_reminder(row, now)):
+                    break
+            else:
+                return due
+            fence(state, row)
+            vault.put("mirror.json", state)
+            attempt = row.copy()
+        due.append(attempt)
+        result = send_reminder(attempt, now)
+        with private_json_lock(vault.meta):
+            if not vault.info()["enabled"]:
+                return due
+            state = vault.get("mirror.json", {})
+            if not state.get("files"):
+                return due
+            for live in _rows(state, now):
+                if live.get("delivery", {}).get("token") == token:
+                    finish_delivery(live, result, now)
+                    vault.put("mirror.json", state)
+                    break

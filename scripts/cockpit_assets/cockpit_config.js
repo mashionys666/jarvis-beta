@@ -38,7 +38,9 @@ function cleanUiTerm(s) {
 if (DATA.liveServer && location.protocol.startsWith('http')) {
   const sendPing = () => fetch('/api/ping', { method: 'POST', keepalive: true }).catch(() => {});
   setInterval(sendPing, 15000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) sendPing(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { sendPing(); refreshLiveActivity(); }
+  });
   window.addEventListener('pagehide', () => {
     if (navigator.sendBeacon) navigator.sendBeacon('/api/window-closed', '1');
   });
@@ -47,10 +49,16 @@ if (DATA.liveServer && location.protocol.startsWith('http')) {
     if (document.hidden) return;
     if (inDrawer('router')) void hydrateLiveOverview(true);
     if (cfgMask.classList.contains('open') && activeCfgTab === 'providers') void refreshRewriteMode();
-    void apiCall('/api/overview?activity=1').then(({ ok, data }) => {
-      if (ok) setToolActivity(data.overview?.recent_tool_calls);
-    }).catch(() => {});
+    refreshLiveActivity();
   }, 15000);
+}
+
+function refreshLiveActivity() {
+  void apiCall('/api/overview?activity=1').then(({ ok, data }) => {
+    if (!ok) return;
+    setToolActivity(data.overview?.recent_tool_calls);
+    syncOverviewTheme(data.overview);
+  }).catch(() => {});
 }
 
 async function hydrateLiveOverview(quotaOnly = false) {
@@ -75,7 +83,7 @@ async function hydrateLiveOverview(quotaOnly = false) {
 
 function applyOverviewSnapshot(ov) {
   if (!ov || typeof ov !== 'object') return;
-  if ('theme' in ov && document.documentElement.dataset.theme !== ov.theme) applyTheme(ov.theme);
+  syncOverviewTheme(ov);
   if (isLive() && typeof ov.agent_name === 'string') applyIdentityBrand(ov.agent_name);
   if (isLive()) tourOverview(ov);
   DATA.overview = {
@@ -89,7 +97,7 @@ function applyOverviewSnapshot(ov) {
     DATA.agy_quota = ov.agy_quota;
   }
   if (typeof ov.scanned_at === 'string') DATA.scannedAt = ov.scanned_at;
-  if (typeof ov.next_reminder === 'string') DATA.nextReminder = ov.next_reminder;
+  if (ov.next_reminder === null || typeof ov.next_reminder === 'string') DATA.nextReminder = ov.next_reminder;
   if (Array.isArray(ov.recent_tool_calls)) setToolActivity(ov.recent_tool_calls);
   refreshStageOverview();
   window.syncStageAnimation?.();
@@ -200,14 +208,14 @@ function renderAuthModal(initialized, lockedSec = 0) {
   if (!initialized) {
     authBox.innerHTML = `
       <div class="auth-title">首次使用 · 设置本机管理密码</div>
-      <div class="auth-sub">该密码仅以单向哈希保存在当前电脑本地（不上传云端、不入版本库），用于保护账号切换、API 密钥与模型路由设置。</div>
+      <div class="auth-sub">新建一个只用于这台电脑的密码，保护 Jarvis 的账号和密钥设置。请勿输入 AI 账号的登录密码。</div>
       <label class="cfg-lbl">设置管理密码（至少 4 位）</label>
-      <input type="password" id="setupPw1" class="cfg-inp" placeholder="输入管理密码…" style="margin-bottom:10px;"/>
+      <input type="password" id="setupPw1" autocomplete="new-password" class="cfg-inp" onkeydown="if(event.key==='Enter')document.getElementById('setupPw2').focus()" placeholder="输入管理密码…" style="margin-bottom:10px;"/>
       <label class="cfg-lbl">再次确认密码</label>
-      <input type="password" id="setupPw2" class="cfg-inp" placeholder="再次输入确认…" style="margin-bottom:12px;" onkeydown="if(event.key==='Enter')submitSetupPw()"/>
-      <div class="test-res err" id="authErrBox" style="margin-bottom:10px;"></div>
+      <input type="password" id="setupPw2" autocomplete="new-password" class="cfg-inp" placeholder="再次输入确认…" style="margin-bottom:12px;" onkeydown="if(event.key==='Enter')submitSetupPw()"/>
+      <div class="test-res err" id="authErrBox" role="alert" style="display:none;margin-bottom:10px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button class="cbtn" onclick="pendingUnlockCallback=null;authMask.classList.remove('open')">取消</button>
+        <button class="cbtn" onclick="pendingUnlockCallback=null;authMask.classList.remove('open');authBox.replaceChildren()">取消</button>
         <button class="cbtn pri" onclick="submitSetupPw()">保存并继续</button>
       </div>`;
     authMask.classList.add('open');
@@ -219,9 +227,9 @@ function renderAuthModal(initialized, lockedSec = 0) {
       <div class="auth-sub">请输入本机管理密码以继续操作。</div>
       ${lockHint}
       <input type="password" id="loginPwInput" class="cfg-inp" placeholder="输入管理密码并按回车…" style="margin-bottom:12px;" onkeydown="if(event.key==='Enter')submitLoginPw()"/>
-      <div class="test-res err" id="authErrBox" style="margin-bottom:10px;"></div>
+      <div class="test-res err" id="authErrBox" role="alert" style="display:none;margin-bottom:10px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button class="cbtn" onclick="pendingUnlockCallback=null;authMask.classList.remove('open')">取消</button>
+        <button class="cbtn" onclick="pendingUnlockCallback=null;authMask.classList.remove('open');authBox.replaceChildren()">取消</button>
         <button class="cbtn pri" onclick="submitLoginPw()">确认解锁 →</button>
       </div>`;
     authMask.classList.add('open');
@@ -238,6 +246,7 @@ async function submitSetupPw() {
   const { ok, data } = await apiCall('/api/auth/setup', 'POST', { password: p1 });
   if (!ok) { errEl.textContent = data.error || '设置失败'; errEl.style.display = 'block'; return; }
   authMask.classList.remove('open');
+  authBox.replaceChildren();
   const cb = pendingUnlockCallback;
   pendingUnlockCallback = null;
   if (cb) await cb();
@@ -250,6 +259,7 @@ async function submitLoginPw() {
   const { ok, data } = await apiCall('/api/auth/login', 'POST', { password: pw });
   if (!ok) { errEl.textContent = data.error || '密码验证未通过'; errEl.style.display = 'block'; return; }
   authMask.classList.remove('open');
+  authBox.replaceChildren();
   const cb = pendingUnlockCallback;
   pendingUnlockCallback = null;
   if (cb) await cb();
@@ -447,11 +457,12 @@ async function submitDevVerify() {
 /* ---------------- 配置中心主体逻辑 ---------------- */
 async function loadConfigStateAndOpen() {
   const { ok, data } = await apiCall('/api/config/state');
-  if (!ok) return;
+  if (!ok || !data.state) throw new Error(data.error || uiT('accounts.needs_check'));
   applyNewCfgState(data.state);
   cfgMask.classList.add('open');
   switchCfgTab(activeCfgTab);
   if (hasRunningOauth(CFG_STATE.oauth_flows)) startOauthProgressPolling();
+  return true;
 }
 
 function syncDraftSlotsFromState() {
@@ -459,6 +470,7 @@ function syncDraftSlotsFromState() {
 }
 
 function closeCfgModal() {
+  if (typeof stopTourWait === 'function') stopTourWait();
   cfgMask.classList.remove('open');
   stopOauthProgressPolling();
 }
@@ -470,6 +482,7 @@ async function lockAndCloseCfg() {
 }
 
 function switchCfgTab(tab) {
+  if (tab !== 'providers' && typeof stopTourWait === 'function') stopTourWait();
   activeCfgTab = tab;
   document.getElementById('tabBtnProviders')?.classList.toggle('on', tab === 'providers');
   document.getElementById('tabBtnRouting')?.classList.toggle('on', tab === 'routing');
@@ -584,7 +597,10 @@ function startOauthProgressPolling() {
         applyNewCfgState(data.state);
       }
       if (activeCfgTab === 'providers') renderAccountConnections();
-      if (!hasRunningOauth(flows)) stopOauthProgressPolling();
+      if (!hasRunningOauth(flows)) {
+        stopOauthProgressPolling();
+        if (!data.state?.overview && isLive()) void hydrateLiveOverview();
+      }
     } catch (_) {
       // The next tick retries a failed status request.
     } finally {
@@ -963,11 +979,12 @@ function renderProvidersTab() {
     </div>
     ${!apiReady && editingCustom === null ? `<button type="button" class="cbtn cfg-api-key-action" data-ui="accounts.api_key_action" onclick="focusApiKeyForm()">${esc(uiT('accounts.api_key_action'))}</button>` : ''}
     <details id="cfgApiKeys" class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
-    <summary style="cursor:pointer"><b data-ui="accounts.api_key_form">${esc(uiT('accounts.api_key_form'))}</b>${apiReady ? `<span class="tag ok">${esc(uiT('accounts.ready_short'))}</span>` : ''}</summary>
+    <summary style="cursor:pointer"><b data-ui="accounts.api_key_form">${esc(uiT('accounts.api_key_form'))}</b>${apiReady ? `<span class="tag">${esc(uiT('onboarding.configured'))}</span>` : ''}</summary>
+    <p class="tour-note">${esc(uiT('onboarding.test_notice'))}</p>
     <div class="cfg-grid-3">
       <div class="cfg-card">
         <div class="cfg-row">
-          <span class="d-name">直连备用 API</span>
+          <span class="d-name">DeepSeek · OpenAI 兼容 API</span>
           <span class="tag ${dom.has_key ? 'ok' : 'warn'}">${dom.has_key ? esc(dom.api_key_masked) : '未配密钥'}</span>
         </div>
         <div>
@@ -980,12 +997,12 @@ function renderProvidersTab() {
         </div>
         <div>
           <label class="cfg-lbl">默认模型</label>
-          <input class="cfg-inp mono" id="bi_dom_model" value="${esc(dom.default_model || 'deepseek-chat')}"/>
+          <input class="cfg-inp mono" id="bi_dom_model" value="${esc(dom.default_model || 'deepseek-flash')}"/>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
           <button class="cbtn ok" onclick="testBuiltinDom(this)">连通测试</button>
           <button class="cbtn pri" onclick="saveBuiltinDom(this)">保存</button>
-          <button class="cbtn" onclick="syncDomToEcs(this)" title="同步至云端节点供本机关机时顶班使用">同步至云端</button>
+          <button class="cbtn sync-ecs" onclick="syncDomToEcs(this)" title="同步至云端节点供本机关机时顶班使用">同步至云端</button>
         </div>
         <div class="test-res" id="tres_bi_dom"></div>
       </div>
@@ -1055,7 +1072,20 @@ function renderProvidersTab() {
   `;
   renderAccountConnections();
   mountNetProbe("cfgNetProbe");
+  if (typeof guideApiEditor === 'function') guideApiEditor();
+  if (typeof guideLogin === 'function') guideLogin();
   void refreshRewriteMode();
+}
+
+function afterApiSave(ok, data) {
+  if (!ok) return showCfgToast(data.error, false);
+  const guided = typeof tourWaiting !== 'undefined' && tourWaiting === 'api';
+  if (!guided) showCfgToast(uiT('onboarding.saved_notice'), true);
+  renderProvidersTab();
+  if (guided && data.state?.overview?.any_provider_connected) {
+    offerTourContinue();
+    document.getElementById('cfgApiKeys')?.scrollIntoView({block: 'start'});
+  }
 }
 
 function testBuiltinDom(btn) {
@@ -1078,8 +1108,7 @@ async function saveBuiltinDom(btn) {
       api_key: k || '__KEEP__'
     });
     if (data.state) applyNewCfgState(data.state);
-    showCfgToast(ok ? '直连备用 API 已保存' : data.error, ok);
-    renderProvidersTab();
+    afterApiSave(ok, data);
   } finally { btn.disabled = false; }
 }
 async function syncDomToEcs(btn) {
@@ -1113,8 +1142,7 @@ async function saveBuiltinOai(btn) {
       api_key: k || '__KEEP__'
     });
     if (data.state) applyNewCfgState(data.state);
-    showCfgToast(ok ? 'OpenAI 备用配置已保存' : data.error, ok);
-    renderProvidersTab();
+    afterApiSave(ok, data);
   } finally { btn.disabled = false; }
 }
 
@@ -1139,8 +1167,7 @@ async function saveBuiltinGem(btn) {
       api_key: k || '__KEEP__'
     });
     if (data.state) applyNewCfgState(data.state);
-    showCfgToast(ok ? 'Gemini 备用配置已保存' : data.error, ok);
-    renderProvidersTab();
+    afterApiSave(ok, data);
   } finally { btn.disabled = false; }
 }
 
@@ -1236,8 +1263,7 @@ async function saveCustomDraft(btn) {
     if (!ok) { showCfgToast(data.error || '保存失败', false); return; }
     applyNewCfgState(data.state);
     editingCustom = null;
-    showCfgToast(`渠道「${form.name}」已保存`, true);
-    renderProvidersTab();
+    afterApiSave(ok, data);
   } finally { btn.disabled = false; }
 }
 async function toggleCustomProvider(id, enabled) {
@@ -1263,7 +1289,7 @@ function getProviderCatalogForRouting() {
     list.push({ id: p.id, name: cleanUiTerm(p.name), models: p.models || [] });
   });
   (CFG_STATE.custom_providers || []).filter(c => c.enabled && c.has_key && c.models?.length).forEach(c => {
-    list.push({ id: `custom:${c.id}`, name: `${c.name}`, models: c.models || [] });
+    list.push({ id: `custom:${c.id}`, name: `${c.name}`, models: [...new Set([...c.models, ...(c.catalog_models || [])])] });
   });
   return list;
 }
@@ -1279,6 +1305,8 @@ function renderRoutingTab() {
   catalog.forEach(p => catMap[p.id] = p);
 
   const curPresetLbl = uiT('model_management.preset_' + CFG_STATE.active_preset) || CFG_STATE.active_preset;
+  const hasLegacyModels = Object.values(draftRoutingSlots).some(slot =>
+    Object.values(slot || {}).some(item => item?.model && !item.model_policy));
   const renderTierSelector = (slotKey, tierKey, allowNone) => {
     const label = uiT('model_management.tier_' + tierKey);
     const slotObj = draftRoutingSlots[slotKey] || {};
@@ -1293,12 +1321,18 @@ function renderRoutingTab() {
     ].join('');
 
     const disabledAttr = !catMap[curPid] ? 'disabled' : '';
+    const auto = cur.model_policy === 'auto';
+    const legacy = cur.model && !cur.model_policy;
+    const selected = cur.model || provModels[0] || '';
+    if (selected && !provModels.includes(selected)) provModels.unshift(selected);
     const mdlOpts = curPid === 'none'
       ? '<option value="">—</option>'
       : [
-          ...(cur.model && !provModels.includes(cur.model)
-            ? [`<option value="${esc(cur.model)}" selected>${esc(cur.model)} (自定义)</option>`] : []),
-          ...provModels.map(m => `<option value="${esc(m)}" ${m===cur.model?'selected':''}>${esc(m)}</option>`)
+          ...(legacy ? [`<option selected disabled>${esc(uiT('model_management.keep_selection'))} · ${esc(selected)}</option>`] : []),
+          `<option value="${esc(selected)}" data-follow="yes" ${auto?'selected':''}>${esc(uiT('model_management.follow_series'))} · ${esc(selected)}</option>`,
+          `<optgroup label="${esc(uiT('model_management.pin_version'))}">`,
+          ...provModels.map(m => `<option value="${esc(m)}" ${!legacy && !auto && m===selected?'selected':''}>${esc(m)}</option>`),
+          '</optgroup>'
         ].join('');
 
     const bakedEff = curPid === 'agy' ? extractAgyBakedEffort(cur.model) : null;
@@ -1307,7 +1341,7 @@ function renderRoutingTab() {
       <div class="slot-tier-row">
         <span style="font-size:11.5px;font-weight:700;color:${tierKey==='primary'?'var(--cyan)':'var(--mut)'};">${esc(label)}</span>
         <select class="cfg-sel" onchange="onSlotProvChange('${slotKey}','${tierKey}',this.value)">${provOpts}</select>
-        <select class="cfg-sel mono" ${disabledAttr} onchange="onSlotModelChange('${slotKey}','${tierKey}',this.value)">${mdlOpts}</select>
+        <select class="cfg-sel mono" ${disabledAttr} onchange="onSlotModelChange('${slotKey}','${tierKey}',this.value,this.selectedOptions[0]?.dataset.follow==='yes')">${mdlOpts}</select>
         <select class="cfg-sel" ${disabledAttr} onchange="onSlotEffortChange('${slotKey}','${tierKey}',this.value)">
           <option value="low" ${eff==='low'?'selected':''}>${esc(uiT('model_management.effort_low'))}</option>
           <option value="medium" ${eff==='medium'?'selected':''}>${esc(uiT('model_management.effort_medium'))}</option>
@@ -1350,6 +1384,7 @@ function renderRoutingTab() {
     </div>
     <div class="cfg-grid-2">${slotCards}</div>
     <div style="display:flex;justify-content:flex-end;gap:10px;padding-top:4px;">
+      ${hasLegacyModels ? `<button class="cbtn" onclick="followLegacyModels()">${esc(uiT('model_management.follow_legacy'))}</button>` : ''}
       <button class="cbtn pri" style="padding:10px 24px;font-size:13.5px;" onclick="saveCustomRoutingSlots(this)">${esc(uiT('overview.routing_save'))}</button>
     </div>
   `;
@@ -1358,6 +1393,16 @@ function renderRoutingTab() {
 function markRoutingDraftDirty() {
   routingDraftDirty = true;
   routingDraftVersion++;
+}
+
+function followLegacyModels() {
+  markRoutingDraftDirty();
+  for (const slot of Object.values(draftRoutingSlots)) {
+    for (const item of Object.values(slot || {})) {
+      if (item?.model && !item.model_policy) item.model_policy = 'auto';
+    }
+  }
+  renderRoutingTab();
 }
 
 function onSlotProvChange(slotKey, tierKey, newPid) {
@@ -1370,20 +1415,21 @@ function onSlotProvChange(slotKey, tierKey, newPid) {
     const firstModel = (cat && cat.models && cat.models[0]) || '';
     const baked = newPid === 'agy' ? extractAgyBakedEffort(firstModel) : null;
     const prevEff = baked || draftRoutingSlots[slotKey][tierKey]?.effort || 'medium';
-    draftRoutingSlots[slotKey][tierKey] = { provider_id: newPid, model: firstModel, effort: prevEff };
+    draftRoutingSlots[slotKey][tierKey] = { provider_id: newPid, model: firstModel, effort: prevEff, model_policy: 'auto' };
   }
   renderRoutingTab();
 }
-function onSlotModelChange(slotKey, tierKey, newModel) {
+function onSlotModelChange(slotKey, tierKey, newModel, follow = false) {
   const item = draftRoutingSlots[slotKey]?.[tierKey];
   if (!item) return;
   markRoutingDraftDirty();
   item.model = newModel;
+  item.model_policy = follow ? 'auto' : 'pinned';
   if (item.provider_id === 'agy') {
     const baked = extractAgyBakedEffort(newModel);
     if (baked) item.effort = baked;
-    renderRoutingTab();
   }
+  renderRoutingTab();
 }
 function onSlotEffortChange(slotKey, tierKey, newEff) {
   const item = draftRoutingSlots[slotKey]?.[tierKey];
@@ -1410,6 +1456,7 @@ function promptCustomSlotModel(slotKey, tierKey) {
   if (typed !== null && typed.trim()) {
     markRoutingDraftDirty();
     cur.model = typed.trim();
+    cur.model_policy = 'pinned';
     if (cur.provider_id === 'agy') {
       const baked = extractAgyBakedEffort(cur.model);
       if (baked) cur.effort = baked;

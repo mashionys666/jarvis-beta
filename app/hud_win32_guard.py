@@ -30,7 +30,8 @@ class _MonitorInfo(ctypes.Structure):
 def _user32():
     if sys.platform != "win32":
         return None
-    user = ctypes.windll.user32
+    # ctypes.windll caches mutable function signatures shared by every GUI thread.
+    user = ctypes.WinDLL("user32")
     user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     user.GetWindowLongW.restype = ctypes.c_long
     user.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]

@@ -158,8 +158,10 @@ class OrbSurface:
         def process(hwnd, msg, wparam, lparam, _id, _ref):
             if self.visible:
                 try:
-                    if msg == _WM_NCHITTEST and not self.hit(win32.cursor_position()):
-                        return -1  # HTTRANSPARENT
+                    if msg == _WM_NCHITTEST:
+                        point = ctypes.c_short(lparam).value, ctypes.c_short(lparam >> 16).value
+                        if not self.hit(point):
+                            return -1  # HTTRANSPARENT
                     if msg == _WM_RBUTTONUP:
                         point = win32.cursor_position()
                         if self.hit(point):
@@ -174,7 +176,9 @@ class OrbSurface:
                     if msg == _WM_CAPTURECHANGED:
                         self.on_pointer("cancel", None)
                     if msg in (_WM_LBUTTONDOWN, _WM_LBUTTONDBLCLK, _WM_LBUTTONUP, _WM_MOUSEMOVE):
-                        point = win32.cursor_position()
+                        # Use the actual event, even if the pointer has already moved on.
+                        x, y, _ = self._frame
+                        point = x + ctypes.c_short(lparam).value, y + ctypes.c_short(lparam >> 16).value
                         if msg in (_WM_LBUTTONDOWN, _WM_LBUTTONDBLCLK):
                             if self.hit(point):
                                 user.SetCapture(hwnd)
@@ -221,6 +225,16 @@ class OrbSurface:
         if not self.visible:
             self.visible = True
             _USER32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+
+    def move_to(self, x, y, size) -> bool:
+        """Move the live bitmap between animation frames without rendering on mousemove."""
+        if not self.visible or size != self.overlay.size:
+            return False
+        if not _USER32.SetWindowPos(self.hwnd, None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010):
+            return False
+        self.overlay._screen_x, self.overlay._screen_y = x, y
+        self._frame = x, y, size
+        return True
 
     def release_capture(self) -> None:
         user = ctypes.windll.user32

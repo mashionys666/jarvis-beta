@@ -144,12 +144,13 @@ class PeerTests(InstanceFixture):
         route = "/api/diplomat/presence"
 
         def request(payload, *, caller=self.left):
-            body = canonical_json(payload)
+            from app.relay_test_support import relay_wire
+            body, decode = relay_wire(hub, route, payload, caller)
             headers = sign_peer_http_request("POST", route, body, data_dir=caller)
             handler = SimpleNamespace(path=route, headers={**headers, "Content-Length": str(len(body))},
                                       rfile=io.BytesIO(body), _send_json=mock.Mock())
             self.assertTrue(hub.dispatch(handler, "POST", route))
-            return handler._send_json.call_args.args
+            return decode(*handler._send_json.call_args.args)
 
         instant = time.time()
         with mock.patch("scripts.cloud_peer_hub.time.time", return_value=instant):

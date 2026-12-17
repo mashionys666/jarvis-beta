@@ -433,9 +433,9 @@ class I18nTests(EnvIsolatedCase):
         self.assertEqual(i18n.t("cockpit.topbar.refresh", "en"), "Refresh")
         self.assertEqual(i18n.t("cockpit.topbar.refresh", "zh-CN"), zh)
         self.assertEqual(i18n.t("no.such.key", "en"), "no.such.key")
-        with mock.patch.dict(i18n._CACHE, {("en", "ui.toml"): {}}):
+        with mock.patch.object(i18n, "_load", side_effect=lambda lang, name: {} if lang == "en" else self._load(lang, name)):
             self.assertEqual(i18n.t("cockpit.topbar.refresh", "en"), zh, "missing en key falls back to zh-CN")
-        with mock.patch.dict(i18n._CACHE, {("en", "ui.toml"): {"x": {"y": "Hello {name}"}}}):
+        with mock.patch.object(i18n, "_load", return_value={"x": {"y": "Hello {name}"}}):
             self.assertEqual(i18n.t("x.y", "en", name="Sir"), "Hello Sir")
             self.assertEqual(i18n.t("x.y", "en"), "Hello {name}")
             self.assertEqual(i18n.t("x.y", "en", other="z"), "Hello {name}")
@@ -450,9 +450,9 @@ class I18nTests(EnvIsolatedCase):
         self.assertEqual(i18n.get_persona_prompt("no_such_prompt", "en"), "")
         os.environ["JARVIS_LANG"] = "en"
         self.assertEqual(i18n.get_persona_prompt("cold_start_style"), en)
-        with mock.patch.dict(i18n._CACHE, {("en", "prompts.toml"): {}}):
+        with mock.patch.object(i18n, "_load", side_effect=lambda lang, name: {} if lang == "en" else self._load(lang, name)):
             self.assertEqual(i18n.get_persona_prompt("cold_start_style", "en"), zh, "fallback to zh-CN")
-        with mock.patch.dict(i18n._CACHE, {("en", "prompts.toml"): {"p": "Good day, {who}."}}):
+        with mock.patch.object(i18n, "_load", return_value={"p": "Good day, {who}."}):
             self.assertEqual(i18n.get_persona_prompt("p", "en", who="Sir"), "Good day, Sir.")
 
 

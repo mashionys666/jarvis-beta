@@ -66,10 +66,12 @@ from app.http_providers import (  # noqa: E402
     should_use_proxy as should_use_proxy,
     test_provider_connectivity as test_provider_connectivity,
 )
+from app import model_sync  # noqa: E402
 from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, _version_key, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
 from core.toolchain import (  # noqa: E402
+    cli_present,
     find_managed_codex_cmd,
     find_node_exe,
     managed_npm_bin_dir,
@@ -175,7 +177,7 @@ PROVIDER_TEMPLATES: tuple[dict[str, Any], ...] = (
         "protocol": "openai",
         "base_url": "https://api.deepseek.com/v1",
         "use_proxy": "direct",
-        "models": ["deepseek-chat", "deepseek-reasoner"],
+        "models": ["deepseek-flash", "deepseek-v4-pro"],
     },
     {
         "template_id": "openai_official",
@@ -517,7 +519,20 @@ def _sanitize_slot_target(raw: Any) -> dict[str, str] | None:
             effort = (m_baked.group(1) or m_baked.group(2) or effort).lower()
     if effort not in VALID_EFFORTS:
         effort = "medium"
-    return {"provider_id": prov, "model": model, "effort": effort}
+    target = {"provider_id": prov, "model": model, "effort": effort}
+    if raw.get("model_policy") in ("auto", "pinned"):
+        target["model_policy"] = raw["model_policy"]
+    return target
+
+
+def _apply_preset_policy(slots, preset):
+    """Keep explicit pins. Older generated presets had no policy field."""
+    if preset in ("default_dual_oauth", "dec08_post_gpt", "pure_api"):
+        for slot in slots.values():
+            for target in slot.values():
+                if target:
+                    target.setdefault("model_policy", "auto")
+    return slots
 
 
 def _sanitize_routing_slots(raw_slots: Any, *, accept_style: bool = True) -> dict[str, Any]:
@@ -582,6 +597,7 @@ def get_brain_config(config_path: Path | None = None) -> dict[str, Any]:
                 if isinstance(item, Mapping)
             ]
         cfg["routing_slots"] = _sanitize_routing_slots(raw.get("routing_slots"), accept_style=False)
+        _apply_preset_policy(cfg["routing_slots"], cfg["active_preset"])
         cfg["response_style"] = _response_style(raw.get("response_style"))
 
         _CACHED_PATH = target
@@ -611,7 +627,7 @@ def save_brain_config(cfg: Mapping[str, Any], *, config_path: Path | None = None
         ]
     routing = _sanitize_routing_slots(cfg.get("routing_slots"))
     style_update = routing.get("response_style")
-    payload["routing_slots"] = routing
+    payload["routing_slots"] = _apply_preset_policy(routing, payload["active_preset"]) if not style_update else {}
 
     with _CONFIG_LOCK:
         if style_update:
@@ -756,41 +772,12 @@ def _find_codex_cmd(data_dir: Path | str | None = None) -> list[str] | None:
     return managed
 
 
-_CODEX_MODELS_MEMO: tuple[int, int, list[str]] | None = None
-
-
 def inspect_codex_auth_status() -> dict[str, Any]:
     """零密钥泄露检查本机 Codex OAuth 登录状态与缓存模型列表。"""
-    global _CODEX_MODELS_MEMO
-    cmd = _find_codex_cmd()
-    if not cmd:
+    if not cli_present(_find_codex_cmd):
         return {"installed": False, "logged_in": False, "auth_mode": "", "models": []}
-    auth_file = Path.home() / ".codex" / "auth.json"
-    models_cache = Path.home() / ".codex" / "models_cache.json"
-    models: list[str] = []
-    try:
-        st = models_cache.stat()
-        ver = (st.st_mtime_ns, st.st_size)
-        if _CODEX_MODELS_MEMO and _CODEX_MODELS_MEMO[:2] == ver:
-            models = list(_CODEX_MODELS_MEMO[2])
-        else:
-            mc = json.loads(models_cache.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(mc, Mapping) and isinstance(mc.get("models"), list):
-                models = [
-                    str(m.get("slug"))
-                    for m in mc["models"]
-                    if isinstance(m, Mapping) and m.get("slug")
-                ]
-            _CODEX_MODELS_MEMO = (*ver, models)
-    except Exception:
-        pass
-    if not models and MODEL_CACHE_FILE.is_file():
-        try:
-            cat = json.loads(MODEL_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(cat, Mapping) and isinstance(cat.get("codex_models"), list):
-                models = [str(x) for x in cat["codex_models"] if x]
-        except Exception:
-            pass
+    auth_file = model_sync.codex_home() / "auth.json"
+    models = model_sync.cli_models("codex", MODEL_CACHE_FILE)
     if not models:
         models = ["gpt-6.2-sol", "gpt-6.2-astra"]
 
@@ -810,8 +797,8 @@ def inspect_codex_auth_status() -> dict[str, Any]:
             pass
 
     return {
-        "installed": cmd is not None,
-        "logged_in": bool(cmd is not None and has_auth),
+        "installed": True,
+        "logged_in": has_auth,
         "auth_mode": auth_mode or ("chatgpt" if has_auth else ""),
         "models": models,
     }
@@ -819,19 +806,11 @@ def inspect_codex_auth_status() -> dict[str, Any]:
 
 def inspect_agy_status() -> dict[str, Any]:
     """零密钥泄露检查本机 Antigravity (`agy.exe`) 登录态、熔断态与缓存模型。"""
-    exe = _find_agy_exe()
-    if not exe:
+    if not cli_present(_find_agy_exe):
         return {"installed": False, "logged_in": False, "tripped": False, "trip_reason": "", "models": []}
     meta = inspect_agy_credential_metadata()
     tripped, reason = is_agy_auth_tripped()
-    models: list[str] = []
-    if MODEL_CACHE_FILE.is_file():
-        try:
-            cat = json.loads(MODEL_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(cat, Mapping) and isinstance(cat.get("models"), list):
-                models = [str(x) for x in cat["models"] if x]
-        except Exception:
-            pass
+    models = model_sync.cli_models("agy", MODEL_CACHE_FILE)
     if not models:
         models = list(
             dict.fromkeys(
@@ -849,9 +828,9 @@ def inspect_agy_status() -> dict[str, Any]:
                 ]
             )
         )
-    logged_in = bool(exe and meta.get("has_refresh_token") and not tripped)
+    logged_in = bool(meta.get("has_refresh_token") and not tripped)
     return {
-        "installed": exe is not None,
+        "installed": True,
         "logged_in": logged_in,
         "tripped": tripped,
         "trip_reason": reason if tripped else "",
@@ -868,6 +847,11 @@ def build_routing_preset(
     config_path: Path | None = None,
     env_path: Path = ENV_FILE,
 ) -> dict[str, dict[str, Any]]:
+    slots = _preset_targets(preset_name, config_path=config_path, env_path=env_path)
+    return _apply_preset_policy(slots, (preset_name or "").strip().lower())
+
+
+def _preset_targets(preset_name, *, config_path, env_path):
     """生成 6 档大脑路由预设表。`system_default` 返回空字典（交由 `router.py` 动态对齐）。"""
     pname = (preset_name or "").strip().lower()
     if pname in ("system_default", "reset"):
@@ -1011,13 +995,9 @@ def _connected_slots(connected, config_path, env_path):
         return build_routing_preset("default_dual_oauth", config_path=config_path, env_path=env_path)
     codex_models = connected.get("codex", {}).get("models", [])
     tiers = _derive_tiers(connected.get("agy", {}).get("models", []), codex_models)
-    codex_flagship = None
-    if "gpt-6.2-sol" not in codex_models:
-        for prefix in ("gpt-6.2", "gpt-5", "o3", "o4"):
-            candidates = [m for m in codex_models if m.lower().startswith(prefix) and "terra" not in m.lower()]
-            if candidates:
-                codex_flagship = max(candidates, key=lambda m: (not re.search(r"mini|nano", m, re.I), _version_key(m)))
-                break
+    # Prefer models in the user's live catalog over a hard-coded major-version list.
+    codex_fallback = max((m for m in codex_models if model_sync._stable(m) and "terra" not in m.lower()),
+                         key=lambda m: (not re.search(r"mini|nano", m, re.I), _version_key(m)), default=None)
     slots = {}
     for definition in BRAIN_SLOT_DEFINITIONS:
         slot = definition["slot"]
@@ -1031,8 +1011,8 @@ def _connected_slots(connected, config_path, env_path):
                 preferred = tiers.get(tier)
             elif pid == "codex":
                 preferred = tiers.get("gpt_deep" if deep else "gpt_go")
-                if codex_flagship and (deep or slot == "research"):
-                    preferred = codex_flagship
+                if preferred not in models:
+                    preferred = codex_fallback
             elif pid == "watergate_openai":
                 preferred = provider["deep_model" if deep else "go_model"]
             elif pid == "watergate_gemini":
@@ -1048,7 +1028,7 @@ def _connected_slots(connected, config_path, env_path):
                     preferred = next((m for m in models if re.search(pattern, m, re.I)), preferred)
             if models:
                 model = preferred if preferred in models else models[0]
-                targets.append({"provider_id": pid, "model": model, "effort": effort})
+                targets.append({"provider_id": pid, "model": model, "effort": effort, "model_policy": "auto"})
         if slot == "fallback":
             targets.sort(key=lambda target: target["provider_id"] != "domestic")
         if targets:
@@ -1208,11 +1188,22 @@ def _slots_summary(cfg, builtin, customs, config_path, env_path):
                 }
             )
 
+    def effective(target):
+        if not target:
+            return None
+        provider = target["provider_id"]
+        if provider not in ("codex", "agy"):
+            return _effective_api_target(target, config_path=config_path, env_path=env_path)
+        model = model_sync.resolve_cli_model(provider, target.get("model", ""), target.get("model_policy"),
+                                             available=connected.get(provider, {}).get("models", []))
+        return {**target, "model": model}
+
     slots_out: list[dict[str, Any]] = []
     effective_slots_raw: dict[str, Any] = {}
     for sdef in BRAIN_SLOT_DEFINITIONS:
         sk = sdef["slot"]
         raw_slot = saved_slots.get(sk) or default_preview.get(sk) or {}
+        raw_slot = {name: effective(target) for name, target in raw_slot.items()}
         pri_pub = _format_slot_target_public(raw_slot.get("primary"), custom_map)
         if sk in saved_slots and pri_pub:
             pid = pri_pub["provider_id"]
@@ -1249,7 +1240,30 @@ def _slots_summary(cfg, builtin, customs, config_path, env_path):
     }
 
 
+def _effective_api_target(target, *, config_path=None, env_path=None):
+    from core.api_catalog import resolve_model
+
+    pid = target.get("provider_id") or target.get("provider")
+    if not pid or pid in ("codex", "agy") or not target.get("model"):
+        return target
+    spec = _resolve_api_credentials_for_spec(pid, config_path=config_path, env_path=env_path or ENV_FILE)
+    resolved = resolve_model(spec["base_url"], target["model"], spec["api_key"],
+                             protocol=spec["protocol"], policy=target.get("model_policy", ""))
+    return dict(target, model=resolved) if resolved != target["model"] else target
+
+
+def enabled_api_specs():
+    """Refresh only saved providers, never credentials from an unsaved setup form."""
+    cfg = get_brain_config()
+    for pid in ("domestic", "watergate_openai", "watergate_gemini"):
+        yield _resolve_api_credentials_for_spec(pid)
+    for cp in cfg.get("custom_providers", []):
+        if cp.get("enabled", True) and cp.get("api_key"):
+            yield {k: cp.get(k, "") for k in ("base_url", "protocol", "api_key", "use_proxy")}
+
+
 def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict], list[dict]]:
+    from core.api_catalog import available, official_deepseek, resolve_model
     agy_st = inspect_agy_status()
     codex_st = inspect_codex_auth_status()
     ov_all = cfg.get("builtin_overrides") or {}
@@ -1287,13 +1301,14 @@ def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict]
     dom_key = env_map.get("DOMESTIC_API_KEY") or env_map.get("DEEPSEEK_API_KEY") or ""
     dom_base = env_map.get("DOMESTIC_BASE_URL") or env_map.get("DOMESTIC_API_BASE") or "https://api.deepseek.com/v1"
     dom_default = env_map.get("DOMESTIC_MODEL") or "deepseek-chat"
+    dom_default = resolve_model(dom_base, dom_default, dom_key)
     dom_models = list(
         dict.fromkeys(
             [
                 dom_default,
                 *(dom_ov.get("models") if isinstance(dom_ov.get("models"), list) else []),
-                "deepseek-chat",
-                "deepseek-reasoner",
+                *(["deepseek-flash", "deepseek-v4-pro"] if official_deepseek(dom_base)
+                  else ["deepseek-chat", "deepseek-reasoner"]),
             ]
         )
     )
@@ -1383,6 +1398,18 @@ def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict]
             }
         )
 
+    keys = {"domestic": dom_key, "watergate_openai": oai_key, "watergate_gemini": gem_key}
+    keys.update({f"custom:{p['id']}": p.get("api_key", "") for p in cfg.get("custom_providers", [])})
+    for item in builtin_providers + masked_customs:
+        ref = item.get("provider_ref", item["id"])
+        if not keys.get(ref) or not item.get("enabled", True):
+            continue
+        discovered = available(item["base_url"], keys[ref], item["protocol"])
+        if discovered:
+            item["catalog_models"] = discovered
+            # A discovered SKU is selectable, never an implicit addition to the user's routing pool.
+            if not ref.startswith("custom:"):
+                item["models"] = list(dict.fromkeys([*item["models"], *discovered]))
     return builtin_providers, masked_customs
 
 

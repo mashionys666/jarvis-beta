@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Privacy & personal-artifact gatekeeper for public exports.
 
-CLI: py -3 scripts/privacy_scan.py [--root <dir>] [--strict] [--json]
+CLI: py -3 scripts/privacy_scan.py [--root <dir>] [--profile public|internal] [--strict] [--json]
 
 Generic structural scanners catch hardcoded user paths, public IP URLs, emails,
 phone numbers, API keys, and private keys. Optional owner-specific watchwords
@@ -36,8 +36,11 @@ _USER_PATH_RE = re.compile(
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 _PHONE_RE = re.compile(r"(?<![\w.])1[3-9]\d{9}(?![\w])")
 
+PROFILES = ("public", "internal")
+# These are import names in the internal source tree, not personal identifiers.
+PUBLIC_ONLY_TERMS = ("voucher_store", "paper_precheck")
 DEFAULT_STRICT_TERMS: tuple[str, ...] = (
-    "voucher_store", "paper_precheck",
+    *PUBLIC_ONLY_TERMS,
     "\x76pn", "\x63lash", "\x762ray",
     "\u68af\u5b50", "\u7ffb\u5899", "\u79d1\u5b66\u4e0a\u7f51", "\u673a\u573a",
 )
@@ -47,7 +50,7 @@ _ALLOWED_EMAIL_DOMAINS = {"example.com", "example.org", "jarvis.local", "users.n
 
 EXCLUDE_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist", "workspace",
                           "instance", "logs", "orders", ".tls", "memory", "toolchain", "bg", "task_journal", "tool_results"})
-EXCLUDE_REL_PREFIXES = ("app/.attachments/", "app/.outbox/", "docs/internal/")
+EXCLUDE_REL_PREFIXES = ("app/.attachments/", "app/.outbox/")
 EXCLUDE_REL_FILES = frozenset({
     "RELEASE_MANIFEST.sig", "RELEASE_MANIFEST.json.sig",
     ".release/RELEASE_MANIFEST.sig", ".release/RELEASE_MANIFEST.json.sig", "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "dashboard/COCKPIT.html", "dashboard/todos.md",
@@ -134,7 +137,9 @@ def iter_scan_files(root: Path):
     yield from public_files(root, root, _excluded)
 
 
-def _compile_rule_pack(extra_rules: dict[str, list[str]] | None) -> tuple[set[str], list[str], re.Pattern[str] | None]:
+def _compile_rule_pack(
+    extra_rules: dict[str, list[str]] | None, *, profile: str = "public",
+) -> tuple[set[str], list[str], re.Pattern[str] | None]:
     rules = extra_rules if extra_rules is not None else load_local_rules()
     author_ips = set(rules.get("author_ips", []))
     raw_paths = rules.get("path_tokens", [])
@@ -144,6 +149,9 @@ def _compile_rule_pack(extra_rules: dict[str, list[str]] | None) -> tuple[set[st
         | {t.lower().replace("/", _BS) for t in raw_paths}
     )
     strict_terms = list(dict.fromkeys([*DEFAULT_STRICT_TERMS, *rules.get("strict_terms", [])]))
+    if profile == "internal":
+        # Older local packs repeat the two public-only import names.
+        strict_terms = [term for term in strict_terms if term.casefold() not in PUBLIC_ONLY_TERMS]
     strict_words = list(dict.fromkeys([*DEFAULT_STRICT_WORDS, *rules.get("strict_words", [])]))
     parts: list[str] = []
     if strict_words:
@@ -197,17 +205,23 @@ def run_privacy_scan(
     root: Path = ROOT_DIR,
     *,
     strict: bool = False,
+    profile: str = "public",
     extra_rules: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
+    if profile not in PROFILES:
+        raise ValueError("unknown privacy profile")
+    strict = strict or profile == "internal"
     root = Path(root).resolve()
-    merged_rules = load_local_rules(root) or load_local_rules(ROOT_DIR)
-    if extra_rules:
-        for k, v in extra_rules.items():
+    merged_rules = load_local_rules(ROOT_DIR)
+    for additional in (load_local_rules(root), extra_rules or {}):
+        for k, v in additional.items():
             merged_rules[k] = list(dict.fromkeys([*merged_rules.get(k, []), *v]))
-    author_ips, path_tokens, strict_re = _compile_rule_pack(merged_rules)
+    author_ips, path_tokens, strict_re = _compile_rule_pack(merged_rules, profile=profile)
     findings: list[dict[str, Any]] = []
     scanned = 0
     for rel, p in iter_scan_files(root):
+        if strict and profile == "public" and rel.casefold().startswith("docs/internal/"):
+            findings.append({"file": rel, "line": 0, "rule": "internal_document", "match": "path"})
         check_terms = strict and rel != "scripts/privacy_scan.py" and strict_re is not None
         if check_terms and strict_re.search(rel):
             findings.append({"file": rel, "line": 0, "rule": "private_name", "match": "path"})
@@ -231,6 +245,7 @@ def run_privacy_scan(
     return {
         "root": str(root),
         "strict": strict,
+        "profile": profile,
         "files_scanned": scanned,
         "blocking_findings": blocking,
         "deferred_warnings": deferred,
@@ -242,10 +257,11 @@ def run_privacy_scan(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Jarvis OS privacy scan")
     ap.add_argument("--root", default=str(ROOT_DIR))
+    ap.add_argument("--profile", choices=PROFILES, default="public")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    rep = run_privacy_scan(Path(args.root), strict=args.strict)
+    rep = run_privacy_scan(Path(args.root), strict=args.strict, profile=args.profile)
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:

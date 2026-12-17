@@ -6,4 +6,5 @@
 *.ico binary
 *.png binary
 RELEASE_MANIFEST.sig binary
+RELEASE_MANIFEST.json.sig binary
 RELEASE_MANIFEST.json text eol=lf

@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from time import sleep
 
 from core.bg_tasks import enqueue_bg_notification
@@ -116,6 +116,7 @@ def tick_special_dates_local(now: datetime, *, data_dir: Path | None = None) -> 
 
 def tick_local_plans(
     orchestrator, should_stop, *, now: datetime | None = None, data_dir: Path | None = None, outbox_client=None,
+    lane: str = "both",
 ) -> None:
     from core.state_sync import tick_primary_state_sync
     from scripts.notify_wechat import send_wechat, send_wechat_delivery
@@ -128,23 +129,33 @@ def tick_local_plans(
         return
     base = Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False)
     now = now or datetime.now()
-    outbox_sync.sync_outbox_receipts(data_dir=base, now=now, client=outbox_client)
-    if not idle():
-        return
-    try:
-        tick_primary_state_sync(data_dir=base, client=outbox_client)
-    except Exception:
-        _LOG.warning("Primary state sync scheduler tick failed")
-    outbox_sync.flush_plan_cancellations(data_dir=base, client=outbox_client)
-    tick_due_reminders(notify=True)
-    try:
-        tick_special_dates_local(now, data_dir=base)
-    except (OSError, RuntimeError, ValueError):
-        _LOG.warning("Special dates scheduler tick failed")
+    if lane != "model":
+        # A busy CLI, paused generation or a slow relay cannot stop the minute clock.
+        try:
+            tick_due_reminders(now=now, notify=True)
+        except (OSError, RuntimeError, ValueError):
+            _LOG.warning("Local reminder tick failed", exc_info=True)
+        try:
+            tick_special_dates_local(now, data_dir=base)
+        except (OSError, RuntimeError, ValueError):
+            _LOG.warning("Special dates scheduler tick failed", exc_info=True)
+    if lane != "clock":
+        outbox_sync.sync_outbox_receipts(data_dir=base, now=now, client=outbox_client)
+        outbox_sync.flush_plan_cancellations(data_dir=base, client=outbox_client)
+        # This lane can do network I/O even when the model is busy or the user is gaming.
+        try:
+            tick_primary_state_sync(data_dir=base, client=outbox_client)
+        except Exception:
+            _LOG.warning("Primary state sync scheduler tick failed")
+
     for due in collect_due_plans(now, base):
-        if not idle():
+        if should_stop():
             return
-        if due["mode"] == "agent_prompt" and not is_skill_lit("core.brain"):
+        needs_model = due["mode"] == "agent_prompt"
+        if needs_model:
+            if lane == "clock" or not idle() or not is_skill_lit("core.brain"):
+                continue
+        elif lane == "model":
             continue
         plan = outbox_sync.claim_local_occurrence(due["id"], now, data_dir=base)
         if plan is None:
@@ -163,18 +174,22 @@ def tick_local_plans(
                 send_wechat_delivery(delivery.title, delivery.chunks_with_title(), delivery.images)
         except (OSError, RuntimeError, ValueError):
             _LOG.warning("Local plan %s failed", plan["id"], exc_info=True)
-    if idle():
+    if lane != "clock" and idle():
         outbox_sync.prebake_upcoming_plans(orchestrator, should_stop, data_dir=base, now=now, client=outbox_client,
                                           idle=idle)
 
 
 def run_local_scheduler(orchestrator, should_stop) -> None:
-    while not should_stop():
-        try:
-            tick_local_plans(orchestrator, should_stop)
-        except (OSError, RuntimeError, ValueError):
-            _LOG.warning("Local schedule tick failed", exc_info=True)
-        for _ in range(45):
-            if should_stop():
-                return
-            sleep(1)
+    def loop(lane):
+        while not should_stop():
+            try:
+                tick_local_plans(orchestrator, should_stop, lane=lane)
+            except (OSError, RuntimeError, ValueError):
+                _LOG.warning("Local schedule %s tick failed", lane, exc_info=True)
+            for _ in range(20 if lane == "clock" else 45):
+                if should_stop():
+                    return
+                sleep(1)
+
+    Thread(target=loop, args=("model",), name="JarvisScheduledContent", daemon=True).start()
+    loop("clock")

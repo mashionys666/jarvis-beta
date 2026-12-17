@@ -28,7 +28,9 @@ from typing import Any
 
 from core.cockpit_overview import public_slots_overview
 from core.i18n import normalize_lang
-from core.paths import get_data_dir
+from core.paths import get_data_dir, installed_state_dir
+from core.toolchain import rendering_overview
+from core.wecom_recipient import push_hint, validate_update
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -166,7 +168,8 @@ def _discover_modules(root: Path | None = None) -> dict[str, dict[str, Any]]:
 
         if _MODULE_CACHE and _MODULE_CACHE[:2] == (root, signature):
             return _MODULE_CACHE[2]
-        cache_path = root / "build" / ".arch_modules_cache.json"
+        cache_root = installed_state_dir(root) if root == ROOT_DIR else root
+        cache_path = cache_root / "build" / ".arch_modules_cache.json"
         try:
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
             if isinstance(saved, dict) and saved.get("signature") == signature:
@@ -795,6 +798,7 @@ def _public_layers(lang: str, blueprint: dict[str, Any]) -> list[dict[str, Any]]
     return layers
 
 
+@rendering_overview()
 def build_architecture_graph(
     lang: str | None = None,
     *,
@@ -893,6 +897,14 @@ def _f(key: str, zh: str, en: str, *, secret: bool = False, required: bool = Tru
     return {"key": key, "zh": zh, "en": en, "secret": secret, "required": required, "placeholder": placeholder}
 
 
+_WECOM_FIELDS = [
+    _f("WECOM_CORP_ID", "企业 ID", "Corp ID"),
+    _f("WECOM_AGENT_ID", "应用 ID", "Agent ID"),
+    _f("WECOM_SECRET", "应用密钥", "App secret", secret=True),
+    _f("WECOM_TO_USER", "企微个人收件人 UserID", "WeCom recipient UserID", secret=True),
+    _f("WECOM_PROXY_URL", "企微可信 HTTPS 代理（可选）", "Trusted WeCom HTTPS proxy (optional)", required=False),
+]
+
 _SKILL_DEFS: list[dict[str, Any]] = [
     {
         "id": "core.brain", "tier": 0, "depends_on": [],
@@ -933,11 +945,13 @@ _SKILL_DEFS: list[dict[str, Any]] = [
         "id": "notify.push", "tier": 1, "depends_on": [],
         "title": ("手机推送", "Push Notifications"),
         "subtitle": ("重要事项推送到手机", "Push important items to your phone"),
-        "fields": [_f("PUSHPLUS_TOKEN", "推送令牌", "Push token", secret=True)],
+        "fields": [_f("PUSHPLUS_TOKEN", "推送令牌", "Push token", secret=True, required=False),
+                   *(dict(f, required=False) for f in _WECOM_FIELDS)],
+        "any_of": ["PUSHPLUS_TOKEN", "WECOM_CORP_ID"],
         "probe_host": ("www.pushplus.plus", 443),
         "guide": (
-            ["注册推送服务并复制个人令牌", "把令牌粘贴到下方并保存", "点击「自检并点亮」检查通道连通"],
-            ["Sign up for the push service and copy your token", "Paste the token below and save", "Press Verify & Unlock to test connectivity"],
+            ["填写 PushPlus 令牌或企业微信应用凭据", "企微收件人填个人 UserID，旧版 @all 请手动替换", "点击「自检并点亮」检查通道连通"],
+            ["Enter a PushPlus token or WeCom app credentials", "For WeCom, replace @all with your UserID", "Press Verify & Unlock to test connectivity"],
         ),
     },
     {
@@ -1010,11 +1024,7 @@ _SKILL_DEFS: list[dict[str, Any]] = [
         "id": "wechat.duplex", "tier": 2, "depends_on": ["cloud.relay"],
         "title": ("企业微信双工", "WeCom Duplex"),
         "subtitle": ("手机端与管家双向对话", "Two-way chat between your phone and your butler"),
-        "fields": [
-            _f("WECOM_CORP_ID", "企业 ID", "Corp ID"),
-            _f("WECOM_AGENT_ID", "应用 ID", "Agent ID"),
-            _f("WECOM_SECRET", "应用密钥", "App secret", secret=True),
-        ],
+        "fields": _WECOM_FIELDS,
         "probe_host": ("qyapi.weixin.qq.com", 443),
         "guide": (
             ["先点亮云端中继基座", "在企业微信后台创建自建应用并填入凭据", "点击「自检并点亮」检查连通"],
@@ -1147,6 +1157,8 @@ def _compute_states(env_map: Mapping[str, str], state: Mapping[str, Any]) -> dic
             has_cfg = True
         if sid == "core.brain":
             st = "LIT" if (has_cfg or verified.get(sid)) else "DORMANT"
+        elif sid == "notify.push" and not env_map.get("PUSHPLUS_TOKEN") and push_hint(env_map.get, "en"):
+            st = "DEGRADED"
         elif verified.get(sid) and has_cfg:
             st = "LIT"
         elif failed.get(sid) and has_cfg:
@@ -1168,8 +1180,13 @@ def _compute_states(env_map: Mapping[str, str], state: Mapping[str, Any]) -> dic
 
 def _skill_view(d: dict[str, Any], lang: str, state_val: str, env_map: Mapping[str, str], rec: Mapping[str, Any] | None) -> dict[str, Any]:
     fields = []
+    hint = push_hint(env_map.get, lang) if d["id"] in ("notify.push", "wechat.duplex") else ""
     for f in d["fields"]:
         raw = (env_map.get(f["key"]) or "").strip()
+        if f["key"].startswith("WECOM_"):
+            display = "****" if raw else ""
+        else:
+            display = _mask(raw) if f["secret"] else raw
         fields.append(
             {
                 "key": f["key"],
@@ -1178,7 +1195,7 @@ def _skill_view(d: dict[str, Any], lang: str, state_val: str, env_map: Mapping[s
                 "required": bool(f["required"]),
                 "placeholder": f["placeholder"],
                 "filled": bool(raw),
-                "value": _mask(raw) if f["secret"] else raw,
+                "value": display,
             }
         )
     guide = d["guide"][1] if lang == "en" else d["guide"][0]
@@ -1190,7 +1207,7 @@ def _skill_view(d: dict[str, Any], lang: str, state_val: str, env_map: Mapping[s
         "tier": d["tier"],
         "tier_key": f"tier{d['tier']}",
         "title": _L(lang, *d["title"]),
-        "summary": _L(lang, *d["subtitle"]),
+        "summary": hint or _L(lang, *d["subtitle"]),
         "subtitle": _L(lang, *d["subtitle"]),
         "state": state_val,
         "state_label": _STATE_LABELS[lang][state_val],
@@ -1243,11 +1260,12 @@ def save_skill_config_safe(
     reg = _registry()
     if reg is not None and _is_default_env(env_path) and hasattr(reg, "save_skill_config"):
         try:
-            res = reg.save_skill_config(sid, dict(values))
+            res = reg.save_skill_config(sid, dict(values), lang=eff_lang)
             if isinstance(res, Mapping):
                 return _sanitize_obj(dict(res))
-        except Exception:
-            pass
+        except Exception as exc:
+            if sid in ("notify.push", "wechat.duplex"):
+                return {"ok": False, "skill_id": sid, "error": type(exc).__name__}
     d = _SKILL_INDEX.get(sid)
     if d is None:
         return {"ok": False, "error": _L(eff_lang, "未知技能标识", "Unknown skill id"), "skill_id": sid}
@@ -1262,6 +1280,9 @@ def save_skill_config_safe(
             continue
         updates[key] = sv
     if updates:
+        if sid in ("notify.push", "wechat.duplex"):
+            if error := validate_update(_parse_env(env).get, updates, eff_lang):
+                return {"ok": False, "skill_id": sid, "error": error}
         try:
             from app.brain_config import update_dotenv_vars
 
@@ -1318,6 +1339,9 @@ def _builtin_probe(sid: str, lang: str, data: Path, env: Path) -> dict[str, Any]
     any_of = d.get("any_of")
 
     def cfg_check() -> tuple[bool, str]:
+        if sid == "wechat.duplex" or sid == "notify.push" and not env_map.get("PUSHPLUS_TOKEN"):
+            if hint := push_hint(env_map.get, lang):
+                return False, hint
         if any_of:
             hit = [k for k in any_of if _field_filled(env_map, k)]
             return bool(hit), f"{len(hit)} key(s)"
@@ -1358,7 +1382,13 @@ def _builtin_probe(sid: str, lang: str, data: Path, env: Path) -> dict[str, Any]
         ok = all(s["ok"] for s in steps)
     else:
         target: tuple[str, int] | None = None
-        if d.get("probe_host"):
+        if sid in ("notify.push", "wechat.duplex") and not (sid == "notify.push" and env_map.get("PUSHPLUS_TOKEN")):
+            from urllib.parse import urlsplit
+            if not all(step["ok"] for step in steps):
+                return {"ok": False, "skill_id": sid, "steps": steps, "message": steps[-1]["detail"]}
+            proxy = urlsplit(env_map.get("WECOM_PROXY_URL") or "https://qyapi.weixin.qq.com")
+            target = (proxy.hostname, proxy.port or 443)
+        elif d.get("probe_host"):
             target = (d["probe_host"][0], int(d["probe_host"][1]))
         elif d.get("probe_host_env"):
             hk, pk = d["probe_host_env"]

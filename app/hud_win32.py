@@ -16,7 +16,7 @@ from typing import Callable
 
 from app.config import IPC_HOST, IPC_PORT
 from app.hud_tray_log import tray_logger
-from app.hud_win32_guard import fullscreen_busy
+from app.hud_win32_guard import cursor_position, fullscreen_busy
 from app.hud_widgets import build_tray_menu_items as _base_tray_menu_items, hud_text
 from core.i18n import get_lang
 
@@ -64,8 +64,7 @@ class _BLENDFUNCTION(ctypes.Structure):
     ]
 
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+_POINT = wintypes.POINT
 
 
 class _SIZE(ctypes.Structure):
@@ -774,10 +773,10 @@ class _Win32TrayIcon:
                 if rect is not None:
                     point = ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
             if point is None:
-                cursor = _POINT()
-                if not user32.GetCursorPos(ctypes.byref(cursor)):
+                point = cursor_position()
+                if point is None:
                     log.warning("GetCursorPos failed for menu hwnd=%s", hwnd)
-                point = cursor.x, cursor.y
+                    point = (0, 0)
             foreground = bool(user32.SetForegroundWindow(hwnd))
             cmd = user32.TrackPopupMenu(menu, 0x0100 | 0x0002, *point, 0, hwnd, None)
             log.info("Menu tracked source=%s hwnd=%s foreground=%s command=%s checks=%s",
@@ -979,7 +978,6 @@ class _Win32TrayIcon:
         _USER32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
         _USER32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
         _USER32.DestroyMenu.argtypes = [wintypes.HMENU]
-        _USER32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
         _USER32.SetForegroundWindow.argtypes = [wintypes.HWND]
         _USER32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
         _USER32.LoadImageW.restype = wintypes.HICON

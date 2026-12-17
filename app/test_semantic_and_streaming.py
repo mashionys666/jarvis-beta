@@ -263,7 +263,7 @@ class StreamingCases(unittest.IsolatedAsyncioTestCase):
         final_paths = []
 
         async def start(*cmd, **kwargs):
-            self.assertEqual(cmd[:3], ("codex", "exec", "--json"))
+            self.assertEqual(cmd[:4], ("codex", "--search", "exec", "--json"))
             self.assertEqual(cmd[-1], "-")
             final = Path(cmd[cmd.index("-o") + 1])
             final.write_text("来自最终文件", encoding="utf-8")

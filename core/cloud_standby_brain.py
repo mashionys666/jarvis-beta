@@ -6,6 +6,8 @@ import json
 import os
 import re
 import time
+from dataclasses import replace
+from core.api_catalog import FLASH, chat_options, resolve_model
 from dataclasses import dataclass, field
 from threading import Lock
 
@@ -74,11 +76,23 @@ def _configuration(state, env):
             model("deepseek", _DEEPSEEK_MODEL),
         ),
     }
+    for name, channel in channels.items():
+        configured = state.get(name + "_model") or env.get("CLOUD_GLM_MODEL" if name == "glm" else "DOMESTIC_MODEL")
+        model_id = resolve_model(channel.base_url, channel.model, channel.api_key,
+                                 policy="" if configured else "auto")
+        channels[name] = replace(channel, model=model_id)
     preferred = state.get("preferred")
     if preferred not in ("glm", "deepseek"):
         preferred = "glm" if channels["glm"].api_key else "deepseek"
     order = ("glm", "deepseek") if preferred == "glm" else ("deepseek", "glm")
     return preferred, channels, [name for name in order if channels[name].api_key]
+
+
+def discovery_specs():
+    _, channels, order = _configuration({}, os.environ)
+    for name in order:
+        channel = channels[name]
+        yield {"api_key": channel.api_key, "base_url": channel.base_url, "protocol": "openai", "use_proxy": "direct"}
 
 
 def _active_order(order, now):
@@ -124,8 +138,8 @@ def set_cloud_brain_preference(target: str, *, data_dir=None, env=None) -> dict:
         channel, model = "glm", _GLM_MODEL
     elif target in ("glm-5.3-flash", "glm-flash"):
         channel, model = "glm", "glm-5.3-flash"
-    elif target in ("deepseek", "ds", _DEEPSEEK_MODEL, "深度求索"):
-        channel, model = "deepseek", _DEEPSEEK_MODEL
+    elif target in ("deepseek", "ds", _DEEPSEEK_MODEL, FLASH, "深度求索"):
+        channel, model = "deepseek", FLASH if target == FLASH else _DEEPSEEK_MODEL
     else:
         raise ValueError("请选择云端模型 GLM、GLM-5.3-Flash 或 DeepSeek。")
 
@@ -147,7 +161,7 @@ def set_cloud_brain_preference(target: str, *, data_dir=None, env=None) -> dict:
             write_private_json(path, state)
             _clear_circuit()
         status = get_cloud_brain_status(data_dir=data_dir, env=env)
-    return {**status, "message": f"云端顶班已切换至 {_model_label(channel, model)}。"}
+        return {**status, "message": f"云端顶班已切换至 {_model_label(channel, status[channel + '_model'])}。"}
 
 
 def _model_label(channel, model):
@@ -173,7 +187,7 @@ def _request_channel(name, cfg, messages, opener):
         return post(
             f"{cfg.base_url}/chat/completions",
             {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.api_key}"},
-            {"model": cfg.model, "messages": messages, "temperature": 0.4},
+            {"model": cfg.model, "messages": messages, "temperature": 0.4, **chat_options(cfg.base_url, cfg.model)},
             lambda response: json.loads(response.read().decode("utf-8"))["choices"][0]["message"]["content"] or "",
         ).strip()
 
@@ -230,7 +244,7 @@ def infer_cloud_brain(
     for name in candidates:
         cfg = channels[name]
         tag = _footer_tag(name, cfg.model)
-        display = "DeepSeek" if name == "deepseek" and cfg.model == _DEEPSEEK_MODEL else _model_label(name, cfg.model)
+        display = "DeepSeek" if name == "deepseek" and cfg.model in (_DEEPSEEK_MODEL, FLASH) else _model_label(name, cfg.model)
         outbound = messages
         if identify_engine:
             tail = (
@@ -256,7 +270,7 @@ def infer_cloud_brain(
 _SCOPE = r"(?:云端(?:关机|离线)?(?:顶班)?|关机顶班|离线顶班)"
 _SUBJECT = rf"{_SCOPE}\s*(?:的\s*)?(?:(?:主)?(?:模型|大脑))?"
 _SWITCH = r"(?:切换(?:到|回|成|为)?|[切换](?:到|回|成|为)|改(?:用|成|为)|设(?:置)?为)"
-_TARGET = r"(?:glm(?:-5\.3)?(?:-flash)?|zhipu|智谱|deepseek(?:-chat)?|ds|深度求索)"
+_TARGET = r"(?:glm(?:-5\.3)?(?:-flash)?|zhipu|智谱|deepseek(?:-chat|-flash)?|ds|深度求索)"
 _SWITCH_COMMAND = re.compile(
     rf"(?:(?:请|麻烦|帮我|给我|把|将)\s*)*(?:{_SUBJECT}\s*{_SWITCH}|{_SWITCH}\s*{_SUBJECT}\s*(?:到|为)?)"
     rf"\s*(?P<target>{_TARGET})(?:\s*(?:吧|好吗|可以吗))?", re.IGNORECASE,
@@ -278,7 +292,7 @@ def parse_cloud_brain_command(text: str) -> tuple[str, str] | None:
         target = match["target"].lower()
         if target.startswith("glm") or target in ("zhipu", "智谱"):
             return "switch", "glm-5.3-flash" if "flash" in target else "glm"
-        return "switch", "deepseek"
+        return "switch", FLASH if target == FLASH else "deepseek"
     if _STATUS_COMMAND.fullmatch(text):
         return "status", ""
     return None
@@ -307,7 +321,7 @@ def standby_switch_hint(*, high_mode, owner_title, agent_name, staged_count=0) -
     status = get_cloud_brain_status()
     channel = status["active_channel"] or status["preferred"]
     model = status[f"{channel}_model"]
-    label = "DeepSeek" if channel == "deepseek" and model == _DEEPSEEK_MODEL else _model_label(channel, model)
+    label = "DeepSeek" if channel == "deepseek" and model in (_DEEPSEEK_MODEL, FLASH) else _model_label(channel, model)
     tail = f"\n（当前已暂存的 {staged_count} 个附件仍为您保留。）" if staged_count > 0 else ""
     if high_mode:
         available = "、".join(_model_label(name, status[f"{name}_model"]) for name in status["fallback_order"])

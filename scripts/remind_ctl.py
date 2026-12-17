@@ -9,7 +9,7 @@ Jarvis OS — 分钟级定点与周期提醒引擎（支持本机 HUD 与云端 
 - 周期规则：`daily@08:30` / `workday@18:00` / `mon@09:00` .. `sun@20:00`
 
 用法：
-  py -3 scripts/remind_ctl.py --add "提交周报" --at "fri@17:30" --sync
+  py -3 scripts/remind_ctl.py --add "提交周报" --at "fri@17:30" --cloud
   py -3 scripts/remind_ctl.py --add "关火" --at "+25m"
   py -3 scripts/remind_ctl.py --list
   py -3 scripts/remind_ctl.py --cancel "关火" --sync
@@ -22,9 +22,7 @@ import argparse
 import json
 import re
 import secrets
-import subprocess
 import sys
-import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -32,15 +30,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core import proc as jarvis_proc
-from core.identity import get_agent_display_name, get_owner_title
+from core.identity import get_agent_display_name, get_owner_title, private_json_lock, write_private_json
+from core.schedule import delivery
 from core.paths import get_data_dir, get_memory_dir
-from scripts.memory_guard import atomic_write_text  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
 
 REMINDERS_FILE = ROOT_DIR / "memory" / "reminders.json"
 _INIT_REMINDERS_FILE = REMINDERS_FILE
-_LOCK = threading.Lock()
 
 
 def _reminders_file() -> Path:
@@ -153,16 +149,14 @@ def parse_when(spec: str, now: datetime | None = None) -> tuple[datetime, str]:
 def _load_items(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Invalid reminder store")
+    return rows
 
 
 def _save_items(path: Path, items: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+    write_private_json(path, items)
 
 
 def add_reminder(
@@ -170,6 +164,8 @@ def add_reminder(
     when_spec: str,
     now: datetime | None = None,
     reminders_path: Path | None = None,
+    *,
+    cloud: bool = False,
 ) -> dict:
     clean_text = re.sub(r"\s+", " ", (text or "").strip())
     if not clean_text:
@@ -185,9 +181,13 @@ def add_reminder(
         "created_at": cur.isoformat(timespec="seconds"),
         "fired_at": "",
     }
+    if cloud is True:
+        item["cloud"] = True
     target = reminders_path or _reminders_file()
-    with _LOCK:
+    with private_json_lock(target):
         items = _load_items(target)
+        while any(r.get("id") == item["id"] for r in items):
+            item["id"] = secrets.token_hex(8)
         items.append(item)
         _save_items(target, items)
     return item
@@ -198,7 +198,7 @@ def list_reminders(
     reminders_path: Path | None = None,
 ) -> list[dict]:
     target = reminders_path or _reminders_file()
-    with _LOCK:
+    with private_json_lock(target):
         items = _load_items(target)
     if not include_done:
         items = [it for it in items if it.get("status") == "pending"]
@@ -212,7 +212,7 @@ def cancel_reminder(target_key: str, reminders_path: Path | None = None) -> int:
         return 0
     target = reminders_path or _reminders_file()
     removed = 0
-    with _LOCK:
+    with private_json_lock(target):
         items = _load_items(target)
         kept: list[dict] = []
         for it in items:
@@ -220,6 +220,10 @@ def cancel_reminder(target_key: str, reminders_path: Path | None = None) -> int:
             txt = str(it.get("text") or "").lower()
             if it.get("status") == "pending" and (rid == key or key in txt):
                 removed += 1
+                if it.get("handoff"):
+                    # Keep a tombstone until the cloud confirms removal.
+                    it.update(status="cancelled", cloud=False)
+                    kept.append(it)
                 continue
             kept.append(it)
         if removed:
@@ -227,98 +231,237 @@ def cancel_reminder(target_key: str, reminders_path: Path | None = None) -> int:
     return removed
 
 
+def return_to_desktop(reminder_id: str, reminders_path: Path | None = None) -> bool:
+    """Request release. Only a matching authenticated receipt clears the desktop fence."""
+    path = reminders_path or _reminders_file()
+    with private_json_lock(path):
+        rows = _load_items(path)
+        for row in rows:
+            if row.get("id") == reminder_id and row.get("status") == "pending":
+                row["cloud"] = False
+                _save_items(path, rows)
+                return True
+    return False
+
+
+def _notice_slot(row, now):
+    # Repeated desktop fallback stays useful throughout an outage. It never
+    # advances the phone cursor, even if the notification receipt was lost.
+    if row.get("repeat"):
+        due = datetime.fromisoformat(row["fire_at"])
+        candidate = _next_recurring(row["repeat"], max(due, now - timedelta(days=7)))
+        while candidate <= now:
+            due, candidate = candidate, _next_recurring(row["repeat"], candidate)
+        return due.isoformat(timespec="minutes")
+    return row["fire_at"]
+
+
+def _desktop_fallback(row, now):
+    """Give the cloud and the reconnecting desktop a chance to exchange receipts."""
+    from core.bg_tasks import enqueue_bg_notification
+
+    slot = _notice_slot(row, now)
+    if row.get("local_notice") == slot:
+        return False
+    state = row["handoff"]["state"]
+    if state in {"held", "pending", "sending"}:
+        wait = row.get("local_wait", {})
+        if wait.get("slot") != slot or wait["since"] > now.isoformat():
+            # Start at first observation, even after resuming hours past the due time.
+            row["local_wait"] = {"slot": slot, "since": now.isoformat()}
+            return True
+        if now - datetime.fromisoformat(wait["since"]) < timedelta(seconds=90):
+            return False
+    note = {"retry": "云端将重试", "rejected": "云端投递失败"}.get(state, "尚未收到云端投递回执")
+    enqueue_bg_notification(f"⏰ {row['text']}（{note}）",
+                            notification_id=f"alarm:{row['id']}:{slot}")
+    row["local_notice"] = slot
+    row.pop("local_wait", None)
+    return True
+
+
 def tick_due_reminders(
     now: datetime | None = None,
     notify: bool = True,
     reminders_path: Path | None = None,
 ) -> list[dict]:
-    """扫描并触发到点提醒；先原子落盘推进状态再发微信，杜绝重复推送。"""
+    """Reserve one occurrence before I/O. Re-read on completion so a cancellation wins."""
     cur = (now or datetime.now()).replace(microsecond=0)
     target = reminders_path or _reminders_file()
-    due_items: list[dict] = []
-    cutoff_done = cur - timedelta(days=7)
-
-    with _LOCK:
+    if not target.exists():
+        return []
+    fired = []
+    with private_json_lock(target):
         items = _load_items(target)
-        if not items:
-            return []
-        changed = False
-        next_items: list[dict] = []
-        for it in items:
-            status = str(it.get("status") or "pending")
-            if status != "pending":
-                fired_raw = str(it.get("fired_at") or it.get("fire_at") or "")
-                try:
-                    if fired_raw and datetime.fromisoformat(fired_raw) < cutoff_done:
-                        changed = True
-                        continue
-                except ValueError:
-                    pass
-                next_items.append(it)
-                continue
-
-            try:
-                fire_dt = datetime.fromisoformat(str(it.get("fire_at") or ""))
-            except ValueError:
-                next_items.append(it)
-                continue
-
-            if fire_dt <= cur:
-                changed = True
-                due_items.append(dict(it))
-                repeat = str(it.get("repeat") or "").strip()
-                if repeat:
-                    nxt_dt = _next_recurring(repeat, cur)
-                    it["fire_at"] = nxt_dt.isoformat(timespec="minutes")
-                    it["fired_at"] = cur.isoformat(timespec="seconds")
-                else:
-                    it["status"] = "done"
-                    it["fired_at"] = cur.isoformat(timespec="seconds")
-            next_items.append(it)
-
+        if not notify:
+            due, updated, changed = advance_reminders(items, cur)
+            if changed:
+                _save_items(target, updated)
+            return due
+        # The desktop may show a fallback, but it cannot take the phone channel
+        # back on a timeout, clock change, restart or missing acknowledgement.
+        delegated = reminders_path is None and any(row.get("handoff") and is_due(row, cur) for row in items)
+        eligible = [row.copy() for row in items if is_due(row, cur) and not row.get("handoff")]
+        _, kept, changed = advance_reminders(items, cur, prune_only=True)
         if changed:
-            _save_items(target, next_items)
+            _save_items(target, kept)
+    if delegated:
+        # Serialize the final check and the local queue write with receipt reconciliation.
+        with private_json_lock(target):
+            items = _load_items(target)
+            changed = False
+            for row in items:
+                if row.get("handoff") and is_due(row, cur):
+                    changed |= _desktop_fallback(row, cur)
+            if changed:
+                _save_items(target, items)
+    for expected in eligible:
+        with private_json_lock(target):
+            items = _load_items(target)
+            row = next((r for r in items if r == expected), None)
+            if row is None or not (token := reserve_reminder(row, cur)):
+                continue
+            first_attempt = row["delivery"]["attempt"] == 1
+            expected = {key: value for key, value in row.items() if key != "delivery"}
+            _save_items(target, items)
+        fired.append(expected)
+        result = send_reminder(expected, cur)
+        with private_json_lock(target):
+            items = _load_items(target)
+            live = next((r for r in items if r.get("delivery", {}).get("token") == token), None)
+            if live is None:
+                continue
+            finish_delivery(live, result, cur)
+            _save_items(target, items)
+        if result != "accepted" and reminders_path is None and first_attempt:
+            from core.bg_tasks import enqueue_bg_notification
 
-    if notify and due_items:
-        for it in due_items:
-            repeat_note = f"\n🔁 下次周期：{it['fire_at']}（{it['repeat']}）" if it.get("repeat") else ""
-            if it.get("repeat"):
-                try:
-                    nxt_str = _next_recurring(str(it["repeat"]), cur).strftime("%Y-%m-%d %H:%M")
-                    repeat_note = f"\n🔁 周期 `{it['repeat']}` 已顺延至 {nxt_str}"
-                except Exception:
-                    repeat_note = ""
-            try:
-                send_wechat(
-                    get_agent_display_name(),
-                    f"⏰ **定点提醒**\n{get_owner_title()}，到点提醒您：{it['text']}{repeat_note}",
-                )
-            except Exception:
-                pass
-    return due_items
+            note = "微信回执未知，已暂停重发" if result == "unknown" else "微信未送达"
+            enqueue_bg_notification(f"⏰ {expected['text']}（{note}）",
+                                    notification_id=f"alarm:{expected.get('id')}:{expected['fire_at']}")
+    return fired
 
 
-def _sync_to_cloud(action: str, detail: str) -> None:
+def is_due(row, now):
     try:
-        jarvis_proc.run(
-            [
-                sys.executable,
-                str(ROOT_DIR / "scripts" / "heartbeat.py"),
-                "--sync-change",
-                "--action",
-                action,
-                "--detail",
-                detail,
-            ],
-            cwd=str(ROOT_DIR),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=25,
-        )
-    except Exception:
+        return row.get("status", "pending") == "pending" and datetime.fromisoformat(row["fire_at"]) <= now
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _close_failed_occurrence(row, next_due):
+    """Keep the last failed occurrence for inspection without claiming success."""
+    attempt = row.pop("delivery")
+    state = attempt.get("reason", attempt["state"])
+    if state == "sending":
+        state = "unknown"
+    row["last_delivery"] = {"fire_at": row["fire_at"], "state": state,
+                            "at": attempt.get("at"), "attempt": attempt.get("attempt")}
+    row["fire_at"] = next_due.isoformat(timespec="minutes")
+
+
+def reserve_reminder(row, now):
+    """An outstanding attempt only owns the occurrence for which it was made."""
+    repeat, previous = row.get("repeat"), row.get("delivery")
+    if repeat and previous:
+        # Also handles old stuck cursors and a crash between sending and saving.
+        # A late catch-up may have consumed several missed intervals in one send.
+        try:
+            due = datetime.fromisoformat(row["fire_at"])
+            attempted = datetime.fromisoformat(previous.get("at") or row["fire_at"])
+            # All supported rules recur at least weekly. Coalesce downtime
+            # to the latest due occurrence and give it its own retry budget.
+            following = _next_recurring(repeat, max(due, attempted, now - timedelta(days=7)))
+            if following <= now:
+                while (later := _next_recurring(repeat, following)) <= now:
+                    following = later
+                _close_failed_occurrence(row, following)
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return delivery.reserve(row, now)
+
+
+def finish_delivery(row, result, now):
+    delivery.settle(row, result, now)
+    if result == "accepted":
+        row.pop("delivery")
+        advance_reminders([row], now)
+    elif row.get("repeat") and row["delivery"]["state"] != "retry":
+        try:
+            following = _next_recurring(row["repeat"], now)
+        except (ValueError, TypeError, OverflowError):
+            return
+        _close_failed_occurrence(row, following)
+
+
+def advance_reminders(items, cur, *, prune_only=False):
+    due_items = []
+    cutoff_done = cur - timedelta(days=7)
+    changed = False
+    next_items: list[dict] = []
+    for it in items:
+        status = str(it.get("status") or "pending")
+        if status != "pending":
+            fired_raw = str(it.get("fired_at") or it.get("fire_at") or "")
+            try:
+                if fired_raw and not it.get("handoff") and datetime.fromisoformat(fired_raw) < cutoff_done:
+                    changed = True
+                    continue
+            except ValueError:
+                pass
+            next_items.append(it)
+            continue
+
+        if not prune_only and not it.get("handoff") and not it.get("delivery") and is_due(it, cur):
+            changed = True
+            due_items.append(dict(it))
+            repeat = str(it.get("repeat") or "").strip()
+            if repeat:
+                nxt_dt = _next_recurring(repeat, cur)
+                it["fire_at"] = nxt_dt.isoformat(timespec="minutes")
+                it["fired_at"] = cur.isoformat(timespec="seconds")
+            else:
+                it["status"] = "done"
+                it["fired_at"] = cur.isoformat(timespec="seconds")
+        next_items.append(it)
+
+    return due_items, next_items, changed
+
+
+def send_reminder(it, cur):
+    repeat = it.get("repeat")
+    try:
+        suffix = ""
+        if repeat:
+            nxt = _next_recurring(repeat, cur).strftime("%Y-%m-%d %H:%M")
+            suffix = f"\n🔁 周期 {repeat} 的下一次提醒时间为 {nxt}"
+        return delivery.send_once(send_wechat, get_agent_display_name(),
+                                  f"⏰ **定点提醒**\n{get_owner_title()}，{it['text']}{suffix}")
+    except (KeyError, ValueError, TypeError):
+        return "rejected"
+
+
+def _sync_to_cloud():
+    """Only the signed state route can acknowledge delegation. Never send a separate receipt."""
+    from core.state_sync import tick_primary_state_sync
+
+    try:
+        tick_primary_state_sync(min_interval_sec=0)
+    except (OSError, ValueError, RuntimeError):
         pass
+
+
+def _location(row):
+    marker = row.get("handoff")
+    if row.get("status") == "cancelled" and marker:
+        return "cancel_pending"
+    if marker:
+        if row.get("cloud") is not True:
+            return "release_pending"
+        return "cloud_" + marker["state"]
+    if row.get("cloud") is True and row.get("status") == "pending":
+        return "local_not_delegated"
+    return row.get("delivery", {}).get("state", row.get("status", "pending"))
 
 
 def main() -> int:
@@ -330,24 +473,40 @@ def main() -> int:
     parser.add_argument("--cancel", metavar="KEY", help="按 ID 或关键词取消提醒")
     parser.add_argument("--tick", action="store_true", help="检查并触发到期提醒")
     parser.add_argument("--no-notify", action="store_true", help="配合 --tick 仅推进状态不推微信")
-    parser.add_argument("--sync", action="store_true", help="变更后同步到云端并推微信回执")
+    parser.add_argument("--sync", action="store_true", help="刷新已授权的云端状态")
+    parser.add_argument("--local", metavar="ID", help="请求收回云端代发，确认交还前保持本机外发暂停")
+    parser.add_argument("--cloud", action="store_true", help="明确授权本条提醒内容和时间由云端代发")
     args = parser.parse_args()
 
+    if args.cloud and not args.add:
+        parser.error("--cloud 只适用于明确授权的新提醒")
     if args.add:
         if not args.at:
             parser.error("--add 需要配合 --at 使用")
-        item = add_reminder(args.add, args.at)
+        item = add_reminder(args.add, args.at, cloud=args.cloud)
+        if args.sync or args.cloud:
+            _sync_to_cloud()
+            item = next((r for r in list_reminders(True) if r["id"] == item["id"]), item)
         rep = f" [{item['repeat']}]" if item["repeat"] else ""
-        print(f"reminder_added id={item['id']} fire_at={item['fire_at']}{rep} text={item['text']}")
-        if args.sync:
-            _sync_to_cloud("新增定点提醒", f"{item['fire_at']}{rep}：{item['text']}")
+        print(f"reminder_added id={item['id']} fire_at={item['fire_at']}{rep} text={item['text']} delivery={_location(item)}")
         return 0
 
     if args.cancel:
         cnt = cancel_reminder(args.cancel)
-        print(f"reminder_cancelled={cnt}")
-        if cnt and args.sync:
-            _sync_to_cloud("取消定点提醒", f"已取消匹配「{args.cancel}」的 {cnt} 条提醒")
+        def pending():
+            return any(_location(row) == "cancel_pending" for row in list_reminders(True))
+        if args.sync or pending():
+            _sync_to_cloud()
+        print(f"reminder_cancelled={cnt} cloud_cancel_pending={int(pending())}")
+        return 0
+
+    if args.local:
+        if not return_to_desktop(args.local):
+            print("reminder_not_found")
+            return 1
+        _sync_to_cloud()
+        item = next((r for r in list_reminders(True) if r["id"] == args.local), None)
+        print("delivery=" + (_location(item) if item else "not_found"))
         return 0
 
     if args.tick:
@@ -362,7 +521,7 @@ def main() -> int:
             return 0
         for it in items:
             rep = f" ({it['repeat']})" if it.get("repeat") else ""
-            print(f"- [{it['id']}] {it['fire_at']}{rep} [{it['status']}] {it['text']}")
+            print(f"- [{it['id']}] {it['fire_at']}{rep} [{_location(it)}] {it['text']}")
         return 0
 
     parser.print_help()

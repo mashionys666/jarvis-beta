@@ -484,7 +484,7 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
                 token_path=tok_path,
                 allow_legacy_fallback=False,
             )
-            self.assertTrue(res_wake["ok"])
+            self.assertTrue(res_wake["ok"], f"WAKE failed: {res_wake.get('error')}")
             self.assertEqual(res_wake["via"], "named_pipe")
             self.assertEqual(woken_actions, ["WAKE"])
 
@@ -494,7 +494,7 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
                 token_path=tok_path,
                 allow_legacy_fallback=False,
             )
-            self.assertTrue(res_st["ok"])
+            self.assertTrue(res_st["ok"], f"STATUS after WAKE failed: {res_st.get('error')}")
             self.assertTrue(res_st["result"]["visible"])
 
         # 3. Verify jarvis_ctl CLI subcommands (`lineage`, `harden`, `build`)

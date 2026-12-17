@@ -391,6 +391,22 @@ def run_storage_janitor(
     return result
 
 
+def _archive_local_todos():
+    """Share the writer lock and archive first. Keep an intact source if archival fails."""
+    from core.todo_receipts import safe, todo_lock, visible
+    path = safe(_today_file().with_name("todos.md"))
+    if not path.exists():
+        return 0
+    with todo_lock(path):
+        lines = safe(path).read_text(encoding="utf-8").splitlines()
+        done = [visible(line) for line in lines if DONE_TASK_RE.match(line)]
+        if done:
+            _archive_lines(done, "dashboard/todos.md")
+            kept = [line for line in lines if not DONE_TASK_RE.match(line)]
+            atomic_write_text(path, "\n".join(kept).rstrip()+"\n")
+        return len(done)
+
+
 def run_memory_guard(
     sweep_done_today: bool = True,
     *,
@@ -403,6 +419,8 @@ def run_memory_guard(
     archived_count = 0
 
     archived_count += _sweep_file(_today_file(), today, sweep_done=sweep_done_today)
+    if sweep_done_today:
+        archived_count += _archive_local_todos()
     archived_count += _sweep_file(_inbox_file(), today, sweep_done=False)
     if _vault_dir().exists():
         for card in sorted(_vault_dir().glob("*.md")):
@@ -467,11 +485,15 @@ def run_memory_guard(
 
     archived_skills = []
     try:
-        archived_skills = archive_stale_skills()
+        # An isolated profile owns its runtime skills only. Workshop skills are
+        # part of the shared engine and may be read-only in an installation.
+        profile = _base()
+        scope = "both" if profile.resolve() == _ORIG_ROOT_DIR.resolve() else "runtime"
+        archived_skills = archive_stale_skills(scope=scope, data_dir=profile)
     except (ImportError, OSError, ValueError) as exc:
         alerts.append(f"技能归档失败 ({exc})")
     try:
-        skill_audit = audit_skills()
+        skill_audit = audit_skills(data_dir=_base())
     except ImportError as exc:
         skill_audit = {}
         alerts.append(f"技能预算审计失败 ({exc})")
