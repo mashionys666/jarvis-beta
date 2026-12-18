@@ -9,10 +9,8 @@ import http.client
 import json
 import os
 import ssl
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -28,7 +26,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core import proc as jarvis_proc
+from scripts import wecom_voice
 from core.identity import get_agent_display_name, get_owner_title
 from core import vault_control
 from core.i18n import get_persona_prompt
@@ -498,31 +496,6 @@ def _resolve_wecom_attachment_name(info: dict, media_id: str, raw_bytes: bytes, 
     return safe_name, Path(safe_name).suffix.lower()
 
 
-def _amr_to_wav_if_possible(amr_bytes: bytes) -> tuple[bytes, str]:
-    """在云端用 ffmpeg 毫秒级把微信 .amr 语音条转成通用 16kHz .wav 供本机多模态模型直接听懂。"""
-    if not shutil.which("ffmpeg"):
-        return amr_bytes, ".amr"
-    with tempfile.TemporaryDirectory() as td:
-        in_p = Path(td) / "in.amr"
-        out_p = Path(td) / "out.wav"
-        in_p.write_bytes(amr_bytes)
-        win_kw: dict = {}
-        if sys.platform == "win32":
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 0  # SW_HIDE
-            win_kw = {"creationflags": subprocess.CREATE_NO_WINDOW, "startupinfo": si}
-        r = jarvis_proc.run(
-            ["ffmpeg", "-y", "-i", str(in_p), "-ar", "16000", "-ac", "1", str(out_p)],
-            capture_output=True,
-            timeout=15,
-            **win_kw,
-        )
-        if r.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0:
-            return out_p.read_bytes(), ".wav"
-    return amr_bytes, ".amr"
-
-
 def _wake_desktop_via_sentinel(timeout_sec: float = 35.0, tunnel_wait_sec: float = 10.0) -> dict:
     """下发 wake_full 给本机 Sentinel 启动代理客户端与 HUD，并等待 SSH 反向隧道就绪。"""
     ack_res = _SENTINEL.enqueue_and_wait("wake_full", timeout=timeout_sec)
@@ -623,7 +596,7 @@ def _answer_with_staged_attachments(
         return read_desktop_wechat_reply(desk)
 
     if audio_items and not clean_q:
-        return _RAW_MEDIA_OFFLINE_REPLY
+        return wecom_voice.OFFLINE
     offline_items = [it for it in staged_items if it not in audio_items]
     if not offline_items:
         return _cloud_deepseek_fallback(clean_q, raw_user_text=clean_q)
@@ -841,14 +814,15 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         user_q = (info.get("Recognition") or "").strip()
         media_id = (info.get("MediaId") or "").strip()
         if not user_q and not media_id:
+            send_wechat(get_agent_display_name(), wecom_voice.UNREADABLE)
             return
         staged, claimed_basket, generation = _take_staged_attachments(user_key)
-        if media_id and (staged or not user_q):
+        if media_id and not user_q:
             try:
                 raw_audio = _wecom_fetch_media(media_id)
                 if not raw_audio:
                     raise ValueError("empty voice media")
-                audio, ext = _amr_to_wav_if_possible(raw_audio)
+                audio, ext = wecom_voice.desktop_audio(raw_audio)
                 staged.append({"name": f"voice_{int(time.time())}{ext}", "ext": ext, "raw_bytes": audio, "kind": "audio"})
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
                 if not user_q:

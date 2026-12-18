@@ -232,8 +232,9 @@ _AUTO_RESTORE_NOUN_BODY = (
     r"原本(?:的)?(?:默认|日常|自动)?(?:模式|模型|档|档位)?"
 )
 
+_SWITCH_LEAD = r"^(?:请|麻烦|帮我|先)?(?:把(?:当前|现在)?(?:的)?(?:模型|通道|模式|路由)|模型|通道)?\s*"
 _STANDALONE_SWITCH_RE = re.compile(
-    r"^(?:请|麻烦|帮我|先)?(?:把(?:当前|现在)?(?:的)?(?:模型|通道|模式|路由)|模型|通道)?\s*"
+    _SWITCH_LEAD +
     r"(?:切换(?:到|成|为|回)?|切(?:到|成|为|回)?|换(?:成|到|为|回|用)?|改(?:用|成|为|回)?|"
     r"恢复(?:到|为|成|默认)?|还原(?:到|为|成)?|退回(?:到)?|回到|调(?:成|回)|使?用|设为|"
     r"锁定(?:到|成|为)?|锁(?:成|定|为)?)\s*"
@@ -680,19 +681,21 @@ _INLINE_AUTO_RESTORE_RE = re.compile(
 
 
 def extract_explicit_mode(prompt: str) -> str | None:
-    clean = _strip_system_wrapper(prompt)
+    clean = strip_address_prefix(_strip_system_wrapper(prompt))
     if is_routing_meta_question(clean):
         return None
-    if _ORCHESTRATE_RE.search(clean):
+    # A model control must lead the request. Never search through quoted or forwarded content.
+    clean = re.sub(_SWITCH_LEAD, "", clean, count=1)
+    if _ORCHESTRATE_RE.match(clean):
         return "orchestra"
-    if _INLINE_AUTO_RESTORE_RE.search(clean):
+    if _INLINE_AUTO_RESTORE_RE.match(clean):
         return "auto"
-    for mc in _CUSTOM_EXPLICIT_HEAD_RE.finditer(clean):
+    if mc := _CUSTOM_EXPLICIT_HEAD_RE.match(clean):
         cprov = match_custom_provider_in_text(mc.group(1))
         if cprov is not None:
             return f"custom:{cprov['id']}"
     for pat, mode in EXPLICIT_MODEL_PATTERNS:
-        if pat.search(clean):
+        if pat.match(clean):
             return mode
     return None
 
@@ -706,17 +709,17 @@ def extract_switch_intent(prompt: str) -> tuple[str | None, bool, bool]:
     if mode == "auto":
         return "auto", True, False
     eff = extract_explicit_effort(clean)
-    wants_high = bool(_UPGRADE_HINT_RE.search(clean)) or (eff in ("high", "xhigh"))
+    wants_high = eff in ("high", "xhigh")
+    clean = re.sub(_SWITCH_LEAD, "", strip_address_prefix(clean), count=1)
     is_persistent = False
     if mode.startswith("custom:"):
-        for mp in _CUSTOM_PERSISTENT_HEAD_RE.finditer(clean):
+        if mp := _CUSTOM_PERSISTENT_HEAD_RE.match(clean):
             cprov = match_custom_provider_in_text(mp.group(1))
             if cprov is not None and f"custom:{cprov['id']}" == mode:
                 is_persistent = True
-                break
         return mode, is_persistent, wants_high
     for pat, pmode in _PERSISTENT_MODEL_PATTERNS:
-        if pmode == mode and pat.search(clean):
+        if pmode == mode and pat.match(clean):
             is_persistent = True
             break
     return mode, is_persistent, wants_high

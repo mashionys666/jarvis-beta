@@ -278,6 +278,9 @@ class DesktopTurn:
         self.supervised = supervised
         self.cli_pending = False
         self.cli_routing_only = False
+        self.cli_timings = []
+        self.approve = None
+        self.host_result = None
         self.prior_cli = None
         if supervised:
             try:
@@ -312,11 +315,28 @@ class DesktopTurn:
 
     def can_escalate(self, provider, reply):
         from app.orchestrator_helpers import ESCALATE_RE
-        if self.rows:
+        if self.rows or ESCALATE_RE.fullmatch(reply) is None:
             return False
         if not self.cli_pending:
             return True
-        return provider == "agy" and self.cli_routing_only and ESCALATE_RE.fullmatch(reply) is not None
+        return provider in {"agy", "codex"} and self.cli_routing_only
+
+    def cli_proposal(self, text, provider, tainted):
+        """Only the whole, final protocol frame may propose a host action."""
+        if provider not in {"agy", "codex"} or not text.lstrip().startswith("{"):
+            return text
+        try:
+            call = json.loads(text)
+        except ValueError:
+            return text
+        if not isinstance(call, dict) or "jarvis_tool" not in call:
+            return text
+        if (not self.supervised or tainted or not self.cli_pending or not self.cli_routing_only or self.rows
+                or set(call) != {"jarvis_tool", "arguments"} or call["jarvis_tool"] != "notify_wechat"
+                or not isinstance(call["arguments"], dict)):
+            return "无法确认工具请求是否安全，未追加执行。"
+        result = self.invoke(None, uuid4().hex, call["jarvis_tool"], call["arguments"])
+        return result["message"]
 
     def rejected(self):
         """An explicit rejection before work began leaves no ambiguous operation."""
@@ -398,7 +418,11 @@ class DesktopTurn:
             with _lock(path):
                 data = _load(path)
                 turns = data["turns"]
-                if self.path is not None and self.key not in turns:
+                # Convert only this request's still-live, action-free CLI claim.
+                # Persist the tool claim and retire the CLI marker in one write.
+                transfer = (execute is None and self.cli_pending and self.cli_routing_only
+                            and data.get("cli_pending") == self.key and not self.rows)
+                if self.path is not None and self.key not in turns and not transfer:
                     # Storage loss or eviction must never reopen an active claim.
                     return self.hold("fault")
                 rows = turns.setdefault(self.key, [])
@@ -422,6 +446,8 @@ class DesktopTurn:
                 data.pop("cli_pending", None)
                 data["interrupted"] = self.key
                 write_json(path, data)
+                if transfer:
+                    self.cli_pending = self.cli_routing_only = False
                 self.base = base
                 self.path = path
                 self.rows.append(row)
@@ -432,7 +458,19 @@ class DesktopTurn:
             def live():
                 return not self.closed and all(check.current(base) for check in self.read_checks)
 
-            if not live():
+            if name == "notify_wechat" and self.supervised:
+                from app import owner_wechat
+
+                if options.get("tainted") or self.host_result is not None:
+                    result = {"ok": False, "status": "blocked", "message": "未授权或重复的推送请求。"}
+                else:
+                    self.host_result = "未取得微信回执，请先查看微信，避免重复发送。"
+                    try:
+                        result = owner_wechat.execute(self, fields, live)
+                    except Exception:
+                        result = {"ok": False, "status": "unknown", "message": self.host_result}
+                self.host_result = result["message"]
+            elif not live():
                 result = {"ok": False, "status": "blocked", "message": "Calendar changed. Refresh before writing."}
             else:
                 result = execute(name, args, still_active=live, **options)

@@ -74,7 +74,7 @@ class SemanticRoutingTests(unittest.TestCase):
             ), expected)
             remote.assert_called_once()
 
-    def test_auto_continuation_reuses_actual_route_and_reset_clears_it(self):
+    def test_auto_continuation_keeps_context_and_rechecks_daily_route(self):
         neon = router.RouteDecision("agy", "Gemini 4 Neon (High)", "high", "Neon", "deep research")
         observed = []
         prompts = []
@@ -114,7 +114,9 @@ class SemanticRoutingTests(unittest.TestCase):
                 submit("好，做吧")
                 self.assertIs(observed[0], neon)
                 self.assertIs(observed[1], neon)
-                decide.assert_called_once()
+                # A short reply is not evidence that the previous reasoning tier is still needed.
+                self.assertEqual(decide.call_count, 2)
+                self.assertEqual([c.kwargs["preclassified_slot"] for c in decide.call_args_list], ["fast", "fast"])
                 channel = orch._channels["desktop"]
                 self.assertIsNone(channel.sticky_mode)
                 self.assertEqual(len(channel.recent_dialogue), 2)

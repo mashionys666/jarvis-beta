@@ -878,17 +878,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 tainted_turn = ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
-                if not (attachments or project_dirs or tainted_turn or has_audio_early):
-                    from app.ledger_chat import local_reply
-                    if local := await local_reply(ch, self._journal_data_dir(), raw_text, original_user_text, control_text,
-                                                  wrapper_prefix, getattr(self, "_memory_tree_engine", None),
-                                                  getattr(self, "_memory_tree_ref_date", None)):
-                        return on_done(local)
-                if ch.name == "desktop" and not attachments and not tainted_turn:
-                    local = await desktop_actions.local_reply(self._journal_data_dir(), raw_text, original_user_text,
-                                                              control_text, wrapped=wrapper_prefix, projects=project_dirs)
-                    if local is not None:
-                        return on_done(local)
+                local = await self._local_turn(ch, raw_text, original_user_text, control_text, wrapper_prefix,
+                                               project_dirs, attachments, tainted_turn, has_audio_early)
+                if local is not None:
+                    return on_done(local)
                 if is_hint_opt_out(control_text) and control_text.strip() == original_user_text.strip():
                     maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
                     return on_done(_l("已关闭小提示。", "Hints are off."))
@@ -981,27 +974,15 @@ class SessionOrchestrator(_OrchestratorExecution):
                     "status", "model", "whoami", "brain",
                 }
                 intent = None
-                has_control_cue = bool(
-                    re.search(
-                        r"(?:切换|切到|切成|切回|换成|换到|换回|改用|改回|恢复|默认|自动|解除|解锁|翻篇|新话题|重开|换个话题|"
-                        r"轻量|极速|高档|高配|中档|低档|claude|sonnet|opus|gpt|codex|gemini|deepseek|orchestra|"
-                        r"按平时|省着点用|\bswitch\b|\brestore\b|\breset\b|\bnew\s+topic\b|\bunlock\b|"
-                        r"\blightweight\b|\bautomatic\b|\bdefault\b)",
-                        control_text,
-                        re.IGNORECASE,
-                    )
-                )
-                skip_semantic_for_lock = (
-                    (ch.sticky_mode is not None or ch.sticky_effort == "low")
-                    and not has_control_cue
-                )
+                locked = ch.sticky_mode is not None or ch.sticky_effort == "low"
                 untranscribed_audio = has_audio_early and (voice_without_transcript or not user_utterance or not raw_text.strip())
-                if (checkpoint is None and standalone_target is None and not deterministic_slash and not untranscribed_audio
-                        and (has_audio_early or not skip_semantic_for_lock)):
+                if checkpoint is None and standalone_target is None and not deterministic_slash and not untranscribed_audio:
                     previous = ch.last_route
                     intent = await asyncio.to_thread(
                         classify_turn_intent, user_utterance,
                         desktop_turn=ch.name == "desktop",
+                        mobile_turn=ch.name == "mobile",
+                        local_only=locked and not has_audio_early,
                         current_mode=ch.sticky_mode or self._mode,
                         last_route_summary=(
                             {"model": previous.model, "slot": ch.last_slot, "effort": previous.effort}
@@ -1279,7 +1260,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 route = reuse_route_for_quota(
                     ch.last_route, effective_mode, ch.last_slot, ch, allow_quota_shift=not (game_active or has_image),
                 ) if reuse_previous else decide_route(
-                    text, mode=effective_mode, has_attachments=bool(attachments), has_audio=has_audio,
+                    "" if getattr(intent, "via", "") == "daily" else text, mode=effective_mode, has_attachments=bool(attachments), has_audio=has_audio,
                     force_deep=force_deep, explicit_effort=effective_effort, preclassified_slot=eff_pre_slot,
                     session=ch, has_image=has_image, allow_quota_shift=not game_active, allow_unconfigured_audio=allow_unconfigured_audio,
                 )
@@ -1309,6 +1290,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if ch.name == "desktop":
                     actions = desktop_actions.DesktopTurn(self._journal_data_dir(), supervised=True)
                     actions.lang = get_lang(actions.base)
+                    actions.approve = getattr(self, "approve_owner_push", None)
                     action_token = desktop_actions.CURRENT.set(actions)
                 execution_options = {
                     "style_policy": style_policy,
@@ -1436,6 +1418,13 @@ class SessionOrchestrator(_OrchestratorExecution):
                         "请在本机桌面用 /evolve 描述修改，审计通过后即可确认合入。"
                     )
 
+                host_completed = False
+                if actions and not touched_core:
+                    proposal = full_reply
+                    full_reply = await asyncio.to_thread(actions.cli_proposal, full_reply, actual_route.provider, execution_options["tainted"])
+                    host_completed = full_reply != proposal
+                    if host_completed and isinstance(runner := ch.runners.get(actual_route.provider), CodexRunner):
+                        runner.record_host_reply(proposal, full_reply)
                 if not (tainted_turn or touched_core or diplomatic) and (staged := await asyncio.to_thread(finish_peer_tool_proposal, ch, full_reply)):
                     full_reply = staged
 
@@ -1478,7 +1467,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                             model=str(actual_route.model or actual_route.provider),
                             user_text=scope_prompt,
                             assistant_text=full_reply,
-                            session_ref=sess_ref,
+                            # The CLI only saw its proposal. Include the desktop outcome in its next delta.
+                            session_ref="" if host_completed else sess_ref,
                         )
                         if actual_route.provider == "agy" and sess_ref:
                             fam = self._route_family(actual_route)
@@ -1493,7 +1483,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 ch.name,
                                 fam,
                                 conversation_id=sess_ref,
-                                last_seq_seen=new_seq,
+                                last_seq_seen=new_seq - int(host_completed),
                                 est_context_tokens=new_est,
                             )
                             if new_est >= self.settings.soft_context_tokens:
@@ -1521,12 +1511,16 @@ class SessionOrchestrator(_OrchestratorExecution):
                 )
                 cards_str = ", ".join(f for f, _ in vault_cards) if vault_cards else "无"
                 src_tag = "iPhone" if ch.name == "mobile" else "HUD"
+                metrics = " | ".join(getattr(actions, "cli_timings", ()))
                 append_blackbox(
                     f"{src_tag} [{route_badge}] ({elapsed:.1f}s)",
+                    f"- Intent: {getattr(intent, 'via', 'local')}/{getattr(intent, 'slot', 'direct')} | {metrics}\n"
                     f"- **Channel**: `{ch.name}` | **Route**: `{actual_route.reason}` | 胶囊: `{cards_str}` | Turn: `{ch.turn_count}`\n"
                     f"- **User**: {text}\n- **Full Reply**:\n\n{logged_reply}",
                 )
                 mode_tag = f"AUTO→{route_badge}" if effective_mode == "auto" else route_badge
+                if stop:
+                    stop.route_label = mode_tag
                 self._emit_status(f"{ch_prefix}在线 · {mode_tag} ({elapsed:.1f}s)", channel=ch.name)
                 if checkpoint is not None and not ch.last_turn_interrupted and not touched_core:
                     with suppress(OSError, ValueError):

@@ -33,6 +33,7 @@ from core.paths import require_plain_path
 from core.watergate import DomesticChatTransport
 from scripts.notify_wechat import WECOM_ORIGIN, _deliver_wecom_media, _http_json, _wecom_upload_media
 from scripts.wecom_crypto import _sha1_signature
+from scripts import wecom_voice
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -445,7 +446,7 @@ class OwnerQueue:
                      "extension": info.get("FileExt", "")} if kind != "text" else None
             if kind == "voice":
                 task["text"] = info.get("Recognition", "").strip()
-                if not media["id"] and task["text"]:
+                if task["text"]:
                     media = None
             if reply is None:
                 online = self.presence_fn is None or bool(self.presence_fn(tenant["instance_id"]))
@@ -490,13 +491,29 @@ class OwnerQueue:
             return
         media = record["media"]
         try:
+            if not media["id"]:
+                raise ValueError("Missing media")
             item = self.adapter.fetch_media(tenant, media["id"])
             raw, name = item if isinstance(item, tuple) else (item, "")
             if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_MEDIA_BYTES:
                 raise ValueError("Invalid attachment")
-            name = _stage_name(media, record["kind"], raw, name)
+            if record["kind"] == "voice":
+                raw, ext = wecom_voice.desktop_audio(raw)
+                name = "voice" + ext
+            else:
+                name = _stage_name(media, record["kind"], raw, name)
         except Exception:
             raw, name = b"", ""
+        if not raw and record["kind"] == "voice" and not record["task"]["text"]:
+            with self.changed:
+                if self.pending.get(task_id) is not record:
+                    return
+                self._retire(task_id, record)
+                self.changed.notify_all()
+            current = self._current_tenant(record)
+            if current and not current.get("paused"):
+                push_owner(self.adapter, current, wecom_voice.UNREADABLE)
+            return
         with self.changed:
             if self.pending.get(task_id) is not record or record["deadline"] <= time.time():
                 return
@@ -675,7 +692,8 @@ class OwnerQueue:
             return
         if record["media"]:
             if record["kind"] != "voice" or not record["task"]["text"]:
-                push_owner(self.adapter, tenant, "需要本机在线才能处理这份附件。请在本机上线后重新发送。")
+                push_owner(self.adapter, tenant, wecom_voice.OFFLINE if record["kind"] == "voice"
+                           else "需要本机在线才能处理这份附件。请在本机上线后重新发送。")
                 return
         text = record["task"]["text"]
         with self.changed:

@@ -7,7 +7,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -282,13 +281,16 @@ def render_tool_schema(
             lines.append(hint)
         return "\n".join(lines)
     exposed = _available_tools()
+    from app.desktop_actions import CURRENT
+    turn = CURRENT.get()
     disabled = _disabled_tools()
-    has_py_launcher = bool(shutil.which("py"))
-    cli_py = "py -3"
-    if not has_py_launcher:
-        resolved_py = find_python_cli()
-        if resolved_py:
-            cli_py = f'"{resolved_py}" -3' if Path(resolved_py).stem.lower() == "py" else f'"{resolved_py}"'
+    # The system launcher can point to an unrelated interpreter without Jarvis dependencies.
+    resolved_py = find_python_cli()
+    cli_py = "py -3" if not resolved_py else f'"{resolved_py}"'
+    if resolved_py and Path(resolved_py).stem.lower() == "py":
+        cli_py += " -3"
+    if sys.platform == "win32" and cli_py.startswith('"'):
+        cli_py = "& " + cli_py  # PowerShell invocation operator for quoted executables
     lines = ["[Available atomic tools (compose them yourself from the boss's intent)]" if en else "【可用原子工具（由你根据口语意图自主组合编排）】"]
     pruned = False
     for t in ATOMIC_TOOLS:
@@ -298,6 +300,11 @@ def render_tool_schema(
             pruned = True
             continue
         purpose = PURPOSE_EN.get(t.name, t.purpose) if en else t.purpose
+        if t.name == "notify_wechat" and turn and turn.supervised:
+            lines.append('- Owner WeChat: return ONLY {"jarvis_tool":"notify_wechat","arguments":{"title":"…","body":"…"}}. '
+                         'Optional image or file argument: existing workspace path. '
+                         'The desktop confirms and sends. Do not run a command or ask for a chat confirmation.')
+            continue
         command = t.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.session_ctl", "app/session_ctl.py")
         command = re.sub(r"(?<=py -3 )((?:app|scripts|core)/[a-z_]+\.py)\b",
                          lambda match: f'"{(_ROOT / match[1]).resolve()}"', command)
@@ -551,7 +558,8 @@ TOOL_SPECS = {
         ("微信通知", "WeChat notification"),
         ("按用户要求向其个人微信发送文本、图片或附件。", "Send text, an image or a file to the owner’s WeChat at their request."),
         {"send": ("title", "body")},
-        {"title": _text("Message title.", limit=200), "body": {**_text("Message body, which may be empty for attachments.", limit=4000), "minLength": 0},
+        {"title": {**_text("Message title. Empty for verbatim text.", limit=200), "minLength": 0},
+         "body": {**_text("Message body, which may be empty for attachments.", limit=4000), "minLength": 0},
          "image": _ATTACHMENT, "file": _ATTACHMENT},
     ),
     "feishu_doc": ToolSpec(
@@ -759,10 +767,15 @@ def get_api_tool_schemas(
         raise ValueError("Unsupported tool schema format")
     en = _eff_lang(lang) == "en"
     schemas = []
+    available = _api_tool_names(data_dir)
     exposed = prune_api_tools_for_turn(
-        user_text, _api_tool_names(data_dir), retry_round=retry_round,
+        user_text, available, retry_round=retry_round,
         peer_names=_paired_peer_aliases(data_dir),
     )
+    from app.desktop_actions import CURRENT
+    turn = CURRENT.get()
+    if turn and turn.supervised:
+        exposed.update(available & {"notify_wechat"})
     for name in sorted(exposed):
         tool = TOOL_SPECS[name]
         actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}

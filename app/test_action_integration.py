@@ -26,6 +26,9 @@ class ContextTests(Isolated):
     def test_desktop_triage_minimizes_secondary_context(self):
         with mock.patch.object(semantic_router, "_remote", return_value=None) as remote:
             semantic_router.classify_turn_intent("帮我整理一份目录", desktop_turn=True,
+                recent_dialogue=[("old", "withdrawn")], allow_network_in_test=True)
+            remote.assert_not_called()
+            semantic_router.classify_turn_intent("帮我整理一份目录", desktop_turn=True, has_attachments=True,
                 last_route_summary={"slot": "research", "model": "foreign", "effort": "medium"},
                 recent_dialogue=[("old", "withdrawn")], allow_network_in_test=True)
         remote.assert_called_once()

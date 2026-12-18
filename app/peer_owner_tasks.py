@@ -95,7 +95,7 @@ class OwnerTasks:
         try:
             result = client.post("/api/tenant/reply", body, timeout=timeout)
         except Exception as exc:
-            if getattr(exc, "status", None) not in (404, 409):
+            if getattr(exc, "status", None) != 409 or str(exc) != "lease_expired":
                 raise
             client.post("/api/tenant/push", {**late, "late_task_id": task_id}, timeout=timeout)
             return

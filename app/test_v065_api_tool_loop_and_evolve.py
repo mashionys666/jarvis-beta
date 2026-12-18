@@ -145,7 +145,8 @@ class ToolBudgetTests(unittest.TestCase):
             "<function_calls>private</function_calls>\npy -3 \"scripts/remind_ctl.py\" list"
         ), "你好。")
         self.assertNotIn("py -3", render_tool_schema(api_mode=True))
-        self.assertIn("py -3", render_tool_schema())
+        from core.paths import find_python_cli
+        self.assertIn(find_python_cli(), render_tool_schema())
         system, _ = build_cold_start_prompt("你好", include_agents=False, split_layout=True, api_mode=True)
         self.assertNotIn("py -3", system)
         names = [item["function"]["name"] for item in get_api_tool_schemas(format="openai")]

@@ -319,19 +319,19 @@ def parse_cloud_brain_command(text: str) -> tuple[str, str] | None:
 
 
 def format_cloud_brain_status(status: dict, *, sentinel_online: bool | None = None) -> str:
-    if status.get("standby_enabled") is False:
-        return ("桌面管家未连接，云端顶班节点已关闭代答。" if status["fallback_order"]
-                else "桌面管家未连接，云端顶班节点尚未配置 DeepSeek 或 GLM 的 API。")
-    active = status["active_channel"] or status["preferred"]
-    model = status[f"{active}_model"]
-    order = status["fallback_order"]
-    chain = " → ".join(_model_label(name, status[f"{name}_model"]) for name in order) or "未配置密钥"
     sentinel = ""
     if sentinel_online is not None:
         sentinel = (
             " | 本机 Wake Sentinel 在线（可启动本机代理客户端与 HUD）"
             if sentinel_online else " | 本机 Wake Sentinel 离线"
         )
+    if status.get("standby_enabled") is False:
+        return ("桌面管家未连接，云端顶班节点已关闭代答。" if status["fallback_order"]
+                else "桌面管家未连接，云端顶班节点尚未配置 DeepSeek 或 GLM 的 API。") + sentinel
+    active = status["active_channel"] or status["preferred"]
+    model = status[f"{active}_model"]
+    order = status["fallback_order"]
+    chain = " → ".join(_model_label(name, status[f"{name}_model"]) for name in order) or "未配置密钥"
     return (
         "当前运行端：云端顶班节点（电脑未启动或 HUD 未在线）\n"
         f"实际大脑：{_model_label(active, model)}{sentinel}\n"

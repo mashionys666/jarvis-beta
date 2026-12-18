@@ -75,7 +75,7 @@ def _mode_cue(header: str) -> tuple[str | None, bool, str | None]:
         return target, True, effort
     target, persistent, wants_high = router.extract_switch_intent(header)
     effort = router.extract_explicit_effort(header)
-    if target == "auto" or (target is None and _EXPLICIT_AUTO_RE.search(strip_address_prefix(header))):
+    if target == "auto" or (target is None and _EXPLICIT_AUTO_RE.match(strip_address_prefix(header))):
         return "auto", True, "low" if _LIGHTWEIGHT_RE.search(header) else None
     return target, persistent, effort or ("high" if wants_high else None)
 
@@ -122,15 +122,18 @@ def select_authorized_session_control(
 
 
 def _heuristic(
-    utterance: str, previous: object, has_attachments: bool, *, trusted_header: str | None = None,
+    utterance: str, previous: object, has_attachments: bool, *, trusted_header: str | None = None, daily=False,
 ) -> SemanticIntent:
     header = utterance if trusted_header is None else trusted_header
     if router.is_model_status_query(header):
         return SemanticIntent("query_status", "fast")
     if router.is_routing_meta_question(header):
-        return SemanticIntent("route", "fast")
+        return SemanticIntent("route", "fast", via="daily" if daily else "heuristic")
     reset, remainder = router.parse_new_topic_intent(header)
-    cap, deep = router._classify_intent((remainder or utterance) if reset else utterance, has_attachments)
+    # Live conversation starts on the user's configured brain. Only the brain
+    # can request more capability before acting. Do not score its input vocabulary.
+    cap, deep = ("fast", False) if daily else router._classify_intent(
+        (remainder or utterance) if reset else utterance, has_attachments)
     slot = "research_deep" if cap == "research" and deep else cap
     if slot == "orchestra":
         slot = "research_deep"
@@ -141,6 +144,8 @@ def _heuristic(
         return SemanticIntent("restore_auto", "fast", effort=effort, persistent_lock=True)
     if target:
         return SemanticIntent("switch_model", slot, target, effort, persistent)
+    if daily:
+        return SemanticIntent("route", "fast", via="daily")
     if previous and not has_attachments and utterance.strip(" ，,。.!！") and _NOD_RE.fullmatch(utterance):
         last_slot = previous.get("slot") if isinstance(previous, Mapping) else None
         return SemanticIntent("continue_prev", last_slot if last_slot in _SLOTS else "fast")
@@ -222,21 +227,18 @@ def _remote(context: dict, deadline: float) -> SemanticIntent | None:
 def classify_turn_intent(
     utterance: str, *, current_mode: str = "auto", last_route_summary=None, recent_dialogue=None,
     has_attachments: bool = False, attachments: Sequence[Path] = (), allow_network_in_test: bool = False,
-    desktop_turn: bool = False,
+    desktop_turn: bool = False, mobile_turn: bool = False, local_only: bool = False,
 ) -> SemanticIntent:
     deadline = time.monotonic() + _DEADLINE_SECONDS
     clean = router._strip_system_wrapper(utterance)
     env = prepare_triage_envelope(clean, attachments, thesis_dir=config.THESIS_DIR)
     has_attachments = has_attachments or bool(attachments)
     local_text = (env.trusted_header or env.sanitized_text) if env.force_local_only else clean
-    fallback = _heuristic(local_text, last_route_summary, has_attachments, trusted_header=env.trusted_header)
-    if env.force_local_only:
+    daily = (desktop_turn or mobile_turn) and not has_attachments
+    fallback = _heuristic(local_text, last_route_summary, has_attachments, trusted_header=env.trusted_header, daily=daily)
+    if env.force_local_only or daily or local_only:
         return fallback
     if desktop_turn:
-        # Local controls already have a trusted leading instruction. A helper
-        # cannot improve a fixed text destination or authorize a session mutation.
-        if not has_attachments and (current_mode != "auto" or fallback.action != "route"):
-            return fallback
         recent_dialogue = None
         slot = last_route_summary.get("slot") if isinstance(last_route_summary, Mapping) else None
         last_route_summary = {"slot": slot} if slot in _SLOTS else None

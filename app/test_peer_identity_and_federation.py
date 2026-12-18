@@ -225,11 +225,14 @@ class FederationTests(_Sandbox):
         self.assertEqual(self.ca.sync_paired_cards()[0]["instance_id"], self.right["instance_id"])
         self.assertEqual(list_peers(self.b)[0]["owner_alias"], "first owner")
 
-    def _callback(self, *, user="member_b", agent="102", content="hello", kind="text", msg_id=None, token=None):
+    def _callback(self, *, user="member_b", agent="102", content="hello", kind="text", msg_id=None, token=None,
+                  recognition=None):
         from scripts.wecom_crypto import _aes_encrypt, _sha1_signature
 
         ts, nonce = str(int(time.time())), uuid.uuid4().hex
         message = ElementTree.Element("xml")
+        if recognition is not None:
+            ElementTree.SubElement(message, "Recognition").text = recognition
         for field, value in dict(FromUserName=user, AgentID=agent, Content=content, MsgType=kind,
                                  MsgId=msg_id or uuid.uuid4().hex, MediaId="fixture-media").items():
             ElementTree.SubElement(message, field).text = value
@@ -324,6 +327,106 @@ class FederationTests(_Sandbox):
         extra["hop"] = 2
         self.assertRelayStatus(400, self.cb, "/api/diplomat/send", extra)
         runner.submit.assert_not_called()
+
+    def test_legacy_primary_desktop_push_uses_pinned_relay_and_confirmed_receipt(self):
+        from app import desktop_actions, tools
+        from scripts import notify_wechat
+
+        call = json.dumps({"jarvis_tool": "notify_wechat", "arguments": {"title": "", "body": "Synthetic ping"}})
+        with (
+            mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": str(self.a), "WECOM_TO_USER": "@all",
+                                        "WECOM_PROXY_URL": self.url + "/wecom", "PUSHPLUS_TOKEN": ""}),
+            mock.patch("app.config.load_dotenv"),
+            mock.patch("core.settings.get_cloud_host", return_value="127.0.0.1"),
+            mock.patch.object(tools, "_api_tool_names", return_value={"notify_wechat"}),
+            mock.patch.object(notify_wechat, "_http_json", side_effect=AssertionError("no external endpoint")),
+        ):
+            turn = desktop_actions.DesktopTurn(self.a, supervised=True)
+            turn.approve = mock.Mock(return_value=True)
+            turn.arm_cli()
+            turn.cli_routing_only = True
+            result = turn.cli_proposal(call, "codex", False)
+            self.assertIn("受理", result)
+            self.assertIn("主管中继", turn.approve.call_args.args[0])
+            self.assertEqual(len(self.wecom.outbox), 1)
+            self.assertEqual(self.wecom.outbox[0][:4], ("primary", "101", "member_a", "Synthetic ping"))
+
+    def test_voice_callback_prefers_transcript_and_deduplicates(self):
+        with mock.patch.object(self.wecom, "fetch_media") as media:
+            for _ in range(2):
+                self.assertEqual(self._callback(kind="voice", recognition="只回复绿色", msg_id="18001"), 200)
+            poll = self.cb.poll(True)
+            self.assertEqual(len(poll["tasks"]), 1)
+            runner = mock.Mock()
+            runner.submit.side_effect = lambda text, done, error, **kw: done("绿色")
+            bridge = PeerBridge(runner, data_dir=self.b)
+            bridge.process_poll(self.cb, poll, tenant_bridge=True)
+            self._wait_for(lambda: bool(self.wecom.outbox))
+            bridge.process_poll(self.cb, poll, tenant_bridge=True)
+            late = self.cb.post("/api/tenant/push", {"late_task_id": poll["tasks"][0]["task_id"], "body": "late"})
+            self.assertTrue(late["deduplicated"])
+            self.assertEqual(len(self.wecom.outbox), 1)
+            self.assertEqual(self.wecom.outbox[0][:4], ("second-member", "102", "member_b", "绿色"))
+            runner.submit.assert_called_once()
+            self.assertEqual(runner.submit.call_args.args[0], "只回复绿色")
+            self.assertFalse(runner.submit.call_args.kwargs["attachments"])
+            media.assert_not_called()
+
+    def test_voice_without_transcript_has_audio_not_a_fake_user_instruction(self):
+        with mock.patch.object(self.wecom, "fetch_media", return_value=(b"#!AMR\nfixture", "opaque.bin")), \
+                mock.patch("scripts.wecom_voice.shutil.which", return_value=None):
+            self.assertEqual(self._callback(kind="voice", content=""), 200)
+            self._wait_for(lambda: any(v["ready"] for v in self.hub._owners.pending.values()))
+            runner = mock.Mock()
+            runner.submit.side_effect = lambda text, done, error, **kw: done("heard")
+            PeerBridge(runner, data_dir=self.b).process_poll(self.cb, self.cb.poll(True), tenant_bridge=True)
+            self._wait_for(lambda: len(self.wecom.outbox) == 1)
+            kw = runner.submit.call_args.kwargs
+            self.assertTrue(kw["voice_without_transcript"])
+            self.assertEqual(kw["attachments"][0].suffix, ".amr")
+            self.assertEqual(kw["attachments"][0].read_bytes(), b"#!AMR\nfixture")
+
+    def test_failed_voice_fetched_once_never_sent_to_model(self):
+        from scripts import wecom_voice
+        with mock.patch.object(self.wecom, "fetch_media", side_effect=TimeoutError) as fetch:
+            for _ in range(2):
+                self.assertEqual(self._callback(kind="voice", msg_id="18003"), 200)
+            self._wait_for(lambda: bool(self.wecom.outbox))
+            self.assertEqual(self.wecom.outbox[0][3], wecom_voice.UNREADABLE)
+            self.assertFalse(self.cb.poll(True)["tasks"])
+            fetch.assert_called_once()
+
+    def test_same_member_desktop_push_and_encrypted_phone_reply(self):
+        from app import desktop_actions
+        from scripts import notify_wechat
+
+        self._pair()
+        # A signed desktop request must reach only the sending member's app.
+        with (
+            mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": str(self.b), "WECOM_CORP_ID": "", "PUSHPLUS_TOKEN": ""}),
+            mock.patch("app.config.load_dotenv"),
+            mock.patch.object(notify_wechat, "_http_json", side_effect=AssertionError("no external endpoint")),
+        ):
+            turn = desktop_actions.DesktopTurn(self.b, supervised=True)
+            turn.approve = mock.Mock(return_value=True)
+            turn.arm_cli()
+            turn.cli_routing_only = True
+            call = json.dumps({"jarvis_tool": "notify_wechat", "arguments": {"title": "Fixture", "body": "ping"}})
+            self.assertIn("受理", turn.cli_proposal(call, "codex", False))
+            self.assertEqual(self.wecom.outbox[-1][:3], ("second-member", "102", "member_b"))
+            self.assertIn("ping", self.wecom.outbox[-1][3])
+            self.assertEqual(self._callback(content="phone reply", msg_id="11223344"), 200)
+            self.assertEqual(self._callback(content="phone reply", msg_id="11223344"), 200)
+            runner = mock.Mock()
+            runner.submit.side_effect = lambda text, done, error, **kw: done("desktop response")
+            incoming = self.cb.poll(True)
+            self.assertEqual(len(incoming["tasks"]), 1)
+            PeerBridge(runner, data_dir=self.b).process_poll(self.cb, incoming, tenant_bridge=True)
+            self._wait_for(lambda: any("desktop response" in item[3] for item in self.wecom.outbox))
+            runner.submit.assert_called_once()
+            self.assertEqual(runner.submit.call_args.args[0], "phone reply")
+            self.assertEqual(self.wecom.outbox[-1][:3], ("second-member", "102", "member_b"))
+            self.assertFalse(self.offline_history)
 
     def test_owner_task_signature_binding_and_offline_isolation(self):
         self.assertEqual(self._callback(kind="file"), 200)
