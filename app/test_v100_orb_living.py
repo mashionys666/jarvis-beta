@@ -89,7 +89,8 @@ class LivingOrbTests(unittest.TestCase):
         mode._display_unread = 0
         mode._surface = Mock()
         mode._surface.overlay.model = model
-        mode._paint(OrbFrame(100, 100, ORB_MODE_SIZE, 0.0))
+        with patch("app.hud_orb_mode.hud_winter.in_season", return_value=False):
+            mode._paint(OrbFrame(100, 100, ORB_MODE_SIZE, 0.0))
         args = mode._surface.present.call_args.args
         self.assertEqual(args[:3], (100, 100, ORB_MODE_SIZE))
         self.assertEqual(args[4].amount, 1.0)

@@ -10,6 +10,7 @@ import time
 from uuid import uuid4
 
 from app import hud_win32_guard as win32
+from app import hud_winter
 from app.hud_alerts import BackgroundAlerts, migrate_alerts, peer_card_source
 from app.hud_idle_collapse import IdleCollapse
 from app.hud_low_power import LowPowerGuard, LowPowerSensitivity
@@ -413,11 +414,15 @@ class HudOrbMode:
         decoration = None
         unread = self._display_unread if self._transition.state == "orb" else 0
         pulse = self._badge.pulse if unread and not self.dnd else 0
-        if self._transition.state == "orb" and (unread or self._hover.opacity):
+        settled = self._transition.state == "orb"
+        winter = (max(0.0, (amount - .68) / .32)
+                  if self._transition.state != "full" and hud_winter.in_season() else 0.0)
+        if winter or (settled and (unread or self._hover.opacity)):
             def decoration(pixels):
-                decorate_orb(
-                    pixels, hud.THEME, self._dpi, unread=unread, pulse=pulse, hint=self._hover.opacity,
-                )
+                if winter:
+                    hud_winter.paint(pixels, motion.now, winter)
+                if settled and (unread or self._hover.opacity):
+                    decorate_orb(pixels, hud.THEME, self._dpi, unread=unread, pulse=pulse, hint=self._hover.opacity)
         try:
             self._surface.present(
                 frame.x, frame.y, frame.size, motion, style, decoration,
