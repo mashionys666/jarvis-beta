@@ -319,8 +319,7 @@ class WeChatVoiceBurstTests(unittest.TestCase):
         content = {"img": b"\xff\xd8\xff\xe0screenshot", "doc": b"note", "aud": b"#!AMR\nvoice"}
         with (
             mock.patch("threading.Timer", side_effect=timer),
-            mock.patch.object(cloud_node, "_wecom_fetch_media", side_effect=content.__getitem__),
-            mock.patch.object(cloud_node, "_amr_to_wav_if_possible", return_value=(b"audio", ".wav")),
+            mock.patch.object(cloud_node, "_wecom_fetch_media", side_effect=content.__getitem__) as get_media,
             mock.patch.object(cloud_node, "_answer_with_staged_attachments", return_value="Processed") as answer,
             mock.patch.object(cloud_node, "get_agent_display_name", return_value="Nova"),
             mock.patch.object(cloud_node, "send_wechat") as send,
@@ -335,9 +334,26 @@ class WeChatVoiceBurstTests(unittest.TestCase):
         user_text, attachments, token = answer.call_args.args
         self.assertIn(messages[-1]["Recognition"], user_text)
         self.assertEqual(token, "dummy-token")
-        self.assertCountEqual((item["raw_bytes"] for item in attachments), [content["img"], content["doc"], b"audio"])
+        self.assertCountEqual((item["raw_bytes"] for item in attachments), [content["img"], content["doc"]])
+        self.assertNotIn(mock.call("aud"), get_media.call_args_list)
         self.assertTrue(all(timer.cancel.called for timer in previous_timers))
         send.assert_called_once_with("Nova", "Processed")
+
+    def test_no_transcript_preserves_audio_and_handles_missing_input_locally(self):
+        msg = dict(MsgType="voice", FromUserName="fixture-boss")
+        with (
+            mock.patch.object(cloud_node, "_wecom_fetch_media", return_value=b"#!AMR\nfixture"),
+            mock.patch("scripts.wecom_voice.shutil.which", return_value=None),
+            mock.patch.object(cloud_node, "_answer_with_staged_attachments", return_value="heard") as answer,
+            mock.patch.object(cloud_node, "get_agent_display_name", return_value="Nova"),
+            mock.patch.object(cloud_node, "send_wechat") as send,
+        ):
+            cloud_node._process_wecom_message(msg, "dummy-token")
+            send.assert_called_once_with("Nova", cloud_node.wecom_voice.UNREADABLE)
+            cloud_node._process_wecom_message(dict(msg, MediaId="aud"), "dummy-token")
+            answer.assert_called_once()
+            self.assertEqual(answer.call_args.args[1][0]["raw_bytes"], b"#!AMR\nfixture")
+            self.assertEqual(send.call_count, 2)
 
     def test_video_and_shortvideo_receive_a_reply(self):
         for message_type in ("video", "shortvideo"):

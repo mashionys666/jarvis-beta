@@ -1017,7 +1017,9 @@ class PeerHub:
                 raise _Rejected(404, "task_unavailable")
             accepted, status = self._owners.take_reply_status(tenant, task_id, epoch)
             if not accepted:
-                if status == "lease_expired" and epoch is None and self._owners.was_replied(tenant, task_id):
+                if status == "lease_expired" and self._owners.was_replied(tenant, task_id):
+                    if epoch is not None:
+                        return {"wecom_delivered": False, "deduplicated": True}
                     status = "task_unavailable"
                 code = {"task_unavailable": 404, "slot_paused": 403}.get(status, 409)
                 raise _Rejected(code, status)
@@ -1056,6 +1058,11 @@ class PeerHub:
         else:
             raise _Rejected(400, "invalid_tenant_push")
         if late_id:
+            # Older clients also post a supplement for a stale or already completed lease.
+            with self._changed:
+                active = self._owners.pending.get(late_id)
+                if (active and active["deadline"] > time.time()) or self._owners.was_replied(tenant, late_id):
+                    return {"pushed": False, "deduplicated": True}
             if not chunks:
                 chunks = [_LATE_PUSH_PREFIX.rstrip()]
             elif not chunks[0].startswith(_LATE_PUSH_PREFIX):

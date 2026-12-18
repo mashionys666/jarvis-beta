@@ -164,7 +164,7 @@ class AgyRunner:
         self._active_in_ram: bool = False
         self._active_proc: asyncio.subprocess.Process | None = None
         self._loaded_cards: dict[str, str] = {}
-        self._warm_pool = AgyWarmPool()
+        self._warm_pool = AgyWarmPool(capacity=1, idle_seconds=180.0)
         self._enable_warm_pool_in_test = enable_warm_pool_in_test
         self._reset_epoch = 0
         self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
@@ -709,6 +709,11 @@ class CodexRunner:
         child_env = _b.build_sanitized_agent_env(base_env=_b.resolve_working_proxy_env(os.environ))
         return await self._run_exec(cmd, prompt, worktree, child_env, route)
 
+    def record_host_reply(self, proposal: str, reply: str) -> None:
+        """Keep the fallback history consistent with what the user actually saw."""
+        if self._recent_turns and self._recent_turns[-1][1] == proposal:
+            self._recent_turns[-1] = self._recent_turns[-1][0], reply
+
     async def _run_exec(
         self, cmd: list[str], payload: str, cwd: Path, env: dict[str, str], route: RouteDecision,
     ) -> str:
@@ -717,6 +722,7 @@ class CodexRunner:
         try:
             with tempfile.TemporaryDirectory(prefix="jarvis-codex-") as tmp, _b.WinJobProcessGuard() as job_guard:
                 final_file = Path(tmp) / "last-message.txt"
+                started = time.monotonic()
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, "-o", str(final_file), "-", cwd=str(cwd), env=env,
                     stdin=asyncio.subprocess.PIPE,
@@ -724,6 +730,7 @@ class CodexRunner:
                     stderr=asyncio.subprocess.PIPE,
                     **_b.win_subprocess_kwargs(below_normal=True),
                 )
+                spawned = time.monotonic()
                 self._active_proc = proc
                 job_guard.assign_pid(proc.pid)
 
@@ -743,6 +750,13 @@ class CodexRunner:
                     idle=_b.CLI_IDLE_TIMEOUT_SEC, wall=_b.CLI_WALL_TIMEOUT_SEC, terminate=terminate,
                 )
                 out = result.finish()
+                if active and active.supervised:
+                    active.cli_routing_only = bool(result.routing_only and result.terminal and result.answer and not result.failed)
+                    first = f"{result.first_frame_at - spawned:.2f}s" if result.first_frame_at is not None else "n/a"
+                    active.cli_timings.append(
+                        f"codex spawn={spawned - started:.2f}s first_frame={first} total={time.monotonic() - started:.2f}s "
+                        f"commands={result.command_count} failed={result.command_failures}"
+                    )
                 if proc.returncode != 0 or result.failed:
                     raise RuntimeError(f"GPT ({route.tag}) 失败（exit={proc.returncode}）。")
                 if active and active.supervised and not result.terminal:

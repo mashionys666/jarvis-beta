@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -27,8 +28,38 @@ from app import desktop_actions
 from app.config import VALID_MODES
 
 
+def _timed_reply(handle, done):
+    """Bind the badge to this request even if another status reaches Tk first."""
+    from app.style.delivery import ChannelReply
+
+    started = time.monotonic()
+
+    def deliver(reply):
+        if not isinstance(reply, ChannelReply):
+            reply = ChannelReply(reply)
+        reply.turn_badge = f"{handle.route_label} ({time.monotonic() - started:.1f}s)"
+        done(reply)
+
+    return deliver
+
+
 class _OrchestratorExecution:
     _prewarm_task: asyncio.Task | None = None
+
+    async def _local_turn(self, ch, raw, original, header, wrapped, projects, attachments, tainted, audio):
+        from app import ledger_chat
+
+        if attachments or tainted:
+            return None
+        base = self._journal_data_dir()
+        if not (projects or audio):
+            if local := await ledger_chat.local_reply(ch, base, raw, original, header, wrapped,
+                                                     getattr(self, "_memory_tree_engine", None),
+                                                     getattr(self, "_memory_tree_ref_date", None)):
+                return local
+        if ch.name == "desktop":
+            return await desktop_actions.local_reply(base, raw, original, header, wrapped=wrapped, projects=projects)
+        return None
 
     def prewarm_desktop(self) -> None:
         """Called on visible startup/expansion. Never block Tk or send a speculative turn."""
@@ -124,10 +155,12 @@ class _OrchestratorExecution:
 
             turn = self._run_scheduled_turn(user_text, deliver, on_error, channel)
         else:
+            callback = on_done
             if channel == "desktop" and on_stopped is not None:
                 stop = TurnHandle()
+                callback = _timed_reply(stop, on_done)
             turn = self._handle_submit(
-                user_text, on_done, on_error, attachments or [], channel=channel, stop=stop,
+                user_text, callback, on_error, attachments or [], channel=channel, stop=stop,
                 voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
                 project_dirs=tuple(project_dirs), on_partial=on_partial,
             )
@@ -601,6 +634,9 @@ class _OrchestratorExecution:
                     if len(ch.orchestra_handoff) > 2:
                         ch.orchestra_handoff = ch.orchestra_handoff[-2:]
                 else:
+                    warm = getattr(ch, "runners", {}).get("agy")
+                    if route.provider != "agy" and isinstance(warm, _b.AgyRunner):
+                        await warm.park()
                     runner = ch.get_runner(route.provider)
                     route_handoff = handoff_ctx
                     runner_kwargs = {}

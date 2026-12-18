@@ -228,6 +228,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_busy_change=lambda busy: self._post_ui(self._set_busy, busy),
             on_progress=lambda hint: self._post_ui(self._on_progress, hint),
         )
+        from app.owner_wechat import confirm_on_desktop
+        self.orchestrator.approve_owner_push = lambda preview: confirm_on_desktop(self, preview)
         self._startup_mode = None
         if not self._bubbles and not _is_test_runtime():
             self._startup_mode = "starters" if self._brain_lit else "welcome"
@@ -1225,7 +1227,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._busy_since_mono = 0.0
         self._slow_hint_shown = False
         receipt = getattr(text, "action_summary", None)
-        meta = f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}"
+        badge = getattr(text, "turn_badge", self._last_route_tag)
+        meta = f"{self._now_hm()} · {self.agent_name} · {badge}"
         if receipt == "":
             meta += " · " + ("No write receipt" if self._ui_lang == "en" else "无写入回执")
         label = "Action receipts" if getattr(self, "_ui_lang", "") == "en" else "操作回执"

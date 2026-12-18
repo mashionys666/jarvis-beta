@@ -69,10 +69,10 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
         for schema in gemini_schemas:
             self.assertNotIn("additionalProperties", schema["parameters"])
 
-    def test_portable_cli_tool_schema_falls_back_to_resolved_python_when_py_missing(self):
+    def test_portable_cli_tool_schema_prefers_app_python_even_with_system_launcher(self):
         fake_py = r"C:\JarvisPortable\.runtime\python\python.exe"
         with (
-            mock.patch("app.tools.shutil.which", return_value=None),
+            mock.patch("shutil.which", return_value="py.exe"),
             mock.patch("app.tools.find_python_cli", return_value=fake_py),
             mock.patch("app.tools._available_tools", return_value={"peer_send"}),
         ):

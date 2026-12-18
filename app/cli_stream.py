@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
@@ -86,7 +87,7 @@ class ReplyPreview:
             return self.close()
         boundary = _BOUNDARY.search(self._text[-1:] + part)
         self._text += part
-        if _PRIVATE.search(part):
+        if _PRIVATE.search(part) or self._text.lstrip().startswith("{"):
             return self.close()
         if self._pending or not boundary:
             return
@@ -162,11 +163,13 @@ class CliResult:
         self.failed = False
         self.terminal = False
         self.work_seen = False
-        self.routing_only = provider == "agy"
+        self.routing_only = provider in {"agy", "codex"}
         self.error = ""
         self._line = bytearray()
         self._plain: list[str] = []
         self._structured = False
+        self.first_frame_at = None
+        self.command_count = self.command_failures = 0
 
     @property
     def has_frames(self) -> bool:
@@ -213,6 +216,18 @@ class CliResult:
         if not isinstance(event, dict):
             self.routing_only = False
             return
+        if self.first_frame_at is None:
+            self.first_frame_at = time.monotonic()
+        if self.provider == "codex":
+            kind = event.get("type")
+            item = event.get("item")
+            safe = (kind in ("thread.started", "turn.started", "turn.completed") and item is None
+                    or kind in ("item.started", "item.completed") and isinstance(item, dict)
+                    and item.get("type") in ("reasoning", "agent_message"))
+            sources = (event, item) if isinstance(item, dict) else (event,)
+            self.routing_only &= bool(safe and not self.terminal and (not self.answer or kind == "turn.completed")
+                                      and not any(part.get(k) for part in sources
+                                                  for k in ("tool_calls", "tool_call", "function_call")))
         if self.provider == "agy":
             kind = event.get("event") or event.get("type")
             data = event.get(kind) if isinstance(kind, str) else None
@@ -243,6 +258,9 @@ class CliResult:
             self.terminal = True
         elif event.get("type") == "item.completed":
             item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "command_execution":
+                self.command_count += 1
+                self.command_failures += int(item.get("status") == "failed" or item.get("exit_code") not in (0, None))
             if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                 self.answer = item["text"]
         elif event.get("type") in ("turn.failed", "error"):

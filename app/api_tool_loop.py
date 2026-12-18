@@ -43,6 +43,7 @@ class TurnHandle:
     """A desktop stop request, never a process kill or a promise of remote cancellation."""
 
     def __init__(self):
+        self.route_label = "Jarvis"
         self._lock = Lock()
         self._task = None
         self._phase = "queued"
@@ -470,6 +471,9 @@ async def run_api_tool_loop(
                         )
                     except (OSError, RuntimeError, ValueError):
                         result = {"ok": False, "message": "这项操作遇到本地执行错误。"}
+                    if (name == "notify_wechat" and desktop and desktop.supervised
+                            and desktop.host_result is not None and len(details) == 1):
+                        return desktop.host_result
                     if desktop and desktop.supervised:
                         desktop.readback = None
                         if (isinstance(args, dict) and not executed and len(details) == 1
