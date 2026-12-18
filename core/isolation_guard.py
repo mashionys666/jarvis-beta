@@ -93,6 +93,15 @@ RING0_PROTECTED_REL_PATHS: tuple[str, ...] = (
     "app/diplomat_orchestrator.py",
     "app/brain_config.py",
     "app/http_providers.py",
+    "app/provider_center.py",
+    "app/ledger_chat.py",
+    "app/ledger_habits.py",
+    "core/experience.py",
+    "app/personal_ledger.py",
+    "app/memory_tree.py",
+    "app/model_sync.py",
+    "core/api_catalog.py",
+    "core/schedule/fresh.py",
     *ACTION_BOUNDARY_PATHS,
 )
 

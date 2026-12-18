@@ -287,6 +287,7 @@ function setup(failedPolls = 1) {
   const byClass = name => body.find(el => el.classList.contains(name));
   const button = label => body.find(el => el.tag === 'button' && el.textContent === label);
   const requests = [];
+  let checks = 0;
   const timers = [];
   const toasts = [];
   const polls = [];
@@ -296,7 +297,10 @@ function setup(failedPolls = 1) {
     DATA: {}, CUR_LANG: 'en', uiT: () => '', isLive: () => live, showCfgToast: (...args) => toasts.push(args),
     document: { body, getElementById, createElement: (tag) => new Element(tag) },
     apiCall: (path, method) => {
-      if (path === '/api/update/check') return { ok: true, data: { update_available: true, remote_version: 'v0.9.2' } };
+      if (path === '/api/update/check') {
+        checks++;
+        return { ok: true, data: { update_available: true, remote_version: 'v0.9.2' } };
+      }
       assert.equal(path, '/api/update/apply');
       assert.equal(method, 'POST');
       return new Promise((resolve, reject) => requests.push({ resolve, reject }));
@@ -320,7 +324,8 @@ function setup(failedPolls = 1) {
     callback();
     await tick();
   };
-  return { dialog, getElementById, byClass, button, requests, timers, toasts, polls, run, advance, get reloads() { return reloads; } };
+  return { dialog, getElementById, byClass, button, requests, timers, toasts, polls, run, advance,
+           get checks() { return checks; }, get reloads() { return reloads; } };
 }
 
 function assertProgress(ui) {
@@ -333,6 +338,13 @@ function assertProgress(ui) {
 
 async function main() {
   const ui = setup();
+  await ui.run('document.hidden = true; autoCheckCockpitUpdate()');
+  assert.equal(ui.checks, 0);
+  await ui.run('document.hidden = false; autoCheckCockpitUpdate()');
+  await ui.run('autoCheckCockpitUpdate()');
+  assert.equal(ui.checks, 1);
+  await ui.run('lastUpdateCheck -= 6 * 3600000; autoCheckCockpitUpdate()');
+  assert.equal(ui.checks, 2);
   await ui.run('autoCheckCockpitUpdate()');
   await ui.button('×').onclick();
   assert.equal(ui.getElementById('updateToastBubble'), undefined);

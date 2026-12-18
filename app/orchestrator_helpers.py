@@ -304,6 +304,7 @@ class _ChannelState:
         self.last_active: float = time.monotonic()
         self.busy: bool = False
         self.pending_ledger_reset = False
+        self.cash_receipt = None
         self.orchestra_handoff: list[tuple[str, str]] = []
         self.sticky_mode: str | None = None
         self.sticky_high_tier: bool = False
@@ -330,6 +331,7 @@ class _ChannelState:
         self.last_topic_key = f"topic:{self.topic_seq}"
 
     def clear_routing_context(self) -> None:
+        self.cash_receipt = None
         self.last_route = None
         self.last_slot = "fast"
         self.recent_dialogue.clear()

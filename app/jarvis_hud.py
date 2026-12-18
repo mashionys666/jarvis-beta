@@ -304,6 +304,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._orb_mode.pinned:
             self.root.attributes("-alpha", 0.0)
             self.root.after(0, self._restore_pinned_orb, start_hidden)
+            if not start_hidden and self._brain_lit:
+                self.orchestrator.prewarm_desktop()
         elif start_hidden:
             self.root.withdraw()
             self._set_taskbar_minimized(True, hide=True)
@@ -1042,6 +1044,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._finish_full_window(activate=True)
 
     def _prepare_full_window(self, *, activate: bool, alpha: float) -> None:
+        if self._brain_lit:
+            self.orchestrator.prewarm_desktop()
         self._last_shown_mono = time.monotonic()
         self._mark_interact()
         self._cancel_withdraw()

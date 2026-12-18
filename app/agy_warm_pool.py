@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 from app import game_guard
 from app.cli_stream import PREVIEW, routing_frame
@@ -248,7 +248,8 @@ class AgyWarmSession:
         self._env = env
         if enforce_guards:
             self._env = game_guard.prepare_agy_headless_env(env, resolve_proxy=False)
-            game_guard.check_agy_ready(env=self._env, enforce_game_guard=False, enforce_network_guard=True)
+            await asyncio.to_thread(game_guard.check_agy_ready, env=self._env,
+                                    enforce_game_guard=False, enforce_network_guard=True)
 
         try:
             self._job = WinJobProcessGuard()
@@ -431,6 +432,15 @@ class AgyWarmSession:
         return reply, self.conversation_id
 
 
+class _PendingStart(NamedTuple):
+    session: AgyWarmSession
+    exe: str
+    env: dict[str, str]
+    start: asyncio.Task[bool]
+    released: asyncio.Event
+    guarded: bool
+
+
 class AgyWarmPool:
     """Serialize turns and rotate live processes without losing parked topics."""
 
@@ -445,6 +455,73 @@ class AgyWarmPool:
         self._active_task: asyncio.Task | None = None
         self._generation = 0
         self._reset_epoch = 0
+        # An empty handshake must never count as history, a parked topic or a live turn.
+        self._prime: _PendingStart | None = None
+
+    def _release_prime(self) -> None:
+        if self._prime is not None:
+            prime = self._prime
+            self._prime = None
+            prime.released.set()
+            prime.start.cancel()
+            prime.session.close()
+
+    async def prewarm(self, key: AgySessionKey, *, exe: str, env: dict[str, str],
+                      enforce_guards: bool, lifetime: float = 90.0) -> None:
+        """Prepare only init. A matching first turn can take ownership even mid-handshake."""
+        if self._prime or self._lock.locked() or self._sessions or self._parked_conversations:
+            return
+        self._generation += 1
+        session = AgyWarmSession(key, self._generation, self._discard)
+        released = asyncio.Event()
+
+        async def initialize() -> bool:
+            try:
+                await asyncio.wait_for(session._start(exe, env, enforce_guards=enforce_guards, idle_timeout=15), 15)
+                return True
+            except Exception:
+                session.close()
+                released.set()
+                return False
+
+        start = asyncio.create_task(initialize())
+        self._prime = _PendingStart(session, exe, env, start, released, enforce_guards)
+        deadline = time.monotonic() + lifetime
+        try:
+            while not released.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(released.wait(), min(3.0, remaining))
+                except asyncio.TimeoutError:
+                    if enforce_guards and (await asyncio.to_thread(game_guard.is_fullscreen_or_game_active))[0]:
+                        break
+        finally:
+            if self._prime and self._prime.session is session:
+                self._release_prime()
+            if session._closed:
+                await asyncio.wait([start])
+
+    async def _claim_prime(self, key: AgySessionKey, exe: str, env: dict[str, str],
+                           enforce_guards: bool, wall_timeout: float) -> AgyWarmSession | None:
+        prime = self._prime
+        assert prime is not None
+        if (prime.session.key != key or prime.exe != exe or prime.env != env or prime.guarded != enforce_guards):
+            self._release_prime()
+            return None
+        self._prime = None
+        prime.released.set()
+        try:
+            if await asyncio.wait_for(prime.start, wall_timeout) and self._reusable(prime.session):
+                if enforce_guards:
+                    game_guard.check_agy_ready()
+                return prime.session
+        except BaseException:
+            prime.session.close()
+            raise
+        prime.session.close()
+        return None
 
     def _reusable(self, session: AgyWarmSession) -> bool:
         return session.reusable(max_turns=self._max_turns, idle_seconds=self._idle_seconds)
@@ -460,6 +537,8 @@ class AgyWarmPool:
         return None
 
     def _discard(self, session: AgyWarmSession) -> None:
+        if self._prime and self._prime.session is session:
+            self._release_prime()
         if self._sessions.get(session.key) is session:
             del self._sessions[session.key]
             session.close()
@@ -491,12 +570,14 @@ class AgyWarmPool:
 
     async def park_async(self) -> None:
         async with self._lock:
+            self._release_prime()
             for session in list(self._sessions.values()):
                 self._on_idle(session)
             await asyncio.gather(*self._park_closures.values(), return_exceptions=True)
 
     def _reset(self) -> list[AgyWarmSession]:
         self._reset_epoch += 1
+        self._release_prime()
         if self._active_task is not None:
             try:
                 current = asyncio.current_task()
@@ -544,6 +625,15 @@ class AgyWarmPool:
             self._active_task = asyncio.current_task()
             session = None
             try:
+                if self._prime:
+                    if resume_conversation_id or self._parked_conversations:
+                        self._release_prime()
+                    else:
+                        before = time.monotonic()
+                        session = await self._claim_prime(key, exe, env, enforce_guards, wall_timeout)
+                        wall_timeout -= time.monotonic() - before
+                        if session:
+                            self._sessions[key] = session
                 for entry in list(self._sessions.values()):
                     if entry.key[2] == key[2] and entry.key[3] != key[3]:
                         self._discard(entry)

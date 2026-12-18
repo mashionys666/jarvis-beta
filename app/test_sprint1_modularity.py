@@ -58,6 +58,10 @@ class TestSprint1Modularity(unittest.TestCase):
                 "app/orchestrator_execution.py",
                 "app/orchestrator_helpers.py",
                 "app/http_providers.py",
+                "app/provider_center.py",
+                "app/model_sync.py",
+                "core/api_catalog.py",
+                "core/schedule/fresh.py",
             },
             set(RING0_PROTECTED_REL_PATHS),
         )

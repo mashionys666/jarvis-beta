@@ -257,16 +257,31 @@ def _refresh(path: Path, discover_agy: bool):
         old, previous_codex, last = _read_catalog(path, _stamp(path))
         codex = _probe_codex_models() or previous_codex
         if not fresh and codex == previous_codex:
-            return
+            return False
         models = fresh or old
         now = time.time()
         write_json(path, {"updated_at": now, "agy_updated_at": now if fresh else last,
                           "models": models, "codex_models": codex, "tiers": _derive_tiers(models, codex)})
+        return bool(fresh)
     except (OSError, RuntimeError, ValueError):
         # Discovery is best-effort. Never replace a good directory with a failed probe.
         pass
     finally:
         _refresh_lock.release()
+
+
+def refresh_cli_directory(provider, path):
+    """Refresh metadata only. Never issue a paid CLI turn or reset authentication."""
+    if provider == "codex":
+        cache = codex_home() / "models_cache.json"
+        stamp = _stamp(cache)
+        return bool(stamp and _read_codex(cache, stamp))
+    if not _refresh_lock.acquire(blocking=False):
+        # A background probe may have just started during the initial status check.
+        before = time.time()
+        with _refresh_lock:
+            return _read_catalog(path, _stamp(path))[2] >= before
+    return bool(_refresh(path, True))
 
 
 def _catalog(force=False, path=None):

@@ -416,6 +416,84 @@ class RelayTests(LocalCase):
         self.offline.assert_not_called()
 
 
+    def test_static_handoff_is_bounded_deduplicated_and_cancelled_when_desktop_returns(self):
+        now = datetime.now()
+        due = now.replace(second=0, microsecond=0) + timedelta(minutes=10)
+        plan = cron_plans.add_plan("Clock", f"daily@{due:%H:%M}", "static_remind", "fixture",
+                                   start_date=due.date().isoformat(), data_dir=self.desktop)
+        outbox_sync.sync_outbox_receipts(data_dir=self.desktop, now=now, client=self.client)
+        inputs = dict(data_dir=self.desktop, now=now, client=self.client, idle=lambda: False)
+        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, **inputs), 7)
+        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, **inputs), 0)
+        dispatcher = self.hub._outbox
+        with dispatcher._changed:
+            for day in range(3):
+                row = dispatcher._claim((due + timedelta(days=day)).timestamp() + 1)
+                self.assertEqual(row["due_key"], (due + timedelta(days=day)).date().isoformat())
+                dispatcher._send(row)
+        self.assertEqual(len(self.wecom.parts), 3)
+        self.assertEqual(dispatcher.health(), {"queued": 4, "accepted": 3, "unconfirmed": 0})
+        reconnect = due + timedelta(days=2)
+        outbox_sync.sync_outbox_receipts(data_dir=self.desktop, now=reconnect, client=self.client)
+        self.assertIsNone(outbox_sync.claim_local_occurrence(plan["id"], reconnect, data_dir=self.desktop))
+        cron_plans.set_plan_enabled(plan["id"], False, data_dir=self.desktop)
+        outbox_sync.flush_plan_cancellations(data_dir=self.desktop, client=self.client)
+        self.assertIsNone(dispatcher._claim((due + timedelta(days=8)).timestamp()))
+        self.offline.assert_not_called()
+
+    def test_only_first_token_failure_requeues_the_message(self):
+        from scripts.cloud_peer_wecom import TokenUnavailable
+        dispatcher = self.hub._outbox
+        due = time.time() + 600
+        payload = {"plan_id": "x", "item_id": "m", "due_key": "today", "rev": 3, "due_ts": due,
+                   "chunks": ["part1", "part2"]}
+        self.post("/api/tenant/outbox/upsert", payload)
+        self.wecom.push = mock.Mock(side_effect=[TokenUnavailable(), True, TokenUnavailable()])
+        with dispatcher._changed, mock.patch("scripts.cloud_peer_outbox.time.time", return_value=due):
+            dispatcher._send(dispatcher._claim(due))
+            self.assertIsNone(dispatcher._claim(due + 59))
+            dispatcher._send(dispatcher._claim(due + 60))
+            self.assertIsNone(dispatcher._claim(due + 5000))
+        self.assertEqual([c.args[1] for c in self.wecom.push.call_args_list], ["part1", "part1", "part2"])
+        result = self.post("/api/tenant/outbox/receipts", {})
+        self.assertEqual(result["issues"][0]["status"], "uncertain")
+        self.assertFalse(result["receipts"])
+
+    def test_direct_push_only_marks_a_preflight_as_retryable(self):
+        from scripts.cloud_peer_wecom import TokenUnavailable
+        self.wecom.push = mock.Mock(side_effect=[TokenUnavailable(), TimeoutError(), True, TokenUnavailable()])
+        route = "/api/tenant/push"
+        self.assertTrue(self.post(route, {"body": "first"})["not_submitted"])
+        for payload in ({"body": "second"}, {"chunks": ["A", "B"]}):
+            result = self.post(route, payload)
+            self.assertFalse(result["pushed"])
+            self.assertNotIn("not_submitted", result)
+
+    def test_cloud_failed_delivery_reports_issue_without_commit_or_local_replay(self):
+        from core.bg_tasks import drain_bg_notifications
+
+        now = datetime.now()
+        due = now.replace(second=0, microsecond=0) + timedelta(minutes=5)
+        plan = cron_plans.add_plan("Demo", f"daily@{due:%H:%M}", "static_remind", "fixture",
+                                   start_date=due.date().isoformat(), data_dir=self.desktop)
+        self.wecom.push = mock.Mock(return_value=False)
+        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, data_dir=self.desktop,
+                                                           now=now, client=self.client), 1)
+        dispatcher = self.hub._outbox
+        with dispatcher._changed:
+            row = dispatcher._claim(due.timestamp() + 1)
+            dispatcher._send(row)
+        for _ in range(2):
+            self.assertFalse(outbox_sync.sync_outbox_receipts(data_dir=self.desktop, now=due, client=self.client))
+            self.assertIsNone(outbox_sync.claim_local_occurrence(plan["id"], due, data_dir=self.desktop))
+        self.wecom.push.assert_called_once()
+        self.assertEqual(cron_plans.list_plans(self.desktop)[0]["last_run_date"], "")
+        notices = drain_bg_notifications(data_dir=self.desktop)
+        self.assertEqual(len(notices), 1)
+        self.assertIn("未能确认", notices[0]["text"])
+        self.assertIn("fixture", notices[0]["text"])
+        self.offline.assert_not_called()
+
     def test_relay_resumes_pending_after_restart_and_enforces_pending_cap(self) -> None:
         due = time.time() + 300
         first = {"item_id": "first", "plan_id": "first-plan", "due_key": "fixture", "due_ts": due,

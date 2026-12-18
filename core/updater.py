@@ -462,8 +462,15 @@ def _apply(root, build, raw, repo_slug, verify_sig, require_signed=False, *, ins
         if protect_custom and previous["status"] not in {"official_intact", "local_modified", "unsigned_dev"}:
             raise ValueError("无法核实当前版本，请保留原目录并检查签名。")
         if verify_sig and (require_signed or signed or old_sig.exists() or stage_manifest.exists() or old_manifest.exists()):
-            if verify_release_manifest(stage)["status"] != "official_intact":
-                raise ValueError("Release signature or inventory mismatch")
+            status = verify_release_manifest(stage)["status"]
+            if status != "official_intact":
+                reason = {
+                    "unsigned_dev": "未找到更新包签名，可能是版本目录结构不兼容。",
+                    "invalid_signature": "更新包签名缺失或验证失败。",
+                    "local_modified": "更新包中的程序文件与签名清单不一致。",
+                    "forked": "当前程序的发布验证密钥与官方版本不一致。",
+                }.get(status, "无法核实更新包来源。")
+                raise ValueError(reason + "已停止更新，未替换原文件。请从官方发布页重新获取完整发行包。")
         if (stage_legacy and not old_legacy) or (installed and stage_manifest.parent == stage):
             raise ValueError("Cannot replace a new release layout with a legacy archive")
         files = dict(iter_managed_engine_files(stage, legacy=stage_legacy))

@@ -234,3 +234,19 @@
     .node-card:is(:hover, :focus-visible, .active), .kpi-strip button:hover { transform: none; }
     .node-card:is(:hover, :focus-visible, .active)::after { transform: rotate(45deg); }
   }
+
+  .mc-panel, .model-intro { margin-bottom: 16px; }
+  .mc-panel { overflow-wrap: anywhere; }
+  .mc-line, .mc-title { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .mc-line > b, .mc-title { flex: 1 1 160px; }
+  .mc-line .cfg-inp { flex: 1 1 185px; width: auto; }
+  .mc-title span, .mc-meta, #mcProgress { color: var(--mut); font-size: 12px; line-height: 1.65; }
+  .mc-source { padding: 14px 0; border-top: 1px solid var(--line,var(--bd)); }
+  .mc-source:last-child { padding-bottom: 0; }
+  .mc-alert { color: var(--warn, #de9641); font-size: 13px; margin: 4px 0; }
+  .mc-used { font-size: 13px; font-weight: 600; margin: 4px 0; }
+  .mc-more summary { cursor: pointer; padding: 6px 0; color: var(--pri); font-size: 13px; }
+  .mc-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 176px; overflow-y: auto; padding: 10px 1px; }
+  .mc-list .cbtn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .mc-list .cbtn:disabled { opacity: 1; cursor: text; user-select: text; }
+  .mc-list .cbtn[hidden] { display: none; }

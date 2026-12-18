@@ -346,6 +346,7 @@ def _send_tenant_push(
 ) -> tuple[bool, str]:
     from app.peer_bridge import PeerRelayClient, PeerRelayError
 
+    client = None
     try:
         relay_url, tenant_bridge_enabled = get_relay_settings()
         if not (relay_url and tenant_bridge_enabled):
@@ -373,12 +374,21 @@ def _send_tenant_push(
                 payload = combined
             timeout = 45
         result = client.post("/api/tenant/push", payload, timeout=timeout)
+        if result.get("pushed") is False and result.get("not_submitted") is True:
+            return False, "WECOM_PRE_SEND_UNAVAILABLE"
         if result.get("pushed") is True and extra is not None:
             result = client.post("/api/tenant/push", extra, timeout=45)
         if result.get("pushed") is True:
             return True, "WECOM_RELAY_OK"
         return False, "租户中继未能投递微信通知"
-    except (AttributeError, OSError, ValueError, PeerRelayError) as exc:
+    except PeerRelayError as exc:
+        # Once the sealed request may have been submitted, never infer non-delivery from a timeout.
+        if client is not None and getattr(client, "_transport_key", False) is None:
+            if exc.status == 426:
+                return False, "WECOM_CONFIG_ERR: 请在身份与互联核对中继公钥和版本"
+            return False, "WECOM_PRE_SEND_UNAVAILABLE"
+        return False, "UNCERTAIN: 微信中继未返回完整投递回执"
+    except (AttributeError, OSError, ValueError) as exc:
         return False, f"租户中继微信推送失败：{exc}"
 
 
@@ -407,6 +417,18 @@ def read_desktop_wechat_reply(payload: dict) -> str:
     except (KeyError, ValueError):
         return text
     return RelayedWeChatReply(text, chunks, images)
+
+
+def scheduled_destination() -> str:
+    """Bind cached text retries to the original routing configuration, without storing credentials."""
+    import hashlib
+    from app.config import load_dotenv
+
+    load_dotenv()
+    fields = ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_TO_USER", "WECOM_ALLOW_USER",
+              "WECOM_PROXY_URL", "PUSHPLUS_TOKEN")
+    route = [*get_relay_settings(), *[os.environ.get(name, "").strip() for name in fields]]
+    return hashlib.sha256(json.dumps(route).encode("utf-8")).hexdigest()
 
 
 def send_wechat(

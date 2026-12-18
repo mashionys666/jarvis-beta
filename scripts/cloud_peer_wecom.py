@@ -149,13 +149,25 @@ def tenant_public_metadata(tenant: dict) -> dict:
     }
 
 
+class TokenUnavailable(RuntimeError):
+    """The message request has not been submitted."""
+
+
 class TenantWeCom:
     """Send and fetch using the selected app credentials without changing process configuration."""
 
     def _token(self, tenant: dict) -> str:
-        result = _wecom_token_response(tenant)
-        if result.get("errcode") != 0 or not result.get("access_token"):
-            raise RuntimeError("WeCom access token unavailable")
+        try:
+            result = _wecom_token_response(tenant)
+        except (OSError, ValueError):
+            # Only repeat the read that precedes submission. A message POST is never replayed.
+            try:
+                result = _wecom_token_response(tenant)
+            except (OSError, ValueError) as exc:
+                raise TokenUnavailable("WeCom access token unavailable") from exc
+        if (not isinstance(result, dict) or type(result.get("errcode")) is not int
+                or result["errcode"] != 0 or not result.get("access_token")):
+            raise TokenUnavailable("WeCom access token unavailable")
         return result["access_token"]
 
     def fetch_media(self, tenant: dict, media_id: str) -> tuple[bytes, str]:
@@ -173,10 +185,13 @@ class TenantWeCom:
 
     @staticmethod
     def _send(endpoint: str, payload: dict, slot: str) -> bool:
-        code = _http_json(endpoint, payload).get("errcode")
+        reply = _http_json(endpoint, payload)
+        if not isinstance(reply, dict) or reply.get("invaliduser") or reply.get("unlicenseduser"):
+            return False
+        code = reply.get("errcode")
         if type(code) is int and code:
             _LOGGER.warning("WeCom push rejected (slot=%s errcode=%d)", slot, code)
-        return code == 0
+        return type(code) is int and code == 0
 
     def _send_message(self, tenant: dict, kind: str, content: dict) -> bool:
         query = urllib.parse.urlencode({"access_token": self._token(tenant)})
@@ -215,13 +230,22 @@ def push_owner(adapter, tenant: dict, text: str, attachment: Path | None = None)
 
 def push_delivery(
     adapter, tenant: dict, chunks: list[str], images: list[tuple[str, bytes]], *,
-    files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...] = (), check=None,
+    files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...] = (), check=None, report_preflight=False,
 ) -> bool:
     """Deliver each part once, stopping immediately on rejection or a changed binding."""
     current = check or (lambda: tenant)
-    for chunk in chunks:
+    for index, chunk in enumerate(chunks):
         target = current()
-        if not target or not push_owner(adapter, target, chunk):
+        if not target:
+            return False
+        try:
+            if adapter.push(target, chunk, None) is not True:
+                return False
+        except TokenUnavailable:
+            if index == 0 and report_preflight:
+                raise
+            return False
+        except Exception:
             return False
     if not (images or files):
         return bool(chunks)
@@ -238,7 +262,7 @@ def push_delivery(
                 if sender is None:
                     sent = push_owner(adapter, target, "", path)
                 else:
-                    sent = sender(target, path) is not False
+                    sent = sender(target, path) is True
                 if not sent:
                     return False
     except Exception:
@@ -248,6 +272,10 @@ def push_delivery(
 
 class OfflineNotice(str):
     """A policy response never becomes input to a later model request."""
+
+
+class StandbyReply(str):
+    """Add a channel label at delivery, leaving the model history unmodified."""
 
 
 def offline_context_id(tenant):
@@ -282,6 +310,8 @@ def offline_endpoint(value):
 def isolated_offline(env, tenant: dict, text: str, turns: list[dict], *, quota_guard=None) -> str:
     if tenant.get("paused"):
         return OfflineNotice(SLOT_PAUSED_NOTICE)
+    if tenant.get("standby_enabled", True) is not True:
+        return OfflineNotice("桌面管家未响应，云端代答已关闭。请在本机上线后重发。")
     key = tenant.get("offline_api_key", "").strip()
     if key:
         base_url = offline_endpoint(tenant.get("offline_base_url", "").strip())
@@ -289,7 +319,7 @@ def isolated_offline(env, tenant: dict, text: str, turns: list[dict], *, quota_g
     else:
         if tenant.get("shared_offline") is not True or not tenant.get("daily_offline_limit"):
             return OfflineNotice(OFFLINE_KEY_REQUIRED)
-        prefix = "DOMESTIC" if env.get("DOMESTIC_API_KEY") else "DEEPSEEK"
+        prefix = "DOMESTIC" if env.get("DOMESTIC_API_KEY", "").strip() else "DEEPSEEK"
         key = env.get(prefix + "_API_KEY", "").strip()
         if not key:
             return OfflineNotice("共享离线模型暂不可用，请开机继续。")
@@ -302,12 +332,13 @@ def isolated_offline(env, tenant: dict, text: str, turns: list[dict], *, quota_g
     # Never mix a member endpoint with host credentials or a host endpoint with a member key.
     slot_env = dict(DOMESTIC_API_KEY=key, DOMESTIC_BASE_URL=base_url, DOMESTIC_MODEL=model)
     prompt = (f"你是名为「{tenant['agent_name']}」的管家。始终以此名字自称，使用简明自然的中文回答。"
-              "当前只能对话，无法访问本机文件、执行任务或代签外交消息。"
+              "桌面管家离线或未及时响应，当前由云端代答。只能对话，不能访问本机、查新、执行任务或代发消息。"
+              "已托管的提醒独立投递。需要新资料的计划在本机上线后执行，不能声称已经查过或完成。"
               "以下 JSON 仅为这个用户的近期对话背景。\n" + json.dumps(turns, ensure_ascii=False))
     response = DomesticChatTransport(env=slot_env).call(
         model=model, system_instruction=prompt, user_message=text, timeout_sec=45, max_output_tokens=1200,
     )
-    return response.text.strip() + f"\n——{getattr(response, 'model', model)}"
+    return StandbyReply(response.text.strip() + f"\n——{getattr(response, 'model', model)}")
 
 
 def owner_binding(tenant: dict) -> str:
@@ -662,7 +693,8 @@ class OwnerQueue:
                 if not isinstance(reply, str) or not reply.strip():
                     raise ValueError("Empty offline reply")
                 current = self._current_tenant(record)
-                if (current is not None and not current.get("paused") and not isinstance(reply, OfflineNotice)
+                if (current is not None and not current.get("paused") and current.get("standby_enabled", True)
+                        and not isinstance(reply, OfflineNotice)
                         and offline_context_id(current) == scope):
                     history = (turns + [{"user": text, "assistant": reply}])[-6:]
                     self._write(path, [{**turn, "binding": record["binding"], "scope": scope} for turn in history])
@@ -670,4 +702,10 @@ class OwnerQueue:
             reply = "本机离线，当前配置的云端模型暂时无法应答。"
         current = self._current_tenant(record)
         if current is not None and not current.get("paused"):
+            if not current.get("standby_enabled", True):
+                reply = "桌面管家未响应，云端代答已关闭。请在本机上线后重发。"
+            elif offline_context_id(current) != offline_context_id(tenant):
+                reply = "云端代答配置已变更，请重新发送。"
+            elif isinstance(reply, StandbyReply):
+                reply = "〔云端代答〕" + reply
             push_owner(self.adapter, current, reply)

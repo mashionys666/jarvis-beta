@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 from core.paths import JARVIS_CTL, ROOT_DIR, require_plain_path
@@ -246,11 +247,25 @@ def _stage_customizations(source: Path, staged: Path, target: Path) -> None:
     (originals / "README.txt").write_text("\n".join(notes) + "\n", encoding="utf-8")
 
 
+def _publish_directory(staged: Path, target: Path) -> None:
+    # Windows may briefly hold a handle just after the last staged file is closed.
+    for delay in (0.05, 0.15, 0.4, None):
+        if os.path.lexists(_local_directory(target)):
+            raise FileExistsError("迁移目标已出现，请核对目录。")
+        try:
+            _local_directory(staged).rename(target)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
 def _publish(staged: Path, target: Path) -> None:
     if not _available(_local_directory(target)):
         raise FileExistsError("数据目录已有内容，已停止迁移以免覆盖。")
     if not target.exists():
-        staged.rename(target)
+        _publish_directory(staged, target)
         return
     if any(os.path.lexists(target / path.name) for path in staged.iterdir()):
         raise FileExistsError("旧包与本地应用数据有同名条目，已停止迁移。")
@@ -259,7 +274,7 @@ def _publish(staged: Path, target: Path) -> None:
     pending = target / _PENDING
     if os.path.lexists(pending):
         raise FileExistsError("请先完成上次迁移。")
-    staged.rename(pending)
+    _publish_directory(staged, pending)
     _finish_publish(pending, target, rollback=staged)
 
 

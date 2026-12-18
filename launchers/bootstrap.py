@@ -103,7 +103,7 @@ def _ready(python: Path, requirements: str, fingerprint: str) -> bool:
     )
 
 
-def _install(publish, python: Path, requirements: str, fingerprint: str) -> None:
+def _install(publish, python: Path, requirements: str, fingerprint: str, *, wizard_only: bool = False) -> None:
     try:
         valid = _run(
             python, "-I", "-c", "import pip, sys; assert sys.prefix != sys.base_prefix", timeout=10,
@@ -132,6 +132,10 @@ def _install(publish, python: Path, requirements: str, fingerprint: str) -> None
                 break
         else:
             raise RuntimeError(f"依赖安装失败。\n{failure}")
+    if wizard_only:
+        # A recovery package is disposable. Never make it the user's installation
+        # or mark it installed before they even choose a target.
+        return
     publish(80, "正在初始化 Jarvis 并创建快捷方式…")
     _checked(python, str(ROOT_DIR / JARVIS_CTL), "install", "--no-launch", timeout=120)
     pending = _MARKER.with_suffix(".tmp")
@@ -238,8 +242,8 @@ def main(mode: str = "all") -> int:
 
             def setup(publish):
                 if not _ready(python, requirements, fingerprint):
-                    _install(publish, python, requirements, fingerprint)
-                publish(90, "正在启动 Jarvis…")
+                    _install(publish, python, requirements, fingerprint, wizard_only=mode == "upgrade")
+                publish(90, "正在启动升级与恢复助手…" if mode == "upgrade" else "正在启动 Jarvis…")
                 _launch(python, mode, first_run=True)
 
             if headless:

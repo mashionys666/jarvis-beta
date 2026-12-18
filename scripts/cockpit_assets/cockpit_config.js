@@ -157,6 +157,7 @@ async function apiCall(path, method = 'GET', bodyObj = null) {
   const needsUnlock = ['/api/config/', '/api/lineage/', '/api/identity/'].some(prefix => path.startsWith(prefix))
     || (path === '/api/style/rewrite' && method === 'POST');
   if (resp.status === 401 && path !== '/api/config/net-probe' && needsUnlock) {
+    if (activeCfgTab === 'ledger') clearLedgerView();
     cfgMask.classList.remove('open');
     devVerifyMask.classList.remove('open');
     await ensureUnlockedThen(path.startsWith('/api/lineage/') ? openDevVerifyModal : loadConfigStateAndOpen);
@@ -470,6 +471,7 @@ function syncDraftSlotsFromState() {
 }
 
 function closeCfgModal() {
+  if (activeCfgTab === 'ledger') clearLedgerView();
   if (typeof stopTourWait === 'function') stopTourWait();
   cfgMask.classList.remove('open');
   stopOauthProgressPolling();
@@ -482,14 +484,17 @@ async function lockAndCloseCfg() {
 }
 
 function switchCfgTab(tab) {
+  if (activeCfgTab === 'ledger') clearLedgerView();
   if (tab !== 'providers' && typeof stopTourWait === 'function') stopTourWait();
   activeCfgTab = tab;
   document.getElementById('tabBtnProviders')?.classList.toggle('on', tab === 'providers');
   document.getElementById('tabBtnRouting')?.classList.toggle('on', tab === 'routing');
+  document.getElementById('tabBtnLedger')?.classList.toggle('on', tab === 'ledger');
   document.getElementById('tabBtnSecurity')?.classList.toggle('on', tab === 'security');
   document.getElementById('tabBtnIdentity')?.classList.toggle('on', tab === 'identity');
   if (tab === 'providers') renderProvidersTab();
   else if (tab === 'routing') renderRoutingTab();
+  else if (tab === 'ledger') void renderLedgerTab();
   else if (tab === 'identity') void renderIdentityTab();
   else renderSecurityTab();
 }
@@ -559,12 +564,19 @@ function renderResultBox(id, res) {
 }
 
 async function runQuickTest(btnEl, resultBoxId, payload) {
+  const isApi = !['agy','codex'].includes(payload.provider_id);
+  if (isApi && resultBoxId.startsWith('mcResult') && !payload.model) return showCfgToast(uiT('sources.pick'), false);
+  if (isApi && !window.confirm(uiT('sources.confirm'))) return;
   const orig = btnEl.innerHTML;
   btnEl.disabled = true;
   btnEl.innerHTML = '测试中…';
   try {
     const { data } = await apiCall('/api/config/provider/test', 'POST', payload);
     renderResultBox(resultBoxId, data);
+    if (isApi && !payload.base_url && activeCfgTab === 'providers') {
+      if (resultBoxId.startsWith('mcResult')) showCfgToast(data.detail || data.error, data.ok);
+      void reloadSourceStatus().catch(() => {});
+    }
   } catch (e) {
     renderResultBox(resultBoxId, { ok: false, error: e.message });
   } finally {
@@ -647,12 +659,22 @@ async function copyOauthUrl(url) {
 }
 
 /* ---------------- Tab 1: 账号与 API 渠道 ---------------- */
-function focusApiKeyForm() {
+function manageSource(ref) {
+  if (['codex','agy'].includes(ref)) {
+    if (!expandedBoundAccounts.has(ref)) toggleBoundAccountDetail(ref);
+    document.getElementById('cfgBoundDrawer_'+ref)?.scrollIntoView({block:'center'});
+    return;
+  }
+  focusApiKeyForm(({domestic:'dom',watergate_openai:'oai',watergate_gemini:'gem'})[ref] || 'other');
+}
+
+function focusApiKeyForm(service='dom') {
   const form = document.getElementById('cfgApiKeys');
   if (!form) return;
   form.open = true;
+  form.querySelector?.('[data-service="' + service + '"]')?.click();
   form.scrollIntoView({ block: 'start' });
-  document.getElementById('bi_dom_key')?.focus({ preventScroll: true });
+  document.getElementById('bi_' + service + '_key')?.focus({ preventScroll: true });
 }
 
 function toggleBoundAccountDetail(targetKey) {
@@ -664,6 +686,8 @@ function toggleBoundAccountDetail(targetKey) {
 function renderAccountConnections() {
   const section = document.getElementById('cfgAccountConnections');
   if (!section || !CFG_STATE) return;
+  const center = document.getElementById('cfgModelCenter');
+  if (center && (!refreshingSources || !center.innerHTML) && !center.querySelector('details[open]')) center.innerHTML = modelCenterHtml();
   const providers = CFG_STATE.builtin_providers || [];
   const accounts = [
     ['codex', 'OpenAI Codex (ChatGPT)', providers.find(p => p.id === 'codex')],
@@ -701,13 +725,13 @@ function renderAccountConnections() {
     const flowHtml = statusView(targetKey);
     const isRunning = flows[targetKey]?.status === 'running';
     const isOpen = expandedBoundAccounts.has(targetKey) || Boolean(flowHtml && isRunning);
-    const status = p.healthy ? uiT('accounts.ready_short') : cleanUiTerm(p.badge || uiT('accounts.needs_check'));
+    const status = p.cli_api ? uiT('sources.cli_api') : p.healthy ? uiT('accounts.ready_short') : cleanUiTerm(p.badge || uiT('accounts.needs_check'));
     const drawerId = 'cfgBoundDrawer_' + targetKey;
     return `<div class="cfg-setting-item">
       <div class="cfg-setting-bar">
         <div class="cfg-setting-label">
           <span class="cfg-account-dot ${p.healthy ? 'ok' : 'warn'}" aria-hidden="true"></span>
-          <span class="d-name">${esc(friendlyName)}</span>
+          <span class="d-name">${esc(p.cli_api ? 'Codex · API Key' : friendlyName)}</span>
           <span class="cfg-inline-status">${esc(status)}</span>
         </div>
         <button type="button" class="cbtn cfg-detail-toggle" data-bound-toggle="${targetKey}"
@@ -716,13 +740,13 @@ function renderAccountConnections() {
         </button>
       </div>
       <div class="cfg-bound-drawer" id="${drawerId}" ${isOpen ? '' : 'hidden'}>
-        <div><span class="tag ${p.healthy ? 'ok' : 'warn'}">${esc(p.healthy ? uiT('accounts.ready_signed_in') : status)}</span></div>
-        <div class="d-desc">${esc(cleanUiTerm(p.detail || ''))}</div>
-        <div class="mdl-pills">${(p.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
+        <div><span class="tag ${p.healthy ? 'ok' : 'warn'}">${esc(p.cli_api ? status : p.healthy ? uiT('accounts.ready_signed_in') : status)}</span></div>
+        <div class="d-desc">${esc(p.directory ? uiT('sources.localHint') : cleanUiTerm(p.detail || ''))}</div>
+        <div class="mdl-pills">${(p.catalog_models || p.models || []).map(m => `<span class="mdl-pill">${esc(m)}</span>`).join('')}</div>
         <div class="cfg-bound-actions">
           <button type="button" class="cbtn pri" onclick="triggerOauthAction('${targetKey}', this)" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.switch_account'))}</button>
           <button type="button" class="cbtn ok" onclick="runQuickTest(this, 'tres_${targetKey}', {provider_id:'${targetKey}'})" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.test_connection'))}</button>
-          ${targetKey === 'agy' ? `<button type="button" class="cbtn" onclick="triggerOauthAction('refresh_models', this)" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.refresh_models'))}</button>` : ''}
+          ${targetKey === 'agy' ? `<button type="button" class="cbtn" onclick="refreshSources('agy')" ${isRunning ? 'disabled' : ''}>${esc(uiT('accounts.refresh_models'))}</button>` : ''}
         </div>
         ${flowHtml}
         <div class="test-res" id="tres_${targetKey}" role="status"></div>
@@ -848,6 +872,135 @@ async function saveRewriteMode(select) {
   }
 }
 
+function modelSources(state) {
+  const primary = Object.entries(state.effective_slots || {}).filter(([,s]) => s?.primary?.model);
+  const brands = {'api.openai.com':'OpenAI', 'api.deepseek.com':'DeepSeek', 'generativelanguage.googleapis.com':'Gemini'};
+  return [...(state.builtin_providers || []), ...(state.custom_providers || [])]
+    .filter(p => p.kind === 'oauth' ? p.connected : p.has_key)
+    .map(p => {
+      const ref = p.provider_ref || p.id;
+      const uses = new Map();
+      for (const [slot, {primary:t}] of primary) {
+        if ((t.provider_id === 'watergate' ? 'watergate_openai' : t.provider_id) !== ref) continue;
+        if (!uses.has(t.model)) uses.set(t.model, []);
+        uses.get(t.model).push(uiT('overview.slot_' + slot) || slot);
+      }
+      const active = [...uses.keys()];
+      const cli = p.kind === 'oauth';
+      let host = '';
+      if (!cli) { try { host = new URL(p.base_url).hostname; } catch (_) {} }
+      const title = cli ? (ref === 'codex' ? 'Codex' : 'Antigravity') : p.provider_ref ? p.name : (p.source === 'official' && brands[host]) || host || p.name;
+      return {p, ref, active, uses, cli, title, host, models:p.catalog_models || [], d:p.directory || {}};
+    }).sort((a,b) => Number(!!b.active.length) - Number(!!a.active.length));
+}
+
+function modelStamp(ts) {
+  return ts ? new Date(ts * 1000).toLocaleString(undefined, {year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
+}
+
+function modelCenterHtml() {
+  const sources = modelSources(CFG_STATE);
+  const t = (key, values) => esc(uiT('sources.' + key, values));
+  if (!sources.length) return `<div class="cfg-card model-intro"><b>${t('intro')}</b><p class="d-desc">${t('start')}</p>
+    <div class="mc-line"><button type="button" class="cbtn pri" onclick="document.getElementById('cfgAccountConnections').scrollIntoView({block:'start'})">${t('signIn')}</button>
+    <button type="button" class="cbtn" onclick="focusApiKeyForm()">${t('addApi')}</button></div></div>`;
+  const cards = sources.map(({p,ref,active,uses,cli,title,host,models,d},i) => {
+    const disabled = p.enabled === false;
+    const code = disabled ? 'disabled' : d.status || 'unknown';
+    const readable = ['ok','local'].includes(code);
+    const warn = !disabled && (!readable && code !== 'unknown' || d.stale || d.tested && !d.test_ok);
+    const missing = !disabled && models.length && readable && !d.stale ? active.filter(m => !models.includes(m)) : [];
+    const testModel = active[0] || p.default_model || p.go_model || models[0] || p.models?.[0] || '';
+    const checked = d.checked && !readable ? ' · ' + esc(modelStamp(d.checked)) : '';
+    const info = disabled ? '' : `
+      ${models.length ? `<div class="mc-meta">${t(cli ? 'clientCount' : 'count',{n:models.length})}${d.updated ? ' · '+esc(modelStamp(d.updated)) : ''}${d.stale ? ' · '+t('stale') : ''}</div>` : ''}
+      ${d.tested ? `<div class="mc-meta">${t(d.test_ok ? 'worked':'failedTest',{model:d.test_model})} · ${esc(modelStamp(d.tested))}</div>` : ''}
+      ${missing.length ? `<div class="mc-alert">${t('missing',{model:missing.join(', ')})}</div>` : ''}
+      ${d.added?.length ? `<div class="mc-meta">${t('newModels')} ${esc(d.added.join(' · '))}</div>` : ''}
+      <details class="mc-more"><summary>${t(cli ? 'view' : 'viewTest')}</summary>
+        ${models.length ? `<input class="cfg-inp" type="search" placeholder="${t('search')}" aria-label="${t('search')}" oninput="filterCatalog(this)"/>
+          <div class="mc-list">${models.map(m => `<button type="button" class="cbtn" ${cli ? 'disabled' : 'onclick="pickCatalogTest(this)"'}>${esc(m)}</button>`).join('')}</div>` : ''}
+        ${cli ? `<p class="d-desc">${t('localHint')}</p>` : `<div class="mc-line">
+          <input class="cfg-inp mono" aria-label="${t('model')}" value="${esc(testModel)}" placeholder="${t('model')}"/>
+          <button type="button" class="cbtn" onclick="runQuickTest(this,'mcResult${i}',{provider_id:this.closest('[data-ref]').dataset.ref,model:this.previousElementSibling.value.trim()})">${t('test')}</button>
+        </div><div class="test-res" id="mcResult${i}"></div>`}
+      </details>`;
+    return `<article class="mc-source" data-ref="${esc(ref)}">
+      <div class="mc-line"><div class="mc-title"><b>${esc(title)}</b><span>${t(p.source || 'custom')}</span>
+        ${host && host !== title ? `<span>${esc(host)}</span>` : ''}</div>
+        <button type="button" class="cbtn" onclick="manageSource(this.closest('[data-ref]').dataset.ref)">${t('manage')}</button>
+        ${disabled ? '' : `<button type="button" class="cbtn" data-refresh onclick="refreshSources(this.closest('[data-ref]').dataset.ref)">${t('refresh')}</button>`}
+      </div>
+      ${disabled ? '' : active.map(m => `<div class="mc-used">${esc(uses.get(m).join(' / '))} · ${esc(m)}</div>`).join('')}
+      ${readable && models.length ? '' : `<div class="${warn ? 'mc-alert' : 'mc-meta'}">${t(code)}${checked}</div>`}${info}
+    </article>`;
+  }).join('');
+  return `<section class="cfg-card mc-panel"><div class="mc-line"><b>${t('title')}</b>
+      <button type="button" class="cbtn" onclick="document.getElementById('cfgAccountConnections').scrollIntoView({block:'start'})">${t('connect')}</button>
+      <button type="button" class="cbtn" onclick="switchCfgTab('routing')">${t('route')}</button>
+      <button type="button" class="cbtn pri" data-refresh onclick="refreshSources()">${t('all')}</button></div>
+    <p class="d-desc">${t('note')}</p><div id="mcProgress" role="status" aria-live="polite"></div>${cards}</section>`;
+}
+
+function filterCatalog(input) {
+  const q = input.value.trim().toLowerCase();
+  for (const item of input.nextElementSibling.children) item.hidden = !item.textContent.toLowerCase().includes(q);
+}
+function pickCatalogTest(btn) {
+  const input = btn.closest('details').querySelector('.mono');
+  input.value = btn.textContent;
+  input.focus();
+}
+
+let refreshingSources = false;
+async function reloadSourceStatus() {
+  const current = CFG_STATE;
+  const {ok, data} = await apiCall('/api/config/state');
+  if (!ok || !data.state || !current || current !== CFG_STATE) return false;
+  CFG_STATE = data.state;
+  if (!routingDraftDirty) syncDraftSlotsFromState();
+  const center = document.getElementById('cfgModelCenter');
+  if (center) center.innerHTML = modelCenterHtml();
+  return true;
+}
+
+async function refreshSources(ref) {
+  if (refreshingSources || !CFG_STATE) return;
+  const center = document.getElementById('cfgModelCenter');
+  const queue = modelSources(CFG_STATE).filter(s => s.p.enabled !== false && (!ref || s.ref === ref));
+  const total = queue.length;
+  if (!total) return;
+  refreshingSources = true;
+  let done = 0, missed = 0;
+  function progress() {
+    const el = document.getElementById('mcProgress');
+    if (el) el.textContent = uiT('sources.progress',{done,total});
+  }
+  async function worker() {
+    while (queue.length && CFG_STATE) {
+      const {ref} = queue.shift();
+      try {
+        const {ok} = await apiCall('/api/config/provider/models','POST',{provider_id:ref,refresh_saved:true});
+        if (!ok) missed++;
+      } catch (_) { missed++; }
+      done++;
+      progress();
+    }
+  }
+  try {
+    center?.querySelectorAll('[data-refresh]').forEach(btn => btn.disabled = true);
+    progress();
+    await Promise.all([worker(), worker()]);
+    if (await reloadSourceStatus()) showCfgToast(uiT('sources.'+(missed ? 'partial':'finished'),{missed,total}), !missed);
+  } catch (_) { showCfgToast(uiT('sources.failed'), false); }
+  finally {
+    refreshingSources = false;
+    center?.querySelectorAll('[data-refresh]').forEach(btn => btn.disabled = false);
+    const el = document.getElementById('mcProgress');
+    if (el) el.textContent = '';
+  }
+}
+
 function renderProvidersTab() {
   if (!CFG_STATE) return;
   const bpMap = {};
@@ -912,11 +1065,12 @@ function renderProvidersTab() {
         <div class="cfg-grid-2" style="margin-bottom:6px;">
           <div>
             <div class="cfg-row" style="margin-bottom:3px;">
-              <label class="cfg-lbl" style="margin:0;">可用模型 ID 列表（逗号分隔）</label>
+              <label class="cfg-lbl" style="margin:0;">常用模型（逗号分隔）</label>
               <button class="cbtn" style="padding:2px 9px;font-size:11px;" onclick="pullDraftModels(this)">拉取模型列表</button>
             </div>
             <input class="cfg-inp mono" id="ec_models" value="${esc(modelsStr)}" placeholder="deepseek-ai/DeepSeek-V3, deepseek-ai/DeepSeek-R1"/>
-            <div class="mdl-pills" id="ec_fetched_pills" style="margin-top:5px;"></div>
+            <div class="mdl-pills mc-list" id="ec_fetched_pills" style="margin-top:5px;">${(ec.catalog_models || []).map(m =>
+              `<button type="button" class="mdl-pill" data-model="${esc(m)}" onclick="addFetchedModelPill(this.dataset.model)">+ ${esc(m)}</button>`).join('')}</div>
           </div>
           <div>
             <label class="cfg-lbl">默认模型（留空默认取列表第 1 个）</label>
@@ -925,7 +1079,7 @@ function renderProvidersTab() {
         </div>
         <div class="cfg-row" style="padding-top:4px;">
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="cbtn ok" onclick="testCustomDraft(this)">连通测试</button>
+            <button class="cbtn ok" onclick="testCustomDraft(this)">${esc(uiT('sources.test'))}</button>
             <button class="cbtn pri" onclick="saveCustomDraft(this)">保存并启用</button>
             <button class="cbtn" onclick="editingCustom=null;renderProvidersTab()">取消</button>
           </div>
@@ -948,16 +1102,17 @@ function renderProvidersTab() {
       <div class="d-desc" style="margin:0;font-size:11.5px;color:var(--pri);">对话切换口令：「切到 ${esc((cp.aliases && cp.aliases[0]) || cp.name)}」</div>
       <div class="cfg-row" style="margin-top:auto;padding-top:4px;">
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="cbtn ok" onclick="runQuickTest(this, 'tres_cp_${idx}', {provider_id:'${esc(cp.id)}'})">连通测试</button>
+          <button class="cbtn ok" onclick="runQuickTest(this, 'tres_cp_${idx}', {provider_id:'${esc(cp.id)}'})">${esc(uiT('sources.test'))}</button>
           <button class="cbtn" onclick="openEditCustom(${idx})">编辑</button>
           <button class="cbtn" onclick="toggleCustomProvider('${esc(cp.id)}', ${!cp.enabled})">${cp.enabled ? '停用' : '启用'}</button>
-          <button class="cbtn danger" onclick="deleteCustomProvider('${esc(cp.id)}', '${esc(cp.name)}')">删除</button>
+          <button class="cbtn danger" data-name="${esc(cp.name)}" onclick="deleteCustomProvider('${esc(cp.id)}', this.dataset.name)">删除</button>
         </div>
       </div>
       <div class="test-res" id="tres_cp_${idx}"></div>
     </div>`).join('') : `<div class="d-card"><div class="d-desc">尚未添加第三方 API 渠道。点击右上角「<b>+ 新增 API 渠道</b>」可接入硅基流动、OpenRouter、阿里云百炼、Kimi 或任意兼容接口。</div></div>`;
 
   cfgBody.innerHTML = `
+    <div id="cfgModelCenter"></div>
     <div class="cfg-settings-list">
       <div class="cfg-setting-item" id="cfgNetProbe">
         <div class="cfg-setting-bar">
@@ -978,7 +1133,7 @@ function renderProvidersTab() {
       <p data-ui="accounts.network_prerequisite">${esc(uiT('accounts.network_prerequisite'))}</p>
     </div>
     ${!apiReady && editingCustom === null ? `<button type="button" class="cbtn cfg-api-key-action" data-ui="accounts.api_key_action" onclick="focusApiKeyForm()">${esc(uiT('accounts.api_key_action'))}</button>` : ''}
-    <details id="cfgApiKeys" class="cfg-card" ${editingCustom !== null || apiReady ? 'open' : ''}>
+    <details id="cfgApiKeys" class="cfg-card" ${editingCustom !== null ? 'open' : ''}>
     <summary style="cursor:pointer"><b data-ui="accounts.api_key_form">${esc(uiT('accounts.api_key_form'))}</b>${apiReady ? `<span class="tag">${esc(uiT('onboarding.configured'))}</span>` : ''}</summary>
     <p class="tour-note">${esc(uiT('onboarding.test_notice'))}</p>
     <div class="cfg-grid-3">
@@ -1000,7 +1155,7 @@ function renderProvidersTab() {
           <input class="cfg-inp mono" id="bi_dom_model" value="${esc(dom.default_model || 'deepseek-flash')}"/>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
-          <button class="cbtn ok" onclick="testBuiltinDom(this)">连通测试</button>
+          <button class="cbtn ok" onclick="testBuiltinDom(this)">${esc(uiT('sources.test'))}</button>
           <button class="cbtn pri" onclick="saveBuiltinDom(this)">保存</button>
           <button class="cbtn sync-ecs" onclick="syncDomToEcs(this)" title="同步至云端节点供本机关机时顶班使用">同步至云端</button>
         </div>
@@ -1009,7 +1164,7 @@ function renderProvidersTab() {
 
       <div class="cfg-card">
         <div class="cfg-row">
-          <span class="d-name">OpenAI 官方按量备用</span>
+          <span class="d-name">OpenAI API</span>
           <span class="tag ${oai.has_key ? 'ok' : 'warn'}">${oai.has_key ? esc(oai.api_key_masked) : '未配密钥'}</span>
         </div>
         <div>
@@ -1031,7 +1186,7 @@ function renderProvidersTab() {
           </div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
-          <button class="cbtn ok" onclick="testBuiltinOai(this)">连通测试</button>
+          <button class="cbtn ok" onclick="testBuiltinOai(this)">${esc(uiT('sources.test'))}</button>
           <button class="cbtn pri" onclick="saveBuiltinOai(this)">保存</button>
         </div>
         <div class="test-res" id="tres_bi_oai"></div>
@@ -1039,7 +1194,7 @@ function renderProvidersTab() {
 
       <div class="cfg-card">
         <div class="cfg-row">
-          <span class="d-name">Gemini 官方按量备用</span>
+          <span class="d-name">Gemini API</span>
           <span class="tag ${gem.has_key ? 'ok' : 'warn'}">${gem.has_key ? esc(gem.api_key_masked) : '未配密钥'}</span>
         </div>
         <div>
@@ -1055,7 +1210,7 @@ function renderProvidersTab() {
           <input type="number" step="0.5" class="cfg-inp mono" id="bi_gem_cap" value="${esc(gem.monthly_cap_usd ?? 28)}"/>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
-          <button class="cbtn ok" onclick="testBuiltinGem(this)">连通测试</button>
+          <button class="cbtn ok" onclick="testBuiltinGem(this)">${esc(uiT('sources.test'))}</button>
           <button class="cbtn pri" onclick="saveBuiltinGem(this)">保存</button>
         </div>
         <div class="test-res" id="tres_bi_gem"></div>
@@ -1077,11 +1232,12 @@ function renderProvidersTab() {
   void refreshRewriteMode();
 }
 
-function afterApiSave(ok, data) {
+function afterApiSave(ok, data, ref) {
   if (!ok) return showCfgToast(data.error, false);
   const guided = typeof tourWaiting !== 'undefined' && tourWaiting === 'api';
   if (!guided) showCfgToast(uiT('onboarding.saved_notice'), true);
   renderProvidersTab();
+  if (ok && ref && !guided) void refreshSources(ref);
   if (guided && data.state?.overview?.any_provider_connected) {
     offerTourContinue();
     document.getElementById('cfgApiKeys')?.scrollIntoView({block: 'start'});
@@ -1108,7 +1264,7 @@ async function saveBuiltinDom(btn) {
       api_key: k || '__KEEP__'
     });
     if (data.state) applyNewCfgState(data.state);
-    afterApiSave(ok, data);
+    afterApiSave(ok, data, 'domestic');
   } finally { btn.disabled = false; }
 }
 async function syncDomToEcs(btn) {
@@ -1142,7 +1298,7 @@ async function saveBuiltinOai(btn) {
       api_key: k || '__KEEP__'
     });
     if (data.state) applyNewCfgState(data.state);
-    afterApiSave(ok, data);
+    afterApiSave(ok, data, 'watergate_openai');
   } finally { btn.disabled = false; }
 }
 
@@ -1167,7 +1323,7 @@ async function saveBuiltinGem(btn) {
       api_key: k || '__KEEP__'
     });
     if (data.state) applyNewCfgState(data.state);
-    afterApiSave(ok, data);
+    afterApiSave(ok, data, 'watergate_gemini');
   } finally { btn.disabled = false; }
 }
 
@@ -1229,16 +1385,10 @@ async function pullDraftModels(btn) {
     const { ok, data } = await apiCall('/api/config/provider/models', 'POST', { ...form, provider_id: form.id || 'draft' });
     if (!ok) { renderResultBox('tres_custom_draft', { ok: false, error: data.error }); return; }
     const fetched = data.models || [];
-    const curInput = document.getElementById('ec_models');
-    if (curInput && !curInput.value.trim()) {
-      curInput.value = fetched.slice(0, 6).join(', ');
-      const defInp = document.getElementById('ec_default_model');
-      if (defInp && !defInp.value.trim() && fetched[0]) defInp.value = fetched[0];
-    }
     const pillBox = document.getElementById('ec_fetched_pills');
     if (pillBox) {
-      pillBox.innerHTML = fetched.slice(0, 40).map(m =>
-        `<span class="mdl-pill" style="cursor:pointer;" title="点击加入可用模型" onclick="addFetchedModelPill('${esc(m)}')">+ ${esc(m)}</span>`
+      pillBox.innerHTML = fetched.map(m =>
+        `<button type="button" class="mdl-pill" data-model="${esc(m)}" onclick="addFetchedModelPill(this.dataset.model)">+ ${esc(m)}</button>`
       ).join('');
     }
     showCfgToast(`已获取 ${fetched.length} 个模型，点击下方标签可快速添加`, true);
@@ -1257,13 +1407,18 @@ function addFetchedModelPill(m) {
 }
 async function saveCustomDraft(btn) {
   const form = collectCustomForm();
+  if (form.enabled && !form.default_model) {
+    showCfgToast(uiT('sources.pick'), false);
+    document.getElementById('ec_default_model')?.focus();
+    return;
+  }
   btn.disabled = true;
   try {
     const { ok, data } = await apiCall('/api/config/provider/save', 'POST', { action: 'upsert_custom', ...form });
     if (!ok) { showCfgToast(data.error || '保存失败', false); return; }
     applyNewCfgState(data.state);
     editingCustom = null;
-    afterApiSave(ok, data);
+    afterApiSave(ok, data, data.saved_ref);
   } finally { btn.disabled = false; }
 }
 async function toggleCustomProvider(id, enabled) {
@@ -1286,10 +1441,10 @@ function extractAgyBakedEffort(modelName) {
 function getProviderCatalogForRouting() {
   const list = [];
   (CFG_STATE.builtin_providers || []).filter(p => (p.connected ?? p.healthy) && p.models?.length).forEach(p => {
-    list.push({ id: p.id, name: cleanUiTerm(p.name), models: p.models || [] });
+    list.push({ id: p.id, name: p.cli_api ? "Codex · API Key" : cleanUiTerm(p.name), listed: p.catalog_models || [], models: p.models || [] });
   });
   (CFG_STATE.custom_providers || []).filter(c => c.enabled && c.has_key && c.models?.length).forEach(c => {
-    list.push({ id: `custom:${c.id}`, name: `${c.name}`, models: [...new Set([...c.models, ...(c.catalog_models || [])])] });
+    list.push({ id: `custom:${c.id}`, name: `${c.name}`, listed: c.catalog_models || [], models: [...new Set([...c.models, ...(c.catalog_models || [])])] });
   });
   return list;
 }
@@ -1325,14 +1480,19 @@ function renderRoutingTab() {
     const legacy = cur.model && !cur.model_policy;
     const selected = cur.model || provModels[0] || '';
     if (selected && !provModels.includes(selected)) provModels.unshift(selected);
+    const listed = new Set(catMap[curPid]?.listed || []);
+    const modelOptions = (items, key) => items.length ? [
+      '<optgroup label="' + esc(uiT(key)) + '">',
+      ...items.map(m => `<option value="${esc(m)}" ${!legacy && !auto && m===selected?'selected':''}>${esc(m)}</option>`),
+      '</optgroup>'
+    ] : [];
     const mdlOpts = curPid === 'none'
       ? '<option value="">—</option>'
       : [
           ...(legacy ? [`<option selected disabled>${esc(uiT('model_management.keep_selection'))} · ${esc(selected)}</option>`] : []),
           `<option value="${esc(selected)}" data-follow="yes" ${auto?'selected':''}>${esc(uiT('model_management.follow_series'))} · ${esc(selected)}</option>`,
-          `<optgroup label="${esc(uiT('model_management.pin_version'))}">`,
-          ...provModels.map(m => `<option value="${esc(m)}" ${!legacy && !auto && m===selected?'selected':''}>${esc(m)}</option>`),
-          '</optgroup>'
+          ...modelOptions([...listed], 'sources.listed'),
+          ...modelOptions(provModels.filter(m => !listed.has(m)), listed.size ? 'sources.manual' : 'model_management.pin_version')
         ].join('');
 
     const bakedEff = curPid === 'agy' ? extractAgyBakedEffort(cur.model) : null;

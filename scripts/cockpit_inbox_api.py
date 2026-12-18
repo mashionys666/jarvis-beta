@@ -37,6 +37,17 @@ _PUBLIC_TOOL_NAMES = frozenset(tool.name for tool in ATOMIC_TOOLS)
 
 
 def read_memory_tree_overview() -> dict[str, Any] | None:
+    """Only counts and drawer names may appear in a locked or static overview."""
+    raw = _drawer_snapshot()
+    if raw is None:
+        return None
+    drawers = [{key: row[key] for key in ("drawer", "label", "entry_count") if key in row}
+               for row in raw.get("drawers", []) if isinstance(row, Mapping)]
+    return {"ready": bool(raw.get("ready", True)), "drawers": drawers, "count": len(drawers),
+            "total_entries": sum(int(row.get("entry_count") or 0) for row in drawers)}
+
+
+def _drawer_snapshot() -> dict[str, Any] | None:
     """若存在 `app/memory_tree.py`，零副作用读取记忆抽屉指针概览供总览舱展示。"""
     try:
         from app import memory_tree  # type: ignore[import-not-found]

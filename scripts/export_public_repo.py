@@ -120,6 +120,8 @@ def render_readme() -> str:
 
 **新电脑**　从 [GitHub Releases](https://github.com/mashionys666/jarvis-beta/releases/latest) 下载 Windows x64 安装程序。首次打开后连接自己的模型账号。换机需要单独迁移数据，下载程序不会自动带回旧电脑的记忆和凭据。
 
+**从 1.1.0 升级**　在总览中点「检查更新」并确认安装。账号配置、记忆和定制保留在本机。官方清单验签失败时会中止更新，请勿绕过。详见 [Windows 安装与升级](docs/WINDOWS_APP.md)。
+
 **从 1.0.1 升级**　先退出托盘、总览和后台，备份原目录。默认安装可用原版「检查更新」。手改过程序或主题代码时，请将新版源码 ZIP 解压至其他目录，双击其中的 `launchers\\upgrade.vbs` 并选择旧目录。出现冲突请保留原文件，勿强制覆盖。可用同一助手回退。首次升级不要把安装器指向旧源码目录。
 
 ### ⚠️ 部署前必读（前提说明）
@@ -127,6 +129,8 @@ def render_readme() -> str:
 2. **自备 AI 模型（BYO-AI）**。在总览窗的「账号与 API 渠道」使用自己的订阅或 API Key。连接 OpenAI / Google 官方订阅需本机具备可正常访问对应官方服务的网络环境（未安装对应官方 CLI 时可一键自动引导安装并登录）；国内直连网络环境可直接填入 DeepSeek 等合规 API Key。
    - **订阅账号（推荐）**。选择 ChatGPT Plus/Pro 或 Google AI，Jarvis 会检测 Codex CLI 或 Antigravity，按需安装或引导下载，然后自动打开账号登录。
    - **API Key**。支持 DeepSeek、OpenAI、Gemini 及兼容 OpenAI/Anthropic 协议的接口。
+
+在「我的模型」可以查看各个来源的主用型号、最近一次可读目录和手动实测记录。目录可读不能保证有权限或额度。刷新目录不会调用聊天模型，实测前会单独提示费用。自备中转请单独添加渠道，更换地址或协议时重新填写对应密钥。详见 [1.2.0 升级说明](docs/RELEASE_1_2_0.md)。
 
 ### 🚀 最简部署方式（二选一）
 

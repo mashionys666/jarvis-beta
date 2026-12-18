@@ -118,6 +118,85 @@ class MemberOfflineTests(unittest.TestCase):
         self.assertNotIn("offline_api_key", response)
         self.assertNotIn(self.member_key, json.dumps(response))
 
+    def test_standby_switches_survive_restarts_and_do_not_grant_group_privileges(self):
+        from core import cloud_standby_brain as brain
+
+        founder, member = self._cockpit(self.host_dir), self._cockpit(self.member_dir)
+        self.assertEqual(self._local_post(founder, "slots/list")[1]["group_kind"], "standard")
+        self.env["JARVIS_GROUP_KIND"] = "development"
+        self.assertEqual(self._local_post(founder, "slots/list")[1]["group_kind"], "development")
+        self.assertNotEqual(self._local_post(member, "slots/standby", {"enabled": False})[0], 200)
+        self.assertNotEqual(self._local_post(member, "self-offline/save", {"enabled": True})[0], 200)
+        self.assertEqual(self._local_post(founder, "slots/policy", self._grant())[0], 200)
+        before = self._member_slot()
+        with mock.patch.object(cloud_peer_hub, "isolated_offline") as call:
+            status, saved = self._local_post(member, "self-offline/save", {"enabled": False})
+            self.assertEqual(status, 200)
+            self.assertFalse(saved["standby_enabled"])
+            self.assertTrue(saved["shared_offline"])
+            self.assertIn("关闭", self.hub.offline(before, "test", []))
+            call.assert_not_called()
+            self.assertFalse(self._local_post(founder, "slots/standby", {"enabled": False})[1]["standby_enabled"])
+            brain.set_cloud_brain_preference("deepseek", data_dir=self.relay_dir, env=self.env)
+            fake = mock.Mock()
+            self.assertIsNone(brain.infer_cloud_brain([], data_dir=self.relay_dir, env=self.env, opener=fake))
+            fake.open.assert_not_called()
+            self.assertTrue(self._local_post(member, "self-offline/save", {"enabled": True})[1]["standby_enabled"])
+            self.hub.offline(self._member_slot(), "test", [])
+            call.assert_called_once()
+            self.assertFalse(self._local_post(founder, "slots/list")[1]["standby_enabled"])
+        self.env.pop("DOMESTIC_API_KEY")
+        self.assertNotEqual(self._local_post(founder, "slots/standby", {"enabled": True})[0], 200)
+        self.assertNotEqual(self._local_post(founder, "slots/policy", self._grant())[0], 200)
+        self.assertFalse(self._local_post(member, "self-offline/status")[1]["standby_ready"])
+
+    def test_host_handoff_is_independent_of_member_bridge_and_model_key(self):
+        from core.peer_settings import get_relay_settings, host_handoff_enabled
+        from core.schedule.outbox_sync import _handoff_enabled
+
+        self.env.pop("DOMESTIC_API_KEY")
+        self.env.update(WECOM_CORP_ID="fixture-host", WECOM_AGENT_ID="101",
+                        WECOM_SECRET="fixture-secret", WECOM_ALLOW_USER="host")
+        founder = self._cockpit(self.host_dir)
+        body = {"enabled": True, "url": self.relay_url}
+        self.assertFalse(_handoff_enabled(self.host_dir))
+        self.assertNotEqual(self._local_post(self._cockpit(self.member_dir), "slots/handoff", body)[0], 200)
+        self.assertEqual(self._local_post(founder, "slots/handoff", body)[0], 200)
+        self.assertTrue(_handoff_enabled(self.host_dir))
+        self.assertFalse(get_relay_settings(self.host_dir)[1])
+        self.assertTrue(self._local_post(founder, "slots/list")[1]["handoff"])
+        save_relay_settings("https://new.invalid", False, data_dir=self.host_dir)
+        self.assertFalse(host_handoff_enabled(self.host_dir, self.relay_url))
+        self.assertFalse(_handoff_enabled(self.host_dir))
+
+    def test_group_label_never_proves_creator_and_contributors_only_see_totals(self):
+        founder, member = self._cockpit(self.host_dir), self._cockpit(self.member_dir)
+        grant = self._grant()
+        request = {"binding_id": grant["binding_id"], "slot": grant["slot"], "role": "codev"}
+        self.assertNotEqual(self._local_post(founder, "slots/policy", request)[0], 200)
+        self.env["JARVIS_GROUP_KIND"] = "development"
+        with mock.patch("core.theme.is_creator_active", return_value=False):
+            result = self._local_post(founder, "slots/list")[1]
+            self.assertFalse(result["creator"])
+            self.assertEqual(result["health"], {"queued": 0, "accepted": 0, "unconfirmed": 0})
+        self.assertEqual(self._local_post(founder, "slots/policy", request)[0], 200)
+        result = self._local_post(member, "slots/list")[1]
+        self.assertEqual(set(result), {"ok", "slots", "is_host", "health"})
+        self.assertFalse(result["is_host"])
+        self.assertEqual(result["slots"], [])
+        self.assertEqual(self.member_client.post(_ADMIN, {"action":"list"})["slots"], [])
+        self.assertNotEqual(self._local_post(member, "slots/policy", grant)[0], 200)
+        self.assertEqual(self._local_post(founder, "slots/policy", {**request, "role":"member"})[0], 200)
+        self.assertNotIn("health", self._local_post(member, "slots/list")[1])
+
+    def test_status_question_never_consumes_the_members_allowance(self):
+        self.host_client.post(_ADMIN, {"action":"set_policy", **self._grant()})
+        with mock.patch.object(cloud_peer_hub, "isolated_offline", return_value="answer") as call:
+            self.assertIn("未调用模型", self.hub.offline(self._member_slot(), "/status", []))
+            self.assertEqual(self.hub.offline(self._member_slot(), "hello", []), "answer")
+            self.assertEqual(self.hub.offline(self._member_slot(), "hello", []), OFFLINE_QUOTA_NOTICE)
+        call.assert_called_once()
+
     def test_legacy_limit_is_not_a_grant_and_revocation_beats_a_queued_task(self):
         records = read_private_json(self.registry, [])
         records[0].pop("shared_offline")
@@ -478,11 +557,17 @@ const panel = element('div'), member = element('div'), calls = [], prompts = [];
 const slot = {agent_name:'Test One', slot:'one', binding_id:'x'.repeat(32), shared_offline:false, daily_offline_limit:0};
 const uiT = (key, values) => key.endsWith('confirm') ? JSON.stringify(values) : key;
 const showCfgToast = (msg, ok) => assert.notEqual(ok, false, msg);
-let accepted = false;
+let accepted = false, dev = false;
 const window = {confirm: question => { prompts.push(question); return accepted; }};
 async function apiCall(path, method, body) {
-  if (path.endsWith('/list')) return {ok:true, data:{is_host:true, slots:[{...slot}]}};
+  const controls = dev ? {group_kind:'development',health:{queued:1,accepted:3,unconfirmed:0},
+                           standby_enabled:true,standby_ready:true,sharing_ready:true,handoff:false} : {};
+  if (path.endsWith('/list')) return {ok:true, data:{is_host:true, ...controls, slots:[{...slot}]}};
   if (path.endsWith('/status')) return {ok:true, data:{bound:true, ...slot}};
+  if (path.endsWith('/standby') || path.endsWith('/handoff') || path.endsWith('/save')) {
+    calls.push(body);
+    return {ok:true, data:{bound:true,...slot,standby_enabled:body.enabled}};
+  }
   assert.equal(path, '/api/identity/slots/policy');
   calls.push(body);
   Object.assign(slot, body);
@@ -513,6 +598,25 @@ const submit = () => panel.find('tag','form').onsubmit({preventDefault(){}});
   delete slot.shared_offline;
   await host('test');
   assert(panel.find('textContent','member_slots.upgrade'));
+  dev = true;
+  Object.assign(slot, {standby_enabled:true, standby_ready:true, shared_offline:false, group_kind:'development'});
+  await host('test');
+  assert(panel.find('textContent','group.development · group.manager'));
+  assert(panel.find('textContent','group.share'));
+  assert(!panel.find('textContent','group.development · group.creator'));
+  const standby = panel.find('role','switch');
+  standby.checked=false;
+  await standby.onchange();
+  assert.deepEqual(calls.at(-1), {enabled:false});
+  const handoff = panel.find('textContent','group.handoff').parent.find('role','switch');
+  handoff.checked=true;
+  await handoff.onchange();
+  assert.deepEqual(calls.at(-1), {enabled:true,url:'test'});
+  await self(true);
+  const personal = member.find('role','switch');
+  personal.checked=false;
+  await personal.onchange();
+  assert.deepEqual(calls.at(-1), {enabled:false});
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = jarvis_proc.run([shutil.which("node"), "-e", script], cwd=_ROOT, capture_output=True, timeout=15)

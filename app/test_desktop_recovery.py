@@ -38,6 +38,53 @@ class Recovery(TestCase):
         self.assertNotIn("No final reply", str(self.send.call_args))
         self.assertNotIn("blue and green", str(self.send.call_args))
 
+    def test_auto_desktop_claims_first_handshake_exactly_once(self):
+        from app import backends
+        from app.test_sprint2_multimodal_and_pool import _FakeAgyProcess, _agy_result
+
+        route = backends.RouteDecision("agy", "fixture", "low", "Fixture", "offline")
+        backends.decide_route.return_value = route
+        runner = self.orch._channels["desktop"].get_runner("agy")
+        runner._enable_warm_pool_in_test = True
+        self.enterContext(mock.patch("app.orchestrator_execution.inspect_agy_status", return_value={"logged_in": True}))
+        self.enterContext(mock.patch.object(backends, "_find_agy_exe", return_value="agy.exe"))
+        self.enterContext(mock.patch.object(backends, "resolve_working_proxy_env", return_value={}))
+        self.enterContext(mock.patch.object(warm, "WinJobProcessGuard"))
+        prepared = threading.Event()
+
+        async def spawn(*args, **kwargs):
+            return _FakeAgyProcess("prepared", [[_agy_result("prepared", "Welcome back.")]])
+
+        launch = self.enterContext(mock.patch.object(asyncio, "create_subprocess_exec", side_effect=spawn))
+        self.enterContext(mock.patch.object(warm, "register_jarvis_agy_session", side_effect=lambda *a, **kw: prepared.set()))
+        with mock.patch.object(backends, "_is_test_runtime", return_value=False):
+            self.orch.prewarm_desktop()
+            self.orch.prewarm_desktop()
+        self.assertTrue(prepared.wait(4))
+        self.assertFalse(runner.is_alive)
+        self.assertFalse(self.orch._channels["desktop"].turn_count)
+        self.assertIn("Welcome back", self.submit("Long time no see"))
+        launch.assert_awaited_once()
+        self.assertEqual(self.orch._channels["desktop"].turn_count, 1)
+
+    def test_desktop_no_prime_for_game_manual_mode_or_api(self):
+        from app import backends
+        runner = self.orch._channels["desktop"].get_runner("agy")
+        start = self.enterContext(mock.patch.object(runner, "prewarm"))
+        status = self.enterContext(mock.patch("app.orchestrator_execution.inspect_agy_status",
+                                              return_value={"logged_in": True}))
+        def attempt():
+            asyncio.run_coroutine_threadsafe(self.orch._prewarm_desktop(), self.orch._loop).result(timeout=2)
+        self.orch._mode = "gpt"
+        attempt()
+        self.orch._mode = "auto"
+        backends.is_fullscreen_or_game_active.return_value = (True, "game")
+        attempt()
+        status.assert_not_called()
+        backends.is_fullscreen_or_game_active.return_value = (False, "")
+        attempt()
+        start.assert_not_awaited()
+
     def test_unknown_runner_timeout(self):
         ask = mock.AsyncMock(side_effect=TimeoutError)
         with mock.patch.object(runners.DomesticOpenAIRunner, "ask", new=ask):

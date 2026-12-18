@@ -429,6 +429,130 @@ class WarmAgyPoolTests(unittest.IsolatedAsyncioTestCase):
     async def _ask(self, prompt, route=None):
         return await self.runner.ask(prompt, route or self.route, [("fixture.md", "seed")], [])
 
+    async def _start_prime(self, process, topic="default"):
+        self.proc.return_value = process
+        task = asyncio.create_task(self.runner.prewarm(self.route, topic))
+        self.addAsyncCleanup(self._stop_prime, task)
+        async def wait_created():
+            while not self.proc.await_count:
+                if task.done():
+                    await task
+                    self.fail("prewarm exited before launch")
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(wait_created(), 3)
+        return task
+
+    async def _stop_prime(self, task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_prewarm_is_silent_and_first_turn_keeps_full_context(self):
+        process = _FakeAgyProcess("prepared", [[_agy_result("prepared", "hello")]])
+        task = await self._start_prime(process, "topic:0")
+        self.assertTrue(await self.runner._warm_pool._prime.start)
+        self.assertFalse(self.runner.is_alive)
+        self.assertIsNone(self.runner.warm_conversation_id(self.route, topic_key="topic:0"))
+        self.assertEqual(process.payloads, [])
+        result = await self.runner.ask("hello", self.route, [("test.md", "seed")], [], topic_key="topic:0")
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(result, "hello")
+        self.cold.assert_called_once()
+        self.assertEqual(self.cold.call_args.kwargs["vault_cards"], [("test.md", "seed")])
+        self.warm.assert_not_called()
+        self.assertEqual(len(process.payloads), 1)
+        self.proc.assert_awaited_once()
+
+    async def test_first_turn_joins_pending_handshake(self):
+        process = _FakeAgyProcess("pending", [[_agy_result("pending", "ok")]])
+        process.stdout = asyncio.StreamReader()
+        task = await self._start_prime(process)
+        turn = asyncio.create_task(self._ask("hello"))
+        await asyncio.sleep(.03)
+        self.assertFalse(process.wrote.is_set())
+        process._frame({"event": "init", "conversation_id": "pending"})
+        self.assertEqual(await asyncio.wait_for(turn, 2), "ok")
+        await task
+        self.proc.assert_awaited_once()
+
+    async def test_prewarming_preserves_first_turn_model_memory_and_handoff(self):
+        async def first_turn():
+            return await self.runner.ask("hello", self.route, [("test.md", "fixture")], ["guard"],
+                                         warm_handoff=lambda cid: "seed" if cid is None else "delta")
+
+        cold = _FakeAgyProcess("cold", [[_agy_result("cold", "ok")]])
+        self.proc.return_value = cold
+        await first_turn()
+        cold_args = self.cold.call_args
+        cold_command = self.proc.call_args.args
+        await self.runner.destroy("fresh start")
+        self.proc.reset_mock()
+        warm = _FakeAgyProcess("warm", [[_agy_result("warm", "ok")]])
+        task = await self._start_prime(warm)
+        await first_turn()
+        await task
+        self.assertEqual(self.proc.call_args.args, cold_command)
+        self.assertEqual(self.cold.call_count, 2)
+        self.assertEqual(self.cold.call_args, cold_args)
+        self.assertEqual(cold_args.kwargs["recent_handoff"], "seed")
+        self.assertEqual(cold_args.kwargs["guard_alerts"], ["guard"])
+        self.assertEqual(warm.payloads, cold.payloads)
+        self.warm.assert_not_called()
+
+    async def test_different_topic_discards_unused_process(self):
+        unused = _FakeAgyProcess("unused", [])
+        task = await self._start_prime(unused, "topic:0")
+        self.proc.return_value = _FakeAgyProcess("new", [[_agy_result("new", "ok")]])
+        self.assertEqual(await self._ask("different"), "ok")
+        await task
+        self.assertIsNotNone(unused.returncode)
+        self.assertFalse(unused.payloads)
+        self.assertFalse(self.runner._warm_pool._parked_conversations)
+
+    async def test_reset_cancels_pending_handshake(self):
+        unused = _FakeAgyProcess("pending", [])
+        unused.stdout = asyncio.StreamReader()
+        task = await self._start_prime(unused)
+        await self.runner.destroy("reset")
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(unused.payloads)
+        self.assertIsNotNone(unused.returncode)
+        self.assertIsNone(self.runner._warm_pool._prime)
+
+    async def test_prewarm_timeout_releases_without_parking(self):
+        unused = _FakeAgyProcess("unused", [])
+        self.proc.return_value = unused
+        pool = self.runner._warm_pool
+        await pool.prewarm(("m", (), ".", "s"), exe="agy", env={}, enforce_guards=False, lifetime=.05)
+        self.assertFalse(unused.payloads)
+        self.assertIsNotNone(unused.returncode)
+        self.assertFalse(pool._parked_conversations)
+        self.assertFalse(pool._sessions)
+
+    async def test_failed_prewarm_does_not_consume_or_repeat_the_first_question(self):
+        self.proc.return_value = _FakeAgyProcess("bad", [], emit_init=False)
+        await asyncio.wait_for(self.runner.prewarm(self.route, "default"), 3)
+        self.assertFalse(self.proc.return_value.payloads)
+        good = _FakeAgyProcess("good", [[_agy_result("good", "ok")]])
+        self.proc.return_value = good
+        self.assertEqual(await self._ask("hello"), "ok")
+        self.assertEqual(len(good.payloads), 1)
+        self.cold.assert_called_once()
+
+    async def test_game_started_after_init_releases_unused_process(self):
+        unused = _FakeAgyProcess("unused", [])
+        self.proc.return_value = unused
+        pool = self.runner._warm_pool
+        guard = agy_warm_pool.game_guard
+        self._patch(guard, "check_agy_ready")
+        self._patch(guard, "prepare_agy_headless_env", return_value={})
+        self._patch(guard, "is_fullscreen_or_game_active", return_value=(True, "game"))
+        await asyncio.wait_for(pool.prewarm(("m", (), ".", "s"), exe="agy", env={},
+                                            enforce_guards=True, lifetime=90), 5)
+        self.proc.assert_awaited_once()
+        self.assertFalse(unused.payloads)
+        self.assertIsNotNone(unused.returncode)
+        self.assertFalse(pool._parked_conversations)
+
     async def test_one_process_cold_then_continuation(self):
         thinking = {"event": "step_update", "step_update": {"step_type": "thinking", "text_delta": "private"}}
         tool = {"event": "step_update", "step_update": {"step_type": "tool_call", "text_delta": "private tool args"}}

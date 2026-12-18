@@ -854,7 +854,6 @@ class SessionOrchestrator(_OrchestratorExecution):
         if not text and not attachments:
             return
         text = text or "请帮我看看附带的图片/文件。"
-
         ch = self._get_channel(channel)
         assert ch.lock is not None
         async with ch.lock:
@@ -879,6 +878,12 @@ class SessionOrchestrator(_OrchestratorExecution):
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 tainted_turn = ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
+                if not (attachments or project_dirs or tainted_turn or has_audio_early):
+                    from app.ledger_chat import local_reply
+                    if local := await local_reply(ch, self._journal_data_dir(), raw_text, original_user_text, control_text,
+                                                  wrapper_prefix, getattr(self, "_memory_tree_engine", None),
+                                                  getattr(self, "_memory_tree_ref_date", None)):
+                        return on_done(local)
                 if ch.name == "desktop" and not attachments and not tainted_turn:
                     local = await desktop_actions.local_reply(self._journal_data_dir(), raw_text, original_user_text,
                                                               control_text, wrapped=wrapper_prefix, projects=project_dirs)
@@ -1557,6 +1562,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if action_token is not None:
                     actions.closed = True
                     if not (stop and stop.stopped):
+                        ch.cash_receipt = getattr(actions, "cash_receipt", None)
                         ch.unresolved_action = actions.resume_key()
                     desktop_actions.CURRENT.reset(action_token)
                 ch.busy = False
@@ -1568,7 +1574,7 @@ class SessionOrchestrator(_OrchestratorExecution):
             async def _close_all() -> None:
                 if self._has_session_event is not None:
                     self._has_session_event.set()
-                for t in (self._watchdog_task, self._startup_dream_task):
+                for t in (self._watchdog_task, self._startup_dream_task, self._prewarm_task):
                     if t and not t.done():
                         t.cancel()
                         try:

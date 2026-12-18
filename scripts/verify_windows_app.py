@@ -94,7 +94,7 @@ def signed_update():
     """Use an ephemeral trust root in this process only. Do not load a release key."""
     user = check_child()
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from core import release_integrity as integrity, updater
+    from core import release_integrity as integrity, update_recovery, updater
 
     root = ROOT_DIR
     data = get_data_dir()
@@ -107,7 +107,10 @@ def signed_update():
         file.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(src, file)
     (stage / "docs/windows-fixture.md").write_bytes(b"offline update\n")
-    integrity.sign_release_manifest(stage, version="1.1.1-test", private_key_bytes=key.private_bytes_raw())
+    baseline = json.loads((root / ".setup-baseline.json").read_bytes())
+    (major, minor, patch_no), _, _ = update_recovery.version_key(baseline["version"])
+    test_version = f"{major}.{minor}.{patch_no + 1}-test"
+    integrity.sign_release_manifest(stage, version=test_version, private_key_bytes=key.private_bytes_raw())
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in stage.rglob("*"):

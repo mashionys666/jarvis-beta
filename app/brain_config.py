@@ -787,7 +787,7 @@ def inspect_codex_auth_status() -> dict[str, Any]:
         try:
             data = json.loads(auth_file.read_text(encoding="utf-8", errors="replace"))
             if isinstance(data, Mapping):
-                auth_mode = str(data.get("auth_mode") or "")
+                auth_mode = str(data.get("auth_mode") or ("apikey" if data.get("OPENAI_API_KEY") else ""))
                 toks = data.get("tokens")
                 has_auth = bool(
                     (isinstance(toks, Mapping) and (toks.get("access_token") or toks.get("refresh_token")))
@@ -1262,7 +1262,7 @@ def enabled_api_specs():
             yield {k: cp.get(k, "") for k in ("base_url", "protocol", "api_key", "use_proxy")}
 
 
-def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict], list[dict]]:
+def _provider_catalog(cfg: dict, env_map: Mapping[str, str], *, cockpit=False) -> tuple[list[dict], list[dict]]:
     from core.api_catalog import available, official_deepseek, resolve_model
     agy_st = inspect_agy_status()
     codex_st = inspect_codex_auth_status()
@@ -1299,7 +1299,7 @@ def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict]
 
     dom_ov = ov_all.get("domestic") or {}
     dom_key = env_map.get("DOMESTIC_API_KEY") or env_map.get("DEEPSEEK_API_KEY") or ""
-    dom_base = env_map.get("DOMESTIC_BASE_URL") or env_map.get("DOMESTIC_API_BASE") or "https://api.deepseek.com/v1"
+    dom_base = dom_ov.get("base_url") or env_map.get("DOMESTIC_BASE_URL") or env_map.get("DOMESTIC_API_BASE") or "https://api.deepseek.com/v1"
     dom_default = env_map.get("DOMESTIC_MODEL") or "deepseek-chat"
     dom_default = resolve_model(dom_base, dom_default, dom_key)
     dom_models = list(
@@ -1333,6 +1333,7 @@ def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict]
         builtin_providers.append({
             "id": pid, "kind": "oauth", "name": name, "badge": badge,
             "healthy": connected, "connected": connected, "installed": installed,
+            "cli_api": status.get("auth_mode", "").lower() in ("apikey", "api_key"),
             "detail": detail, "models": models,
         })
 
@@ -1410,6 +1411,9 @@ def _provider_catalog(cfg: dict, env_map: Mapping[str, str]) -> tuple[list[dict]
             # A discovered SKU is selectable, never an implicit addition to the user's routing pool.
             if not ref.startswith("custom:"):
                 item["models"] = list(dict.fromkeys([*item["models"], *discovered]))
+    if cockpit:
+        from app.provider_center import enrich
+        enrich(builtin_providers + masked_customs, keys, MODEL_CACHE_FILE)
     return builtin_providers, masked_customs
 
 
@@ -1421,7 +1425,7 @@ def get_masked_cockpit_state(
     """生成供前端配置中心渲染的全量脱敏状态（100% 零明文密钥、零密码哈希）。"""
     cfg = get_brain_config(config_path)
     env_map = read_dotenv_map(env_path)
-    builtin_providers, masked_customs = _provider_catalog(cfg, env_map)
+    builtin_providers, masked_customs = _provider_catalog(cfg, env_map, cockpit=True)
     saved_slots = cfg.get("routing_slots") or {}
     overview = _slots_summary(cfg, builtin_providers, masked_customs, config_path, env_path)
     effective_slots = overview["effective_slots"]

@@ -128,6 +128,8 @@ class DesktopTests(TestCase):
         self.ctx = fixtures.DesktopIntegration()
         self.addCleanup(self.ctx.doCleanups)
         self.ctx.setUp()
+        # This fixture simulates an activated HTTP provider, even on clean installations.
+        self.enterContext(mock.patch("app.backends.is_skill_lit", return_value=True))
         self.ctx.send.side_effect = lambda *a, **kw: self.native_http(None, *a, **kw)
         self.request = self.enterContext(mock.patch.object(runners.urllib.request, "urlopen"))
         self.previewed = threading.Event()

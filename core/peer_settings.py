@@ -85,7 +85,33 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
     path = _settings_path(data_dir)
     with private_json_lock(path):
         saved = read_private_json(path, {})
+        if saved.get(RELAY_URL) != relay_url:
+            saved.pop("host_handoff", None)
         saved.update({RELAY_URL: relay_url, TENANT_BRIDGE: tenant_bridge_enabled})
+        write_private_json(path, saved)
+
+
+def host_handoff_enabled(data_dir, relay_url: str) -> bool:
+    if not relay_url:
+        return False
+    saved = read_private_json(_settings_path(data_dir), {})
+    pin = saved.get(_BOX_PINS, {}).get(relay_url)
+    return bool(pin and saved.get("host_handoff") == [relay_url, pin])
+
+
+def set_host_handoff(data_dir, relay_url: str, enabled: bool, *, env_path=None) -> None:
+    path = _settings_path(data_dir)
+    with private_json_lock(path):
+        saved = read_private_json(path, {})
+        if type(enabled) is not bool or get_relay_settings(data_dir, env_path=env_path)[0] != relay_url:
+            raise ValueError("请重新确认当前中继。")
+        pin = saved.get(_BOX_PINS, {}).get(relay_url)
+        if enabled and not pin:
+            raise ValueError("请先验证当前中继公钥。")
+        if enabled:
+            saved["host_handoff"] = [relay_url, pin]
+        else:
+            saved.pop("host_handoff", None)
         write_private_json(path, saved)
 
 
@@ -123,5 +149,7 @@ def reset_relay_box_pin(relay_url: str, *, data_dir=None) -> bool:
         if relay_url not in pins:
             return False
         del pins[relay_url]
+        if saved.get("host_handoff") and saved["host_handoff"][0] == relay_url:
+            saved.pop("host_handoff", None)
         write_private_json(path, saved)
     return True

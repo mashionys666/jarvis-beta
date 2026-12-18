@@ -738,6 +738,13 @@ class _HudChatWidgets(ChatScrolling):
             if isinstance(item, str):
                 self._add_bubble("jarvis", item, self._now_hm())
             elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                if str(item.get("id", "")).startswith("ledger-report-"):
+                    from app.personal_ledger import notice_text
+                    summary = notice_text(item["id"])
+                    if summary == "":
+                        continue
+                    if summary:
+                        item = dict(item, text=summary, raw_markdown=summary)
                 self._add_bubble(
                     "jarvis", item["text"], self._now_hm(),
                     raw_markdown=item.get("raw_markdown"), images=item.get("images"),

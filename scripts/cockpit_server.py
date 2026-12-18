@@ -359,7 +359,6 @@ def launch_oauth_terminal(target: str) -> dict[str, Any]:
     """静默拉起账号授权流程并在网页内反馈进度（杜绝动态生成 .ps1 黑底蓝字弹窗与生硬命令说明）。"""
     t = (target or "").strip().lower()
     if t == "refresh_models":
-        clear_agy_auth_breaker()
         tiers = get_model_tiers(force_refresh=True)
         _refresh_static_cockpit_html_safe()
         notify_hud_identity_changed(action="RELOAD_CONFIG")
@@ -1286,6 +1285,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if not (path == "/api/config/net-probe" and not self.server.auth.is_initialized()
                 and _instance_flags(self.server.effective_data_dir)["needs_onboarding"]) and not self._require_unlocked():
             return
+        if path == "/api/config/ledger":
+            from app.personal_ledger import cockpit
+            self._send_json(*cockpit(self.server.effective_data_dir, body))
+            return
         if path == "/api/config/save":
             if "routing_slots" in body or "preset" in body:
                 self._handle_routing_save(body)
@@ -1301,20 +1304,12 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res["ok"] else 400, res)
             return
         if path == "/api/config/provider/test":
-            res = test_provider_connectivity(
-                body,
-                model=str(body.get("model") or "").strip() or None,
-                config_path=self.server.config_path,
-                env_path=self.server.env_path,
-            )
+            res = test_provider_connectivity(body, model=str(body.get("model") or "").strip() or None,
+                                             config_path=self.server.config_path, env_path=self.server.env_path)
             self._send_json(200, res)
             return
         if path == "/api/config/provider/models":
-            res = fetch_provider_models(
-                body,
-                config_path=self.server.config_path,
-                env_path=self.server.env_path,
-            )
+            res = fetch_provider_models(body, config_path=self.server.config_path, env_path=self.server.env_path)
             self._send_json(200, res)
             return
         if path == "/api/config/routing/save":
@@ -1343,6 +1338,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "未知配置接口"})
 
     def _handle_provider_save(self, body: dict[str, Any]) -> None:
+        saved_ref = None
+        from app.provider_center import check_save
+        if error := check_save(body, self.server.config_path, self.server.env_path):
+            return self._send_json(400, {"ok": False, "error": error})
         action = str(body.get("action") or "upsert_custom").strip().lower()
         cfg = get_brain_config(self.server.config_path)
 
@@ -1380,8 +1379,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                     env_updates["OPENAI_API_GO_MODEL"] = go_m
                 if deep_m:
                     env_updates["OPENAI_API_DEEP_MODEL"] = deep_m
-                if base_url != "https://api.openai.com/v1":
-                    env_updates["OPENAI_BASE_URL"] = base_url
+                env_updates["OPENAI_BASE_URL"] = base_url
                 raw_key = body.get("api_key")
                 if bool(body.get("clear_key")):
                     env_updates["OPENAI_API_KEY"] = ""
@@ -1454,12 +1452,13 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             )
             existing_key = str(customs[existing_idx].get("api_key") or "") if existing_idx is not None else ""
             sanitized = _sanitize_custom_provider(body, existing_key=existing_key)
+            saved_ref = "custom:" + sanitized["id"]
             if existing_idx is None:
                 existing_idx = next(
                     (i for i, c in enumerate(customs) if c["id"].lower() == sanitized["id"].lower()),
                     None,
                 )
-                if existing_idx is not None and not sanitized["api_key"]:
+                if existing_idx is not None and not sanitized["api_key"] and not body.get("clear_key"):
                     sanitized["api_key"] = str(customs[existing_idx].get("api_key") or "")
 
             if existing_idx is not None:
@@ -1479,7 +1478,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             env_path=self.server.env_path,
         )
         notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
-        self._send_json(200, {"ok": True, "message": "已保存生效", "state": state})
+        self._send_json(200, {"ok": True, "message": "已保存生效", "state": state, "saved_ref": saved_ref})
 
     def _handle_routing_save(self, body: dict[str, Any]) -> None:
         cfg = get_brain_config(self.server.config_path)

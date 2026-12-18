@@ -2,6 +2,8 @@ const IDENTITY_COPY = {
   'zh-CN': {
     identity:'管家身份', name:'管家名字', owner:'主人称呼', id:'身份号', key:'公钥', relay:'中继地址',
     tenant:'启用独立企业微信桥接', save:'保存', saved:'已保存身份与互联设置', peers:'可信管家',
+    groupHint:'输入对方的配对码即可互发消息。无需开通微信、共享模型或提供对方的 Key。',
+    bridgeHint:'用于本人微信收发和定时推送，需单独绑定。云端代答另行开启。',
     alias:'让对方看到的称呼（选填）', create:'生成配对码', code:'六位配对码', claim:'确认配对',
     paired:'配对成功', waiting:'配对码五分钟内有效', expired:'配对码已过期', empty:'还没有已配对的管家',
     remove:'移除', loading:'正在读取本机身份', relayHint:'https://relay.example.org',
@@ -9,6 +11,8 @@ const IDENTITY_COPY = {
   en: {
     identity:'Butler identity', name:'Butler name', owner:'Owner title', id:'Instance ID', key:'Public key', relay:'Relay origin',
     tenant:'Enable the dedicated WeCom bridge', save:'Save', saved:'Identity and peer settings saved', peers:'Trusted peers',
+    groupHint:'Pair with a code to exchange messages. No WeCom account or shared model key required.',
+    bridgeHint:'For personal chats and scheduled messages. Requires a separate binding. Offline AI replies are optional.',
     alias:'Your name as shown to peers (optional)', create:'Create code', code:'Six-digit pairing code', claim:'Pair',
     paired:'Peer paired', waiting:'This code expires in five minutes', expired:'This code has expired', empty:'No paired peers yet',
     remove:'Remove', loading:'Loading local identity', relayHint:'https://relay.example.org',
@@ -288,12 +292,43 @@ function mountVaultControls(panel) {
   return isHost => isHost ? update('status') : hide();
 }
 
+function standbyControl(panel, state, host, save) {
+  const t = key => uiT(`group.${key}`);
+  const dev = state.group_kind === 'development';
+  const role = host ? (state.creator === true ? 'creator' : 'manager') : dev && state.role === 'codev' ? 'collaborator' : 'member';
+  panel.append(identityElement('p', 'cfg-lbl', t(dev ? 'development' : 'standard') + ' · ' + t(role)));
+  if (!state.standby_ready) {
+    panel.append(identityElement('p', 'cfg-lbl', t(host ? 'host_setup' : 'member_setup')));
+    return;
+  }
+  groupSwitch(panel, t('standby'), state.standby_enabled, Boolean(state.paused), save);
+  panel.append(identityElement('p', 'cfg-lbl', t(host ? 'host_note' : 'member_note')));
+}
+
+function groupSwitch(panel, label, enabled, disabled, save) {
+  const line = identityElement('label', 'cfg-row');
+  const toggle = identityElement('input', '');
+  Object.assign(toggle, {type:'checkbox', checked: enabled, disabled});
+  toggle.setAttribute('role', 'switch');
+  toggle.onchange = async () => {
+    toggle.disabled = true;
+    try {
+      await save(toggle.checked);
+    } catch (error) {
+      toggle.checked = enabled;
+      showCfgToast(error.message, false);
+    } finally { toggle.disabled = false; }
+  };
+  line.append(toggle, identityElement('span', 'cfg-lbl', label));
+  panel.append(line);
+}
+
 function mountHostSlots(panel, refreshVault) {
   const t = (key, values) => uiT(`member_slots.${key}`, values);
   let relayUrl = '';
   let revision = 0;
 
-  function drawSlot(slot) {
+  function drawSlot(slot, sharingReady, development) {
     const row = identityElement('form', 'cfg-setting-item');
     const name = identityElement('div', 'cfg-setting-label');
     name.append(
@@ -303,6 +338,9 @@ function mountHostSlots(panel, refreshVault) {
       identityElement('span', slot.paused ? 'tag warn' : 'tag blue', t(slot.paused ? 'paused' : 'active'))
     );
     const supported = typeof slot.shared_offline === 'boolean' && Boolean(slot.binding_id);
+    if (typeof slot.desktop_online === 'boolean') {
+      name.append(identityElement('span', 'tag dim', uiT(slot.desktop_online ? 'group.connected' : 'group.disconnected')));
+    }
     const shared = supported && slot.shared_offline;
     const badge = !supported ? 'upgrade' : slot.has_offline_api_key ? 'byok_yes' : shared ? 'sharing' : 'byok_no';
     const byok = identityElement('p', 'cfg-lbl', t(badge, { limit: slot.daily_offline_limit }));
@@ -321,12 +359,23 @@ function mountHostSlots(panel, refreshVault) {
     const pause = identityElement('button', 'cbtn', t(slot.paused ? 'resume_btn' : 'pause_btn'));
     pause.type = 'button';
     const actions = identityElement('div', 'cfg-row');
-    const canGrant = supported && !slot.has_offline_api_key && !slot.paused;
+    const canGrant = supported && sharingReady !== false && !slot.has_offline_api_key && !slot.paused;
     if (canGrant) {
       controls.append(label);
       actions.append(save);
     }
     if (shared) actions.append(revoke);
+    if (development && supported) {
+      const active = slot.role === 'codev';
+      const button = identityElement('button', 'cbtn', uiT(active ? 'group.unshare' : 'group.share'));
+      button.type = 'button';
+      button.onclick = async () => {
+        button.disabled = true;
+        try { await update({role: active ? 'member' : 'codev'}); }
+        finally { button.disabled = false; }
+      };
+      actions.append(button);
+    }
     actions.append(pause);
     controls.append(actions);
     row.append(name, byok, controls);
@@ -341,7 +390,7 @@ function mountHostSlots(panel, refreshVault) {
         showCfgToast(t('saved'));
         if (row.isConnected) {
           ++revision;
-          row.replaceWith(drawSlot(result.slot));
+          row.replaceWith(drawSlot(result.slot, sharingReady, development));
         } else {
           await refresh(url);
         }
@@ -378,17 +427,34 @@ function mountHostSlots(panel, refreshVault) {
       if (current !== revision || !panel.isConnected) return;
       panel.replaceChildren();
       void refreshVault(result.is_host === true);
-      setIdentityPanelVisible(panel, result.is_host === true);
-      if (result.is_host !== true) return;
+      setIdentityPanelVisible(panel, result.is_host === true || Boolean(result.health));
+      if (result.is_host !== true && !result.health) return;
       const header = identityElement('div', 'cfg-row');
       const reload = identityElement('button', 'cbtn', t('refresh'));
       reload.type = 'button';
       reload.onclick = () => identityAction(reload, () => refresh(relayUrl));
       header.append(identityElement('h2', 'd-name', t('title')), reload);
-      panel.append(header, identityElement('p', 'cfg-lbl', t('hint')));
+      panel.append(header);
+      if (result.health) panel.append(identityElement('p', 'cfg-lbl', uiT('group.health', result.health)));
+      if (result.is_host !== true) return;
+      panel.append(identityElement('p', 'cfg-lbl', t('hint')));
+      if (typeof result.standby_enabled === 'boolean') {
+        standbyControl(panel, result, true, async enabled => {
+          await identityRequest('slots/standby', { enabled });
+          if (url === relayUrl) await refresh(url);
+        });
+        if (!result.sharing_ready) panel.append(identityElement('p', 'cfg-lbl', uiT('group.share_setup')));
+        if (typeof result.handoff === 'boolean') {
+          groupSwitch(panel, uiT('group.handoff'), result.handoff, false, async enabled => {
+            await identityRequest('slots/handoff', { enabled, url });
+            if (url === relayUrl) await refresh(url);
+          });
+          panel.append(identityElement('p', 'cfg-lbl', uiT('group.handoff_note')));
+        }
+      }
       if (result.slots.length) {
         const list = identityElement('div', '');
-        for (const slot of result.slots) list.append(drawSlot(slot));
+        for (const slot of result.slots) list.append(drawSlot(slot, result.sharing_ready, Boolean(result.health)));
         panel.append(list);
       } else {
         panel.append(identityElement('p', 'cfg-lbl', t('empty')));
@@ -428,6 +494,14 @@ function mountSelfOffline(panel) {
       : result.has_offline_api_key ? 'status_byok' : result.shared_offline ? 'status_shared' : 'status_local';
     showStatus(t(statusKey, { limit: result.daily_offline_limit })
       + (result.paused ? t('status_paused') : ''));
+    if (typeof result.standby_enabled === 'boolean') {
+      const current = revision;
+      standbyControl(panel, result, false, async enabled => {
+        const next = await identityRequest('self-offline/save', { enabled });
+        if (current === revision && panel.isConnected) draw(next);
+      });
+      showStatus(uiT(result.desktop_online ? 'group.connected' : 'group.disconnected'));
+    }
 
     const form = identityElement('form', '');
     function field(labelText, options) {
@@ -486,7 +560,7 @@ function mountSelfOffline(panel) {
     clear.onclick = () => update({ clear: true }, 'cleared');
   }
 
-  return async enabled => {
+  return async (enabled, showUnbound = true) => {
     const current = ++revision;
     setIdentityPanelVisible(panel, enabled);
     panel.replaceChildren();
@@ -494,7 +568,10 @@ function mountSelfOffline(panel) {
     reset();
     try {
       const result = await identityRequest('self-offline/status', {});
-      if (current === revision && panel.isConnected) draw(result);
+      if (current === revision && panel.isConnected) {
+        if (result.bound || showUnbound) draw(result);
+        else setIdentityPanelVisible(panel, false);
+      }
     } catch (error) {
       if (current === revision && panel.isConnected) showStatus(error.message);
     }
@@ -659,16 +736,20 @@ async function renderIdentityTab() {
     <div class="cfg-grid-2">
       <form class="cfg-card" data-peer-profile>
         <h2 class="d-name">${copy.identity}</h2>
-        <label class="cfg-lbl">${copy.id}<input readonly class="cfg-inp mono" value="${esc(state.instance_id)}"></label>
-        <label class="cfg-lbl">${copy.key}<input readonly class="cfg-inp mono" value="${esc(state.pubkey_hex)}"></label>
         <label class="cfg-lbl">${copy.name}<input class="cfg-inp" name="agent_name" maxlength="24" required value="${esc(state.agent_name)}"></label>
         <label class="cfg-lbl">${copy.owner}<input class="cfg-inp" name="user_title" maxlength="16" required value="${esc(state.owner_title)}"></label>
         <label class="cfg-lbl">${copy.relay}<input class="cfg-inp mono" type="text" name="relay_url" placeholder="${esc(copy.relayHint)}" maxlength="240" value="${esc(state.relay_url)}"></label>
         <label class="cfg-lbl"><input type="checkbox" name="tenant_bridge_enabled" ${state.tenant_bridge_enabled ? 'checked' : ''}> ${copy.tenant}</label>
+        <p class="muted">${copy.bridgeHint}</p>
+        <details><summary>${copy.id} · ${copy.key}</summary>
+          <label class="cfg-lbl">${copy.id}<input readonly class="cfg-inp mono" value="${esc(state.instance_id)}"></label>
+          <label class="cfg-lbl">${copy.key}<input readonly class="cfg-inp mono" value="${esc(state.pubkey_hex)}"></label>
+        </details>
         <div><button type="submit" class="cbtn pri">${copy.save}</button></div>
       </form>
       <div class="cfg-card">
         <h2 class="d-name">${copy.peers}</h2>
+        <p class="muted">${copy.groupHint}</p>
         <div class="peer-list" data-peer-list></div>
         <label class="cfg-lbl">${copy.alias}<input class="cfg-inp" data-peer-alias maxlength="24"></label>
         <div class="cfg-row"><button type="button" class="cbtn" data-pair-create>${copy.create}</button>
@@ -697,7 +778,7 @@ async function renderIdentityTab() {
   updateIdentityPeers(state.peers);
   const profile = section.querySelector('form[data-peer-profile]');
   const bridge = profile.elements.tenant_bridge_enabled;
-  const updateSelfOffline = () => refreshSelfOffline(Boolean(state.relay_url) && bridge.checked);
+  const updateSelfOffline = () => refreshSelfOffline(Boolean(state.relay_url), bridge.checked);
   const refreshPin = mountRelayPinControls(section.querySelector('[data-relay-pin]'), profile.elements.relay_url, () => {
     void refreshHostSlots(state.relay_url);
     void updateSelfOffline();

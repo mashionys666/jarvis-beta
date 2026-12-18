@@ -4,7 +4,7 @@
 
 ## 安装、迁移和卸载
 
-双击 `Jarvis-Setup-1.1.0.exe`，确认安装路径，按需要勾选登录后启动。从开始菜单打开「Jarvis 助手」或「Jarvis 总览」。首次使用先完成或跳过引导。若来源或摘要无法确认，请停止安装并核对发行信息。
+双击 `Jarvis-Setup-1.2.0.exe`，确认安装路径，按需要勾选登录后启动。从开始菜单打开「Jarvis 助手」或「Jarvis 总览」。首次使用先完成或跳过引导。若来源或摘要无法确认，请停止安装并核对发行信息。
 
 - 程序安装在 `%LOCALAPPDATA%\Programs\Jarvis`。其中 `Jarvis.exe` 为 GUI 启动器，`engine\` 为应用代码，`runtime\` 为嵌入式 Python。
 - 记忆、看板、认证、配置和语音组件保存在 `%LOCALAPPDATA%\JarvisOS`。卸载默认保留数据。只有交互式卸载时主动勾选并二次确认才会删除归属清晰的整个数据目录。先备份其中需要的文件。
@@ -15,7 +15,7 @@
 在 PowerShell 中可等候静默安装结束并检查退出码。
 
 ```powershell
-$setup = (Resolve-Path .\dist\Jarvis-Setup-1.1.0.exe).Path
+$setup = (Resolve-Path .\dist\Jarvis-Setup-1.2.0.exe).Path
 $job = Start-Process -FilePath $setup -ArgumentList '/S','/NOAUTOSTART' -WindowStyle Hidden -Wait -PassThru
 $job.ExitCode
 ```
@@ -36,16 +36,16 @@ $job.ExitCode
 构建机准备 x64 CPython 3.13 和 pip，及 Windows 自带的 `Framework64\v4.0.30319\csc.exe`、Windows Installer 只读接口和 `expand.exe`。用已安装项目依赖的解释器，在仓库根目录运行。下面以项目虚拟环境为例，虚拟环境只供开发机使用。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\build_windows_app.py --version 1.1.0
+.\.venv\Scripts\python.exe scripts\build_windows_app.py --version 1.2.0
 ```
 
 首次构建从 [Python 官方目录](https://www.python.org/ftp/python/3.13.17/) 获取 x64 embed ZIP 与同版本的 Tcl/Tk MSI，从 PyPI 下载锁定的二进制 wheel。缓存位于 `build/windows-cache`。输入齐备后可增加 `--offline`，缺件或哈希不符会停止。构建不会执行 MSI 安装操作，也不拷贝构建机的 site-packages。修改依赖时复核 `requirements.txt` 摘要、`scripts/windows-runtime.lock.txt` 和所选 CPython 的 ABI，核对来源和许可证后再更新锁文件。
 
 每次构建使用全新临时目录，严格公开导出通过后再做文件路径、私钥、链接和自检。输出都在 Git 忽略的 `dist\` 下。
 
-- `Jarvis-Setup-1.1.0.exe` 为本地验收安装包。
-- `Jarvis-Setup-1.1.0.exe.sha256` 用于比对传输或保存过程中是否改变。
-- `Jarvis-Setup-1.1.0.manifest.json` 记录输入摘要、编译器摘要、逐文件清单及安装器摘要。卸载程序由打包阶段生成，安装器对包含它的内嵌 ZIP 整体校验。
+- `Jarvis-Setup-1.2.0.exe` 为本地验收安装包。
+- `Jarvis-Setup-1.2.0.exe.sha256` 用于比对传输或保存过程中是否改变。
+- `Jarvis-Setup-1.2.0.manifest.json` 记录输入摘要、编译器摘要、逐文件清单及安装器摘要。卸载程序由打包阶段生成，安装器对包含它的内嵌 ZIP 整体校验。
 
 固定输入、文件顺序与 ZIP 时间便于重建。Framework 编译器产生的构建标识可能变化，重新构建后要使用配套的新摘要。默认流程不读发行私钥，不产生正式发行签名。
 
@@ -54,10 +54,10 @@ $job.ExitCode
 ```powershell
 $env:PYTHONPATH = (Get-Location).Path
 .\.venv\Scripts\python.exe -m unittest app.test_windows_build app.test_windows_launcher app.test_windows_setup app.test_windows_update
-.\.venv\Scripts\python.exe scripts\verify_windows_app.py dist\Jarvis-Setup-1.1.0.exe
+.\.venv\Scripts\python.exe scripts\verify_windows_app.py dist\Jarvis-Setup-1.2.0.exe
 .\.venv\Scripts\python.exe -m unittest discover -s app -p "test_*.py" -t .
-Get-FileHash -Algorithm SHA256 .\dist\Jarvis-Setup-1.1.0.exe
-& "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File (Resolve-Path .\dist\Jarvis-Setup-1.1.0.exe).Path
+Get-FileHash -Algorithm SHA256 .\dist\Jarvis-Setup-1.2.0.exe
+& "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File (Resolve-Path .\dist\Jarvis-Setup-1.2.0.exe).Path
 $LASTEXITCODE
 ```
 

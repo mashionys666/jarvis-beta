@@ -22,6 +22,29 @@ def _files(folder: Path) -> dict[str, bytes]:
 
 
 class MigrationTransitionTests(unittest.TestCase):
+    def test_transient_windows_handle_retries_without_overwriting_a_new_target(self):
+        staged = self.base / "staged"
+        _put(staged / "file", "fixture")
+        busy = PermissionError("temporary handle")
+        busy.winerror = 5
+        with patch.object(Path, "rename", autospec=True, side_effect=[busy, busy]) as attempt, \
+                patch.object(install.time, "sleep", side_effect=lambda _: _put(self.data / "mine", "keep")):
+            with self.assertRaises(FileExistsError):
+                install._publish(staged, self.data)
+            attempt.assert_called_once()
+        self.assertEqual(_files(self.data), {"mine": b"keep"})
+        other = self.base / "other"
+        rename = Path.rename
+        def held_once(source, target):
+            if retry.call_count == 1:
+                raise busy
+            return rename(source, target)
+        with patch.object(Path, "rename", autospec=True, side_effect=held_once) as retry, \
+                patch.object(install.time, "sleep"):
+            install._publish(staged, other)
+            self.assertEqual(retry.call_count, 2)
+        self.assertEqual(_files(other), {"file": b"fixture"})
+
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.old, self.data = self.base / "portable", self.base / "JarvisOS"

@@ -47,6 +47,8 @@ def settle(row: dict, result: str, now: datetime) -> None:
     count = attempt["attempt"]
     if result == "not_sent":
         delay = PRE_SEND_DELAYS[min(count, len(PRE_SEND_DELAYS)) - 1]
+    elif result == "source_unavailable" and count <= 2:
+        delay = (300, 1800)[count - 1]
     elif result == "rejected" and count <= len(DELAYS):
         delay = DELAYS[count - 1]
     else:

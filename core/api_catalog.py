@@ -137,6 +137,96 @@ def chat_options(base, model, *, reasoning=False):
     return {}
 
 
+_STATES = {"ok", "auth", "forbidden", "unsupported", "limited", "network", "empty", "failed"}
+
+
+def _save(path, ident, change):
+    with private_json_lock(path):
+        records = dict(_read(path))
+        old = records.pop(ident, None)
+        item = dict(old) if isinstance(old, dict) else {}
+        change(item)
+        records[ident] = item
+        records = dict(list(records.items())[-40:])
+        while len(records) > 1 and len(json.dumps(records)) > 1_800_000:
+            records.pop(next(iter(records)))
+        write_private_json(path, records)
+        with _lock:
+            _memo.pop(path, None)
+
+
+def _names(item):
+    ids = item.get("ids")
+    return _safe_ids(ids) if isinstance(ids, list) else []
+
+
+def _timestamp(item, field):
+    value = item.get(field)
+    return int(value) if type(value) in (int, float) and 0 < value <= time.time() else 0
+
+
+def directory_status(base, key, protocol, *, data_dir=None):
+    """Expose evidence only. A model list proves neither quota nor successful inference."""
+    try:
+        item = _read(_path(data_dir)).get(_coordinate(base, protocol, key)) if base and key else None
+    except (OSError, ValueError):
+        item = None
+    if not isinstance(item, dict):
+        item = {}
+    stamp = _timestamp(item, "ts")
+    state = item.get("status")
+    state = state if isinstance(state, str) and state in _STATES else ("ok" if stamp else "unknown")
+    recent = stamp and time.time() - stamp <= MAX_AGE
+    added = item.get("added")
+    model = _safe_ids([item.get("test_model")])
+    return {"status": state, "checked": _timestamp(item, "checked") or stamp, "updated": stamp,
+            "stale": bool(stamp and time.time() - stamp > REFRESH),
+            "added": _safe_ids(added)[:8] if recent and isinstance(added, list) else [],
+            "tested": _timestamp(item, "tested"), "test_ok": item.get("test_ok") is True,
+            "test_model": model[0] if model else ""}
+
+
+def remember_test(spec, model, ok, *, data_dir=None):
+    """Only the explicit test result is recorded, never a prompt, response, or error."""
+    key = spec.get("api_key")
+    if not key or not _safe_ids([model]) or key in model:
+        return
+    try:
+        ident = _coordinate(spec["base_url"], spec["protocol"], key)
+        _save(_path(data_dir), ident, lambda item: item.update(
+            tested=time.time(), test_ok=bool(ok), test_model=model))
+    except (ValueError, OSError, RuntimeError, TypeError):
+        pass
+
+
+def refresh_one(spec, fetch, *, path=None):
+    path = path or _path(None)
+    key = spec["api_key"]
+    ident = _coordinate(spec["base_url"], spec.get("protocol", "openai"), key)
+    started = time.time()
+    try:
+        result = fetch(spec)
+    except (OSError, ValueError, RuntimeError):
+        result = {"status": "network"}
+    ids = _safe_ids(result.get("models") or []) if result.get("ok") else []
+    ids = [x for x in ids if key != x and (len(key) < 8 or key not in x)]
+    state = result.get("status")
+    if not ids and (state not in _STATES or state == "ok"):
+        state = "empty" if result.get("ok") else "failed"
+
+    def change(item):
+        if _timestamp(item, "started") and item["started"] > started:
+            return
+        item.update(started=started, checked=time.time(), status="ok" if ids else state)
+        if ids:
+            previous = set(_names(item))
+            added = [name for name in ids if previous and name not in previous]
+            item.update(ids=ids, ts=time.time(), added=added[:8])
+
+    _save(path, ident, change)
+    return bool(ids)
+
+
 def _refresh(discover, path, fetch):
     failed = False
     seen = set()
@@ -155,22 +245,13 @@ def _refresh(discover, path, fetch):
             old = _read(path).get(ident)
             stamp = old.get("ts") if isinstance(old, dict) else None
             if (isinstance(stamp, (int, float)) and 0 <= time.time() - stamp < REFRESH
-                    and isinstance(old.get("ids"), list) and _safe_ids(old["ids"])):
+                    and old.get("status", "ok") == "ok" and _names(old)):
                 continue
-            result = fetch(spec)
-            names = _safe_ids(result.get("models", [])) if result.get("ok") else []
-            if not names:
+            if isinstance(old, dict) and old.get("status") != "ok" and time.time() - _timestamp(old, "checked") < RETRY:
                 failed = True
                 continue
-            with private_json_lock(path):
-                records = dict(_read(path))
-                records[ident] = {"ts": time.time(), "ids": names}
-                # Bound history even with frequent key rotation.
-                if len(records) > 40:
-                    records = dict(list(records.items())[-40:])
-                write_private_json(path, records)
-                with _lock:
-                    _memo.pop(path, None)
+            if not refresh_one(spec, fetch, path=path):
+                failed = True
         except (ValueError, OSError, TypeError, RuntimeError, AttributeError):
             failed = True
     return not failed

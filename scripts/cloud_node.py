@@ -302,8 +302,8 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
         )
     else:
         standby_rule = (
-            f"\n（当前老板电脑未开机，你正在云端顶班节点提供应急服务：日常对话直接自然衔接，禁挂【{get_agent_display_name()}】前缀；"
-            "若涉及改本地文件可告知开机后自动同步或调用 heartbeat.py 处理）"
+            f"\n（桌面管家离线或未及时响应，无法判断是否关机。你正在云端代答，禁挂【{get_agent_display_name()}】前缀。"
+            "已交接的提醒由服务端独立投递。查新计划须等本机上线，不能声称已查新、已操作本机或已安排同步。）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
     if requested_high_mode:

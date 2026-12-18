@@ -27,6 +27,10 @@ def main() -> int:
     add.add_argument("--prompt", required=True)
     add.add_argument("--start-date")
     add.add_argument("--progress", default="")
+    add.add_argument("--source", default="")
+    source = actions.add_parser("set-source")
+    for field in ("target", "source", "prompt"):
+        source.add_argument("--" + field, required=True)
     actions.add_parser("list")
     for name in ("defer", "pause", "resume", "remove", "update-progress"):
         action = actions.add_parser(name)
@@ -41,8 +45,10 @@ def main() -> int:
             case "add":
                 result = cron_plans.add_plan(
                     args.title, args.schedule, args.mode, args.prompt,
-                    start_date=args.start_date, progress=args.progress,
+                    start_date=args.start_date, progress=args.progress, source=args.source,
                 )
+            case "set-source":
+                result = cron_plans.set_plan_source(args.target, args.source, args.prompt)
             case "list":
                 result = cron_plans.list_plans()
             case "defer":
@@ -56,7 +62,7 @@ def main() -> int:
     except (OSError, ValueError, OverflowError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    if args.action in {"defer", "pause", "resume", "remove", "update-progress"} and os.environ.get("JARVIS_TEST_MODE") != "1":
+    if args.action in {"defer", "pause", "resume", "remove", "update-progress", "set-source"} and os.environ.get("JARVIS_TEST_MODE") != "1":
         try:
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
             jarvis_proc.popen(

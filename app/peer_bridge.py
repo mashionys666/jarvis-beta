@@ -191,6 +191,10 @@ class PeerRelayClient:
             payload = {"control_only": True} if control_only else {"supports_lease_renew": True} if tenant_bridge else {}
             return self.post(path, payload, timeout=timeout)
         except PeerRelayError as exc:
+            if tenant_bridge and exc.status == 403 and str(exc) in {"tenant_required", "slot_paused"}:
+                # No WeCom binding. Keep the paired mailbox alive without claiming owner work.
+                inbox = self.poll(False, timeout=timeout, control_only=control_only)
+                return {**inbox, "wechat_unavailable": True}
             if tenant_bridge and not control_only and exc.status == 400 and str(exc) == "invalid_poll":
                 return self.post(path, {}, timeout=timeout)
             if isinstance(exc.__cause__, TimeoutError):
@@ -316,10 +320,20 @@ class PeerBridge:
         self.on_card = on_card
         self._control = _PeerControl(self.data_dir)
         self._retry_counts: dict[str, int] = {}
+        self._last_warning = ""
         self.owner_tasks = OwnerTasks(orchestrator, self.data_dir, on_exchange)
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _connection_warning(self, text: str) -> None:
+        from core.bg_tasks import enqueue_bg_notification
+        if text and self._last_warning != text:
+            try:
+                enqueue_bg_notification(text, data_dir=self.data_dir, notification_id="peer-connection")
+            except (ValueError, OSError, RuntimeError):
+                return
+        self._last_warning = text
 
     def process_poll(self, client: PeerRelayClient, response: dict, *, tenant_bridge: bool) -> None:
         envelopes = response.get("envelopes", [])
@@ -397,16 +411,20 @@ class PeerBridge:
                 if self._stop.is_set() or self._wake.is_set():
                     continue
                 response = client.poll(tenant_bridge)
+                unavailable = response.get("wechat_unavailable") is True
+                self._connection_warning("管家组仍可通信。个人微信桥接未绑定或已暂停，请检查「身份与互联」。"
+                                         if unavailable else "")
                 # A missing flag (older V2 peer, idle timeout) keeps the old refresh policy.
                 refresh_cards = response.get("cards_pending") is not False
                 if not self._stop.is_set() and not self._wake.is_set():
-                    self.process_poll(client, response, tenant_bridge=tenant_bridge)
+                    self.process_poll(client, response, tenant_bridge=tenant_bridge and not unavailable)
                 delay = 1
             except (OSError, ValueError, TypeError, PeerRelayError) as exc:
                 if self._stop.is_set():
                     break
                 client = None
                 if isinstance(exc, PeerRelayError) and exc.status == 426:
+                    self._connection_warning("中继未通过验证。请在「身份与互联」检查版本和中继公钥。")
                     delay = 300
                 delay = 1 if self._wake.wait(delay) else min(delay * 2, 30)
 

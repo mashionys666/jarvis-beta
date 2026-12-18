@@ -478,6 +478,10 @@ async def run_api_tool_loop(
                             desktop.readback = partial(_date_readback, desktop.base, args.get("days", 45),
                                                        result.get("data"), lang)
                     output = result.get("output")
+                    if (desktop and desktop.supervised and name == "memory_drawer" and result.get("ok")
+                            and isinstance(args, dict) and args.get("action") == "record"):
+                        from app.ledger_chat import capture_receipt
+                        capture_receipt(desktop, output)
                     if isinstance(output, str):
                         result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
                     if result.get("status") == "confirmation_required":

@@ -14,6 +14,7 @@ from core import cron_plans
 from core.bg_tasks import enqueue_bg_notification
 from core.file_store import file_lock, read_json, write_json
 from core.paths import get_data_dir, require_plain_path
+from core.schedule import delivery
 from core.schedule.special_dates_delivery import (
     delivery_fingerprint, format_special_dates_alerts, record_special_dates_delivery,
 )
@@ -31,6 +32,7 @@ _KEEP_SECONDS = 7 * 86400
 _TICK_GUARD = threading.Lock()
 _LAST_PREBAKE: dict[Path, float] = {}
 _RECEIPTS_STARTED: set[Path] = set()
+_STATIC_DAYS: dict[Path, int] = {}
 
 
 def _base(data_dir: Path | None) -> Path:
@@ -59,6 +61,12 @@ def _client(data_dir: Path, client: PeerRelayClient | None = None) -> PeerRelayC
 
 def _items(state: dict) -> dict:
     return state.setdefault("items", {})
+
+
+def _handoff_enabled(base: Path) -> bool:
+    from core.peer_settings import get_relay_settings, host_handoff_enabled
+    url, bridge = get_relay_settings(base)
+    return bridge or host_handoff_enabled(base, url)
 
 
 def _cancels(state: dict) -> dict:
@@ -103,6 +111,14 @@ def cancel_plan_outbox(
         revision = time.time_ns() if rev is None else rev
         with _lock(path):
             state = read_json(path, {})
+            local = state.get("local", {}).get(plan_id)
+            if local and local.get("rev", 0) <= revision:
+                local.pop("cached", None)
+            # A local edit must not reveal a plan identifier to a chat-only relay.
+            if not any(e["plan_id"] == plan_id for e in _items(state).values()):
+                if local:
+                    write_json(path, state)
+                return
             requests = _cancels(state)
             requests[plan_id] = max(revision, requests.get(plan_id, 0))
             write_json(path, state)
@@ -147,13 +163,60 @@ def has_delegated_occurrence(plan_id: str, due_key: str, *, data_dir: Path | Non
 
 def claim_local_occurrence(plan_id: str, now: datetime, *, data_dir: Path | None = None) -> dict | None:
     base = _base(data_dir)
+    day = now.date().isoformat()
+    path = _path(base)
     try:
-        with _lock(_path(base)):
-            if has_delegated_occurrence(plan_id, now.date().isoformat(), data_dir=base):
+        with _lock(path):
+            state = read_json(path, {})
+            if any(e["plan_id"] == plan_id and e["due_key"] == day for e in _items(state).values()):
                 return None
-            return cron_plans.claim_due_plan(plan_id, now, data_dir=base)
+            plan = next((p for p in cron_plans.list_plans(base) if p["id"] == plan_id), None)
+            if not plan or not cron_plans.is_due(plan, now):
+                return None
+            local = state.setdefault("local", {})
+            attempt = local.get(plan_id, {})
+            edited_before_delivery = (
+                attempt.get("day") == day and attempt.get("rev") != plan.get("updated_at", 0)
+                and attempt.get("delivery", {}).get("state") in {
+                    "retry", "generation_failed", "source_unavailable", "rejected", "superseded", "destination_changed"
+                }
+            )
+            if attempt.get("day", "") < day or edited_before_delivery:
+                attempt = local[plan_id] = {"day": day, "rev": plan.get("updated_at", 0)}
+            if attempt["day"] != day or attempt["rev"] != plan.get("updated_at", 0):
+                return None
+            token = delivery.reserve(attempt, now)
+            if not token:
+                return None
+            write_json(path, state)
+            return {**plan, "_attempt": token, "_cached": attempt.get("cached")}
     except (OSError, ValueError):
         return None
+
+
+def finish_local_occurrence(plan, result, now, base, *, progress="", cached=None):
+    """Advance a series from an accepted receipt, never from generation or a timeout."""
+    path = _path(base)
+    with _lock(path):
+        state = read_json(path, {})
+        attempt = state.get("local", {}).get(plan["id"])
+        if not attempt or attempt["delivery"].get("token") != plan["_attempt"]:
+            return None
+        delivery.settle(attempt, result, now)
+        status = attempt["delivery"]["state"]
+        if status == "accepted":
+            receipt = {"plan_id": plan["id"], "item_id": plan["_attempt"], "due_key": attempt["day"],
+                       "progress": progress}
+            if plan["mode"] == "fresh_digest" and cached:
+                receipt["checked_at"] = cached["checked_at"]
+            cron_plans.apply_delivery_receipts([receipt], data_dir=base, revisions={plan["_attempt"]: attempt["rev"]})
+            del state["local"][plan["id"]]
+        elif status == "retry" and cached:
+            attempt["cached"] = cached
+        else:
+            attempt.pop("cached", None)
+        write_json(path, state)
+        return status, attempt["delivery"]["attempt"]
 
 
 def sync_outbox_receipts(
@@ -166,18 +229,34 @@ def sync_outbox_receipts(
         path = _path(base)
         state = read_json(path, {})
         entries = _items(state)
+        if client is None and not entries and not _handoff_enabled(base):
+            return []
         with _TICK_GUARD:
             already_synced = base in _RECEIPTS_STARTED
         if client is None and already_synced and not any(item["due_ts"] <= now.timestamp() for item in entries.values()):
             return []
         if (relay := _client(base, client)) is None:
+            if entries:
+                _warn_overdue(path, base, now, [])
             return []
-        reply = relay.post(_ROUTE + "receipts", {}, timeout=4)
+        try:
+            reply = relay.post(_ROUTE + "receipts", {}, timeout=4)
+        except (OSError, RuntimeError, ValueError):
+            if entries:
+                _warn_overdue(path, base, now, [])
+            return []
         receipts = reply.get("receipts")
         if not isinstance(receipts, list):
+            if entries:
+                _warn_overdue(path, base, now, [])
             return []
         with _TICK_GUARD:
             _RECEIPTS_STARTED.add(base)
+            days = reply.get("static_days")
+            _STATIC_DAYS[base] = days if type(days) is int and 1 <= days <= 7 else 1
+        receipts = [r for r in receipts if isinstance(r, dict) and isinstance(r.get("item_id"), str)
+                    and (staged := entries.get(r["item_id"])) is not None
+                    and all(staged[k] == r.get(k) for k in ("plan_id", "due_key"))]
         revisions = {item_id: entry["rev"] for item_id, entry in entries.items()}
         applied = cron_plans.apply_delivery_receipts(receipts, data_dir=base, revisions=revisions)
         if entries:
@@ -201,7 +280,7 @@ def sync_outbox_receipts(
                         if fresh:
                             enqueue_bg_notification(format_special_dates_alerts(fresh, data_dir=base),
                                                     data_dir=base, notification_id=item_id)
-                    elif entry.get("notice"):
+                    elif entry.get("notice") and not entry.get("warned"):
                         notice = entry["notice"]
                         enqueue_bg_notification(
                             notice["text"], data_dir=base, raw_markdown=notice["raw_markdown"],
@@ -212,13 +291,39 @@ def sync_outbox_receipts(
                     if items[item_id]["due_ts"] < now.timestamp() - _KEEP_SECONDS:
                         del items[item_id]
                 write_json(path, state)
+            _warn_overdue(path, base, now, reply.get("issues", []))
         return applied
     except (OSError, RuntimeError, ValueError):
         return []
 
 
+def _warn_overdue(path, base, now, issues):
+    """Show a local copy once, never take back a relay's right to deliver."""
+    problems = set()
+    for row in issues if isinstance(issues, list) else ():
+        if isinstance(row, dict) and row.get("status") in ("uncertain", "unbound"):
+            key = (row.get("item_id"), row.get("plan_id"), row.get("due_key"))
+            if all(isinstance(field, str) for field in key):
+                problems.add(key)
+    with _lock(path):
+        state = read_json(path, {})
+        dirty = False
+        for item_id, entry in _items(state).items():
+            if entry.get("warned") or entry["due_ts"] > now.timestamp():
+                continue
+            if ((item_id, entry["plan_id"], entry["due_key"]) not in problems
+                    and now.timestamp() - entry["due_ts"] < 600):
+                continue
+            body = (entry.get("notice") or {}).get("text", "")
+            hint = "未能确认本期微信投递。为避免重复，本机未补发。请检查「身份与互联」。"
+            enqueue_bg_notification(f"{hint}\n\n{body}".strip(), data_dir=base, notification_id="pending-" + item_id)
+            entry["warned"] = dirty = True
+        if dirty:
+            write_json(path, state)
+
+
 def _next_due(plan: dict, now: datetime) -> datetime | None:
-    if not plan["enabled"]:
+    if not plan["enabled"] or plan["mode"] == "fresh_digest":
         return None
     _, hm = plan["schedule"].split("@", 1)
     hour, minute = map(int, hm.split(":"))
@@ -230,6 +335,8 @@ def _next_due(plan: dict, now: datetime) -> datetime | None:
 
 
 def _reserve(plan: dict, due: datetime, prepared, base: Path, *, today: str) -> tuple[str, dict] | None:
+    if plan["mode"] == "fresh_digest":
+        return None
     plan_id, due_key = plan["id"], due.date().isoformat()
     revision = plan.get("updated_at", 0)
     item_id = hashlib.sha256(f"{plan_id}\0{due_key}".encode("utf-8")).hexdigest()[:32]
@@ -247,7 +354,9 @@ def _reserve(plan: dict, due: datetime, prepared, base: Path, *, today: str) -> 
         items = _items(state)
         current = next((p for p in cron_plans.list_plans(base) if p["id"] == plan_id), None)
         if (current is None or not cron_plans.is_due(current, due) or current.get("updated_at", 0) != revision
-                or any(entry["plan_id"] == plan_id and entry["due_key"] >= today for entry in items.values())):
+                or state.get("local", {}).get(plan_id, {}).get("day") == due_key
+                or any(entry["plan_id"] == plan_id and (entry["due_key"] == due_key or
+                        (plan["mode"] != "static_remind" and entry["due_key"] >= today)) for entry in items.values())):
             return None
         items[item_id] = {
             "plan_id": plan_id, "due_key": due_key, "due_ts": due.timestamp(), "rev": revision,
@@ -311,12 +420,11 @@ def prebake_upcoming_plans(
         if client is None and (base not in _RECEIPTS_STARTED or check - _LAST_PREBAKE.get(base, float("-inf")) < 300):
             return 0
         _LAST_PREBAKE[base] = check
+        static_days = _STATIC_DAYS.get(base, 1)
     try:
         from core.state_sync import _local_only
-        from core.peer_settings import get_relay_settings
-
         # A known server address alone is not consent to upload tomorrow's agenda.
-        if _local_only(base) or (client is None and get_relay_settings(base)[1] is not True):
+        if _local_only(base) or (client is None and not _handoff_enabled(base)):
             return 0
         relay = _client(base, client)
         if relay is None or should_stop():
@@ -324,9 +432,17 @@ def prebake_upcoming_plans(
         flush_plan_cancellations(data_dir=base, client=relay)
         entries = _items(read_json(_path(base), {}))
         today = now.date().isoformat()
-        reserved_plans = {item["plan_id"] for item in entries.values() if item["due_key"] >= today}
-        upcoming = [(due, plan) for plan in cron_plans.list_plans(base)
-                    if plan["id"] not in reserved_plans and (due := _next_due(plan, now)) is not None]
+        reserved = {(e["plan_id"], e["due_key"]) for e in entries.values() if e["due_key"] >= today}
+        reserved_plans = {key for key, _ in reserved}
+        upcoming = []
+        for plan in cron_plans.list_plans(base):
+            if plan["mode"] == "static_remind":
+                for offset in range(static_days):
+                    due = _next_due(plan, now + timedelta(days=offset))
+                    if due and (plan["id"], due.date().isoformat()) not in reserved:
+                        upcoming.append((due, plan))
+            elif plan["id"] not in reserved_plans and (due := _next_due(plan, now)) is not None:
+                upcoming.append((due, plan))
         tomorrow = (now + timedelta(days=1)).replace(hour=8, minute=30, second=0, microsecond=0)
         until_due = tomorrow.timestamp() - now.timestamp()
         if (SPECIAL_DATES_PLAN_ID not in reserved_plans and 0 < until_due <= _HORIZON.total_seconds()
@@ -336,15 +452,19 @@ def prebake_upcoming_plans(
         return 0
 
     count = 0
-    for due, plan in sorted(upcoming, key=lambda entry: entry[0])[:max(0, 8 - len(reserved_plans))]:
-        if should_stop() or (idle is not None and not idle()):
+    for due, plan in sorted(upcoming, key=lambda entry: entry[0]):
+        if should_stop() or count >= max(0, 8 - len(reserved)):
             break
+        if plan.get("mode") == "agent_prompt" and idle is not None and not idle():
+            continue
         reservation = None
         try:
             if plan["id"] == SPECIAL_DATES_PLAN_ID:
                 reservation = _reserve_special_dates(due, base)
             else:
                 prepared = prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
+                if prepared is not None and due > now + _HORIZON and prepared.images:
+                    continue
                 if prepared is not None and not should_stop():
                     reservation = _reserve(plan, due, prepared, base, today=today)
             if reservation is None:
@@ -356,7 +476,7 @@ def prebake_upcoming_plans(
             # A timeout or server error can leave a committed item. Hold it until a receipt.
             # 426 can also mean a damaged reply to a committed sealed request.
             # Only a failure before the transport key was set proves no handoff.
-            before_handshake = exc.status == 426 and getattr(relay, "_transport_key", False) is None
+            before_handshake = getattr(relay, "_transport_key", False) is None
             if reservation and (before_handshake or exc.status in {400, 401, 403, 404, 413, 429} or (
                 exc.status == 409 and str(exc) == "outbox_stale_revision"
             )):
@@ -367,6 +487,8 @@ def prebake_upcoming_plans(
             if exc.status in {401, 403, 404}:
                 with _TICK_GUARD:
                     _RECEIPTS_STARTED.discard(base)
+                break
+            if exc.status in {0, 426, 429} or exc.status >= 500:
                 break
         except (OSError, RuntimeError, ValueError):
             continue

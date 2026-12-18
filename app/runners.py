@@ -227,6 +227,46 @@ class AgyRunner:
         topic = agy_topic_key(project_dirs or (), topic_key)
         return (*key, topic) if topic != "default" else key
 
+    @staticmethod
+    def _agent_env(data_dir: Path) -> dict[str, str]:
+        import app.backends as _b
+
+        proxy_env = _b.resolve_working_proxy_env(os.environ)
+        child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
+        child_env["JARVIS_DATA_DIR"] = str(data_dir)
+        _prepend_python_dir_to_env(child_env)
+        return child_env
+
+    async def prewarm(self, route: RouteDecision, topic_key: str, *,
+                      still_idle: Callable[[], bool] | None = None) -> None:
+        """Only the default Butler workspace is predictable before the first message."""
+        import app.backends as _b
+
+        if route.provider != "agy" or self.is_alive or not self.uses_warm_pool(route):
+            return
+        epoch = self._reset_epoch
+
+        def prepare():
+            refresh_windows_path_env()
+            exe = _b._find_agy_exe()
+            if not exe:
+                return None
+            cwd = resolve_agy_execution_cwd("", attachments=[], project_dirs=())
+            data_dir = get_data_dir(auto_bootstrap=False)
+            persona = compile_persona(data_dir)
+            key = self._execution_key(route, cwd, [], topic_key=topic_key, persona_hash=persona.sha256)
+            return exe, cwd, persona, key, self._agent_env(data_dir)
+
+        plan = await asyncio.to_thread(prepare)
+        if not plan or self.is_alive or epoch != self._reset_epoch or (still_idle and not still_idle()):
+            return
+        exe, cwd, persona, key, env = plan
+        if not _b._is_test_runtime():
+            from app.game_guard import check_agy_ready
+            check_agy_ready()
+        _install_agy_persona(cwd, persona.text)
+        await self._warm_pool.prewarm(key, exe=exe, env=env, enforce_guards=not _b._is_test_runtime())
+
     def warm_conversation_id(
         self, route: RouteDecision, attachments: list[Path] | None = None, *, prompt: str = "",
         project_dirs: Sequence[str | Path] = (), topic_key: str = "default",
@@ -307,10 +347,7 @@ class AgyRunner:
             return str(payload), new_card_hashes
 
         # 强制通过 isolation_guard 剥离 .env 全部后台机密，仅保留代理与基础系统运行环境
-        proxy_env = _b.resolve_working_proxy_env(os.environ)
-        child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
-        child_env["JARVIS_DATA_DIR"] = str(data_dir)
-        _prepend_python_dir_to_env(child_env)
+        child_env = self._agent_env(data_dir)
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
         if active_guard is not None:

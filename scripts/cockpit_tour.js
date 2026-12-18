@@ -223,18 +223,19 @@ function guideLogin() {
 
 // Saving a key is not evidence of provider connectivity. Do not spend user quota on save.
 function guideApiEditor() {
-  if (tourWaiting !== 'api' || activeCfgTab !== 'providers') return;
+  if (activeCfgTab !== 'providers') return;
+  const guided = tourWaiting === 'api';
   const form = document.getElementById('cfgApiKeys');
   if (!form || form.querySelector('.tour-services')) return;
-  form.open = true;
-  cfgBody.classList.add('tour-api');
+  if (guided) form.open = true;
+  if (guided) cfgBody.classList.add('tour-api');
   const choices = tourElement('div', form, '', 'tour-services');
   form.querySelector('summary').after(choices);
   const grid = form.querySelector('.cfg-grid-3');
   const cards = Array.from(grid.children);
   const services = [['dom','DeepSeek'], ['oai','OpenAI'], ['gem','Gemini'], ['other',tourText('other')]];
   function choose(id, focus) {
-    tourApi = id;
+    if (guided) tourApi = id;
     form.dataset.api = id;
     cards.forEach((card,i) => { card.hidden = services[i][0] !== id; });
     Array.from(choices.children).forEach((button,i) =>
@@ -242,8 +243,9 @@ function guideApiEditor() {
     if (focus) document.getElementById('bi_' + id + '_key')?.focus({preventScroll:true});
   }
   services.forEach(([id,label]) => tourButton(choices, label, () => choose(id,true)));
-  choose(tourApi, true);
-  cfgBody.scrollTop = 0;
+  services.forEach(([id], i) => choices.children[i].dataset.service = id);
+  choose(guided ? tourApi : editingCustom ? 'other' : 'dom', guided);
+  if (guided) cfgBody.scrollTop = 0;
 }
 
 function offerTourContinue() {
@@ -377,7 +379,7 @@ async function showUpdate(){
 }
 
 let pendingUpdateInfo = null, updateBubbleDismissed = false, updateApplying = false;
-let updateStage = 'idle', updateLastError = '';
+let updateStage = 'idle', updateLastError = '', updateChecking = false, lastUpdateCheck = 0;
 
 async function waitForRestartAndReload() {
   await new Promise(resolve => setTimeout(resolve, 900));
@@ -472,15 +474,25 @@ function renderUpdateBubble(data) {
 }
 
 async function autoCheckCockpitUpdate() {
-  if (!isLive() || updateBubbleDismissed || updateStage !== 'idle') return;
+  if (!isLive() || updateChecking || document.hidden || updateBubbleDismissed || updateStage !== 'idle') return;
+  if (lastUpdateCheck && Date.now() - lastUpdateCheck < 6 * 3600000) return;
+  updateChecking = true;
+  lastUpdateCheck = Date.now();
   try {
     const res = await apiCall('/api/update/check');
     if (updateStage === 'idle' && res.ok && res.data && !res.data.is_author_private_repo && res.data.update_available) {
       pendingUpdateInfo = res.data;
       renderUpdateBubble(res.data);
     }
-  } catch (_) {}
+  } catch (_) {
+    // Recheck when the tab is next active after a network failure.
+    lastUpdateCheck = 0;
+  } finally { updateChecking = false; }
 }
 
 tourLabels();
+if (typeof isLive === 'function' && isLive() && typeof setInterval === 'function') {
+  document.addEventListener('visibilitychange', autoCheckCockpitUpdate);
+  setInterval(autoCheckCockpitUpdate, 6 * 3600000);
+}
 if (typeof isLive === 'function' && isLive() && typeof setTimeout === 'function') setTimeout(autoCheckCockpitUpdate, 900);

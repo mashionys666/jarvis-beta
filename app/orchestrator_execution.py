@@ -28,6 +28,49 @@ from app.config import VALID_MODES
 
 
 class _OrchestratorExecution:
+    _prewarm_task: asyncio.Task | None = None
+
+    def prewarm_desktop(self) -> None:
+        """Called on visible startup/expansion. Never block Tk or send a speculative turn."""
+        import app.backends as _b
+
+        if _b._is_test_runtime() or self._stop_event.is_set():
+            return
+
+        def schedule():
+            if self._stop_event.is_set() or (self._prewarm_task and not self._prewarm_task.done()):
+                return
+            self._prewarm_task = asyncio.create_task(self._prewarm_desktop())
+
+        with suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(schedule)
+
+    async def _prewarm_desktop(self) -> None:
+        import app.backends as _b
+
+        ch = self._channels["desktop"]
+        topic = ch.last_topic_key
+
+        def eligible():
+            return (not self._stop_event.is_set() and self._mode == "auto" and not ch.sticky_mode
+                    and ch.last_topic_key == topic and not ch.active_project_dirs
+                    and not ch.busy and not ch.turn_count and not ch.any_alive())
+
+        def fast_route():
+            if _b.is_fullscreen_or_game_active()[0] or not inspect_agy_status().get("logged_in"):
+                return None
+            return _b.decide_route("", mode="auto", preclassified_slot="fast", allow_quota_shift=False)
+
+        # Foreground routing and its original error handling always take precedence.
+        if eligible():
+            try:
+                route = await asyncio.to_thread(fast_route)
+                if route and route.provider == "agy" and eligible():
+                    await ch.get_runner("agy").prewarm(route, topic, still_idle=eligible)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).debug("Skipping desktop prewarm (%s)", type(exc).__name__)
+
     async def _apply_inner_session_ctl(self, ch: _ChannelState, ctl: dict[str, str | None]) -> None:
         """执行内层大脑通过 `session_ctl` 或 `[SESSION_CTL:...]` 提交的受控状态切换。"""
         act = str(ctl.get("action") or "")
@@ -427,6 +470,9 @@ class _OrchestratorExecution:
         import app.backends as _b
 
         ch.last_fallback_reason = ""
+        if ch.name == "desktop" and (game_active or primary.provider != "agy"):
+            if self._prewarm_task and not self._prewarm_task.done():
+                self._prewarm_task.cancel()
         if primary.provider == "unconfigured" or (not _b._is_test_runtime() and not _b.is_skill_lit("core.brain")):
             raise _b.BrainNotReadyError(_b.brain_not_ready_message())
         agy_pre_tripped = (not game_active) and (primary.provider == "agy") and _b.is_agy_auth_tripped()[0]

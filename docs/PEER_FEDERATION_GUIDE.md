@@ -1,5 +1,27 @@
 # 管家身份与互联 · Identity & Peers
 
+## 先选要用的能力
+
+| 需要什么 | 在哪里开启 | 电脑离线时 |
+|---|---|---|
+| 管家之间传话、发附件 | 主管提供可信中继地址，成员通过六位码相互配对 | 未领取的信件可保留 72 小时 |
+| 用微信联系自己的管家 | 主管绑定独立企业微信应用，成员在「身份与互联」开启微信桥接 | 云端可说明桌面未响应，已交接的提醒继续投递 |
+| 云端代答 | 在自己的后台打开代答开关，使用自备 API 或获授权的主管额度 | 仅对话，无法操作本机或实时查新 |
+| 定时推送新资料 | 告诉管家来源、时间和兴趣，例如「每天九点从 GitHub 更新日志找 Copilot 的新消息发到微信」 | 等桌面上线，只处理当天到期的一期 |
+
+普通组和内部开发组使用同一套签名配对、收件箱与回执。每个组由自己的服务器指定主管。入组不会自动互加好友、开放各自的记忆或共享模型费用。
+
+服务器设置 `JARVIS_GROUP_KIND=development` 时，主管可查看定时投递汇总，并允许指定成员查看相同的统计数字。该权限不包含成员名单、消息内容和配额管理。主管的管理操作仍须使用本组绑定的主身份。「创造者」标识由本机独立核验，部署服务器或改变组别无法获得该身份。
+
+## 关机前与重连后
+
+主管在「身份与互联 → 管家组与云端服务」单独开启计划托管，无需开启成员的微信桥接。成员使用自己已绑定的微信桥接。只有在电脑在线且服务器接收成功后，计划才完成交接。关闭代答不影响这些消息。关闭主管托管会停止新交接，要撤销已排队的内容，请在联网时暂停对应计划。
+
+- 固定文字提醒按最近到期优先，支持的中继最多提前七天，每个身份合计最多八期排队。旧中继沿用下一期。需要模型生成的课程最多提前准备下一期。
+- 查新在本机读取指定的公开订阅源，筛选词留在本地。每期最多三条，附发布时间和原文链接。仅查最近 24 小时可核实的条目。来源不可用时最多再试两次。错过多日不补发多份过期摘要。
+- 支持 IT之家、arXiv AI、GitHub 更新日志、NASA、联合国新闻、36氪与 Solidot。原来的生成计划需要明确转换，例如「把早报改成查新，来源用 IT之家，筛选显卡和 GPU」。没有指定可用来源时，请先明确范围。
+- 微信通道在第一条正文提交前失败可以安全重试。已部分发出或回执不明时会在桌面提示，避免自动重复发送。企业微信确认接收无法证明手机已读。
+
 ## 1. 准备云节点与企业微信
 
 - 先按[自建服务器与个人仓](SELF_HOSTED_VAULTS.md)初始化节点。以下示例使用 HTTPS。为密文留出至少 64 MiB 请求上限，并允许约 22 秒长轮询。
@@ -40,7 +62,7 @@ py -3 jarvis_ctl.py tenant add --slot second-member --instance-id INSTANCE_ID --
 
 **离线应答默认关闭。** 成员可在「身份与互联」配置自己的离线 API Key。密钥加密传输到中继服务器，服务器需要保存并使用它，请仅使用可信中继。更换接口地址时需重新填写对应的密钥。自备接口故障不会改用主节点的密钥。
 
-主节点可以在「已接入成员云端管控」选定一名未配置离线 Key 的成员，填入每日次数并确认「授权共享」。共享应答使用主节点的模型账户，实际费用取决于每次用量。次数按 UTC 零点（北京时间 08:00）重置。点击「撤销共享」可阻止新的共享请求，已提交的请求仍可能产生费用。
+主管提供服务器并配置云端模型 API 后，可在「管家组与云端服务」选定未配置离线 Key 的成员，填入每日次数并确认「授权共享」。共享使用服务器的兼容接口，实际费用取决于每次用量。次数按 UTC 零点（北京时间 08:00）重置。点击「撤销共享」可阻止新的共享请求，已提交的请求仍可能产生费用。每个人都能单独关闭自己的云端代答，保留已保存的密钥和额度设置。
 
 旧版已有次数设置不算授权。换绑成员或应用、改用自备 Key 都会取消共享。清除自备 Key 后，若需共享应重新授权。
 
@@ -54,6 +76,9 @@ py -3 jarvis_ctl.py tenant add --slot second-member --instance-id INSTANCE_ID --
 4. 有绑定的微信通道时，云端尽快推送转交来源和媒体。桌面在 `inbox/from_<身份短号>/` 保存原件，单个外交附件限 25 MiB。企业微信媒体上传失败时，原件仍在桌面收件箱链路等待领取。云端未领取的信件保留 72 小时。
 
 ### English quick reference
+
+- Pairing needs only a trusted relay. Group membership does not enable WeCom or model sharing. A development group uses the same permissions with different role labels.
+- Turn off cloud replies without cancelling queued reminders. Static messages can be staged up to seven days ahead, with eight pending occurrences per identity. Local feed plans check dated public headlines only when the desktop is online.
 
 - Offline chat is off by default. Members can save a personal key on a trusted relay. The host can explicitly share a daily allowance per member and revoke it. Limits reset at midnight UTC. Legacy limits do not grant access. Adding a personal key ends sharing, and a failed request never switches to the host's key.
 

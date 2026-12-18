@@ -283,11 +283,11 @@ class PlanTests(LocalFixture):
         with (mock.patch.object(plan_scheduler, "is_fullscreen_or_game_active", return_value=(False, "")),
               mock.patch.object(plan_scheduler, "is_skill_lit", return_value=True),
               mock.patch("scripts.remind_ctl.tick_due_reminders") as reminders,
-              mock.patch("scripts.notify_wechat.send_wechat") as push):
+              mock.patch("scripts.notify_wechat.send_wechat", return_value=(True, "WECOM_OK")) as push):
             for _ in range(2):
                 plan_scheduler.tick_local_plans(orch, lambda: False, now=now)
             self.assertEqual(reminders.call_args_list, [mock.call(now=now, notify=True)] * 2)
-            push.assert_called_once_with("硬件案例", content)
+            push.assert_called_once_with("硬件案例", content, single_recipient=True)
         self.assertEqual(orch.submit.call_args.kwargs, {"channel": "mobile", "background_plan": True})
         plan, = cron_plans.list_plans()
         self.assertEqual((plan["progress"], plan["step_count"]), ("二极管基础", 1))
@@ -330,6 +330,22 @@ class PlanTests(LocalFixture):
             }, data_dir=self.data)
         self.assertTrue(result["ok"], result)
         self.assertEqual(cron_plans.list_plans()[0]["start_date"], "2027-01-01")
+
+    def test_convert_to_desktop_source_through_existing_tool(self):
+        with mock.patch.object(tools, "is_skill_lit", side_effect=lambda name: name == "core.brain"):
+            result = tools.execute_structured_tool("plan_schedule", {
+                "action": "add", "title": "News", "schedule": "daily@09:00", "mode": "fresh_digest",
+                "source": "ai", "prompt": "robot", "start_date": "2027-01-01",
+            }, data_dir=self.data)
+            self.assertTrue(result["ok"], result)
+            before = cron_plans.list_plans()[0]
+            self.assertEqual((before["prompt"], before["terms"]), ("", "robot"))
+            result = tools.execute_structured_tool("plan_schedule", {
+                "action": "set-source", "target": before["id"], "source": "github", "prompt": "*",
+            }, data_dir=self.data)
+            self.assertTrue(result["ok"], result)
+            plan, = cron_plans.list_plans()
+            self.assertEqual((plan["source"], plan["id"], plan["schedule"]), ("github", before["id"], "daily@09:00"))
 
 
 if __name__ == "__main__":

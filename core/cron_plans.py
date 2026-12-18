@@ -14,7 +14,14 @@ from core.paths import get_data_dir, require_plain_path
 MAX_ACTIVE_PLANS = 32
 SCHEDULE_PATTERN = r"(daily|workday|mon|tue|wed|thu|fri|sat|sun)@([01][0-9]|2[0-3]):([0-5][0-9])"
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-MODES = ("agent_prompt", "static_remind")
+MODES = ("agent_prompt", "static_remind", "fresh_digest")
+
+
+def _validate_digest(source: str, terms: str) -> None:
+    from core.schedule.fresh import FEEDS
+
+    if source not in FEEDS or len(terms) > 256 or not terms.strip(" |") or len(terms.split("|")) > 12:
+        raise ValueError("查新需要指定公开来源和筛选词，多个词用 | 分隔，全部用 *。")
 
 
 def _path(data_dir: Path | None) -> Path:
@@ -54,11 +61,16 @@ def add_plan(
     *,
     start_date: str | None = None,
     progress: str = "",
+    source: str = "",
     data_dir: Path | None = None,
 ) -> dict:
     title, prompt = title.strip(), prompt.strip()
     if not title or not prompt or mode not in MODES:
         raise ValueError("请填写标题、有效计划模式和提示词或提醒正文。")
+    if mode == "fresh_digest":
+        _validate_digest(source, prompt)
+    elif source:
+        raise ValueError("只有查新计划能指定来源。")
     if re.fullmatch(SCHEDULE_PATTERN, schedule) is None:
         raise ValueError("计划时间应为 daily@HH:MM、workday@HH:MM 或 mon@HH:MM 至 sun@HH:MM。")
     starts = date.fromisoformat(start_date) if start_date is not None else date.today()
@@ -67,6 +79,9 @@ def add_plan(
         "mode": mode, "prompt": prompt, "progress": progress.strip(), "step_count": 0,
         "skip_until": "", "last_run_date": "", "enabled": True, "updated_at": time_ns(),
     }
+    if source:
+        # Old clients render unknown modes as fixed reminders. Keep private filters out of that body.
+        plan.update(source=source, terms=prompt, prompt="")
     path = _path(data_dir)
     with _lock(path):
         plans = read_json(path, [])
@@ -88,6 +103,21 @@ def _cancel_prepared(plan: dict, data_dir: Path | None) -> None:
     from core.schedule.outbox_sync import cancel_plan_outbox
 
     cancel_plan_outbox(plan["id"], data_dir=data_dir, rev=plan["updated_at"] - 1)
+
+
+def set_plan_source(query_or_id: str, source: str, terms: str, *, data_dir: Path | None = None) -> dict:
+    """Convert an existing plan explicitly, keeping its ID, schedule and delivery history."""
+    _validate_digest(source, terms)
+    path = _path(data_dir)
+    with _lock(path):
+        plans = read_json(path, [])
+        plan = _find(plans, query_or_id)
+        plan.update(mode="fresh_digest", source=source, terms=terms.strip(), prompt="")
+        plan.pop("checked_at", None)
+        _mark_edited(plan)
+        write_json(path, plans)
+    _cancel_prepared(plan, data_dir)
+    return plan
 
 
 def defer_plan(
@@ -208,6 +238,11 @@ def apply_delivery_receipts(
             if plan is None or receipt["due_key"] <= plan["last_run_date"]:
                 continue
             plan["last_run_date"] = receipt["due_key"]
+            if (plan["mode"] == "fresh_digest" and revisions
+                    and revisions.get(receipt["item_id"]) == plan.get("updated_at")
+                    and type(receipt.get("checked_at")) in (int, float)):
+                plan["checked_at"] = receipt["checked_at"]
+                plan["step_count"] += 1
             if plan["mode"] == "agent_prompt":
                 progress = receipt.get("progress")
                 revision = (revisions or {}).get(receipt["item_id"])

@@ -615,6 +615,12 @@ def extract_ledger_money(
     masked = _EN_MONTH_DAY_RE.sub(" ", masked)
     masked = _EN_DAYS_AGO_RE.sub(" ", masked)
 
+    # A legacy free-text record can describe just one amount. Never silently
+    # round a fractional cent, or take the last number from a split bill.
+    prices = re.findall(r"(?<![0-9.])[0-9]+(?:\.[0-9]+)?(?![0-9.]|\s*(?:个|只|杯|碗|份|包|瓶|本|张|件|次|趟|天|月|年|日|号|周|点|时|分|秒|楼|层|折|%))", masked)
+    if len(prices) > 1 or any(len(p.partition(".")[2]) > 2 for p in prices):
+        raise ValueError("请拆成单笔，并指定实际金额，最多两位小数。")
+
     norm_default = "income" if str(default_direction).lower() in ("income", "in", "收入", "进账") else "expense"
 
     en_expense_text = _EN_GOT_PAID_RE.sub(" ", masked)

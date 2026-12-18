@@ -56,13 +56,13 @@
 .tour-login #cfgAccountConnections .cfg-account-actions { display: block; margin: 0; }
 .tour-login .cfg-account-choice > button { min-height: 44px; font-size: 14px; width: 100%; }
 .tour-api > :not(#cfgApiKeys), .tour-api .sync-ecs,
-.tour-api #cfgApiKeys:not([data-api="other"]) > .cfg-grid-3 ~ *,
-.tour-api #cfgApiKeys[data-api="other"] > .cfg-grid-3,
-.tour-api .cfg-grid-3 > [hidden] { display: none !important; }
+#cfgApiKeys[data-api]:not([data-api="other"]) > .cfg-grid-3 ~ *,
+#cfgApiKeys[data-api="other"] > .cfg-grid-3,
+#cfgApiKeys[data-api] .cfg-grid-3 > [hidden] { display: none !important; }
 .tour-api #cfgApiKeys { width: min(100%, 610px); margin: 10px auto; }
 .tour-api #cfgApiKeys summary { pointer-events: none; list-style: none; }
 .tour-api #cfgApiKeys .tag { margin-inline-start: 8px; }
-.tour-api .cfg-grid-3 { grid-template-columns: 1fr; margin-bottom: 0; }
+#cfgApiKeys[data-api] > .cfg-grid-3 { grid-template-columns: 1fr; margin-bottom: 0; }
 .tour-api .cfg-grid-3 .cfg-card { gap: 14px; }
 .tour-api .cfg-inp { font-size: 14px; padding: 10px 12px; }
 .tour-api .cbtn { min-height: 36px; }

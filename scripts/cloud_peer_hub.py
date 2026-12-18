@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 
-from core.cloud_standby_brain import get_cloud_brain_status, set_cloud_brain_preference
+from core.cloud_standby_brain import get_cloud_brain_status, set_cloud_brain_preference, set_standby_enabled
 from core.cloud_task_lease import (
     DEFAULT_DAILY_OFFLINE_LIMIT, VALID_TENANT_ROLES, LatePushDeduplicator, OfflineQuotaGuard,
     OFFLINE_KEY_REQUIRED, SLOT_PAUSED_NOTICE, is_presence_online, last_presence_timestamp,
@@ -44,7 +44,7 @@ from core.triage_guard import extract_trusted_header
 from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_file, decode_images, trim_message, validate_chunks
 from scripts.cloud_peer_outbox import OutboxDispatcher, OutboxRejected
 from scripts.cloud_peer_wecom import (
-    OWNER_TYPES, OwnerQueue, TenantWeCom, WeComSetupError, decode_callback, isolated_offline, owner_binding,
+    OWNER_TYPES, OwnerQueue, TenantWeCom, TokenUnavailable, WeComSetupError, decode_callback, isolated_offline, owner_binding,
     OfflineNotice, offline_context_id, offline_endpoint, probe_tenant_wecom_app, push_delivery, push_owner,
     tenant_public_metadata,
 )
@@ -64,7 +64,7 @@ _WECOM = "/wecom/tenant/"
 _TENANT_MANAGEMENT = {"tenant/info", "tenant/upsert", "tenant/test-push"}
 _TENANT_POLICY = {
     "role": "member", "paused": False, "daily_offline_limit": DEFAULT_DAILY_OFFLINE_LIMIT,
-    "shared_offline": False,
+    "shared_offline": False, "standby_enabled": True,
     "offline_api_key": "", "offline_base_url": "", "offline_model": "",
 }
 _SELF_OFFLINE_FIELDS = ("offline_api_key", "offline_base_url", "offline_model")
@@ -144,6 +144,7 @@ def _normalize_policy(tenant: dict) -> dict:
     if (not isinstance(policy["role"], str) or policy["role"] not in VALID_TENANT_ROLES
             or type(policy["paused"]) is not bool or type(policy["daily_offline_limit"]) is not int
             or type(policy["shared_offline"]) is not bool
+            or type(policy["standby_enabled"]) is not bool
             or not 0 <= policy["daily_offline_limit"] <= 500):
         raise ValueError("Invalid slot policy")
     for key, limit in (("offline_api_key", 256), ("offline_base_url", 256), ("offline_model", 128)):
@@ -266,11 +267,23 @@ class PeerHub:
         quota = OfflineQuotaGuard(self.data_dir)
 
         def standby(tenant, text, turns):
+            from app.router import is_model_status_query
+
             # Check the current binding and reserve a request before releasing the policy lock.
             with private_json_lock(self.data_dir / "memory" / "cloud_tenants.json"):
                 current = self._tenant(tenant["instance_id"])
                 if current is None or offline_context_id(current) != offline_context_id(tenant):
                     return OfflineNotice(OFFLINE_KEY_REQUIRED)
+                if current.get("standby_enabled") is False:
+                    return OfflineNotice("桌面管家未响应，云端代答已关闭。请在本机上线后重发。")
+                if is_model_status_query(text) and not current.get("paused"):
+                    source = ("已配置个人 API" if current.get("offline_api_key") else
+                              "主管已授权共享额度" if current["shared_offline"] and self._sharing_ready()
+                              else "没有可用的云端 API")
+                    return OfflineNotice(f"桌面管家未响应，原因可能是关机、断网或忙碌。{source}。"
+                                         "已托管的提醒照常投递，查新等本机上线。本次查询未调用模型。")
+                if current.get("shared_offline") and not self._sharing_ready():
+                    return OfflineNotice("主管的共享 API 尚未配置，本次未使用额度。请在本机上线后重发。")
                 allowed, reason = quota.charge(current)
             if not allowed:
                 return OfflineNotice(reason)
@@ -280,6 +293,7 @@ class PeerHub:
         self.poll_timeout = max(0, min(poll_timeout, 22))
         self._changed = threading.Condition()
         self._presence: dict[str, dict[str, float]] = {}
+        self._wechat_presence: dict[str, dict[str, float]] = {}
         self._poll_sem = threading.BoundedSemaphore(24)
         self._late_push_dedup = LatePushDeduplicator()
         self._init_lock = threading.RLock()
@@ -608,9 +622,21 @@ class PeerHub:
         public = tenant_public_metadata(saved)
         return {key: public[key] for key in ("slot", "callback_path", "owner_userid", "agent_name")}
 
+    def _sharing_ready(self):
+        return any(self.env.get(key, "").strip() for key in ("DOMESTIC_API_KEY", "DEEPSEEK_API_KEY"))
+
+    def _group_kind(self):
+        # Deployment label only. All authorization remains bound to the signed identity.
+        return "development" if self.env.get("JARVIS_GROUP_KIND") == "development" else "standard"
+
     def _public_self_status(self, record: dict) -> dict:
+        ready = bool(record.get("offline_api_key") or record.get("shared_offline") and self._sharing_ready())
         return {
             "slot": record["slot"],
+            "group_kind": self._group_kind(), "role": record["role"],
+            "standby_enabled": ready and record["standby_enabled"],
+            "standby_ready": ready,
+            "desktop_online": self._is_instance_online(record["instance_id"]),
             "paused": bool(record.get("paused", False)),
             "daily_offline_limit": int(record.get("daily_offline_limit", DEFAULT_DAILY_OFFLINE_LIMIT)),
             "shared_offline": record.get("shared_offline") is True,
@@ -625,18 +651,27 @@ class PeerHub:
         fields = {"action", "instance_id"}
         if action == "set":
             fields.add("sealed_offline")
-        if action not in ("status", "set", "clear") or data.keys() - fields:
+        if action == "toggle":
+            fields.add("enabled")
+        if action not in ("status", "set", "clear", "toggle") or data.keys() - fields:
             raise _Rejected(400, "invalid_self_offline_action")
 
         path = self.data_dir / "memory" / "cloud_tenants.json"
-        with private_json_lock(path):
+        with self._changed, private_json_lock(path):
             current = self._tenant(tenant["instance_id"])
             if current is None or current["pubkey_hex"] != tenant["pubkey_hex"]:
                 raise _Rejected(403, "tenant_required")
             if action == "status":
                 return self._public_self_status(current)
             updates = dict.fromkeys(_SELF_OFFLINE_FIELDS, "")
-            if action == "set":
+            if action == "toggle":
+                enabled = data.get("enabled")
+                if type(enabled) is not bool:
+                    raise _Rejected(400, "invalid_standby_switch")
+                if enabled and (current["paused"] or not self._public_self_status(current)["standby_ready"]):
+                    raise _Rejected(409, "请先配置自己的 API 或取得主管授权。")
+                updates = {"standby_enabled": enabled}
+            elif action == "set":
                 aad = tenant_self_offline_aad(current["instance_id"], current["pubkey_hex"])
                 payload = open_from_primary(self._box_private, data.get("sealed_offline"), aad=aad)
                 if payload.keys() - updates.keys():
@@ -674,8 +709,15 @@ class PeerHub:
             if action == "list":
                 if set(data) - {"action", "instance_id"}:
                     raise _Rejected(400, "invalid_slot_action")
-                return {"caller_role": role, "primary_id": primary,
-                        "slots": [self._admin_slot(tenant) for tenant in tenants]}
+                extra = {}
+                if self._group_kind() == "development":
+                    extra["health"] = self._outbox.health()
+                if role == "founder":
+                    status = get_cloud_brain_status(data_dir=self.host_data_dir, env=self.env)
+                    extra = {**extra, "standby_enabled": status["standby_enabled"],
+                             "standby_ready": bool(status["fallback_order"]), "sharing_ready": self._sharing_ready()}
+                return {"caller_role": role, "primary_id": primary, "group_kind": self._group_kind(), **extra,
+                        "slots": [self._admin_slot(tenant) for tenant in tenants] if role == "founder" else []}
             if action != "set_policy":
                 raise _Rejected(400, "invalid_slot_action")
             if role != "founder":
@@ -700,6 +742,8 @@ class PeerHub:
                     if ("binding_id" not in data or type(data.get("daily_offline_limit")) is not int
                             or not 1 <= data["daily_offline_limit"] <= 500):
                         raise _Rejected(400, "invalid_offline_grant")
+                    if not self._sharing_ready():
+                        raise _Rejected(409, "请先在服务器配置可共享的模型 API。")
                     if target["paused"] or target["offline_api_key"] or data.get("paused"):
                         raise _Rejected(409, "暂停中或已自备 Key 的成员不能使用共享额度。")
                 elif data.get("daily_offline_limit", 0) != 0:
@@ -722,6 +766,7 @@ class PeerHub:
                 "has_offline_api_key": bool(tenant["offline_api_key"]),
                 "binding_id": owner_binding(tenant),
                 "online": is_presence_online(presence, now),
+                "desktop_online": self._is_instance_online(tenant["instance_id"]),
                 "age_sec": round(max(0.0, now - last), 1) if last else None,
                 "inflight": int(presence.get("inflight", 0))}
 
@@ -732,6 +777,11 @@ class PeerHub:
             raise _Rejected(403, _CLOUD_BRAIN_FORBIDDEN)
         if data.get("action") == "status":
             return get_cloud_brain_status(data_dir=self.host_data_dir, env=self.env)
+        if data.get("action") == "toggle":
+            try:
+                return set_standby_enabled(data.get("enabled"), data_dir=self.host_data_dir, env=self.env)
+            except ValueError as exc:
+                raise _Rejected(400, str(exc)) from None
         if data.get("action") == "switch" and isinstance(data.get("target"), str):
             try:
                 return set_cloud_brain_preference(data["target"], data_dir=self.host_data_dir, env=self.env)
@@ -855,9 +905,9 @@ class PeerHub:
 
     def _is_instance_online(self, instance_id: str) -> bool:
         with self._changed:
-            return is_presence_online(self._presence.get(instance_id), time.time())
+            return is_presence_online(self._wechat_presence.get(instance_id), time.time())
 
-    def _poll(self, instance_id: str, data: dict) -> dict:
+    def _poll(self, instance_id: str, data: dict, *, wechat=False) -> dict:
         control_only = data.get("control_only", False)
         supports_renew = data.get("supports_lease_renew", False)
         if (set(data) - {"instance_id", "control_only", "supports_lease_renew"}
@@ -867,23 +917,30 @@ class PeerHub:
             raise _Rejected(503, "server_busy")
         try:
             with self._changed:
-                record = self._presence.setdefault(instance_id, {})
-                record["inflight"] = record.get("inflight", 0) + 1
-                record["poll_started_ts"] = time.time()
+                records = [self._presence.setdefault(instance_id, {})]
+                if wechat and not control_only:
+                    records.append(self._wechat_presence.setdefault(instance_id, {}))
+                for record in records:
+                    record["inflight"] = record.get("inflight", 0) + 1
+                    record["poll_started_ts"] = time.time()
                 try:
-                    return self._poll_wait(instance_id, control_only=control_only, supports_lease_renew=supports_renew)
+                    return self._poll_wait(instance_id, control_only=control_only,
+                                           supports_lease_renew=supports_renew, wechat=wechat)
                 finally:
-                    record["inflight"] -= 1
-                    record["poll_ended_ts"] = time.time()
+                    for record in records:
+                        record["inflight"] -= 1
+                        record["poll_ended_ts"] = time.time()
         finally:
             self._poll_sem.release()
 
-    def _poll_wait(self, instance_id: str, *, control_only: bool, supports_lease_renew: bool = False) -> dict:
+    def _poll_wait(self, instance_id: str, *, control_only: bool, supports_lease_renew: bool = False,
+                   wechat=False) -> dict:
         deadline = time.monotonic() + (0 if control_only else self.poll_timeout)
         while True:
             tenant = self._binding(instance_id) if not control_only else None
             task = self._owners.lease(
-                tenant, diplomatic_only=self._primary() == instance_id, supports_lease_renew=supports_lease_renew,
+                tenant, diplomatic_only=not wechat or self._primary() == instance_id,
+                supports_lease_renew=supports_lease_renew,
             ) if tenant else None
             with self._db() as conn:
                 now = time.time()
@@ -931,9 +988,11 @@ class PeerHub:
                 or type(epoch) is not int or epoch <= 0):
             raise _Rejected(400, "invalid_lease")
         with self._changed:
-            self._presence.setdefault(instance_id, {})["renew_ts"] = time.time()
             tenant = self._tenant(instance_id)
             renewed = self._owners.renew_lease(tenant, task_id, epoch) if tenant else None
+            if renewed is not None:
+                self._presence.setdefault(instance_id, {})["renew_ts"] = time.time()
+                self._wechat_presence.setdefault(instance_id, {})["renew_ts"] = time.time()
         if renewed is None:
             raise _Rejected(409, "lease_expired")
         return renewed
@@ -964,14 +1023,15 @@ class PeerHub:
                 raise _Rejected(code, status)
         return {"wecom_delivered": self._deliver_to_tenant(tenant, chunks, images)}
 
-    def _deliver_to_tenant(self, tenant: dict, chunks: list, images: list, files=()) -> bool:
+    def _deliver_to_tenant(self, tenant: dict, chunks: list, images: list, files=(), *, report_preflight=False) -> bool:
         def current():
             target = self._tenant(tenant["instance_id"])
             if target and not target["paused"] and owner_binding(target) == owner_binding(tenant):
                 return target
             return None
 
-        return push_delivery(self.wecom, tenant, chunks, images, files=files, check=current)
+        return push_delivery(self.wecom, tenant, chunks, images, files=files, check=current,
+                             report_preflight=report_preflight)
 
     def _push(self, tenant: dict, data: dict) -> dict:
         title, body = data.get("title", ""), data.get("body", "")
@@ -1014,7 +1074,10 @@ class PeerHub:
                     self._late_push_dedup.discard(instance_id, late_id)
                 raise _Rejected(429, "tenant_push_rate_limited")
             self._push_times[instance_id] = [*times, now]
-        return {"pushed": self._deliver_to_tenant(tenant, chunks, images, files)}
+        try:
+            return {"pushed": self._deliver_to_tenant(tenant, chunks, images, files, report_preflight=not late_id)}
+        except TokenUnavailable:
+            return {"pushed": False, "not_submitted": True}
 
     def _ack(self, instance_id: str, data: dict) -> dict:
         msg_id = data.get("msg_id")
@@ -1276,7 +1339,7 @@ class PeerHub:
                           "outbox/receipts": self._outbox.receipts}[operation]
                 result = action(tenant, data)
             elif operation in {"poll", "inbox"}:
-                result = self._poll(instance_id, data)
+                result = self._poll(instance_id, data, wechat=operation == "poll")
             elif operation == "presence":
                 result = self._peer_presence(instance_id, data)
             elif operation == "reply":

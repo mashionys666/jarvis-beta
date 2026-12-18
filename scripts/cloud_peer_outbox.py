@@ -12,11 +12,13 @@ import time
 from collections import deque
 
 from core.tenant_media import MAX_OUTBOX_CHUNKS, decode_images, validate_chunks
-from scripts.cloud_peer_wecom import owner_binding, push_delivery
+from core.schedule.delivery import PRE_SEND_DELAYS
+from scripts.cloud_peer_wecom import TokenUnavailable, owner_binding, push_delivery
 
 _LOG = logging.getLogger(__name__)
 _DAY = 86400
 _MAX_PENDING = 8
+_STATIC_DAYS = 7
 _VALID_KEY = re.compile(r"[a-zA-Z0-9_.:@+/-]{1,120}")
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenant_outbox (
@@ -83,6 +85,11 @@ class OutboxDispatcher:
                 conn.executescript(_SCHEMA)
             # A terminated worker may have reached WeCom before recording success.
             with self._db(write=True) as conn:
+                columns = {field["name"] for field in conn.execute("PRAGMA table_info(tenant_outbox)")}
+                if "retry_at" not in columns:
+                    conn.execute("ALTER TABLE tenant_outbox ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+                if "attempts" not in columns:
+                    conn.execute("ALTER TABLE tenant_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
                 conn.execute("UPDATE tenant_outbox SET status='uncertain' WHERE status='sending'")
                 for row in conn.execute("SELECT * FROM tenant_outbox WHERE chunks_json <> '@vault'"):
                     vault, name = self._record(row)
@@ -122,8 +129,10 @@ class OutboxDispatcher:
         ident = tenant["instance_id"]
         item, plan, due_key = (_key(data.get(key)) for key in ("item_id", "plan_id", "due_key"))
         due, rev, now = data.get("due_ts"), _revision(data.get("rev")), time.time()
-        if type(due) not in (int, float) or not now - 300 <= due <= now + 2 * _DAY:
+        if type(due) not in (int, float) or not now - 300 <= due <= now + _STATIC_DAYS * _DAY:
             raise ValueError("invalid_outbox_due")
+        if due > now + 2 * _DAY and ("image" in data or data.get("progress")):
+            raise ValueError("invalid_outbox_horizon")
         title, progress = data.get("title", ""), data.get("progress", "")
         if not isinstance(title, str) or len(title) > 160 or not isinstance(progress, str) or len(progress) > 500:
             raise ValueError("invalid_outbox_metadata")
@@ -170,7 +179,8 @@ class OutboxDispatcher:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                        ON CONFLICT(instance_id, item_id) DO UPDATE SET due_ts=excluded.due_ts, rev=excluded.rev,
                            title=excluded.title, chunks_json=excluded.chunks_json, image_name=excluded.image_name,
-                           image_blob=excluded.image_blob, progress=excluded.progress, binding=excluded.binding""",
+                           image_blob=excluded.image_blob, progress=excluded.progress, binding=excluded.binding,
+                           retry_at=0, attempts=0""",
                     (ident, item, plan, due_key, due, rev, "", "@vault", None, None, "", now, binding),
                 )
             if old:
@@ -220,19 +230,38 @@ class OutboxDispatcher:
                     WHERE instance_id=? AND binding=? AND status='delivered' ORDER BY delivered_ts, item_id""",
                 (ident, binding),
             ).fetchall()
+            issues = [dict(row) for row in conn.execute(
+                """SELECT item_id,plan_id,due_key,status FROM tenant_outbox
+                   WHERE instance_id=? AND binding=? AND status IN ('uncertain','unbound')""", (ident, binding))]
         receipts = []
         for row in rows:
             payload = self._payload(row)
             if payload is not None:
                 meta = {field: row[field] for field in ("item_id", "plan_id", "due_key", "delivered_ts")}
                 receipts.append({**meta, "progress": payload["progress"]})
-        return {"receipts": receipts}
+        # Older desktops consume only receipts. A failure can never advance progress.
+        return {"receipts": receipts, "static_days": _STATIC_DAYS, **({"issues": issues} if issues else {})}
+
+    def health(self) -> dict:
+        """Recent aggregate only. No message bodies, task IDs, owners, or account information."""
+        result = {"queued": 0, "accepted": 0, "unconfirmed": 0}
+        with self._db() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tenant_outbox'").fetchone():
+                return result
+            for row in conn.execute(
+                "SELECT status, COUNT(*) AS count FROM tenant_outbox "
+                "WHERE status IN ('pending','sending') OR COALESCE(delivered_ts, due_ts)>=? GROUP BY status",
+                (time.time() - _DAY,),
+            ):
+                key = {"pending": "queued", "sending": "queued", "delivered": "accepted"}.get(row["status"], "unconfirmed")
+                result[key] += row["count"]
+        return result
 
     def _claim(self, now: float):
         with self._db(write=True) as conn:
             row = conn.execute(
-                "SELECT * FROM tenant_outbox WHERE status='pending' AND due_ts<=? ORDER BY due_ts, instance_id, item_id LIMIT 1",
-                (now,),
+                "SELECT * FROM tenant_outbox WHERE status='pending' AND due_ts<=? AND retry_at<=? "
+                "ORDER BY due_ts, instance_id, item_id LIMIT 1", (now, now),
             ).fetchone()
             if row is not None:
                 conn.execute("UPDATE tenant_outbox SET status='sending' WHERE instance_id=? AND item_id=?",
@@ -244,7 +273,7 @@ class OutboxDispatcher:
             tenant = self._binding(row["instance_id"])
             return tenant if tenant and not tenant.get("paused") and owner_binding(tenant) == row["binding"] else None
 
-        status = "uncertain"
+        status, retry_at = "uncertain", 0
         try:
             if (tenant := current_tenant()) is None:
                 status = "unbound"
@@ -253,16 +282,25 @@ class OutboxDispatcher:
                 if payload is None:
                     return
                 images = [(payload["image_name"], base64.b64decode(payload["image"]))] if payload["image"] else []
-                if push_delivery(self._wecom, tenant, payload["chunks"], images, check=current_tenant):
+                if push_delivery(self._wecom, tenant, payload["chunks"], images, check=current_tenant,
+                                 report_preflight=True):
                     status = "delivered"
                     vault, name = self._record(row)
                     vault.put(name, {"progress": payload["progress"]})
+        except TokenUnavailable:
+            # The first text never left the relay. Never replay a partial or ambiguous send.
+            attempt = row["attempts"]
+            if attempt < len(PRE_SEND_DELAYS):
+                retry_at = time.time() + PRE_SEND_DELAYS[attempt]
+                if retry_at < row["due_ts"] + 2 * 3600:
+                    status = "pending"
         finally:
             with self._db(write=True) as conn:
                 conn.execute(
-                    """UPDATE tenant_outbox SET status=?, delivered_ts=?, image_name=NULL, image_blob=NULL, chunks_json='@vault'
+                    """UPDATE tenant_outbox SET status=?, delivered_ts=?, retry_at=?, attempts=attempts+1,
+                       image_name=NULL, image_blob=NULL, chunks_json='@vault'
                        WHERE instance_id=? AND item_id=? AND status='sending'""",
-                    (status, time.time() if status == "delivered" else None, row["instance_id"], row["item_id"]),
+                    (status, time.time() if status == "delivered" else None, retry_at, row["instance_id"], row["item_id"]),
                 )
 
     def _run(self) -> None:
@@ -272,7 +310,8 @@ class OutboxDispatcher:
                     if self._closed:
                         return
                     with self._db() as conn:
-                        next_due = conn.execute("SELECT MIN(due_ts) FROM tenant_outbox WHERE status='pending'").fetchone()[0]
+                        next_due = conn.execute("SELECT MIN(MAX(due_ts, retry_at)) FROM tenant_outbox "
+                                                "WHERE status='pending'").fetchone()[0]
                     if next_due is None:
                         self._changed.wait()
                         continue

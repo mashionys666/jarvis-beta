@@ -25,7 +25,7 @@ _PATTERNS = {
             r"\b(?:to-?do|remind(?:er)?|alarm|timer|schedule|daily|weekly|defer|plan)s?\b"
         ),
         "memory_vault": (
-            r"记[个笔一]?账|开销|支出|备忘|上次[说聊提]|历史记录|回忆|整理记忆|记住|(?:上次|之前).{0,8}(?:聊|讲|学|记|说)|"
+            r"记[个笔一]?账|记一笔|账本|收支|开销|支出|进账|收入|报销|退款|分摊|垫付|花了|[0-9](?:块|元)|备忘|上次[说聊提]|历史记录|回忆|整理记忆|记住|(?:上次|之前).{0,8}(?:聊|讲|学|记|说)|"
             r"\b(?:memo|expense|ledger|remember|recall|history|memory)\b"
         ),
         "workspace_media": (

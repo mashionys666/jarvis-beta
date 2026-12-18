@@ -794,7 +794,8 @@ function renderMemoryTreeExtra(mt) {
     const status = count == null ? overviewText('state_on') : overviewText('memory_records', { count });
     return `<div class="d-row" style="padding:4px 0;"><span class="d-name">${esc(label)}</span><span class="tag blue">${esc(status)}</span></div>`;
   }).join('') : '';
-  box.innerHTML = `<div class="d-desc" id="memoryTreeSummary">${esc(summary)}</div>${details}`;
+  box.innerHTML = `<div class="d-desc" id="memoryTreeSummary">${esc(summary)}</div>${details}
+    <button class="chip-btn" type="button" onclick="openConfigCenter('ledger')">${esc(uiT('ledger.open'))} →</button>`;
 }
 
 function renderAgyQuota() {

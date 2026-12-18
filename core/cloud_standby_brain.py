@@ -113,14 +113,17 @@ def _clear_circuit():
 
 
 def get_cloud_brain_status(*, data_dir=None, env=None) -> dict:
-    preferred, channels, order = _configuration(_read_state(_state_path(data_dir)), env)
+    state = _read_state(_state_path(data_dir))
+    preferred, channels, order = _configuration(state, env)
+    enabled = state.get("standby_enabled", True) is True and bool(order)
     with _CIRCUIT_LOCK:
         now = time.monotonic()
         active = _active_order(order, now)
         cooldown = max(0, round(_CIRCUIT_OPEN_UNTIL.get("glm", 0.0) - now))
     return {
         "preferred": preferred,
-        "active_channel": active[0] if active else None,
+        "standby_enabled": enabled,
+        "active_channel": active[0] if enabled and active else None,
         "glm_configured": bool(channels["glm"].api_key),
         "deepseek_configured": bool(channels["deepseek"].api_key),
         "glm_model": channels["glm"].model,
@@ -128,6 +131,18 @@ def get_cloud_brain_status(*, data_dir=None, env=None) -> dict:
         "glm_circuit_cooldown_sec": cooldown,
         "fallback_order": order,
     }
+
+
+def set_standby_enabled(enabled: bool, *, data_dir=None, env=None) -> dict:
+    from core.identity import private_json_lock, write_private_json
+
+    path = _state_path(data_dir)
+    with private_json_lock(path):
+        state = _read_state(path)
+        if type(enabled) is not bool or (enabled and not _configuration(state, env)[2]):
+            raise ValueError("请先在主管服务器配置云端模型 API。")
+        write_private_json(path, {**state, "standby_enabled": enabled})
+    return get_cloud_brain_status(data_dir=data_dir, env=env)
 
 
 def set_cloud_brain_preference(target: str, *, data_dir=None, env=None) -> dict:
@@ -145,12 +160,14 @@ def set_cloud_brain_preference(target: str, *, data_dir=None, env=None) -> dict:
 
     path = _state_path(data_dir)
     with private_json_lock(path):
-        _, channels, _ = _configuration(_read_state(path), env)
+        previous = _read_state(path)
+        _, channels, _ = _configuration(previous, env)
         if not channels[channel].api_key:
             if channel == "glm":
                 raise ValueError("云端尚未配置 GLM 密钥（CLOUD_GLM_API_KEY）。")
             raise ValueError("云端尚未配置 DeepSeek 密钥（DOMESTIC_API_KEY）。")
         state = {
+            **previous,
             "preferred": channel,
             "glm_model": channels["glm"].model,
             "deepseek_model": channels["deepseek"].model,
@@ -229,7 +246,10 @@ def infer_cloud_brain(
     """Try standby providers with a conversation ending in the current user message."""
     with _CIRCUIT_LOCK:
         generation = _CIRCUIT_GENERATION
-        _, channels, order = _configuration(_read_state(_state_path(data_dir)), env)
+        state = _read_state(_state_path(data_dir))
+        if state.get("standby_enabled", True) is not True:
+            return None
+        _, channels, order = _configuration(state, env)
         candidates = _active_order(order, time.monotonic())
     if not candidates:
         return None
@@ -299,6 +319,9 @@ def parse_cloud_brain_command(text: str) -> tuple[str, str] | None:
 
 
 def format_cloud_brain_status(status: dict, *, sentinel_online: bool | None = None) -> str:
+    if status.get("standby_enabled") is False:
+        return ("桌面管家未连接，云端顶班节点已关闭代答。" if status["fallback_order"]
+                else "桌面管家未连接，云端顶班节点尚未配置 DeepSeek 或 GLM 的 API。")
     active = status["active_channel"] or status["preferred"]
     model = status[f"{active}_model"]
     order = status["fallback_order"]
@@ -319,6 +342,8 @@ def format_cloud_brain_status(status: dict, *, sentinel_online: bool | None = No
 
 def standby_switch_hint(*, high_mode, owner_title, agent_name, staged_count=0) -> str:
     status = get_cloud_brain_status()
+    if status.get("standby_enabled") is False:
+        return format_cloud_brain_status(status) + ("云端无 Claude / GPT / Gemini 账号通道。" if high_mode else "")
     channel = status["active_channel"] or status["preferred"]
     model = status[f"{channel}_model"]
     label = "DeepSeek" if channel == "deepseek" and model in (_DEEPSEEK_MODEL, FLASH) else _model_label(channel, model)
@@ -343,8 +368,11 @@ def answer_cloud_standby(
 
     result = infer_cloud_brain(messages, opener=opener, identify_engine=True)
     if result is None:
-        if not get_cloud_brain_status()["fallback_order"]:
-            return f"抱歉，{owner_title}，您的电脑当前未开机，且云端未配置备用推理密钥。", None
+        status = get_cloud_brain_status()
+        if not status["fallback_order"]:
+            return f"{owner_title}，桌面管家当前离线，云端未配置备用推理密钥。", None
+        if not status.get("standby_enabled", True):
+            return "桌面管家当前离线，云端代答已关闭。待本机上线后请再发一次。", None
         return f"{owner_title}，云端顶班模型暂时无法应答，请稍后重试。", None
     reply = _ESCALATION.sub("", result.text).strip()
     if not reply:

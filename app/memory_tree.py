@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import atexit
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -302,15 +303,26 @@ def _extract_residual_keywords(
     return list(dict.fromkeys(keywords))
 
 
+def money_cents(value) -> int:
+    """Allow only amounts that round-trip through the legacy SQLite REAL column."""
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,10}(?:[.][0-9]{1,2})?", text):
+        raise ValueError("金额应为正数，最多两位小数。")
+    cents = int(Decimal(text) * 100)
+    if cents <= 0:
+        raise ValueError("金额须大于零。")
+    return cents
+
+
 def _sum_money(items: list[dict[str, Any]], direction: str) -> dict[str, float]:
-    out: dict[str, float] = {}
+    out: dict[str, int] = {}
     for it in items:
         amt = it.get("amount")
         if amt is None or it.get("direction") != direction:
             continue
         cur = normalize_currency(it.get("currency"))
-        out[cur] = out.get(cur, 0.0) + float(amt)
-    return out
+        out[cur] = out.get(cur, 0) + int(round(Decimal(str(amt)) * 100))
+    return {key: value / 100 for key, value in out.items()}
 
 
 def _sorted_currencies(*maps: dict[str, float]) -> list[str]:
@@ -573,8 +585,8 @@ class MemoryTreeEngine:
             SELECT
                 year_month,
                 COUNT(*) AS cnt,
-                COALESCE(SUM(CASE WHEN direction = 'expense' AND amount IS NOT NULL AND currency = 'CNY' THEN amount ELSE 0 END), 0.0) AS exp,
-                COALESCE(SUM(CASE WHEN direction = 'income' AND amount IS NOT NULL AND currency = 'CNY' THEN amount ELSE 0 END), 0.0) AS inc,
+                SUM(CASE WHEN direction = 'expense' AND currency = 'CNY' THEN ROUND(amount * 100) ELSE 0 END) / 100.0 AS exp,
+                SUM(CASE WHEN direction = 'income' AND currency = 'CNY' THEN ROUND(amount * 100) ELSE 0 END) / 100.0 AS inc,
                 SUM(CASE WHEN amount IS NOT NULL THEN 1 ELSE 0 END) AS money_cnt
             FROM drawer_entries
             WHERE drawer = ?
@@ -615,7 +627,7 @@ class MemoryTreeEngine:
         if has_money:
             net = cur_inc - cur_exp
             net_s = f"+¥{net:.2f}" if net >= 0 else f"-¥{abs(net):.2f}"
-            lines.append(f"- 本月 {cur_cnt} 笔 | 支出 ¥{cur_exp:.2f} | 收入 ¥{cur_inc:.2f} | 净额 {net_s}")
+            lines.append(f"- 本月 {cur_cnt} 笔 | 人民币支出 ¥{cur_exp:.2f} | 收入 ¥{cur_inc:.2f} | 净额 {net_s}")
         else:
             lines.append(f"- 本月新增 {cur_cnt} 条（明细见 `{cur_ym}.md`）")
 
@@ -626,7 +638,7 @@ class MemoryTreeEngine:
                 one_line = one_line[:73] + "..."
             lines.append(f"- [{rr['event_date']}] {one_line}")
 
-        lines.extend(["", "## 月度折叠总账"])
+        lines.extend(["", "## 月度折叠总账（金额仅人民币，外币见当月归档）" if has_money else "## 月度折叠总账"])
         max_month_lines = 10
         shown_months = month_rows[:max_month_lines]
         older_months = month_rows[max_month_lines:]
@@ -702,6 +714,7 @@ class MemoryTreeEngine:
         tags: str = "",
         reference_date: date | datetime | str | None = None,
         currency: str | None = None,
+        features=None,
     ) -> dict[str, Any]:
         """写入一条抽屉记录，自动解析中英文相对日期与多币种记账金额，同步落盘 SQLite + 月度归档 + 折叠摘要。"""
         norm_drawer = normalize_drawer_name(drawer)
@@ -731,7 +744,8 @@ class MemoryTreeEngine:
                 final_dir = "note"
             else:
                 final_dir = "expense"
-            amt_val = round(abs(float(amt_str.lstrip("+＋-－"))), 2)
+            unsigned = amt_str[1:] if amt_str.startswith(("+", "＋", "-", "－")) else amt_str
+            amt_val = money_cents(unsigned) / 100 if norm_drawer == "ledger" else round(abs(float(unsigned)), 2)
             if not final_cur:
                 final_cur = _detect_currency_any(clean_content) or "CNY"
         elif norm_drawer == "ledger":
@@ -752,13 +766,24 @@ class MemoryTreeEngine:
         else:
             final_dir = "note"
 
+        if norm_drawer == "ledger":
+            if currency and not normalize_currency(currency, default=""):
+                raise ValueError("请选择 CNY、USD 或 GBP。")
+            if final_dir == "note" or amt_val is None:
+                raise ValueError("没有确认金额和收支方向，未入账。")
+            money_cents(amt_val)
         final_cur = final_cur or "CNY"
         clean_cat = redact_secrets((category or "").strip())
         clean_tags = redact_secrets((tags or "").strip())
         uid = uuid.uuid4().hex[:12]
         now_ts = time.time()
 
-        with self._lock:
+        with self._lock, self._conn:
+            if norm_drawer == "ledger" and final_dir == "expense" and features:
+                from app.ledger_habits import classify
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                clean_cat = classify(self._conn, uid, final_cur, clean_cat, features)
             cur = self._conn.execute(
                 """
                 INSERT INTO drawer_entries (
@@ -791,7 +816,6 @@ class MemoryTreeEngine:
                 norm_drawer,
                 reference_date=reference_date,
             )
-            self._conn.commit()
 
         return {
             "ok": True,
@@ -1219,7 +1243,9 @@ class MemoryTreeEngine:
             inc = float(p["cur_month_income"] or 0.0)
             cur_cnt = int(p["cur_month_count"] or 0)
             rel_sum = p["summary_rel_path"] or f"memory/drawers/{dname}/SUMMARY.md"
-            if dname == "ledger" or exp > 0 or inc > 0:
+            if dname == "ledger":
+                stat = f"{cur_ym} 新增 {cur_cnt} 笔"
+            elif exp > 0 or inc > 0:
                 stat = f"{cur_ym} 支 ¥{exp:.2f} / 收 ¥{inc:.2f}"
             else:
                 stat = f"{cur_ym} 新增 {cur_cnt} 条"
@@ -1409,6 +1435,10 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--amount", default="", help="显式指定金额")
     p_rec.add_argument("--direction", default="expense", choices=["expense", "income", "note"], help="收支方向")
     p_rec.add_argument("--category", default="", help="可选分类")
+    p_rec.add_argument("--item", default="", help="消费主体原词")
+    p_rec.add_argument("--concept", default="", help="跨商户的消费类型")
+    p_rec.add_argument("--purpose", default="", help="已知的特定场景")
+    p_rec.add_argument("--suggested-category", default="", help="未指定分类时的建议")
     p_rec.add_argument("--tags", default="", help="可选标签")
     p_rec.add_argument("--currency", default="", help="可选币种 CNY/USD/GBP（默认从正文推断）")
     p_rec.add_argument("--json", action="store_true", help="输出 JSON")
@@ -1421,6 +1451,10 @@ def main(argv: list[str] | None = None) -> int:
     p_qry.add_argument("--end", default="", help="结束日期 YYYY-MM-DD")
     p_qry.add_argument("--limit", type=int, default=30, help="返回明细条数上限")
     p_qry.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_report = sub.add_parser("report", help="月度或年度收支汇总")
+    p_report.add_argument("period", help="YYYY-MM 或 YYYY")
+    p_report.add_argument("--json", action="store_true")
 
     p_cmp = sub.add_parser("compact", help="扫描全部抽屉并向上折叠刷新 SUMMARY.md 与根指针")
     p_cmp.add_argument("--json", action="store_true", help="输出 JSON")
@@ -1439,6 +1473,11 @@ def main(argv: list[str] | None = None) -> int:
     eng, ephemeral = _resolve_engine(db_path=db_arg, drawers_dir=dir_arg)
     try:
         if args.cmd == "record":
+            from app.ledger_habits import Features, noun
+            short = os.environ.get("JARVIS_LEDGER_SHORT_ITEM", "")
+            item = noun(short or args.item)
+            if not short and item not in args.content.casefold():
+                item = ""
             res = eng.record_entry(
                 args.drawer,
                 args.content,
@@ -1449,6 +1488,8 @@ def main(argv: list[str] | None = None) -> int:
                 tags=args.tags,
                 reference_date=ref_arg,
                 currency=args.currency or None,
+                features=Features(item, args.concept, args.purpose, bool(short),
+                                  suggested=redact_secrets(args.suggested_category)),
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False))
@@ -1474,6 +1515,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(res, ensure_ascii=False))
             else:
                 print(res["formatted"])
+            return 0
+
+        if args.cmd == "report":
+            from app.personal_ledger import describe, report
+            result = report(eng, args.period)
+            result.pop("entries")
+            result.update(unit="integer cents (100 = 1 major unit)", formatted=describe(result))
+            print(json.dumps(result, ensure_ascii=False) if args.json else result["formatted"])
             return 0
 
         if args.cmd == "compact":

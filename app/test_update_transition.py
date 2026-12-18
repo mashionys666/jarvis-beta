@@ -70,6 +70,45 @@ class TransitionTests(unittest.TestCase):
         return updater.apply_update(self.root, archive_bytes=archive, restart_hud=False,
                                     require_signed=True, protect_custom=True)
 
+    def test_missing_signature_bad_signature_and_changed_files_are_distinct(self):
+        raw = self.package()
+        for kind, hint in (("missing", "未找到更新包签名"), ("signature", "签名缺失或验证失败"),
+                           ("contents", "程序文件与签名清单不一致")):
+            with self.subTest(kind=kind):
+                changed = io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(changed, "w") as dst:
+                    for name in src.namelist():
+                        rel = name.split("/", 1)[1]
+                        if kind == "missing" and rel in integrity.RELEASE_FILES:
+                            continue
+                        data = src.read(name)
+                        if ((kind == "signature" and rel == integrity.SIG_FILENAME)
+                                or (kind == "contents" and rel == "app/main.py")):
+                            data += b"!"
+                        dst.writestr(name, data)
+                result = self.apply(changed.getvalue())
+                self.assertFalse(result["ok"])
+                self.assertIn(hint, result["error"])
+                self.assertEqual(self.snapshot(), self.before)
+                self.assertEqual(self.profile.read_bytes(), b"keep")
+
+    def test_first_run_recovery_does_not_install_the_temporary_copy(self):
+        from launchers import bootstrap
+        marker = self.base / "install-marker"
+        requirements = self.base / "requirements.txt"
+        requirements.write_text("", encoding="utf-8")
+        with patch.dict(os.environ, JARVIS_BOOTSTRAP_HEADLESS="1"), \
+                patch.object(bootstrap, "_MARKER", marker), patch.object(bootstrap, "_REQUIREMENTS", requirements), \
+                patch.object(bootstrap, "_run", return_value=unittest.mock.Mock(returncode=0)), \
+                patch.object(bootstrap, "_checked") as checked, patch.object(bootstrap, "_launch") as launch:
+            self.assertEqual(bootstrap.main("upgrade"), 0)
+            launch.assert_called_once_with(bootstrap._venv_python(bootstrap._VENV), "upgrade", first_run=True)
+            self.assertFalse(marker.exists())
+            self.assertFalse(any("--no-launch" in call.args for call in checked.call_args_list))
+            self.assertEqual(bootstrap.main("hud"), 0)
+            self.assertTrue(marker.exists())
+            self.assertEqual(sum("--no-launch" in call.args for call in checked.call_args_list), 1)
+
     def test_decline_older_signed_release_at_both_gates(self):
         self.raw = self.package("1.0.0")
         with patch.object(updater, "_download", side_effect=self.download):

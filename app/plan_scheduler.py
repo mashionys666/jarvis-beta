@@ -11,10 +11,10 @@ from threading import Event, Thread
 from time import sleep
 
 from core.bg_tasks import enqueue_bg_notification
-from core.cron_plans import collect_due_plans, update_plan_progress
+from core.cron_plans import collect_due_plans
 from core.i18n import get_lang, t
 from core.paths import get_data_dir
-from core.schedule import outbox_sync
+from core.schedule import delivery as attempts, fresh, outbox_sync
 from core.schedule.special_dates_delivery import format_special_dates_alerts
 from core.special_dates import collect_due_alerts
 from core.tenant_media import trim_message
@@ -82,6 +82,9 @@ def prepare_plan_delivery(
     from core.render.diagram_png import extract_visual_blocks
     from core.render.wechat_fmt import render_wechat_delivery
 
+    if plan["mode"] == "fresh_digest":
+        # Never prepare tomorrow's news or treat a filter as a reminder body.
+        return None
     if plan["mode"] == "agent_prompt":
         if not is_skill_lit("core.brain"):
             return None
@@ -114,12 +117,86 @@ def tick_special_dates_local(now: datetime, *, data_dir: Path | None = None) -> 
         send_wechat(t("special_dates.heading", data_dir=base), body)
 
 
+def _deliver_plan(plan, orchestrator, should_stop, base, now):
+    from scripts.notify_wechat import scheduled_destination, send_wechat, send_wechat_delivery
+
+    result, progress, cached = "generation_failed", "", plan["_cached"]
+    try:
+        if cached:
+            if cached.get("destination") != scheduled_destination():
+                result = "destination_changed"
+                return
+            chunk, progress = cached["chunk"], cached["progress"]
+        elif plan["mode"] == "fresh_digest":
+            try:
+                chunk = fresh.collect(plan, now)
+            except fresh.SourceUnavailable:
+                result = "source_unavailable"
+                return
+            cached = {"chunk": chunk, "progress": "", "checked_at": now.timestamp(),
+                      "destination": scheduled_destination()}
+        else:
+            prepared = prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
+            if not prepared or should_stop():
+                return
+            progress = prepared.progress
+            if len(prepared.chunks) == 1 and not prepared.images:
+                chunk = prepared.chunks[0]
+                cached = {"chunk": chunk, "progress": progress, "destination": scheduled_destination()}
+        # Do not deliver an old draft after the user has deferred or edited a plan.
+        current = next((p for p in collect_due_plans(now, base) if p["id"] == plan["id"]), None)
+        if should_stop() or not current or current.get("updated_at") != plan.get("updated_at"):
+            result = "superseded"
+            return
+        if plan["mode"] == "agent_prompt" and not plan["_cached"]:
+            enqueue_bg_notification(prepared.body, data_dir=base, raw_markdown=prepared.raw_markdown,
+                                    images=prepared.images)
+        if plan["mode"] == "fresh_digest" and not plan["_cached"]:
+            enqueue_bg_notification(f"{plan['title']}\n\n{chunk}", data_dir=base)
+        result = "unknown"
+        if cached:
+            result = attempts.send_once(send_wechat, plan["title"], chunk)
+        else:
+            # An incomplete multipart delivery may have sent earlier parts already.
+            ok, _ = send_wechat_delivery(prepared.title, prepared.chunks_with_title(), prepared.images)
+            if ok is True:
+                result = "accepted"
+    finally:
+        outcome = outbox_sync.finish_local_occurrence(plan, result, now, base, progress=progress, cached=cached)
+        if outcome:
+            status, count = outcome
+            hint = {
+                "unknown": "微信回执不完整，可能已收到部分内容。为避免重复，本次不自动重发。",
+                "rejected": "微信未接收。请在总览检查个人微信通道或「身份与互联」中的微信桥接。",
+                "generation_failed": "本期内容未生成，未向微信发送。请检查模型登录状态。",
+                "source_unavailable": "无法核实来源或发布时间，本期未推送旧资料。下期会重新查阅。",
+                "destination_changed": "微信通道已变更，已停止补发旧内容。",
+            }.get(status)
+            if status == "retry" and count == 1:
+                hint = ("暂时无法查新，本机稍后重试。" if result == "source_unavailable"
+                        else "微信暂未接收，本机会在今天自动重试。")
+            if hint:
+                enqueue_bg_notification(f"{plan['title']} · {hint}", data_dir=base)
+
+
+def _ledger_tick(base, now):
+    # At most one indexed check per hour. No thread or new polling interval.
+    import sqlite3
+    from app.personal_ledger import notify_due
+    key = (base, now.date(), now.hour)
+    if getattr(_ledger_tick, "checked", None) != key:
+        try:
+            notify_due(base, now)
+            _ledger_tick.checked = key
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            _LOG.warning("Ledger report check deferred")
+
+
 def tick_local_plans(
     orchestrator, should_stop, *, now: datetime | None = None, data_dir: Path | None = None, outbox_client=None,
     lane: str = "both",
 ) -> None:
     from core.state_sync import tick_primary_state_sync
-    from scripts.notify_wechat import send_wechat, send_wechat_delivery
     from scripts.remind_ctl import tick_due_reminders
 
     def idle() -> bool:
@@ -135,6 +212,7 @@ def tick_local_plans(
             tick_due_reminders(now=now, notify=True)
         except (OSError, RuntimeError, ValueError):
             _LOG.warning("Local reminder tick failed", exc_info=True)
+        _ledger_tick(base, now)
         try:
             tick_special_dates_local(now, data_dir=base)
         except (OSError, RuntimeError, ValueError):
@@ -152,7 +230,10 @@ def tick_local_plans(
         if should_stop():
             return
         needs_model = due["mode"] == "agent_prompt"
-        if needs_model:
+        if due["mode"] == "fresh_digest":
+            if lane == "clock":
+                continue
+        elif needs_model:
             if lane == "clock" or not idle() or not is_skill_lit("core.brain"):
                 continue
         elif lane == "model":
@@ -161,20 +242,10 @@ def tick_local_plans(
         if plan is None:
             continue
         try:
-            delivery = prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
-            if delivery is None:
-                continue
-            if plan["mode"] == "agent_prompt":
-                update_plan_progress(plan["id"], delivery.progress, data_dir=base, scheduled=True)
-                enqueue_bg_notification(delivery.body, data_dir=base, raw_markdown=delivery.raw_markdown,
-                                        images=delivery.images)
-            if len(delivery.chunks) == 1 and not delivery.images:
-                send_wechat(delivery.title, delivery.chunks[0])
-            else:
-                send_wechat_delivery(delivery.title, delivery.chunks_with_title(), delivery.images)
+            _deliver_plan(plan, orchestrator, should_stop, base, now)
         except (OSError, RuntimeError, ValueError):
             _LOG.warning("Local plan %s failed", plan["id"], exc_info=True)
-    if lane != "clock" and idle():
+    if lane != "clock" and not should_stop():
         outbox_sync.prebake_upcoming_plans(orchestrator, should_stop, data_dir=base, now=now, client=outbox_client,
                                           idle=idle)
 

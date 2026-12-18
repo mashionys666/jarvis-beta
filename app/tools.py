@@ -25,6 +25,7 @@ if str(_ROOT) not in sys.path:
 
 from core import proc as jarvis_proc
 from core.cron_plans import MODES as PLAN_MODES, SCHEDULE_PATTERN
+from core.schedule.fresh import FEEDS
 from core.identity import list_peers
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.paths import find_python_cli, get_data_dir, require_plain_path  # noqa: E402
@@ -47,7 +48,8 @@ class AtomicTool:
 
 
 _PLAN_PURPOSE = "长期周期计划与每日动态生成调度（如：每天8点循序渐进讲一个硬件案例、元旦起每天9点提醒背单词、每天13:30生成六级长难句训练，支持设起始日期 start_date、记录阶段进度 progress，以及用户没学会/忙碌时 defer 顺延一天）。凡遇用户制定每日/每周定时提醒或动态生成学习/工作计划，必须调用本工具落盘！"
-_PLAN_PURPOSE_EN = "Schedule daily or weekly study, work and reminders, with a future start_date, current progress and deferral. Call this tool whenever the user schedules a recurring reminder or a plan that generates fresh content."
+_PLAN_PURPOSE += " 需要查新时用 fresh_digest，source 选匹配的公开源，prompt 为本地筛选词（| 表示或，* 表示全部）。set-source 可按用户要求转换旧计划。仅本机上线后查最近24小时的标题与原文链接。agent_prompt 不能联网查新。"
+_PLAN_PURPOSE_EN = "Schedule recurring reminders and lessons, with progress and deferral. Use fresh_digest for dated headlines and links on the desktop only, with source and prompt (keywords separated by | or * for all). Use set-source to convert an existing plan on request. agent_prompt has no web access."
 
 
 _SPECIAL_DATES_PURPOSE = "记录和管理公历或农历生日、纪念日、忌日与节日。确认某个日期后，本次停催，下一年恢复。"
@@ -137,7 +139,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     AtomicTool(
         name="plan_schedule",
         purpose=_PLAN_PURPOSE,
-        command='py -3 scripts/plan_ctl.py [add --title "<标题>" --schedule daily@08:00 --mode <agent_prompt|static_remind> --prompt "<内容>" [--start-date YYYY-MM-DD] [--progress "<进度>"] | list | defer --target "<ID或标题>" [--days 1] | pause/resume/remove --target "<ID或标题>" | update-progress --target "<ID或标题>" --progress "<进度>"]',
+        command='py -3 scripts/plan_ctl.py [add --title "<标题>" --schedule daily@08:00 --mode <agent_prompt|static_remind|fresh_digest> --prompt "<内容>" [--source ID] [--start-date YYYY-MM-DD] [--progress "<进度>"] | set-source --target ID --source ID --prompt "<筛选词>" | list | defer --target ID [--days 1] | pause/resume/remove --target ID | update-progress --target ID --progress "<进度>"] Sources: ' + ", ".join(FEEDS),
         tier="L1",
     ),
     AtomicTool(
@@ -169,7 +171,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     AtomicTool(
         name="memory_drawer",
         purpose="动态抽屉记忆（记账/开销/随手备忘/灵感想法）：凡遇老板说“记笔账/记个开销/记个随手备忘”或问“前天我的账/本月开销/上次备忘”，优先调用本工具按自然日期落盘或循迹检索，零占用聊天上下文",
-        command='py -3 -m app.memory_tree [record -d <ledger|notes|ideas|自定义抽屉> "<含日期与金额的自然原话>" [--direction expense|income|note] | query "<如：前天我的账 / 本月开销 / 关键词>" [-d <抽屉>]]',
+        command='py -3 -m app.memory_tree [record -d <ledger|notes|ideas|自定义抽屉> "<含日期与金额的自然原话>" [--direction expense|income|note] [--amount <单笔实际金额> --currency CNY|USD|GBP --item <主体原词> --concept <品牌无关的英文品类> --purpose <明确用途> --suggested-category <建议分类> | --category <用户指定分类>] | report <YYYY-MM|YYYY> | query "<如：前天我的账 / 本月开销 / 关键词>" [-d <抽屉>]]',
     ),
     AtomicTool(
         name="session_ctl",
@@ -452,9 +454,10 @@ TOOL_SPECS = {
         (_PLAN_PURPOSE, _PLAN_PURPOSE_EN),
         {"add": ("title", "schedule", "mode", "prompt"), "list": (), "defer": ("target",),
          "pause": ("target",), "resume": ("target",), "remove": ("target",),
-         "update-progress": ("target", "progress")},
+         "update-progress": ("target", "progress"), "set-source": ("target", "source", "prompt")},
         {"title": _text("Plan title.", limit=200), "schedule": _text("Local cadence, such as daily@08:00.", pattern=SCHEDULE_PATTERN),
-         "mode": _enum("Generate fresh content or send a fixed reminder.", *PLAN_MODES),
+         "mode": _enum("Scheduled lesson, fixed text, or dated public headlines.", *PLAN_MODES),
+         "source": _enum("Public feed required for fresh_digest. " + ", ".join(k+"="+v[0] for k,v in FEEDS.items()), *FEEDS),
          "prompt": _text("Instruction or fixed reminder.", limit=4000), "start_date": _DATE,
          "target": _KEYWORD, "progress": _text("Current stage and context for the next installment.", limit=500),
          "days": _int("Days to defer. Defaults to one.", 1, 3650)},
@@ -481,9 +484,19 @@ TOOL_SPECS = {
     "memory_drawer": ToolSpec(
         "app/memory_tree.py",
         ("记忆抽屉", "Memory drawers"),
-        ("记录收支、备注、灵感，或按日期和关键词查询。", "Record ledger entries, notes or ideas, or query by date and keyword."),
-        {"record": ("text",), "query": ("query",), "list": ()},
-        {"text": _text("Natural-language entry, optionally including a date and amount."),
+        ("记录单笔实际收支、备忘或灵感。分摊或退款不明确时先核实。支持月度、年度汇总及检索。", "Record ledger entries, notes or ideas, or query by date and keyword."),
+        {"record": ("text",), "query": ("query",), "list": (), "report": ("period",)},
+        {"text": _text("One entry. For ledger use the settled personal share. Clarify unresolved splits, transfers and refunds before recording."),
+         "amount": _text("Confirmed positive amount for ONE entry as a decimal string.", limit=13,
+                         pattern=r"^[0-9]{1,10}(?:[.][0-9]{1,2})?$"),
+         "category": _text("Only a category explicitly requested for this purchase. Overrides defaults.", limit=32),
+         "suggested_category": _text("Fallback expense category if the user did not specify one.", limit=32),
+         "item": _text("Literal merchant or item from the request, also included in text.", limit=32),
+         "concept": _text("Reusable product/service type in English snake_case, independent of brand and language.", limit=32),
+         "purpose": _text("Distinct stated use in English snake_case, e.g. client_meeting. Omit when unknown.", limit=32),
+         "currency": _enum("Currency of this entry.", "CNY", "USD", "GBP"),
+         "period": _text("Aggregate ledger locally for YYYY or YYYY-MM.", limit=7,
+                         pattern=r"^20[0-9]{2}(?:-(?:0[1-9]|1[0-2]))?$"),
          "query": _text("Natural-language lookup, for example this month's expenses."),
          "drawer": _DRAWER, "direction": _enum("Ledger direction.", "expense", "income", "note"),
          "date": _DATE, "start": _DATE, "end": _DATE, "limit": _int("Maximum returned entries.", 1, 50)},
@@ -591,9 +604,10 @@ _OPTIONAL_FIELDS = {
     ("special_dates", "upcoming"): ("days",),
     ("special_dates", "mute_holiday"): ("muted",),
     ("special_dates", "set_prefs"): ("builtins_enabled", "couple_holidays"),
-    ("plan_schedule", "add"): ("start_date", "progress"),
+    ("plan_schedule", "add"): ("start_date", "progress", "source"),
     ("plan_schedule", "defer"): ("days",),
-    ("memory_drawer", "record"): ("drawer", "direction", "date"),
+    ("memory_drawer", "record"): ("drawer", "direction", "date", "amount", "category", "currency",
+                                  "item", "concept", "purpose", "suggested_category"),
     ("memory_drawer", "query"): ("drawer", "start", "end", "limit"),
     ("memory_recall", "query"): ("limit",),
     ("pc_control", "top-procs"): ("limit",),
@@ -614,7 +628,7 @@ _OPTIONAL_FIELDS = {
 
 _READ_ACTIONS = {
     ("local_workspace", "list"), ("local_workspace", "read"), ("local_workspace", "grep"),
-    ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"),
+    ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"), ("memory_drawer", "report"),
     ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
     ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
     ("special_dates", "list"), ("special_dates", "upcoming"), ("cloud_standby_ctl", "status"),
@@ -715,8 +729,10 @@ def _available_tools(data_dir: Path | str | None = None) -> set[str]:
     return exposed
 
 
-def _api_tool_names(data_dir: Path | str | None = None) -> set[str]:
-    return (TOOL_SPECS.keys() & (BASE_LOCAL_TOOLS | _available_tools(data_dir))) - _disabled_tools(data_dir)
+def _api_tool_names(data_dir: Path | str | None = None, *, base_only: bool = False) -> set[str]:
+    # Local shortcuts need the same disable list, without probing optional integrations.
+    exposed = BASE_LOCAL_TOOLS if base_only else BASE_LOCAL_TOOLS | _available_tools(data_dir)
+    return (TOOL_SPECS.keys() & exposed) - _disabled_tools(data_dir)
 
 
 def _paired_peer_aliases(data_dir: Path | str | None = None) -> tuple[str, ...]:
@@ -913,7 +929,7 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
     if name == "plan_schedule":
         for path in ("memory/cron_plans.json", "memory/cron_plans.lock"):
             _data_path(base, path)
-        fields = ("title", "schedule", "mode", "prompt", "start_date", "progress", "target", "days")
+        fields = ("title", "schedule", "mode", "prompt", "start_date", "progress", "target", "days", "source")
         return [action, *_options(args, fields)], ()
     if name == "peer_send":
         return [action, *_options(args, ("target", "text"))], ()
@@ -933,8 +949,16 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
             _data_path(base, "memory/" + leaf)
         if action == "list":
             return ["drawers", "--json"], ()
+        if action == "report":
+            return ["report", args["period"], "--json"], ()
         if action == "record":
-            return [action, "--json", *_options(args, ("drawer", "direction", "date")), "--", args["text"]], ()
+            if "amount" in args or "currency" in args:
+                from app.memory_tree import normalize_drawer_name
+                if normalize_drawer_name(args.get("drawer", "")) != "ledger":
+                    raise ValueError("金额只用于收支账本。")
+            fields = ("drawer", "direction", "date", "amount", "category", "currency",
+                      "item", "concept", "purpose", "suggested_category")
+            return [action, "--json", *_options(args, fields), "--", args["text"]], ()
         return [action, "--json", *_options(args, ("drawer", "start", "end", "limit")), "--", args["query"]], ()
     if name == "memory_recall":
         for folder in ("memory/vault", "memory/drawers", "logs/blackbox"):
@@ -1208,6 +1232,9 @@ def execute_structured_tool(
             env.update(JARVIS_DATA_DIR=str(base), JARVIS_AUTO_BOOTSTRAP="0", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
             if todo_token and (name, action) == ("todo_manage", "add"):
                 env["JARVIS_LOCAL_TODO_RECEIPT"] = todo_token
+            if (name, action) == ("memory_drawer", "record"):
+                from app.ledger_chat import bind_observation
+                bind_observation(args, user_text, env)
             argv, files = _tool_argv(name, action, args, base, env)
             needs_confirmation = (name, action) in _CONFIRM_ACTIONS and (
                 name != "timer_remind" or args.get("cloud") is True

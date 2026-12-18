@@ -77,6 +77,8 @@ class LeaseAndStateTests(unittest.TestCase):
         self.enterContext(mock.patch.object(cloud_peer_wecom, "_daemon", side_effect=lambda fn, *args: fn(*args)))
         self.enterContext(mock.patch.object(cloud_peer_hub.PeerHub, "_maintain"))
         self.wecom = mock.Mock()
+        self.wecom.push.return_value = True
+        self.wecom.push_image_only.return_value = True
         self.offline = mock.Mock(return_value="offline result")
         primary = ensure_agent_identity(self.base / "founder")
         self.hub = cloud_peer_hub.PeerHub(
@@ -113,9 +115,16 @@ class LeaseAndStateTests(unittest.TestCase):
             client.post(route, payload)
         self.assertEqual((caught.exception.status, str(caught.exception)), (status, error))
 
+    def test_group_only_poll_neither_takes_personal_messages_nor_delays_standby(self):
+        self.member.poll(False)
+        task_id = self._enqueue()
+        self.assertEqual(self.hub._owners.pending[task_id]["deadline"], self.now + 5)
+        self.assertEqual(self.member.poll(False)["tasks"], [])
+        self.assertEqual(self.member.poll(True)["tasks"][0]["task_id"], task_id)
+
     def test_stale_desktop_uses_five_second_grace_and_bounds_the_queue(self):
         instance = self.tenant["instance_id"]
-        self.hub._presence[instance] = {"poll_ended_ts": self.now - 26}
+        self.hub._wechat_presence[instance] = {"poll_ended_ts": self.now - 26}
         task_id = self._enqueue()
         start = self.now
         self.assertEqual(self.hub._owners.pending[task_id]["deadline"], start + 5)

@@ -18,25 +18,29 @@ from core.identity import (
 )
 from core.peer_crypto import seal_for_relay, tenant_credentials_aad, tenant_self_offline_aad
 from core.peer_protocol import tenant_slot_for_instance, valid_tenant_slot
-from core.peer_settings import get_relay_settings, normalize_relay_url, save_relay_settings
+from core.peer_settings import get_relay_settings, host_handoff_enabled, normalize_relay_url, save_relay_settings, set_host_handoff
 from scripts.cockpit_vault_api import VAULT_ROUTE, vault_request
 
 _SLOTS_LIST = "/api/identity/slots/list"
 _RELAY_PIN = "/api/identity/relay-pin"
 _SLOTS_POLICY = "/api/identity/slots/policy"
+_HOST_STANDBY = "/api/identity/slots/standby"
+_HOST_HANDOFF = "/api/identity/slots/handoff"
 _SELF_OFFLINE_STATUS = "/api/identity/self-offline/status"
 _SELF_OFFLINE_SAVE = "/api/identity/self-offline/save"
 _RELAY_SLOTS = "/api/diplomat/admin/slots"
 _RELAY_SELF_OFFLINE = "/api/tenant/self-offline"
 _OFFLINE_FIELDS = ("offline_api_key", "offline_base_url", "offline_model")
 _OFFLINE_STATUS_FIELDS = ("slot", "paused", "daily_offline_limit", "shared_offline", "has_offline_api_key",
+                          "standby_ready", "standby_enabled", "desktop_online", "group_kind", "role",
                           "offline_base_url", "offline_model")
 
 _TENANT_ROUTES = {"/api/identity/tenant/" + action for action in ("prepare", "upsert", "test-push")}
 _ROUTES = {
     ("POST", _RELAY_PIN),
+    ("POST", _HOST_HANDOFF),
     ("POST", VAULT_ROUTE),
-    *(("POST", path) for path in (_SLOTS_LIST, _SLOTS_POLICY, _SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE)),
+    *(("POST", path) for path in (_SLOTS_LIST, _SLOTS_POLICY, _HOST_STANDBY, _SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE)),
     *(("POST", path) for path in _TENANT_ROUTES),
     ("POST", "/api/identity/peer/ping"),
     ("GET", "/api/identity/state"), ("POST", "/api/identity"), ("POST", "/api/identity/save"), ("POST", "/api/identity/peer/remove"),
@@ -148,6 +152,27 @@ def _tenant_wizard(path: str, body: dict, data_dir, env_path) -> dict:
 
 
 def _slots(path: str, body: dict, data_dir, env_path) -> dict:
+    if path == _HOST_HANDOFF:
+        if set(body) != {"enabled", "url"} or type(body["enabled"]) is not bool:
+            raise ValueError("Invalid handoff switch")
+        client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+        if client.url != body["url"]:
+            raise ValueError("中继已变更，请刷新页面。")
+        if body["enabled"]:
+            from core.state_sync import _local_only
+            if _local_only(data_dir):
+                raise ValueError("本机已禁止云端同步。")
+            if client.post(_RELAY_SLOTS, {"action": "list"}, timeout=10).get("caller_role") != "founder":
+                raise ValueError("仅主管可配置主应用托管。")
+            client.post("/api/tenant/outbox/receipts", {}, timeout=10)
+        set_host_handoff(data_dir, client.url, body["enabled"], env_path=env_path)
+        return {"handoff": body["enabled"]}
+    if path == _HOST_STANDBY:
+        if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+            raise ValueError("Invalid standby switch")
+        client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+        result = client.post("/api/diplomat/primary/cloud-brain", {"action": "toggle", **body}, timeout=10)
+        return {"standby_enabled": result["standby_enabled"]}
     if path == _SLOTS_LIST:
         hidden = {"is_host": False, "slots": []}
         if not get_relay_settings(data_dir, env_path=env_path)[0]:
@@ -159,9 +184,22 @@ def _slots(path: str, body: dict, data_dir, env_path) -> dict:
             if exc.status == 403:
                 return hidden
             raise
-        return {"is_host": True, "slots": result.get("slots", [])} if result.get("caller_role") == "founder" else hidden
+        health = {}
+        if result.get("group_kind") == "development" and isinstance(result.get("health"), dict):
+            counts = {k: result["health"].get(k) for k in ("queued", "accepted", "unconfirmed")}
+            if all(type(v) is int and v >= 0 for v in counts.values()):
+                health["health"] = counts
+        if result.get("caller_role") == "codev" and health:
+            return {**hidden, **health}
+        if result.get("caller_role") != "founder":
+            return hidden
+        from core.theme import is_creator_active
+        extra = ("standby_enabled", "standby_ready", "sharing_ready", "group_kind")
+        return {"is_host": True, "creator": is_creator_active(), **health, "slots": result.get("slots", []),
+                "handoff": host_handoff_enabled(data_dir, client.url),
+                **{k: result[k] for k in extra if k in result}}
 
-    if (body.keys() - {"slot", "paused", "daily_offline_limit", "shared_offline", "binding_id"}
+    if (body.keys() - {"slot", "paused", "daily_offline_limit", "shared_offline", "binding_id", "role"}
             or not valid_tenant_slot(body.get("slot"))):
         raise ValueError("Invalid slot policy")
     if "binding_id" in body and not re.fullmatch("[0-9a-f]{32}", str(body["binding_id"])):
@@ -177,6 +215,11 @@ def _slots(path: str, body: dict, data_dir, env_path) -> dict:
     if bool(body.get("daily_offline_limit")) != (body.get("shared_offline") is True):
         raise ValueError("Positive quota requires explicit sharing")
     client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
+    if "role" in body:
+        if set(body) != {"slot", "role", "binding_id"} or body["role"] not in ("codev", "member"):
+            raise ValueError("Invalid collaboration role")
+        if client.post(_RELAY_SLOTS, {"action": "list"}, timeout=10).get("group_kind") != "development":
+            raise ValueError("仅开发组支持共享汇总。")
     return client.post(_RELAY_SLOTS, {"action": "set_policy", **body}, timeout=10)
 
 
@@ -191,6 +234,8 @@ def _self_offline(path: str, body: dict, data_dir, env_path) -> dict:
             raise
         if "relay_box_pubkey_hex" in result:
             client.pin_box_key(result["relay_box_pubkey_hex"])
+    elif body.keys() == {"enabled"} and type(body["enabled"]) is bool:
+        result = client.post(_RELAY_SELF_OFFLINE, {"action": "toggle", **body}, timeout=10)
     elif body.get("clear") is True and body.keys() == {"clear"}:
         result = client.post(_RELAY_SELF_OFFLINE, {"action": "clear"}, timeout=10)
     else:
@@ -263,7 +308,7 @@ def handle_identity_api(request, path: str) -> bool:
     try:
         if method == "GET":
             result = {"state": identity_state(data_dir, env_path=env_path)}
-        elif path in (_SLOTS_LIST, _SLOTS_POLICY):
+        elif path in (_SLOTS_LIST, _SLOTS_POLICY, _HOST_STANDBY, _HOST_HANDOFF):
             result = _slots(path, body, data_dir, env_path)
         elif path in (_SELF_OFFLINE_STATUS, _SELF_OFFLINE_SAVE):
             result = _self_offline(path, body, data_dir, env_path)

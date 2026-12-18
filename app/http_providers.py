@@ -1105,6 +1105,8 @@ def test_provider_connectivity(
                     continue
                 parts = s.split("\t")
                 models.append(parts[-1].strip() if len(parts) >= 2 else s)
+            if not models:
+                raise ValueError("未读取到模型目录")
             _bc.clear_agy_auth_breaker()
             return {
                 "ok": True,
@@ -1159,7 +1161,7 @@ def test_provider_connectivity(
                     pass
             elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
             models = c_info["models"]
-            detail = f"在线 · {status_txt or 'OAuth 已登录'} ({net_note} · 模型 {len(models)} 个)"
+            detail = f"已检查登录状态和网络路径 ({net_note}) · 未请求模型回答"
             return {
                 "ok": True,
                 "latency_ms": elapsed_ms,
@@ -1179,6 +1181,12 @@ def test_provider_connectivity(
                 "error": f"Codex 网络或认证检测异常：{exc}"[:220],
             }
 
+    from app.provider_center import check_draft
+    from core.api_catalog import remember_test
+    if isinstance(provider_spec, Mapping):
+        error = check_draft(provider_spec, spec, config_path, env_path)
+        if error:
+            return {"ok": False, "latency_ms": 0, "detail": "", "error": error}
     eff_model = (model or spec.get("model") or "").strip()
     api_key = str(spec.get("api_key") or "").strip()
     base_url = str(spec.get("base_url") or "").strip()
@@ -1204,7 +1212,7 @@ def test_provider_connectivity(
         # OpenAI 官方默认地址的 gpt-6.2-* / responses 专属模型优先兼容 Responses API
         if (
             pid == "watergate_openai"
-            and "api.openai.com" in base_url.lower()
+            and base_url.rstrip("/") in ("https://api.openai.com", "https://api.openai.com/v1")
             and ("6.2" in eff_model.lower() or "5." in eff_model.lower())
         ):
             from core.watergate import OpenAIResponsesTransport
@@ -1220,7 +1228,10 @@ def test_provider_connectivity(
                 timeout_sec=20.0,
             )
             ms = int(round(wg_res.latency_ms))
-            prev = (wg_res.text or "OK").strip()[:60]
+            prev = _bc.scrub_secret((wg_res.text or "").strip()[:60], api_key)
+            if not prev:
+                raise ValueError("接口未返回有效文本，请检查模型或额度。")
+            remember_test(spec, eff_model, True)
             return {
                 "ok": True,
                 "latency_ms": ms,
@@ -1243,7 +1254,10 @@ def test_provider_connectivity(
             timeout_sec=35.0,
         )
         ms = int(round(elapsed_ms))
-        prev = (reply or "OK").strip()[:60]
+        prev = _bc.scrub_secret((reply or "").strip()[:60], api_key)
+        if not prev:
+            raise ValueError("接口未返回有效文本，请检查模型或额度。")
+        remember_test(spec, eff_model, True)
         return {
             "ok": True,
             "latency_ms": ms,
@@ -1254,6 +1268,7 @@ def test_provider_connectivity(
         }
     except Exception as exc:
         ms = int(round((time.perf_counter() - t0) * 1000))
+        remember_test(spec, eff_model, False)
         clean_err = _bc.scrub_secret(str(exc), api_key)[:240]
         return {
             "ok": False,
@@ -1271,7 +1286,10 @@ def fetch_provider_models(
     config_path: Path | None = None,
     env_path: Path = ENV_FILE,
 ) -> dict[str, Any]:
-    """一键向目标 API 供应商请求 `/models` 自动发现可用模型 ID 列表。"""
+    """请求目录元数据，草稿与已保存渠道分开处理。"""
+    from app.provider_center import check_draft, refresh_saved
+    if isinstance(provider_spec, Mapping) and provider_spec.get("refresh_saved") is True:
+        return refresh_saved(provider_spec, config_path=config_path, env_path=env_path)
     import app.brain_config as _bc
 
     spec = _bc._resolve_api_credentials_for_spec(provider_spec, config_path=config_path, env_path=env_path)
@@ -1283,12 +1301,10 @@ def fetch_provider_models(
         st = _bc.inspect_codex_auth_status()
         return {"ok": True, "models": st["models"], "error": ""}
 
-    if isinstance(provider_spec, Mapping) and pid and _bc.is_masked_or_keep(provider_spec.get("api_key")):
-        # A draft with a different endpoint must not inherit the stored key.
-        saved = _bc._resolve_api_credentials_for_spec(pid, config_path=config_path, env_path=env_path)
-        if any(str(spec.get(k, "")).rstrip("/") != str(saved.get(k, "")).rstrip("/")
-               for k in ("base_url", "protocol")):
-            return {"ok": False, "models": [], "error": "更换接口后请重新输入密钥"}
+    if isinstance(provider_spec, Mapping):
+        error = check_draft(provider_spec, spec, config_path, env_path)
+        if error:
+            return {"ok": False, "models": [], "error": error}
     return query_model_list(spec)
 
 
@@ -1369,16 +1385,19 @@ def query_model_list(spec: Mapping[str, Any]) -> dict[str, Any]:
                                 models.append(mid)
             deduped = _safe_ids(name for name in models if api_key != name and (len(api_key) < 8 or api_key not in name))
             if not deduped:
-                return {"ok": False, "models": [], "error": "接口返回成功但未解析到模型列表，请手动添加模型名"}
+                return {"ok": False, "status": "empty", "models": [], "error": "接口返回成功但未解析到模型列表，请手动添加模型名"}
             return {"ok": True, "models": deduped, "error": ""}
         except urllib.error.HTTPError as he:
             try:
-                body = he.read().decode("utf-8", errors="replace")[:200]
+                body = he.read(4096).decode("utf-8", errors="replace")[:200]
             except Exception:
                 body = str(he)
-            return {"ok": False, "models": [], "error": _bc.scrub_secret(f"HTTP {he.code}: {body}", api_key)}
+            status = {401: "auth", 403: "forbidden", 404: "unsupported", 405: "unsupported", 429: "limited"}
+            return {"ok": False, "models": [], "status": status.get(he.code, "failed"),
+                    "error": _bc.scrub_secret(f"HTTP {he.code}: {body}", api_key)}
         except Exception as exc:
             last_err = exc
             continue
 
-    return {"ok": False, "models": [], "error": _bc.scrub_secret(f"拉取失败: {last_err}", api_key)}
+    return {"ok": False, "models": [], "status": "network" if isinstance(last_err, OSError) else "failed",
+            "error": _bc.scrub_secret(f"拉取失败: {last_err}", api_key)}
