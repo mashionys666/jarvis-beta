@@ -177,10 +177,10 @@ class Pipeline(TestCase):
         self.assertEqual(self.d.send.call_count, 3)
 
     def test_cli_correction_can_transfer_but_cannot_change_amount(self):
-        import subprocess
+        from core import proc as jarvis_proc
         import sys
         def enter(name, fallback):
-            data = subprocess.check_output([sys.executable,"-B","-X","utf8","-m","app.memory_tree",
+            data = jarvis_proc.check_output([sys.executable,"-B","-X","utf8","-m","app.memory_tree",
                 "--db-path",str(ledger.ledger_path(self.d.base)), "record", "-d","ledger",name,
                 "--item",name,"--concept","coffee_shop","--suggested-category",fallback,
                 "--amount","39.17","--json"],env=dict(os.environ,PYTHONUTF8="1"))

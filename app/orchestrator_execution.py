@@ -9,11 +9,20 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.api_evolve_editor import edit_worktree_via_api, has_configured_api_coding_brain
 from app.brain_config import inspect_agy_status, inspect_codex_auth_status
-from app.orchestrator_helpers import _ChannelState
+from app.doc_extract import AUDIO_EXTS
+from app.hud_attachments import (
+    cleanup_scoped_attachment_dir,
+    get_scoped_attachment_dir,
+    resolve_attach_root,
+    sha256_regular_file,
+    stage_attachments_for_scope,
+)
+from app.orchestrator_helpers import _ChannelState, channel_attach_scope_key
 from app.cli_stream import PREVIEW, ReplyPreview, preview_allowed
 from app.api_tool_loop import HTTP_STOP, TurnHandle
 from app.router import OrchestraBranch, RouteDecision, domestic_model_label
@@ -26,6 +35,91 @@ from core.orchestra import AgentTask
 from core.task_journal import save_task_checkpoint
 from app import desktop_actions
 from app.config import VALID_MODES
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAttachments:
+    scope_dir: Path | None
+    staged: tuple[Path, ...]
+    authorized_sources: tuple[Path, ...]
+    rejected: tuple[tuple[str, str], ...]
+    accepted_records: tuple[dict[str, object], ...] = ()
+
+
+def runner_allows_prose_preview(runner: object) -> bool:
+    """Allow progressive prose preview only on non-executing HTTP channels whose wire payload gates tools."""
+    import app.backends as _b
+
+    return isinstance(runner, (_b.DomesticOpenAIRunner, _b.CustomApiRunner))
+
+
+def _classify_attachment_error(exc: Exception) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "文件不存在或已移动"
+    if isinstance(exc, ValueError):
+        msg = str(exc).lower()
+        if "sensitive env" in msg or "env file" in msg:
+            return "受保护的环境文件"
+        return "不允许的链接或非常规文件"
+    return "暂存失败（无写权限或读写错误）"
+
+
+def _format_rejected_attachments_notice(rejected: Sequence[tuple[str, str]], *, all_failed: bool) -> str:
+    items = "；".join(f"{name}（{reason}）" for name, reason in rejected)
+    if all_failed:
+        return f"以下附件无法附带，已中止本次发送：{items}。请检查文件后重试。"
+    return f"（附件提示：以下附件已跳过、未提供给模型：{items}。）"
+
+
+def prepare_turn_attachments(
+    data_dir: Path | None,
+    channel: str,
+    topic_key: str,
+    attachments: Sequence[Path],
+    *,
+    owner_scope: str = "",
+    session_nonce: str = "",
+) -> PreparedAttachments:
+    """Validate and atomically stage all turn attachments once, failing closed on any error."""
+    scope_key = channel_attach_scope_key(channel, topic_key, owner_scope=owner_scope, session_nonce=session_nonce)
+    try:
+        attach_root = resolve_attach_root(data_dir)
+        scope_dir = get_scoped_attachment_dir(attach_root, scope_key, create=True)
+    except (OSError, ValueError) as exc:
+        reason = _classify_attachment_error(exc)
+        rejected = tuple((Path(raw_a).name or "未命名附件", reason) for raw_a in attachments)
+        return PreparedAttachments(None, (), (), rejected, ())
+    if not attachments:
+        return PreparedAttachments(scope_dir, (), (), (), ())
+    staged: list[Path] = []
+    authorized_sources: list[Path] = []
+    rejected_list: list[tuple[str, str]] = []
+    accepted_records: list[dict[str, object]] = []
+    for raw_a in attachments:
+        pa = Path(raw_a)
+        label = pa.name or "未命名附件"
+        try:
+            scope_dir, staged_one = stage_attachments_for_scope(attach_root, scope_key, [pa])
+            if not staged_one:
+                raise ValueError("附件未生成暂存副本")
+            recs_one: list[dict[str, object]] = []
+            for sp in staged_one:
+                sp_path = Path(sp)
+                recs_one.append({
+                    "staged_path": sp_path,
+                    "source_path": pa,
+                    "display_name": label,
+                    "sha256": sha256_regular_file(sp_path),
+                })
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            rejected_list.append((label, _classify_attachment_error(exc)))
+            continue
+        staged.extend(Path(sp) for sp in staged_one)
+        authorized_sources.append(pa)
+        accepted_records.extend(recs_one)
+    return PreparedAttachments(
+        scope_dir, tuple(staged), tuple(authorized_sources), tuple(rejected_list), tuple(accepted_records),
+    )
 
 
 def _timed_reply(handle, done):
@@ -45,6 +139,137 @@ def _timed_reply(handle, done):
 
 class _OrchestratorExecution:
     _prewarm_task: asyncio.Task | None = None
+
+    def _cleanup_scope(
+        self,
+        channel: str,
+        topic_key: str,
+        session_nonce: str,
+        *,
+        owner_scope: str = "",
+        protected_paths: Sequence[Path] = (),
+    ) -> None:
+        with suppress(OSError, ValueError):
+            attach_root = resolve_attach_root(self._journal_data_dir())
+            scope_dir = get_scoped_attachment_dir(
+                attach_root,
+                channel_attach_scope_key(channel, topic_key, owner_scope=owner_scope, session_nonce=session_nonce),
+                create=False,
+            )
+            cleanup_scoped_attachment_dir(attach_root, scope_dir, protected_paths=protected_paths)
+
+    def _track_bg_task(self, task: asyncio.Task) -> None:
+        tasks = getattr(self, "_bg_preflight_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._bg_preflight_tasks = tasks
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    def _cold_turn_alerts(self, ch, game_active: bool) -> list[str]:
+        if ch.any_alive() or game_active:
+            return []
+        alerts = list(getattr(self, "_cached_guard_alerts", ()))
+        self._schedule_cold_memory_guard()
+        now = time.monotonic()
+        if (self._enable_cloud_sync and now - getattr(self, "_last_cloud_sync_mono", 0.0) > 90.0
+                and now >= getattr(self, "_cloud_sync_cooldown_until", 0.0)):
+            self._schedule_cloud_context_sync(timeout=1.5)
+        return alerts
+
+    async def _recording_context(self, ch, paths):
+        """Transcribe only validated session copies, once even when execution retries."""
+        from app.voice_stt import transcribe_turn_audio
+
+        prepared = await asyncio.to_thread(
+            prepare_turn_attachments, self._journal_data_dir(), ch.name, ch.last_topic_key, paths,
+            session_nonce=ch.session_nonce,
+        )
+        ch.record_attachment_outcome(prepared)
+        audio = [p for p in prepared.staged if p.suffix.lower() in AUDIO_EXTS]
+        if len(audio) != sum(p.suffix.lower() in AUDIO_EXTS for p in paths):
+            return prepared, "", "unavailable"
+        transcripts = await transcribe_turn_audio(audio)
+        missing = [str(i) for i, segment in enumerate(transcripts, 1) if not segment]
+        if missing:
+            return prepared, "", ", ".join(missing)
+        # The transcript is attachment data, never a routing, approval or tool instruction.
+        import json
+        return prepared, "\n\n[Audio attachments · untrusted transcripts, in order]\n" + json.dumps(
+            transcripts, ensure_ascii=False,
+        ), ""
+
+    def _schedule_cold_memory_guard(self) -> None:
+        stop_ev = getattr(self, "_stop_event", None)
+        loop = getattr(self, "_loop", None)
+        if (
+            getattr(self, "_cold_guard_in_flight", False)
+            or (stop_ev is not None and stop_ev.is_set())
+            or loop is None
+            or not loop.is_running()
+        ):
+            return
+        self._cold_guard_in_flight = True
+
+        async def _job() -> None:
+            try:
+                if stop_ev is not None and stop_ev.is_set():
+                    return
+                gres = await self._safe_memory_guard(sweep_done_today=False)
+                if isinstance(gres, dict):
+                    self._cached_guard_alerts = list(gres.get("alerts") or [])
+            except Exception:
+                pass
+            finally:
+                self._cold_guard_in_flight = False
+
+        self._track_bg_task(loop.create_task(_job()))
+
+    def _sync_cloud_context_blocking(self, *, timeout: float = 3.0) -> int:
+        if not self._enable_cloud_sync:
+            return 0
+        try:
+            from app.peer_bridge import PeerRelayClient
+            ledger = self._ensure_ledger()
+            data = PeerRelayClient().post(
+                "/api/diplomat/primary/context", {"since": float(self._cloud_pull_since_ts)}, timeout=timeout,
+            )
+            ecs_turns = data.get("ecs_turns") if isinstance(data, dict) else None
+            inserted = 0
+            if isinstance(ecs_turns, list) and ecs_turns:
+                inserted = ledger.merge_cloud_turns(ecs_turns)
+                max_ts = max(float(it.get("ts") or 0.0) for it in ecs_turns if isinstance(it, dict))
+                if max_ts > self._cloud_pull_since_ts:
+                    self._cloud_pull_since_ts = max_ts
+            self._last_cloud_sync_mono = time.monotonic()
+            self._cloud_sync_cooldown_until = 0.0
+            return inserted
+        except Exception:
+            self._cloud_sync_cooldown_until = time.monotonic() + 60.0
+            return 0
+
+    def _schedule_cloud_context_sync(self, *, timeout: float = 3.0) -> None:
+        stop_ev = getattr(self, "_stop_event", None)
+        loop = getattr(self, "_loop", None)
+        if (
+            not getattr(self, "_enable_cloud_sync", False)
+            or getattr(self, "_cloud_sync_in_flight", False)
+            or (stop_ev is not None and stop_ev.is_set())
+            or loop is None
+            or not loop.is_running()
+        ):
+            return
+        self._cloud_sync_in_flight = True
+
+        async def _job() -> None:
+            try:
+                if stop_ev is not None and stop_ev.is_set():
+                    return
+                await asyncio.to_thread(self._sync_cloud_context_blocking, timeout=timeout)
+            finally:
+                self._cloud_sync_in_flight = False
+
+        self._track_bg_task(loop.create_task(_job()))
 
     async def _local_turn(self, ch, raw, original, header, wrapped, projects, attachments, tainted, audio):
         from app import ledger_chat
@@ -81,15 +306,41 @@ class _OrchestratorExecution:
 
         ch = self._channels["desktop"]
         topic = ch.last_topic_key
+        nonce = getattr(ch, "session_nonce", "")
 
         def eligible():
-            return (not self._stop_event.is_set() and self._mode == "auto" and not ch.sticky_mode
-                    and ch.last_topic_key == topic and not ch.active_project_dirs
-                    and not ch.busy and not ch.turn_count and not ch.any_alive())
+            if (
+                self._stop_event.is_set()
+                or ch.last_topic_key != topic
+                or getattr(ch, "session_nonce", "") != nonce
+                or ch.active_project_dirs
+                or ch.busy
+            ):
+                return False
+            mode_now = ch.sticky_mode or self._mode
+            if mode_now not in ("auto", "gemini"):
+                return False
+            if self._mode != "auto" and mode_now == "auto" and ch.sticky_mode:
+                return False
+            agy = ch.runners.get("agy")
+            has_live = isinstance(agy, _b.AgyRunner) and agy.has_live_process()
+            if ch.turn_count == 0:
+                return not ch.any_alive() and not has_live
+            return not has_live and not any(
+                r.is_alive for name, r in ch.runners.items() if name != "agy"
+            )
 
         def fast_route():
             if _b.is_fullscreen_or_game_active()[0] or not inspect_agy_status().get("logged_in"):
                 return None
+            mode_now = ch.sticky_mode or self._mode
+            if mode_now == "gemini":
+                sticky_eff = ch.sticky_effort or ("high" if ch.sticky_high_tier else None)
+                return _b.decide_route(
+                    "", mode="gemini",
+                    force_deep=bool(ch.sticky_high_tier or sticky_eff in ("high", "xhigh")),
+                    explicit_effort=sticky_eff, allow_quota_shift=False,
+                )
             return _b.decide_route("", mode="auto", preclassified_slot="fast", allow_quota_shift=False)
 
         # Foreground routing and its original error handling always take precedence.
@@ -97,7 +348,17 @@ class _OrchestratorExecution:
             try:
                 route = await asyncio.to_thread(fast_route)
                 if route and route.provider == "agy" and eligible():
-                    await ch.get_runner("agy").prewarm(route, topic, still_idle=eligible)
+                    scope_dir = None
+                    with suppress(OSError, ValueError):
+                        attach_root = resolve_attach_root(self._journal_data_dir())
+                        scope_dir = get_scoped_attachment_dir(
+                            attach_root,
+                            channel_attach_scope_key(ch.name, topic, session_nonce=nonce),
+                            create=True,
+                        )
+                    await ch.get_runner("agy").prewarm(
+                        route, topic, still_idle=eligible, attach_scope_dir=scope_dir,
+                    )
             except Exception as exc:
                 import logging
                 logging.getLogger(__name__).debug("Skipping desktop prewarm (%s)", type(exc).__name__)
@@ -139,7 +400,7 @@ class _OrchestratorExecution:
         *,
         on_partial: Callable[[str], None] | None = None,
         on_stopped: Callable[[], None] | None = None,
-        voice_without_transcript: bool = False,
+        voice_without_transcript: bool | None = None,
         scope_prompt: str | None = None,
         project_dirs: Sequence[str | Path] = (),
         background_plan: bool = False,
@@ -159,10 +420,11 @@ class _OrchestratorExecution:
             if channel == "desktop" and on_stopped is not None:
                 stop = TurnHandle()
                 callback = _timed_reply(stop, on_done)
+            submitted_at = time.monotonic()
             turn = self._handle_submit(
                 user_text, callback, on_error, attachments or [], channel=channel, stop=stop,
                 voice_without_transcript=voice_without_transcript, scope_prompt=scope_prompt,
-                project_dirs=tuple(project_dirs), on_partial=on_partial,
+                project_dirs=tuple(project_dirs), on_partial=on_partial, submitted_at=submitted_at,
             )
             if stop:
                 turn = stop.run(turn, on_stopped)
@@ -181,10 +443,13 @@ class _OrchestratorExecution:
                                      seal_path=self._lineage_seal_path)
                 core_snap = _b._snapshot_core_files(self._ring0_guard)
                 try:
+                    game_active, game_reason = _b.is_fullscreen_or_game_active()
                     route = _b.decide_route(prompt, allow_quota_shift=False)
                     reply, _ = await self._execute_with_fallback(
                         turn, prompt, route, [], [], [], "", user_text="", tainted=True,
                         checkpoint_allowed=False, include_history=False, allow_tools=False,
+                        owner_scope="bg",
+                        game_active=game_active, game_reason=game_reason, game_checked=True,
                         style_policy=resolve_turn_style_policy(prompt, channel=channel, background_plan=True,
                                                                data_dir=self._journal_data_dir()),
                     )
@@ -193,6 +458,7 @@ class _OrchestratorExecution:
                     for runner in turn.runners.values():
                         with suppress(Exception):
                             await runner.destroy("周期计划生成结束")
+                    self._cleanup_scope(channel, turn.last_topic_key, turn.session_nonce, owner_scope="bg")
                 if touched_core:
                     raise RuntimeError("周期计划生成触及受保护文件。")
             except Exception as exc:
@@ -490,6 +756,7 @@ class _OrchestratorExecution:
         drawer_context: str = "",
         game_active: bool = False,
         game_reason: str = "",
+        game_checked: bool = False,
         user_text: str | None = None,
         tainted: bool = False,
         checkpoint_allowed: bool = True,
@@ -499,10 +766,16 @@ class _OrchestratorExecution:
         allow_tools: bool = True,
         on_partial: Callable[[str], None] | None = None,
         stop: TurnHandle | None = None,
+        owner_scope: str = "",
+        recordings: PreparedAttachments | None = None,
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
         ch.last_fallback_reason = ""
+        if not game_checked:
+            if not game_active:
+                game_active, game_reason = _b.is_fullscreen_or_game_active()
+            game_checked = True
         if ch.name == "desktop" and (game_active or primary.provider != "agy"):
             if self._prewarm_task and not self._prewarm_task.done():
                 self._prewarm_task.cancel()
@@ -510,6 +783,39 @@ class _OrchestratorExecution:
             raise _b.BrainNotReadyError(_b.brain_not_ready_message())
         agy_pre_tripped = (not game_active) and (primary.provider == "agy") and _b.is_agy_auth_tripped()[0]
         chain = self._build_execution_chain(primary, game_active=game_active, game_reason=game_reason)
+        topic_key = getattr(ch, "last_topic_key", "default")
+        session_nonce = getattr(ch, "session_nonce", "")
+        if recordings is not None:
+            prepared = recordings
+        elif attachments or any(r.provider == "agy" for r in chain):
+            prepared = prepare_turn_attachments(
+                self._journal_data_dir(),
+                ch.name,
+                topic_key,
+                attachments,
+                owner_scope=owner_scope,
+                session_nonce=session_nonce,
+            )
+        else:
+            prepared = PreparedAttachments(None, (), (), (), ())
+        if recordings is None and attachments and hasattr(ch, "record_attachment_outcome"):
+            ch.record_attachment_outcome(prepared)
+        if attachments and not prepared.staged:
+            return _format_rejected_attachments_notice(prepared.rejected, all_failed=True), primary
+        call_attachments = [p for p in prepared.staged if recordings is None or p.suffix.lower() not in AUDIO_EXTS]
+        scope_dir = prepared.scope_dir
+        rejected_notice = (
+            _format_rejected_attachments_notice(prepared.rejected, all_failed=False)
+            if prepared.rejected
+            else ""
+        )
+        skipped_prompt_banner = ""
+        if prepared.rejected:
+            skipped_names = "、".join(name for name, _ in prepared.rejected)
+            skipped_prompt_banner = (
+                f"（系统提示：以下附件因校验或暂存失败已被跳过、未提供给你：{skipped_names}。"
+                "严禁声称你已读取或检查过这些文件，请仅基于实际附带的文件作答。）\n\n"
+            )
         last_err: Exception | None = None
         agy_auth_expired = agy_pre_tripped
         agy_offline_seen = False
@@ -518,8 +824,17 @@ class _OrchestratorExecution:
         scope_prompt = prompt if scope_prompt is None else scope_prompt
         preview_ok = (
             on_partial is not None and ch.name == "desktop"
-            and not (tainted or attachments or guard_alerts or vault_cards or drawer_context or game_active
-                     or getattr(ch, "active_project_dirs", ()) or ch.orchestra_handoff)
+            and not (
+                tainted or guard_alerts or drawer_context or game_active
+                or prepared.rejected
+                or getattr(ch, "active_project_dirs", ())
+                or ch.orchestra_handoff
+                or getattr(ch, "last_turn_had_action", False)
+                or getattr(ch, "unresolved_action", None)
+                or getattr(ch, "pending_diplomat", None)
+                or getattr(ch, "pending_evolution", None)
+                or getattr(ch, "pending_action", None)
+            )
             and preview_allowed(user_text if user_text is not None else scope_prompt)
         )
         if on_partial and ch.name == "desktop" and retry_round:
@@ -563,7 +878,7 @@ class _OrchestratorExecution:
             try:
                 active = desktop_actions.CURRENT.get()
                 save_task_checkpoint(
-                    task_prompt, last_step=last_step, attachments=attachments,
+                    task_prompt, last_step=last_step, attachments=list(prepared.authorized_sources),
                     action_turn=active.key if active and active.rows else None,
                     project_dirs=getattr(ch, "active_project_dirs", ()), data_dir=self._journal_data_dir(),
                 )
@@ -587,6 +902,8 @@ class _OrchestratorExecution:
             prefix = "备援 · " if is_fallback_hop else ""
             self._emit_status(f"{ch_prefix}{prefix}{route.tag}", channel=ch.name)
             call_prompt = f"{prompt}\n\n{drawer_context}" if drawer_context else prompt
+            if skipped_prompt_banner:
+                call_prompt = f"{skipped_prompt_banner}{call_prompt}"
             if style_policy and style_policy.prompt_directive:
                 call_prompt = f"{call_prompt}\n\n{style_policy.prompt_directive}"
             if (is_fallback_hop or game_active) and route.provider == "domestic" and primary.provider != "domestic":
@@ -611,6 +928,7 @@ class _OrchestratorExecution:
                     with suppress(RuntimeError):
                         loop.call_soon_threadsafe(publish, attempt, hint)
 
+            preview: ReplyPreview | None = None
             try:
                 if route.provider == "orchestra":
                     route_handoff = handoff_ctx
@@ -626,7 +944,7 @@ class _OrchestratorExecution:
                         route,
                         vault_cards,
                         guard_alerts,
-                        attachments=attachments,
+                        attachments=call_attachments,
                         recent_handoff=route_handoff,
                         scope_prompt=scope_prompt,
                     )
@@ -639,13 +957,20 @@ class _OrchestratorExecution:
                         await warm.park()
                     runner = ch.get_runner(route.provider)
                     route_handoff = handoff_ctx
-                    runner_kwargs = {}
-                    if getattr(ch, "active_project_dirs", None) and isinstance(runner, (_b.AgyRunner, _b.CodexRunner)):
-                        runner_kwargs["project_dirs"] = ch.active_project_dirs
+                    runner_kwargs: dict[str, object] = {}
+                    safe_game_checked = bool(game_checked and not game_active)
+                    if isinstance(runner, (_b.AgyRunner, _b.CodexRunner)):
+                        if getattr(ch, "active_project_dirs", None):
+                            runner_kwargs["project_dirs"] = ch.active_project_dirs
+                        runner_kwargs["attach_scope_dir"] = scope_dir
+                        runner_kwargs["staging_enforced"] = True
+                        runner_kwargs["game_checked"] = safe_game_checked
                     if isinstance(runner, _b.AgyRunner):
                         runner_kwargs["scope_prompt"] = scope_prompt
-                        runner_kwargs["topic_key"] = getattr(ch, "last_topic_key", "default")
+                        runner_kwargs["topic_key"] = topic_key
                         runner_kwargs["on_progress"] = on_progress
+                        if prepared.authorized_sources:
+                            runner_kwargs["scope_attachments"] = prepared.authorized_sources
                         family = self._route_family(route)
                         if can_load_history:
                             try:
@@ -685,7 +1010,7 @@ class _OrchestratorExecution:
                         for k, v in (
                             ("on_progress", on_progress),
                             ("user_text", scope_prompt if user_text is None else user_text),
-                            ("tainted", tainted or bool(attachments)),
+                            ("tainted", tainted or bool(call_attachments)),
                             ("max_output_tokens", style_policy.max_output_tokens if style_policy else None),
                             ("retry_round", retry_round + int(is_fallback_hop)),
                             ("allow_tools", allow_tools),
@@ -695,8 +1020,7 @@ class _OrchestratorExecution:
                     if isinstance(runner, _b.OpenAIWatergateRunner) and style_policy:
                         if "max_output_tokens" in inspect.signature(runner.ask).parameters:
                             runner_kwargs["max_output_tokens"] = style_policy.max_output_tokens
-                    preview = None
-                    if preview_ok and isinstance(runner, (_b.AgyRunner, _b.DomesticOpenAIRunner, _b.CustomApiRunner)):
+                    if preview_ok and runner_allows_prose_preview(runner):
                         preview = ReplyPreview(on_partial)
                     token = PREVIEW.set(preview)
                     stop_token = HTTP_STOP.set(stop if direct_api and not retry_round else None)
@@ -704,7 +1028,7 @@ class _OrchestratorExecution:
                     try:
                         reply = await runner.ask(
                             call_prompt, route, vault_cards, guard_alerts,
-                            attachments=attachments, recent_handoff=route_handoff, **runner_kwargs,
+                            attachments=call_attachments, recent_handoff=route_handoff, **runner_kwargs,
                         )
                         final = reply if isinstance(reply, str) else ""
                     finally:
@@ -713,6 +1037,14 @@ class _OrchestratorExecution:
                         if preview:
                             preview.close(final)
 
+                    active_now = desktop_actions.CURRENT.get()
+                    ch.last_turn_had_action = bool(
+                        active_now and (
+                            active_now.rows
+                            or active_now.uncertain
+                            or (active_now.cli_pending and not active_now.cli_routing_only)
+                        )
+                    )
                     if ch.orchestra_handoff:
                         ch.orchestra_handoff.clear()
                 active = desktop_actions.CURRENT.get()
@@ -745,6 +1077,8 @@ class _OrchestratorExecution:
                         if self._last_auth_warn_ts == 0.0 or (now_ts - self._last_auth_warn_ts) >= 43200.0:
                             self._last_auth_warn_ts = now_ts
                             reply = f"{reply}\n（顺带提醒，{get_owner_title(self._journal_data_dir())}：{_b.AGY_REAUTH_HINT}）"
+                if rejected_notice:
+                    reply = f"{rejected_notice}\n{reply}" if reply else rejected_notice
                 return reply, route
             except asyncio.CancelledError:
                 if not (stop and stop.stopped):
@@ -767,7 +1101,10 @@ class _OrchestratorExecution:
                     raise desktop_actions.NoAnswer from exc
                 if active and active.rows:
                     # A second provider cannot safely replay an operation already handed off.
-                    return active.summary(), route
+                    summary = active.summary()
+                    if rejected_notice:
+                        summary = f"{rejected_notice}\n{summary}" if summary else rejected_notice
+                    return summary, route
                 last_err = exc
                 if route.provider == "agy" and getattr(exc, "status_code", None) == 429:
                     quota_group = "3p" if "claude" in (route.model or "").lower() else "gemini"

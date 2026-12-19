@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import re
-import time
+from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -70,47 +70,64 @@ def capture_foreground_context(exclude_hwnd: int = 0) -> dict[str, Any]:
 
     if not title and not exe:
         return {}
-    return {"hwnd": hwnd, "title": title, "exe": exe, "rect": rect}
+    return {"hwnd": hwnd, "pid": pid.value, "title": title, "exe": exe, "rect": rect}
+
+
+def _window_bounds(hwnd: int, pid: int) -> tuple[int, int, int, int]:
+    user = ctypes.windll.user32
+    handle = wt.HWND(hwnd)
+    owner, rect = wt.DWORD(), wt.RECT()
+    if not (hwnd and pid and user.IsWindowVisible(handle) and not user.IsIconic(handle)
+            and user.GetWindowThreadProcessId(handle, ctypes.byref(owner)) and owner.value == pid
+            and user.GetWindowRect(handle, ctypes.byref(rect))):
+        raise ValueError("Original window unavailable")
+    return _checked_bounds((rect.left, rect.top, rect.right, rect.bottom))
+
+
+def _checked_bounds(rect):
+    if not rect or len(rect) != 4:
+        raise ValueError("Missing bounds")
+    x, y, right, bottom = map(int, rect)
+    if right - x < 120 or bottom - y < 80:
+        raise ValueError("Invalid bounds")
+    return x, y, right, bottom
 
 
 def capture_screen_snapshot(
     attach_dir: Path,
     target_rect: tuple[int, int, int, int] | None = None,
-    hud_root: Any = None,
+    *,
+    window: dict[str, Any] | None = None,
+    full_screen: bool = False,
 ) -> Path:
-    """抓取指定窗口区域或全屏截图保存到 attach_dir，并自动隐匿自身 HUD 防遮挡。"""
+    """Require exactly one target. Never widen the requested capture on error."""
     from PIL import ImageGrab
 
+    if sum((window is not None, target_rect is not None, full_screen is True)) != 1:
+        raise ValueError("Choose exactly one capture target")
+    if window is not None:
+        hwnd, pid = int(window.get("hwnd") or 0), int(window.get("pid") or 0)
+        bounds = _window_bounds(hwnd, pid)
+        # Print the window itself. A desktop crop could include overlapping windows.
+        img = ImageGrab.grab(window=hwnd)
+        if _window_bounds(hwnd, pid) != bounds:
+            raise ValueError("Window changed during capture")
+    elif target_rect is not None:
+        bounds = _checked_bounds(target_rect)
+        img = ImageGrab.grab(bbox=bounds, all_screens=True)
+    else:
+        bounds = None
+        img = ImageGrab.grab(all_screens=True)
+    if bounds and img.size != (bounds[2] - bounds[0], bounds[3] - bounds[1]):
+        raise ValueError("Unexpected capture dimensions")
+
     attach_dir.mkdir(parents=True, exist_ok=True)
-    bbox: tuple[int, int, int, int] | None = None
-    if target_rect and len(target_rect) == 4:
-        x1, y1, x2, y2 = (int(v) for v in target_rect)
-        if (x2 - x1) >= 120 and (y2 - y1) >= 80:
-            bbox = (x1, y1, x2, y2)
-
-    restored_alpha: float | None = None
-    if hud_root is not None:
+    path = attach_dir / f"snap_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex}.png"
+    with path.open("xb") as output:
         try:
-            restored_alpha = float(hud_root.attributes("-alpha"))
-            hud_root.attributes("-alpha", 0.0)
-            hud_root.update_idletasks()
-            time.sleep(0.04)
+            img.save(output, format="PNG")
         except Exception:
-            restored_alpha = None
-
-    try:
-        try:
-            img = ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab(all_screens=True)
-        except Exception:
-            img = ImageGrab.grab(all_screens=True)
-    finally:
-        if hud_root is not None and restored_alpha is not None:
-            try:
-                hud_root.attributes("-alpha", restored_alpha)
-                hud_root.update_idletasks()
-            except Exception:
-                pass
-
-    save_path = attach_dir / f"snap_{datetime.now():%Y%m%d_%H%M%S}.png"
-    img.save(save_path, format="PNG")
-    return save_path
+            output.close()
+            path.unlink(missing_ok=True)
+            raise
+    return path

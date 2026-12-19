@@ -799,15 +799,9 @@ def transcribe_audio_attachment(path: Path) -> str:
         return ""
 
 
-async def transcribe_turn_audio(attachments: list[Path], transcript: str) -> tuple[str, list[Path]]:
-    """Reuse WeChat's transcript when present, or decode each audio attachment."""
-    from app.doc_extract import AUDIO_EXTS
-
-    remaining = [path for path in attachments if path.suffix.lower() not in AUDIO_EXTS]
-    if not transcript:
-        parts = [
-            (await asyncio.to_thread(transcribe_audio_attachment, path)).strip()
-            for path in attachments if path.suffix.lower() in AUDIO_EXTS
-        ]
-        transcript = "\n".join(filter(None, parts))
-    return transcript, remaining
+async def transcribe_turn_audio(paths: list[Path]) -> list[str]:
+    """Decode in order, keeping missing entries so a partial result cannot appear complete."""
+    results = []
+    for path in paths:
+        results.append((await asyncio.to_thread(transcribe_audio_attachment, path)).strip())
+    return results

@@ -189,6 +189,58 @@ if sys.platform == "win32":
     _advapi32.CredFree.argtypes = [ctypes.c_void_p]
     _advapi32.CredFree.restype = None
 
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", _wt.DWORD),
+            ("PageFaultCount", _wt.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _PROCESS_VM_READ = 0x0010
+    _rss_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _rss_k32.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    _rss_k32.OpenProcess.restype = _wt.HANDLE
+    _rss_k32.CloseHandle.argtypes = [_wt.HANDLE]
+    _rss_k32.CloseHandle.restype = _wt.BOOL
+    _rss_get_mem = getattr(_rss_k32, "K32GetProcessMemoryInfo", None)
+    if _rss_get_mem is None:
+        try:
+            _rss_psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            _rss_get_mem = getattr(_rss_psapi, "GetProcessMemoryInfo", None)
+        except OSError:
+            _rss_get_mem = None
+    if _rss_get_mem is not None:
+        _rss_get_mem.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), _wt.DWORD]
+        _rss_get_mem.restype = _wt.BOOL
+
+
+def get_process_rss_mb(pid: int | None) -> float | None:
+    """Return process working-set RSS in MiB via Win32 ctypes, or None when unavailable."""
+    if sys.platform != "win32" or not pid or int(pid) <= 0 or _rss_get_mem is None:
+        return None
+    for access in (_PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_VM_READ, _PROCESS_QUERY_LIMITED_INFORMATION):
+        handle = _rss_k32.OpenProcess(access, False, int(pid))
+        if not handle:
+            continue
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if _rss_get_mem(handle, ctypes.byref(pmc), pmc.cb):
+                return round(pmc.WorkingSetSize / (1024 * 1024), 1)
+        except Exception:
+            return None
+        finally:
+            _rss_k32.CloseHandle(handle)
+    return None
+
 
 def _query_d3d_notification_state() -> tuple[bool, str]:
     if sys.platform != "win32":
@@ -510,11 +562,47 @@ _OAUTH_REACH_LOCK = threading.Lock()
 _OAUTH_REACH_CACHE: tuple[float, str, bool, str] = (0.0, "", False, "")
 
 
+def _oauth_cache_key(env_or_proxy: Mapping[str, str] | str | None = None) -> str:
+    if isinstance(env_or_proxy, str):
+        proxy_raw = env_or_proxy
+    else:
+        eff_env = env_or_proxy if env_or_proxy is not None else os.environ
+        proxy_raw = (
+            eff_env.get("HTTPS_PROXY") or eff_env.get("https_proxy")
+            or eff_env.get("HTTP_PROXY") or eff_env.get("http_proxy") or ""
+        )
+    ep = _parse_proxy_endpoint(proxy_raw) if proxy_raw else None
+    return f"{ep[0]}://{ep[1]}:{ep[2]}" if ep else "DIRECT"
+
+
+def record_google_oauth_reachable(
+    env_or_proxy: Mapping[str, str] | str | None = None, *, reason: str = "live",
+) -> None:
+    """Record a fresh positive reachability hint shared with router._is_overseas_reachable."""
+    global _OAUTH_REACH_CACHE
+    cache_key = _oauth_cache_key(env_or_proxy)
+    with _OAUTH_REACH_LOCK:
+        _OAUTH_REACH_CACHE = (time.monotonic(), cache_key, True, reason)
+
+
+def has_recent_google_oauth_reachable(
+    env_or_proxy: Mapping[str, str] | str | None = None, *, max_age_sec: float = 90.0,
+) -> bool:
+    """Return True if a matching proxy/direct endpoint succeeded within ``max_age_sec``."""
+    if max_age_sec <= 0.0:
+        return False
+    cache_key = _oauth_cache_key(env_or_proxy)
+    now = time.monotonic()
+    with _OAUTH_REACH_LOCK:
+        c_ts, c_key, c_ok, _ = _OAUTH_REACH_CACHE
+        return bool(c_ok and c_key == cache_key and (now - c_ts) < max_age_sec)
+
+
 def is_google_oauth_reachable(
     env: Mapping[str, str] | None = None,
     *,
     timeout: float = 2.8,
-    cache_ttl_sec: float = 30.0,
+    cache_ttl_sec: float = 90.0,
     retries: int = 1,
 ) -> tuple[bool, str]:
     """快速探测 Google OAuth 刷新端点 (`oauth2.googleapis.com:443`) 是否可达（支持 HTTP 代理 CONNECT 或 TUN 直连）。"""
@@ -820,7 +908,7 @@ def check_agy_ready(
     if tripped:
         raise AgyAuthCircuitOpenError(f"Authentication required (熔断生效中: {reason})。{AGY_REAUTH_HINT}")
     if enforce_network_guard:
-        ok, net_reason = is_google_oauth_reachable(env, timeout=2.8, cache_ttl_sec=30.0, retries=1)
+        ok, net_reason = is_google_oauth_reachable(env, timeout=2.8, cache_ttl_sec=90.0, retries=1)
         if not ok:
             raise AgyOfflineError(
                 f"OfflineGuard: Google OAuth 不可达 ({net_reason})，跳过 agy.exe 并切换备用通道。"

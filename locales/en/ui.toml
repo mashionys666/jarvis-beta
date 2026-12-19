@@ -403,6 +403,7 @@ mode_gpt = "GPT"
 status_ready = "Ready"
 status_busy = "Working"
 
+snapshot_unavailable = "Could not capture the previous window. Click Screenshot to select an area."
 tip_snapshot = "Select and annotate · Right-click or Ctrl+Shift+S for the previous window"
 tip_attachments = "Choose files (Ctrl+O) · Paste an image or files with Ctrl+V"
 orb_pin_off = "Pin as floating orb"

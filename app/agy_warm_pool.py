@@ -10,7 +10,8 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from typing import NamedTuple, NoReturn
+from pathlib import Path
+from typing import Any, NamedTuple, NoReturn
 
 from app import game_guard
 from app.cli_stream import PREVIEW, routing_frame
@@ -26,6 +27,13 @@ _LIVE_IDS_LOCK = threading.Lock()
 _PROGRESS_INTERVAL = 1.2
 
 
+_ATTACHMENT_HINT_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+    ".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".txt", ".md", ".zip",
+    ".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac",
+})
+
+
 def _progress_hint(frame: dict) -> str:
     step_type = frame.get("step_type")
     if not isinstance(step_type, str):
@@ -33,6 +41,18 @@ def _progress_hint(frame: dict) -> str:
     if step_type in ("agent_response", "assistant", "assistant_response"):
         return "正在整理答复…"
     if "tool" in step_type or "function" in step_type:
+        tool_info = frame.get("tool_info")
+        name = str(
+            (tool_info.get("name") if isinstance(tool_info, dict) else "")
+            or frame.get("tool_name")
+            or ""
+        ).strip().lower()
+        if name in ("read_file", "view_file") and isinstance(tool_info, dict):
+            params = tool_info.get("parameters") or tool_info.get("args") or {}
+            if isinstance(params, dict):
+                raw_path = str(params.get("Path") or params.get("path") or params.get("AbsolutePath") or "")
+                if raw_path and (".attachments" in raw_path.lower() or Path(raw_path).suffix.lower() in _ATTACHMENT_HINT_EXTS):
+                    return "正在查看附件…"
         return "正在调用工具…"
     return ""
 
@@ -85,6 +105,10 @@ class AgyWarmSession:
         self._work_seen = False
         self._enforce_guards = False
         self._env: dict[str, str] = {}
+        self.last_timing: dict[str, Any] = {}
+        self._last_spawn_s = 0.0
+        self._last_init_s = 0.0
+        self._last_send_timing: dict[str, Any] = {}
         self.stderr_task: asyncio.Task[None] | None = None
         self.exit_task: asyncio.Task[None] | None = None
 
@@ -251,6 +275,7 @@ class AgyWarmSession:
             await asyncio.to_thread(game_guard.check_agy_ready, env=self._env,
                                     enforce_game_guard=False, enforce_network_guard=True)
 
+        t_spawn_start = time.monotonic()
         try:
             self._job = WinJobProcessGuard()
             proc = self._proc = await asyncio.create_subprocess_exec(
@@ -258,6 +283,7 @@ class AgyWarmSession:
                 stderr=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024,
                 **game_guard.win_subprocess_kwargs(below_normal=True),
             )
+            t_spawn_end = time.monotonic()
             if self._closed:
                 self._close_process()
                 raise asyncio.CancelledError
@@ -278,6 +304,9 @@ class AgyWarmSession:
                 if isinstance(conv_id, str) and conv_id.strip():
                     if resume_conversation_id and conv_id != resume_conversation_id:
                         raise _TransportError("Antigravity 未恢复已停放的会话。")
+                    t_init_end = time.monotonic()
+                    self._last_spawn_s = max(0.0, t_spawn_end - t_spawn_start)
+                    self._last_init_s = max(0.0, t_init_end - t_spawn_end)
                     self.conversation_id = conv_id
                     with _LIVE_IDS_LOCK:
                         _LIVE_IDS.add(conv_id.lower())
@@ -308,23 +337,37 @@ class AgyWarmSession:
                 raise _AuthenticationError from exc
             raise _TransportError("无法向 Antigravity 写入消息。") from exc
 
+        t_send = time.monotonic()
         self._routing_only = True
         deltas: list[str] = []
         last_progress_at = float("-inf")
+        t_first_model: float | None = None
+        t_first_text: float | None = None
+        llm_calls = 0
         while True:
             kind, frame = await self._read_frame(idle_timeout)
+            now_frame = time.monotonic()
             self._routing_only &= kind != "init" and routing_frame(kind, frame)
             if preview := PREVIEW.get():
                 preview.agy_frame(kind, frame, self._routing_only)
             if kind == "step_update":
                 self._work_seen = True
+                step_type = frame.get("step_type")
+                if step_type not in ("user_input", "system_message") and t_first_model is None:
+                    t_first_model = now_frame
                 delta = frame.get("text_delta")
-                if frame.get("step_type") == "agent_response" and isinstance(delta, str):
-                    deltas.append(delta)
+                if step_type == "agent_response":
+                    if isinstance(delta, str) and delta:
+                        deltas.append(delta)
+                        if t_first_text is None:
+                            t_first_text = now_frame
+                    elif isinstance(delta, str):
+                        deltas.append(delta)
+                    if frame.get("state") == "DONE":
+                        llm_calls += 1
                 if on_progress is not None and (hint := _progress_hint(frame)):
-                    now = time.monotonic()
-                    if now - last_progress_at >= _PROGRESS_INTERVAL:
-                        last_progress_at = now
+                    if now_frame - last_progress_at >= _PROGRESS_INTERVAL:
+                        last_progress_at = now_frame
                         with suppress(Exception):
                             on_progress(hint)
             elif kind == "result":
@@ -339,6 +382,16 @@ class AgyWarmSession:
                 conv_id = frame.get("conversation_id")
                 if conv_id and conv_id != self.conversation_id:
                     raise AgyWarmError("Antigravity 返回了不同的会话 ID。")
+                t_result = time.monotonic()
+                first_m = t_first_model if t_first_model is not None else t_result
+                self._last_send_timing = {
+                    "wait_s": max(0.0, first_m - t_send),
+                    "llm_s": max(0.0, t_result - first_m),
+                    "ttft_s": max(0.0, t_first_text - t_send) if t_first_text is not None else None,
+                    "calls": max(1, llm_calls),
+                }
+                if self._enforce_guards:
+                    game_guard.record_google_oauth_reachable(self._env, reason="agy_turn_ok")
                 response = frame.get("response")
                 answer = response.strip() if isinstance(response, str) else ""
                 return answer or "".join(deltas).strip()
@@ -368,6 +421,10 @@ class AgyWarmSession:
         from app.desktop_actions import CURRENT, NoAnswer
         active = CURRENT.get()
         sent = False
+        was_warm = self._proc is not None
+        self._last_spawn_s = 0.0
+        self._last_init_s = 0.0
+        self._last_send_timing = {}
 
         async def exchange():
             nonlocal sent
@@ -429,6 +486,25 @@ class AgyWarmSession:
         self.turn_count += 1
         self.loaded_cards.update(new_cards)
         self.last_used_at = time.monotonic()
+        st = self._last_send_timing
+        total_s = max(0.0, self.last_used_at - started)
+        spawn_s = 0.0 if was_warm else self._last_spawn_s
+        init_s = 0.0 if was_warm else self._last_init_s
+        wait_s = float(st.get("wait_s") or 0.0)
+        llm_s = float(st.get("llm_s") or 0.0)
+        prep_s = max(0.0, total_s - (spawn_s + init_s + wait_s + llm_s))
+        ttft_s = st.get("ttft_s")
+        self.last_timing = {
+            "warm": int(was_warm),
+            "prep_ms": round(prep_s * 1000),
+            "spawn_ms": round(spawn_s * 1000),
+            "init_ms": round(init_s * 1000),
+            "wait_ms": round(wait_s * 1000),
+            "llm_ms": round(llm_s * 1000),
+            "ttft_ms": round(float(ttft_s) * 1000) if ttft_s is not None else None,
+            "calls": int(st.get("calls") or 0),
+            "rss_mb": game_guard.get_process_rss_mb(getattr(self._proc, "pid", None)),
+        }
         return reply, self.conversation_id
 
 
@@ -439,6 +515,7 @@ class _PendingStart(NamedTuple):
     start: asyncio.Task[bool]
     released: asyncio.Event
     guarded: bool
+    resume_id: str | None = None
 
 
 class AgyWarmPool:
@@ -457,6 +534,13 @@ class AgyWarmPool:
         self._reset_epoch = 0
         # An empty handshake must never count as history, a parked topic or a live turn.
         self._prime: _PendingStart | None = None
+        self.last_timing: dict[str, Any] = {}
+
+    def has_live_session(self) -> bool:
+        return any(self._reusable(session) for session in self._sessions.values())
+
+    def parked_conversation_id(self, key: AgySessionKey, *, topic_key: str = "default") -> str | None:
+        return self._parked_conversations.get(self._topic_key(key, topic_key))
 
     def _release_prime(self) -> None:
         if self._prime is not None:
@@ -464,12 +548,15 @@ class AgyWarmPool:
             self._prime = None
             prime.released.set()
             prime.start.cancel()
-            prime.session.close()
+            prime.session.close(retire=not prime.resume_id)
 
     async def prewarm(self, key: AgySessionKey, *, exe: str, env: dict[str, str],
-                      enforce_guards: bool, lifetime: float = 90.0) -> None:
+                      enforce_guards: bool, lifetime: float = 90.0,
+                      resume_conversation_id: str | None = None) -> None:
         """Prepare only init. A matching first turn can take ownership even mid-handshake."""
-        if self._prime or self._lock.locked() or self._sessions or self._parked_conversations:
+        if self._prime or self._lock.locked() or self._sessions:
+            return
+        if not resume_conversation_id and self._parked_conversations:
             return
         self._generation += 1
         session = AgyWarmSession(key, self._generation, self._discard)
@@ -477,15 +564,19 @@ class AgyWarmPool:
 
         async def initialize() -> bool:
             try:
-                await asyncio.wait_for(session._start(exe, env, enforce_guards=enforce_guards, idle_timeout=15), 15)
+                await asyncio.wait_for(
+                    session._start(exe, env, enforce_guards=enforce_guards, idle_timeout=15,
+                                   resume_conversation_id=resume_conversation_id),
+                    15,
+                )
                 return True
             except Exception:
-                session.close()
+                session.close(retire=not resume_conversation_id)
                 released.set()
                 return False
 
         start = asyncio.create_task(initialize())
-        self._prime = _PendingStart(session, exe, env, start, released, enforce_guards)
+        self._prime = _PendingStart(session, exe, env, start, released, enforce_guards, resume_conversation_id)
         deadline = time.monotonic() + lifetime
         try:
             while not released.is_set():
@@ -504,10 +595,14 @@ class AgyWarmPool:
                 await asyncio.wait([start])
 
     async def _claim_prime(self, key: AgySessionKey, exe: str, env: dict[str, str],
-                           enforce_guards: bool, wall_timeout: float) -> AgyWarmSession | None:
+                           enforce_guards: bool, wall_timeout: float,
+                           resume_id: str | None = None, *, game_checked: bool = False) -> AgyWarmSession | None:
         prime = self._prime
         assert prime is not None
-        if (prime.session.key != key or prime.exe != exe or prime.env != env or prime.guarded != enforce_guards):
+        if (
+            prime.session.key != key or prime.exe != exe or prime.env != env
+            or prime.guarded != enforce_guards or prime.resume_id != resume_id
+        ):
             self._release_prime()
             return None
         self._prime = None
@@ -515,12 +610,12 @@ class AgyWarmPool:
         try:
             if await asyncio.wait_for(prime.start, wall_timeout) and self._reusable(prime.session):
                 if enforce_guards:
-                    game_guard.check_agy_ready()
+                    game_guard.check_agy_ready(enforce_game_guard=not game_checked)
                 return prime.session
         except BaseException:
-            prime.session.close()
+            prime.session.close(retire=not prime.resume_id)
             raise
-        prime.session.close()
+        prime.session.close(retire=not prime.resume_id)
         return None
 
     def _reusable(self, session: AgyWarmSession) -> bool:
@@ -610,6 +705,7 @@ class AgyWarmPool:
         wall_timeout: float, idle_timeout: float, enforce_guards: bool,
         on_progress: Callable[[str], None] | None = None, topic_key: str = "default",
         resume_conversation_id: str | None = None,
+        game_checked: bool = False,
     ) -> tuple[str, str]:
         epoch = self._reset_epoch
         key = self._topic_key(key, topic_key)
@@ -618,22 +714,29 @@ class AgyWarmPool:
                 raise asyncio.CancelledError
             if enforce_guards:
                 try:
-                    game_guard.check_agy_ready()
+                    game_guard.check_agy_ready(enforce_game_guard=not game_checked)
                 except (game_guard.GameGuardActiveError, game_guard.AgyAuthCircuitOpenError):
                     await self.clear_async()
                     raise
             self._active_task = asyncio.current_task()
             session = None
+            parked = None
             try:
                 if self._prime:
-                    if resume_conversation_id or self._parked_conversations:
+                    expected_resume = self._parked_conversations.get(key) or resume_conversation_id
+                    if self._prime.resume_id != expected_resume or (not expected_resume and self._parked_conversations):
                         self._release_prime()
                     else:
                         before = time.monotonic()
-                        session = await self._claim_prime(key, exe, env, enforce_guards, wall_timeout)
+                        session = await self._claim_prime(
+                            key, exe, env, enforce_guards, wall_timeout,
+                            resume_id=expected_resume, game_checked=game_checked,
+                        )
                         wall_timeout -= time.monotonic() - before
                         if session:
                             self._sessions[key] = session
+                            if expected_resume and self._parked_conversations.get(key) == expected_resume:
+                                parked = expected_resume
                 for entry in list(self._sessions.values()):
                     if entry.key[2] == key[2] and entry.key[3] != key[3]:
                         self._discard(entry)
@@ -644,7 +747,6 @@ class AgyWarmPool:
                         else:
                             self._discard(entry)
                 session = self._sessions.get(key)
-                parked = None
                 if session is None:
                     if len(self._sessions) >= self._capacity:
                         if closure := self._on_idle(next(iter(self._sessions.values()))):
@@ -679,4 +781,5 @@ class AgyWarmPool:
             else:
                 del self._sessions[key]
                 await session.aclose()
+            self.last_timing = dict(session.last_timing)
             return reply

@@ -90,6 +90,29 @@ def _rel(p: Path) -> str:
 
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 ALNUM_WORD_RE = re.compile(r"[a-zA-Z0-9_#.-]{2,}")
+_QUERY_STOPWORDS: frozenset[str] = frozenset({
+    "帮我", "一下", "这个", "那个", "怎么", "什么", "我的", "可以", "看看", "总结",
+    "这里", "那里", "哪里", "现在", "页面", "一步", "下一", "然后", "继续", "请问",
+    "麻烦", "问题", "是不是", "样的", "怎样", "为什", "么样", "重启", "了解", "告诉",
+    "我点", "点哪", "我现", "在这", "干什", "带我", "我了", "解下", "么注", "用一",
+    "一句", "句话", "话说", "说明", "明什", "么是", "的论", "我看", "看这", "我总",
+    "结一", "启一", "后呢", "步干", "在在", "个页", "个代", "码哪", "里错", "错了",
+    "help", "this", "that", "what", "how", "where", "next", "step", "the", "and",
+    "for", "with", "page", "click", "about", "from", "into", "your", "have", "will",
+    "can", "are", "was", "were", "not", "but", "all", "you", "they", "their", "just",
+    "like", "please", "thanks", "explain", "show", "tell", "use", "using", "github",
+    "git", "python", "code", "file", "test", "http", "https", "json", "html",
+})
+
+
+def _is_rare_alnum(token: str) -> bool:
+    return (
+        len(token) >= 6
+        and token.isascii()
+        and token.isalnum()
+        and not token.isdigit()
+        and token not in _QUERY_STOPWORDS
+    )
 _SECRET_REDACT_RE = re.compile(
     r"(?i)(?:sk-[a-zA-Z0-9_-]{12,}|bearer\s+[a-zA-Z0-9._-]{10,}|"
     r"(?:token|secret|password|passwd|api_key)\s*[=:]\s*[\"']?[a-zA-Z0-9._-]{6,}[\"']?)"
@@ -211,7 +234,8 @@ def sync_index(force: bool = False) -> dict[str, int]:
                 (rel_path, scope, display_fname, mtime),
             )
             indexed += 1
-        conn.commit()
+        if force or indexed or removed:
+            conn.commit()
 
     return {"indexed": indexed, "removed": removed, "total": len(source_map)}
 
@@ -221,36 +245,52 @@ def search_memory(
     scopes: tuple[str, ...] = ("vault",),
     limit: int = 2,
     exclude_fnames: set[str] | None = None,
+    *,
+    sync: bool = True,
 ) -> list[tuple[str, str, float]]:
     """使用 FTS5 BM25 检索最相关的记忆文件，返回 [(fname, content, bm25_score)]。"""
-    sync_index(force=False)
-    toks = list(dict.fromkeys(tokenize_for_fts(query).split()))
+    if sync or not _db_path().is_file():
+        sync_index(force=False)
+    raw_toks = list(dict.fromkeys(tokenize_for_fts(query).split()))
+    toks = [t for t in raw_toks if t not in _QUERY_STOPWORDS][:18]
     if not toks:
         return []
 
-    # OR 匹配 + BM25 相关性排序（取前 18 个查询词避免过长语法）
-    fts_expr = " OR ".join(f'"{t}"' for t in toks[:18])
+    fts_expr = " OR ".join(f'"{t}"' for t in toks)
     skip = exclude_fnames or set()
     placeholders = ",".join("?" for _ in scopes)
 
     with closing(_open_conn()) as conn:
         rows = conn.execute(
             f"""
-            SELECT fname, raw_content, bm25(memory_fts) AS score
+            SELECT fname, tokens, raw_content, bm25(memory_fts) AS score
             FROM memory_fts
             WHERE memory_fts MATCH ? AND scope IN ({placeholders})
             ORDER BY score ASC
             LIMIT ?
             """,
-            (fts_expr, *scopes, limit + len(skip) + 2),
+            (fts_expr, *scopes, limit + len(skip) + 6),
         ).fetchall()
+        scope_doc_count = conn.execute(
+            f"SELECT COUNT(*) FROM doc_meta WHERE scope IN ({placeholders})",
+            (*scopes,),
+        ).fetchone()[0]
 
+    single_rare_query = len(raw_toks) == 1 and len(toks) == 1 and _is_rare_alnum(toks[0])
+    vault_only = scopes == ("vault",)
     hits: list[tuple[str, str, float]] = []
-    for fname, raw, score in rows:
+    for fname, doc_tokens, raw, score in rows:
         if fname in skip:
             continue
-        # 过滤极低相关噪声（至少命中 2 个以上特征或高权重词）
-        if score > -0.15 and len(toks) >= 4:
+        doc_tok_set = set((doc_tokens or "").split())
+        matched = [t for t in toks if t in doc_tok_set]
+        has_rare = single_rare_query or any(_is_rare_alnum(t) and len(t) >= 8 for t in matched)
+        if not has_rare:
+            if len(matched) < 2:
+                continue
+            if vault_only and scope_doc_count >= 5 and float(score) > -0.5:
+                continue
+        if float(score) > -0.15 and len(toks) >= 4 and not has_rare:
             continue
         lines = raw.splitlines()[:65]
         hits.append((fname, "\n".join(lines).strip(), float(score)))

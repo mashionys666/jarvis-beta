@@ -29,7 +29,7 @@ from app.config import (  # noqa: E402
 )
 from app.context_ledger import _is_test_runtime  # noqa: E402
 from app.eq import build_eq_greeting  # noqa: E402
-from app.hud_attachments import DROP_FILE_EXTS, VIDEO_EXTS, prune_attachment_cache, stage_directory_drop  # noqa: E402
+from app.hud_attachments import AUDIO_EXTS, select_files, prune_attachment_cache, stage_directory_drop  # noqa: E402
 from app.hud_orb import (  # noqa: E402
     ORB_PAL as ORB_PAL,
     NeuralSphereModel, _ClickGesture, _HudOrbAnimation, _LayeredParticleOrb, _build_orb_glow_photo,
@@ -100,6 +100,31 @@ def __getattr__(name: str):
     if name == "_WIN32_READY":
         return hud_win32._WIN32_READY
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _accept_files(hud, paths, *, folders=False):
+    """All desktop file inputs share validation and user-visible feedback."""
+    ordinary = []
+    attached = rejected = False
+    for path in paths:
+        try:
+            if folders and path.is_dir():
+                hud._add_attachment(*stage_directory_drop(path, ATTACH_DIR))
+                attached = True
+            else:
+                ordinary.append(path)
+        except (OSError, ValueError):
+            rejected = True
+    selection = select_files(ordinary)
+    for path in selection.files:
+        hud._add_attachment(path)
+    if attached or selection.files:
+        hud._clear_placeholder()
+        hud.input_text.focus_force()
+    if rejected or selection.rejected:
+        hud._add_bubble("error", hud_text("drop_unavailable", hud._ui_lang), hud._now_hm())
+    if selection.video:
+        hud._add_bubble("jarvis", hud_text("drop_video_unavailable", hud._ui_lang), hud._now_hm())
 
 
 class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
@@ -622,31 +647,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if not self._visible:
             self.show_window()
         self._mark_interact()
-        attached = video_rejected = rejected = False
-        for path in paths:
-            try:
-                suffix = path.suffix.lower()
-                if path.is_dir():
-                    self._add_attachment(*stage_directory_drop(path, ATTACH_DIR))
-                elif suffix in VIDEO_EXTS:
-                    video_rejected = True
-                    continue
-                elif suffix in DROP_FILE_EXTS and path.is_file():
-                    self._add_attachment(path)
-                else:
-                    rejected = True
-                    continue
-                attached = True
-            except (OSError, ValueError):
-                rejected = True
-                continue
-        if attached:
-            self._clear_placeholder()
-            self.input_text.focus_force()
-        if rejected:
-            self._add_bubble("error", hud_text("drop_unavailable", self._ui_lang), self._now_hm())
-        if video_rejected:
-            self._add_bubble("jarvis", hud_text("drop_video_unavailable", self._ui_lang), self._now_hm())
+        _accept_files(self, paths, folders=True)
 
     def _add_attachment(self, path: Path, project_dir: Path | None = None) -> None:
         if path.exists() and path not in self._attachments:
@@ -680,16 +681,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 self._clear_placeholder()
                 self._add_attachment(save_path)
                 return "break"
-            if isinstance(clip, list):
-                added = False
-                for item in clip:
-                    p = Path(str(item))
-                    if p.is_file():
-                        self._add_attachment(p)
-                        added = True
-                if added:
-                    self._clear_placeholder()
-                    return "break"
+            if isinstance(clip, list) and clip:
+                _accept_files(self, [Path(item) for item in clip])
+                return "break"
         except Exception:
             pass
         # 文本由 Tk 的默认粘贴处理插入，<<Modified>> 随后同步高度。
@@ -703,24 +697,18 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             filetypes=[
                 ("所有文件", "*.*"),
                 ("图片", "*.png *.jpg *.jpeg *.webp *.gif *.bmp"),
+                ("Audio" if getattr(self, "_ui_lang", "") == "en" else "录音与音频", " ".join("*" + ext for ext in sorted(AUDIO_EXTS))),
                 ("文档/报告", "*.pdf *.docx *.doc *.md *.txt *.tex *.bib *.csv *.xlsx *.pptx"),
                 ("压缩包", "*.zip"),
                 ("代码", "*.py *.kt *.java *.json *.xml *.yaml *.log"),
             ],
         )
-        for p in paths:
-            self._add_attachment(Path(p))
-        self.input_text.focus_force()
+        _accept_files(self, [Path(p) for p in paths])
 
     def capture_active_screen(self) -> str | None:
-        """抓取唤醒前焦点窗口（或全屏）截图并附带窗口标题上下文。"""
+        """Capture only the previously focused window, never the desktop."""
         try:
-            rect = self._prior_window_ctx.get("rect") if isinstance(self._prior_window_ctx, dict) else None
-            snap_path = capture_screen_snapshot(
-                ATTACH_DIR,
-                target_rect=rect,
-                hud_root=self.root if self._visible else None,
-            )
+            snap_path = capture_screen_snapshot(ATTACH_DIR, window=self._prior_window_ctx)
             prune_attachment_cache(ATTACH_DIR, protected_paths=(*self._attachments, snap_path))
             exe = str(self._prior_window_ctx.get("exe") or "").strip() if isinstance(self._prior_window_ctx, dict) else ""
             title = str(self._prior_window_ctx.get("title") or "").strip() if isinstance(self._prior_window_ctx, dict) else ""
@@ -730,8 +718,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._add_attachment(snap_path)
             self.input_text.focus_force()
             return "break"
-        except Exception as exc:
-            self._add_bubble("error", f"抓屏失败：{exc}", f"{self._now_hm()} · 本地错误")
+        except Exception:
+            self._add_bubble("error", hud_text("snapshot_unavailable", self._ui_lang), self._now_hm())
             return "break"
 
     # === 可选中 & 可一键复制的悬浮圆角气泡流（精准像素测高 + 轻 Markdown）===
@@ -1054,11 +1042,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.root.attributes("-alpha", alpha)
         try:
             if _USER32.GetForegroundWindow() != self._taskbar_hwnd:
-                ctx = capture_foreground_context(exclude_hwnd=self._get_hwnd())
-                if ctx:
-                    self._prior_window_ctx = ctx
+                self._prior_window_ctx = capture_foreground_context(exclude_hwnd=self._get_hwnd())
+            else:
+                self._prior_window_ctx = {}
         except Exception:
-            pass
+            self._prior_window_ctx = {}
         self._visible = True
         self._set_taskbar_minimized(False)
         if self._floating_position is not None:

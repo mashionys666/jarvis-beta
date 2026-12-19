@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Callable
@@ -68,6 +70,7 @@ _STATUS_EN_PAIRS: tuple[tuple[str, str], ...] = (
     ("本机断梯兜底", "Local offline fallback"),
     ("执行异常", "Execution error"),
     ("大脑未点火", "brain not ignited"),
+    ("正在查看附件…", "Viewing attachment…"),
     ("正在调用工具…", "Running a tool…"),
     ("正在整理答复…", "Preparing a reply…"),
 )
@@ -316,26 +319,136 @@ class _ChannelState:
         self.last_actual_reason: str = ""
         self.last_route: RouteDecision | None = None
         self.last_turn_interrupted = False
+        self.last_turn_had_action = False
         self.unresolved_action: str | None = None
         self.last_slot = "fast"
         self.topic_seq = 0
         self.last_topic_key = "topic:0"
+        self.session_nonce: str = uuid.uuid4().hex[:12]
         self.recent_dialogue: list[tuple[str, str]] = []
         self.recent_attachments: list[tuple[float, Path]] = []
+        self.recent_attachment_meta: dict[str, dict[str, object]] = {}
+        self.last_attachment_outcome: dict[str, object] | None = None
         self.active_project_dirs: list[str] = []
         self.pending_evolution: dict | None = None
         self.pending_diplomat: dict | None = None
+        self.diplomat_preview_seq: int = 0
+        self.active_diplomat_preview_id: str | None = None
+
+    def prune_recent_attachments(self, *, now: float | None = None) -> float:
+        ts_now = time.monotonic() if now is None else now
+        kept: list[tuple[float, Path]] = []
+        for ts, p in self.recent_attachments:
+            if ts_now - ts <= 600 and isinstance(p, Path) and p.is_file():
+                kept.append((ts, p))
+        self.recent_attachments = kept[-4:]
+        live_keys = {os.path.normcase(str(p.absolute())) for _, p in self.recent_attachments}
+        for key in list(self.recent_attachment_meta):
+            if key not in live_keys:
+                self.recent_attachment_meta.pop(key, None)
+        outcome = self.last_attachment_outcome
+        if isinstance(outcome, dict) and ts_now - float(outcome.get("ts") or 0.0) > 600:
+            self.last_attachment_outcome = None
+        return ts_now
+
+    def record_attachment_outcome(self, prepared: object, *, now: float | None = None) -> None:
+        ts_now = self.prune_recent_attachments(now=now)
+        accepted_raw = list(getattr(prepared, "accepted_records", ()) or ())
+        rejected_raw = list(getattr(prepared, "rejected", ()) or ())
+        if not accepted_raw and not rejected_raw:
+            return
+        if not accepted_raw and rejected_raw:
+            status = "aborted"
+        elif accepted_raw and rejected_raw:
+            status = "partial"
+        else:
+            status = "accepted"
+
+        accepted_entries: list[dict[str, object]] = []
+        for rec in accepted_raw:
+            staged_p = Path(rec["staged_path"])
+            src_raw = rec.get("source_path")
+            entry: dict[str, object] = {
+                "staged_path": staged_p,
+                "source_path": Path(src_raw) if src_raw is not None else staged_p,
+                "display_name": str(rec.get("display_name") or staged_p.name),
+                "sha256": str(rec.get("sha256") or ""),
+                "ts": ts_now,
+            }
+            accepted_entries.append(entry)
+            key = os.path.normcase(str(staged_p.absolute()))
+            self.recent_attachments = [
+                (ts, p) for ts, p in self.recent_attachments
+                if os.path.normcase(str(p.absolute())) != key
+            ]
+            self.recent_attachments.append((ts_now, staged_p))
+            self.recent_attachment_meta[key] = entry
+
+        self.recent_attachments = self.recent_attachments[-4:]
+        live_keys = {os.path.normcase(str(p.absolute())) for _, p in self.recent_attachments}
+        for key in list(self.recent_attachment_meta):
+            if key not in live_keys:
+                self.recent_attachment_meta.pop(key, None)
+
+        self.last_attachment_outcome = {
+            "ts": ts_now,
+            "status": status,
+            "accepted": accepted_entries,
+            "rejected": [(str(name), str(reason)) for name, reason in rejected_raw],
+        }
+
+    def record_direct_attachments(self, attachments: Sequence[Path], *, now: float | None = None) -> None:
+        """Validate and record direct non-staged attachments on early local returns."""
+        from types import SimpleNamespace
+        from app.hud_attachments import sha256_regular_file
+
+        accepted: list[dict[str, object]] = []
+        rejected: list[tuple[str, str]] = []
+        for raw_a in attachments:
+            pa = Path(raw_a)
+            label = pa.name or "未命名附件"
+            low = label.rstrip(" .").lower()
+            if low == ".env" or low.startswith((".env.", ".env-")):
+                rejected.append((label, "受保护的环境文件"))
+                continue
+            try:
+                digest = sha256_regular_file(pa)
+            except FileNotFoundError:
+                rejected.append((label, "文件不存在或已移动"))
+                continue
+            except (OSError, ValueError):
+                rejected.append((label, "不允许的链接或非常规文件"))
+                continue
+            accepted.append({
+                "staged_path": pa,
+                "source_path": pa,
+                "display_name": label,
+                "sha256": digest,
+            })
+        self.record_attachment_outcome(SimpleNamespace(accepted_records=tuple(accepted), rejected=tuple(rejected)), now=now)
 
     def advance_topic(self) -> None:
         self.topic_seq += 1
         self.last_topic_key = f"topic:{self.topic_seq}"
+        self.session_nonce = uuid.uuid4().hex[:12]
+        self.last_turn_had_action = False
+        self.recent_attachments.clear()
+        self.recent_attachment_meta.clear()
+        self.last_attachment_outcome = None
+        self.active_diplomat_preview_id = None
+        self.pending_diplomat = None
 
     def clear_routing_context(self) -> None:
         self.cash_receipt = None
         self.last_route = None
         self.last_slot = "fast"
+        self.last_turn_had_action = False
         self.recent_dialogue.clear()
         self.recent_attachments.clear()
+        self.recent_attachment_meta.clear()
+        self.last_attachment_outcome = None
+        self.active_diplomat_preview_id = None
+        self.pending_diplomat = None
 
     def get_runner(
         self, provider: str
@@ -367,6 +480,21 @@ class _ChannelState:
 
     def any_alive(self) -> bool:
         return any(r.is_alive for r in self.runners.values())
+
+
+def channel_attach_scope_key(
+    channel: str,
+    topic_key: str,
+    *,
+    owner_scope: str = "",
+    session_nonce: str = "",
+) -> str:
+    """Build an isolated attachment scope key across (channel, owner/user, topic, session_nonce)."""
+    ch = (channel or "desktop").strip().lower() or "desktop"
+    owner = (owner_scope or "").strip().lower() or ("owner" if ch == "desktop" else ch)
+    topic = (topic_key or "topic:0").strip() or "topic:0"
+    nonce = (session_nonce or "").strip().lower()
+    return f"{ch}:{owner}:{topic}:{nonce}" if nonce else f"{ch}:{owner}:{topic}"
 
 
 def resolve_cloud_sync_endpoint() -> tuple[str, str]:
