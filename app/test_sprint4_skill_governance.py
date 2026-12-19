@@ -331,8 +331,11 @@ class TestAgyScopeFencing(SkillSandbox, unittest.IsolatedAsyncioTestCase):
         self.processes = []
         self.addAsyncCleanup(self.runner.destroy, "fixture cleanup")
 
-    async def _spawn(self, *_args, **_kwargs):
-        session_id = f"fixture-{len(self.processes)}"
+    async def _spawn(self, *args, **_kwargs):
+        if "--conversation" in args:
+            session_id = str(args[args.index("--conversation") + 1])
+        else:
+            session_id = f"fixture-{len(self.processes)}"
         stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
         exited = asyncio.Event()
 
@@ -353,7 +356,10 @@ class TestAgyScopeFencing(SkillSandbox, unittest.IsolatedAsyncioTestCase):
         stdout.feed_data(json.dumps({"event": "init", "conversation_id": session_id}).encode("utf-8") + b"\n")
         return process
 
-    async def test_warm_process_keys_include_scope_dirs_and_current_hash(self) -> None:
+    async def test_multi_capacity_warm_pool_keys_include_scope_dirs_and_current_hash(self) -> None:
+        from app.agy_warm_pool import AgyWarmPool
+
+        self.runner._warm_pool = AgyWarmPool(capacity=2, idle_seconds=180.0)
         runtime = skills.ensure_butler_runtime_isolated()
         self.workshop.mkdir()
         for name in ("memory", "dashboard"):
@@ -390,6 +396,86 @@ class TestAgyScopeFencing(SkillSandbox, unittest.IsolatedAsyncioTestCase):
         await ask("继续看之前的报告", "fixture-4")
         self.assertEqual(self.spawn.await_count, 5)
         self.assertEqual(self.processes[0].returncode, -1)
+
+    async def test_single_capacity_product_runner_parks_resumes_and_isolates_on_scope_change(self) -> None:
+        runtime = skills.ensure_butler_runtime_isolated()
+        self.workshop.mkdir()
+        for name in ("memory", "dashboard"):
+            (self.data / name).mkdir(parents=True, exist_ok=True)
+        report = self.top / "external" / "report.txt"
+        report.parent.mkdir()
+        report.write_text("Example.", encoding="utf-8")
+        other_dir = self.top / "other_ext"
+        other_dir.mkdir()
+        other_file = other_dir / "other.txt"
+        other_file.write_text("Other.", encoding="utf-8")
+        from core import paths
+
+        # Windows' default temp dir sits under AppData, which resolve_project_workspace rejects.
+        proj_root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=paths.ROOT_DIR))).resolve()
+        self.enterContext(mock.patch.object(paths, "ROOT_DIR", self.workshop))
+        project = proj_root / "sample_project"
+        project.mkdir()
+
+        self.assertEqual(self.runner._warm_pool._capacity, 1)
+        self.assertEqual(self.runner._warm_pool._idle_seconds, 180.0)
+
+        def conv_arg(call) -> str | None:
+            cli = call.args
+            return str(cli[cli.index("--conversation") + 1]) if "--conversation" in cli else None
+
+        # A -> fixture-0
+        self.assertEqual(
+            await self.runner.ask("ctx\n准备复习笔记", self.route, [], [], attachments=[report], scope_prompt="准备复习笔记"),
+            "fixture-0",
+        )
+        self.assertIsNone(conv_arg(self.spawn.call_args_list[0]))
+
+        # B -> fixture-1 (evicts A from capacity=1 pool and parks fixture-0)
+        self.assertEqual(
+            await self.runner.ask("ctx\n改 app/runners.py", self.route, [], [], attachments=[report], scope_prompt="改 app/runners.py"),
+            "fixture-1",
+        )
+        self.assertIsNone(conv_arg(self.spawn.call_args_list[1]))
+        self.assertIn("fixture-0", self.runner._warm_pool._parked_conversations.values())
+        self.assertEqual(len(self.runner._warm_pool._sessions), 1)
+        cli_b = self.spawn.call_args_list[1].args
+        dirs_b = [Path(cli_b[i + 1]) for i, arg in enumerate(cli_b) if arg == "--add-dir"]
+        self.assertTrue({self.data / "memory", self.data / "dashboard", report.parent, self.workshop}.issubset(dirs_b))
+
+        # B -> A starts a fresh process receiving --conversation fixture-0 to resume A's exact scope
+        self.assertEqual(
+            await self.runner.ask("ctx\n总结这份报告", self.route, [], [], attachments=[report], scope_prompt="总结这份报告"),
+            "fixture-0",
+        )
+        self.assertEqual(self.spawn.await_count, 3)
+        self.assertEqual(conv_arg(self.spawn.call_args_list[2]), "fixture-0")
+        self.assertEqual([Path(c.kwargs["cwd"]) for c in self.spawn.call_args_list[:3]], [runtime, runtime, runtime])
+
+        # Changing extra_dirs isolates into a cold session without --conversation
+        self.assertEqual(
+            await self.runner.ask("ctx\n看另一份", self.route, [], [], attachments=[other_file], scope_prompt="看另一份"),
+            "fixture-3",
+        )
+        self.assertIsNone(conv_arg(self.spawn.call_args_list[3]))
+
+        # Changing cwd (explicit project_dirs) isolates into a cold session without --conversation
+        self.assertEqual(
+            await self.runner.ask("ctx\n检查项目", self.route, [], [], project_dirs=[project], scope_prompt="检查项目"),
+            "fixture-4",
+        )
+        self.assertEqual(Path(self.spawn.call_args_list[4].kwargs["cwd"]), project)
+        self.assertIsNone(conv_arg(self.spawn.call_args_list[4]))
+
+        # Changing skill_index_hash isolates into a cold session without --conversation
+        proposal = skills.propose_skill("mail-digest-cap1", "Summarize inbound correspondence", "Group by sender.")
+        skills.decide_skill_proposal(proposal["id"], "approve", expected_sha256=proposal["content_sha256"])
+        self.assertEqual(
+            await self.runner.ask("ctx\n重新整理报告", self.route, [], [], attachments=[report], scope_prompt="重新整理报告"),
+            "fixture-5",
+        )
+        self.assertIsNone(conv_arg(self.spawn.call_args_list[5]))
+        self.assertEqual(self.spawn.await_count, 6)
 
     async def test_one_off_conversation_is_never_resumed_across_scope(self) -> None:
         self.workshop.mkdir()

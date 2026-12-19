@@ -26,25 +26,49 @@ PREVIEW: ContextVar[ReplyPreview | None] = ContextVar("reply_preview", default=N
 # Emit complete prose clauses only. Avoid showing a prefix of a split control
 # frame, credential, command, tool payload, or unverified action receipt.
 _BOUNDARY = re.compile(r"[。？！；\n]|[.!?](?=\s)")
+_PRIVATE_CORE = (
+    r"[\x00-\x08\x0b-\x1f\x7f]|"
+    r"\[/?(?:ESCALATE|SESSION_CTL|PLAN_PROGRESS|SAVE_RULE|TOOL)\b|"
+    r"</?(?:think|thinking|tool_call|function_call|system|antml)\b|"
+    r'"(?:tool_calls?|function_call)"\s*:|'
+    r"(?<!\w)sk-[A-Za-z0-9_-]{8,}|"
+    r"\bBearer\s+\S+|"
+    r"\b(?:api[_ -]?key|secret|password|passwd|token|authorization)\s*[:=]\s*\S+|"
+    r"(?:密码|密钥|令牌|凭据|验证码)\s*[:：=是为]?\s*[A-Za-z0-9_.*-]{3,}|"
+    r"(?:密码|密钥|令牌|凭据)\s*[:：=]|"
+    r"(?<![A-Za-z0-9_/-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_/-])|"
+    r"[\w.+-]+@[\w-]+\.[\w.-]+|"
+    r"(?<!\d)1[3-9]\d{9}(?!\d)|"
+    r"(?<!\d)\d{17}[\dXx](?!\d)|"
+    r"(?<![\w:])[A-Za-z]:\\|"
+    r"(?:^|[\s\"'(])(?:/Users/|/home/|/etc/)|"
+    r"\b(?:python(?:3|\.exe)?|py\s+-3|powershell|pwsh|cmd\.exe|bash|sh)\s+[-/]|"
+    r"系统提示|内部指令|思考过程"
+)
 _PRIVATE = re.compile(
-    r"[\x00-\x08\x0b-\x1f\x7f\[\]<>＠@{}【】\x60\\]|"
-    r"\b(?:python(?:3|\.exe)?|powershell|tool_calls?|function_call|session_ctl|escalate|"
-    r"bearer|authorization|password|secret|token|api[_ -]?key|system|assistant|developer|reasoning|"
-    r"thinking|done|completed|sent|saved|updated|created|deleted|scheduled|booked|added|cancelled)\b|"
-    r"已|成功|完成|设好|办妥|搞定|发出|写入|密码|密钥|令牌|凭据|验证码|手机号|身份证|系统提示|内部指令|思考过程|"
-    r"(?<!\w)sk-|[A-Za-z0-9_/-]{32}|(?:\d[ -]?){8}",
+    _PRIVATE_CORE + "|"
+    r"(?<![未不没请先可将])(?<!点击)(?<!点按)(?<!看到)(?<!显示)已(?:经)?\s*(?:(?:为|帮)(?:你|您))?\s*(?:成功\s*)?"
+    r"(?:设置|设好|添加|创建|删除|修改|更新|写入|保存|发送|发出|完成|重启|关闭|取消|预订|预约|安排|记下|记录|执行|搞定|办妥)|"
+    r"\b(?:I've|I have)\s+(?:added|set|created|deleted|updated|saved|sent|scheduled|booked|cancelled|canceled|completed|written|executed)\b|"
+    r"\bsuccessfully\s+(?:sent|saved|created|deleted|updated|scheduled|executed|completed|added|removed|cancelled|canceled)\b",
     re.IGNORECASE,
 )
+_PRIVATE_INPUT = re.compile(_PRIVATE_CORE, re.IGNORECASE)
 
 
 def preview_allowed(prompt: str) -> bool:
-    """Reuse the existing positive classification for tool-free explanations."""
+    """Allow progressive prose preview only when the turn exposes zero API tools and contains no private/control markers."""
     from core.tool_tree import TOOL_DOMAINS, prune_api_tools_for_turn
     from core.triage_guard import redact_secrets
 
-    return bool(prompt and len(prompt) <= 4096 and not _PRIVATE.search(prompt)
-                and "<REDACTED>" not in redact_secrets(prompt)
-                and not prune_api_tools_for_turn(prompt, set().union(*TOOL_DOMAINS.values())))
+    return bool(
+        prompt
+        and prompt.strip()
+        and len(prompt) <= 4096
+        and not _PRIVATE_INPUT.search(prompt)
+        and "<REDACTED>" not in redact_secrets(prompt)
+        and not prune_api_tools_for_turn(prompt, set().union(*TOOL_DOMAINS.values()))
+    )
 
 
 class ReplyPreview:
@@ -52,10 +76,11 @@ class ReplyPreview:
 
     def __init__(self, callback: Callable[[str], None]):
         from core.triage_guard import redact_secrets
-        from app.api_tool_loop import plain_api_reply
+        from app.api_tool_loop import _COMPLETION_CLAIM, plain_api_reply
 
         self._redact = redact_secrets
         self._plain = plain_api_reply
+        self._completion_claim = _COMPLETION_CLAIM
         self._loop = asyncio.get_running_loop()
         self._callback = callback
         self._text = self._visible = ""
@@ -87,7 +112,7 @@ class ReplyPreview:
             return self.close()
         boundary = _BOUNDARY.search(self._text[-1:] + part)
         self._text += part
-        if _PRIVATE.search(part) or self._text.lstrip().startswith("{"):
+        if _PRIVATE.search(part) or _PRIVATE.search(self._text) or self._text.lstrip().startswith("{"):
             return self.close()
         if self._pending or not boundary:
             return
@@ -105,7 +130,12 @@ class ReplyPreview:
             return
         try:
             clean = self._redact(candidate)
-            if "<REDACTED>" in clean or _PRIVATE.search(clean) or self._plain(candidate) != candidate:
+            if (
+                "<REDACTED>" in clean
+                or _PRIVATE.search(clean)
+                or self._completion_claim.search(clean)
+                or self._plain(candidate) != candidate
+            ):
                 return self.close()
         except Exception:
             return self.close()
@@ -145,9 +175,12 @@ class ReplyPreview:
                 self._loop.call_soon_threadsafe(self.feed, part)
 
     def agy_frame(self, kind, frame, routing_only):
+        if not self._callback:
+            return
         if not routing_only:
             self.close()
-        elif kind == "step_update" and frame.get("step_type") == "agent_response":
+            return
+        if kind == "step_update" and frame.get("step_type") == "agent_response":
             part = frame.get("text_delta")
             if isinstance(part, str):
                 self.feed(part)
@@ -240,7 +273,8 @@ class CliResult:
             self.routing_only &= not self.terminal and routing_frame(kind, frame)
             if kind is not None and (preview := PREVIEW.get()):
                 # Nested and top-level fields both participate in the preview gate.
-                preview.agy_frame(kind, frame, self.routing_only and routing_frame(kind, {**event, **frame}))
+                merged = {**event, **frame}
+                preview.agy_frame(kind, merged, self.routing_only and routing_frame(kind, merged))
             self.work_seen |= kind == "step_update"
             if kind == "step_update" and frame.get("step_type") == "agent_response":
                 delta = frame.get("text_delta")

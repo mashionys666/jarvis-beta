@@ -224,7 +224,7 @@ def get_status() -> dict[str, Any]:
 
 def take_screenshot(*, send_to_wechat: bool = False) -> dict[str, Any]:
     ATTACH_DIR.mkdir(parents=True, exist_ok=True)
-    raw_path = capture_screen_snapshot(ATTACH_DIR)
+    raw_path = capture_screen_snapshot(ATTACH_DIR, full_screen=True)
     target = ATTACH_DIR / f"remote_screen_{datetime.now():%Y%m%d_%H%M%S}.png"
     raw_path.replace(target)
     snaps = sorted(ATTACH_DIR.glob("remote_screen_*.png"), key=lambda p: p.stat().st_mtime)

@@ -232,11 +232,14 @@ def classify_turn_intent(
     deadline = time.monotonic() + _DEADLINE_SECONDS
     clean = router._strip_system_wrapper(utterance)
     env = prepare_triage_envelope(clean, attachments, thesis_dir=config.THESIS_DIR)
+    from app.doc_extract import IMAGE_EXTS
+
     has_attachments = has_attachments or bool(attachments)
+    image_only = bool(attachments) and all(Path(p).suffix.lower() in IMAGE_EXTS for p in attachments)
     local_text = (env.trusted_header or env.sanitized_text) if env.force_local_only else clean
     daily = (desktop_turn or mobile_turn) and not has_attachments
     fallback = _heuristic(local_text, last_route_summary, has_attachments, trusted_header=env.trusted_header, daily=daily)
-    if env.force_local_only or daily or local_only:
+    if env.force_local_only or daily or local_only or ((desktop_turn or mobile_turn) and image_only):
         return fallback
     if desktop_turn:
         recent_dialogue = None

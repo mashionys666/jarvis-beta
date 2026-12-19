@@ -16,6 +16,7 @@ import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from app import config, desktop_actions
 from app.api_tool_loop import plain_api_reply, run_api_tool_loop
@@ -160,6 +161,7 @@ class AgyRunner:
         self._conversation_id: str | None = None
         self._one_off_conversation_id: str | None = None
         self._conversation_scope: tuple | None = None
+        self._conversation_key: AgySessionKey | None = None
         self._model_family: str = "gemini"
         self._active_in_ram: bool = False
         self._active_proc: asyncio.subprocess.Process | None = None
@@ -169,10 +171,16 @@ class AgyRunner:
         self._reset_epoch = 0
         self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
         self.last_ring0_restored: list[str] = []
+        self.last_timing: dict[str, Any] = {}
 
     @property
     def is_alive(self) -> bool:
         return self._active_in_ram
+
+    def has_live_process(self) -> bool:
+        return self._warm_pool.has_live_session() or (
+            self._active_proc is not None and self._active_proc.returncode is None
+        )
 
     def bind_persisted(self, conv_id: str | None, family: str) -> None:
         clean_id = (conv_id or "").strip() or None
@@ -180,6 +188,7 @@ class AgyRunner:
             self._retire_previous_one_off(clean_id)
             self._conversation_id = clean_id
             self._conversation_scope = None
+            self._conversation_key = None
             self._model_family = family
             self._loaded_cards.clear()
 
@@ -197,20 +206,37 @@ class AgyRunner:
         ) and (self._enable_warm_pool_in_test or not _b._is_test_runtime())
 
     @staticmethod
-    def _extra_dirs(attachments: Sequence[Path], cwd: Path, project_dirs: Sequence[str] | None = None,
-                    *, repo_access: bool = False) -> tuple[str, ...]:
-        import app.backends as _b
-
+    def _extra_dirs(
+        attachments: Sequence[Path],
+        cwd: Path,
+        project_dirs: Sequence[str] | None = None,
+        *,
+        repo_access: bool = False,
+        attach_scope_dir: Path | None = None,
+        staging_enforced: bool = False,
+    ) -> tuple[str, ...]:
         root = ROOT_DIR.resolve()
-        attachment_dirs = {path.expanduser().resolve().parent for path in attachments}
+        scope_resolved = attach_scope_dir.expanduser().resolve() if attach_scope_dir is not None else None
+        enforce = bool(staging_enforced or scope_resolved is not None)
+        if enforce:
+            attachment_dirs: set[Path] = set()
+            if scope_resolved is not None and scope_resolved.is_dir():
+                attachment_dirs.add(scope_resolved)
+        else:
+            attachment_dirs = {path.expanduser().resolve().parent for path in attachments}
         if project_dirs is None:
             data_dir = get_data_dir(auto_bootstrap=False)
-            configured = (get_memory_dir(data_dir), get_dashboard_dir(data_dir), _b.THESIS_DIR)
+            configured = [get_memory_dir(data_dir), get_dashboard_dir(data_dir)]
             directories = {path.resolve() for path in configured if path.is_dir()}
         else:
+            from app.hud_attachments import resolve_attach_root
+
             directories = {Path(directory) for directory in project_dirs}
-            stage = config.ATTACH_DIR.resolve()
-            attachment_dirs = {path for path in attachment_dirs if path == stage or not path.is_relative_to(root)}
+            stage = resolve_attach_root().resolve()
+            attachment_dirs = {
+                path for path in attachment_dirs
+                if path.is_relative_to(stage) or (not enforce and not path.is_relative_to(root))
+            }
         directories.update(attachment_dirs)
         directories.discard(cwd)
         directories.discard(root)
@@ -219,11 +245,23 @@ class AgyRunner:
         return tuple(sorted(str(path) for path in directories))
 
     def _execution_key(
-        self, route: RouteDecision, cwd: Path, attachments: Sequence[Path], project_dirs: Sequence[str] | None = None,
-        *, topic_key: str = "default", repo_access: bool = False, persona_hash: str = "",
+        self,
+        route: RouteDecision,
+        cwd: Path,
+        attachments: Sequence[Path],
+        project_dirs: Sequence[str] | None = None,
+        *,
+        topic_key: str = "default",
+        repo_access: bool = False,
+        attach_scope_dir: Path | None = None,
+        staging_enforced: bool = False,
+        persona_hash: str = "",
     ) -> AgySessionKey:
-        key = (route.model or "", self._extra_dirs(attachments, cwd, project_dirs, repo_access=repo_access), str(cwd),
-               f"{compute_scope_skill_index_hash(cwd)}:{persona_hash}")
+        extra = self._extra_dirs(
+            attachments, cwd, project_dirs,
+            repo_access=repo_access, attach_scope_dir=attach_scope_dir, staging_enforced=staging_enforced,
+        )
+        key = (route.model or "", extra, str(cwd), f"{compute_scope_skill_index_hash(cwd)}:{persona_hash}")
         topic = agy_topic_key(project_dirs or (), topic_key)
         return (*key, topic) if topic != "default" else key
 
@@ -237,12 +275,18 @@ class AgyRunner:
         _prepend_python_dir_to_env(child_env)
         return child_env
 
-    async def prewarm(self, route: RouteDecision, topic_key: str, *,
-                      still_idle: Callable[[], bool] | None = None) -> None:
-        """Only the default Butler workspace is predictable before the first message."""
+    async def prewarm(
+        self,
+        route: RouteDecision,
+        topic_key: str,
+        *,
+        still_idle: Callable[[], bool] | None = None,
+        attach_scope_dir: Path | None = None,
+    ) -> None:
+        """Only the default Butler workspace is predictable before the next message."""
         import app.backends as _b
 
-        if route.provider != "agy" or self.is_alive or not self.uses_warm_pool(route):
+        if route.provider != "agy" or self.has_live_process() or not self.uses_warm_pool(route):
             return
         epoch = self._reset_epoch
 
@@ -254,30 +298,45 @@ class AgyRunner:
             cwd = resolve_agy_execution_cwd("", attachments=[], project_dirs=())
             data_dir = get_data_dir(auto_bootstrap=False)
             persona = compile_persona(data_dir)
-            key = self._execution_key(route, cwd, [], topic_key=topic_key, persona_hash=persona.sha256)
+            key = self._execution_key(
+                route, cwd, [], topic_key=topic_key,
+                attach_scope_dir=attach_scope_dir, staging_enforced=True, persona_hash=persona.sha256,
+            )
             return exe, cwd, persona, key, self._agent_env(data_dir)
 
         plan = await asyncio.to_thread(prepare)
-        if not plan or self.is_alive or epoch != self._reset_epoch or (still_idle and not still_idle()):
+        if not plan or self.has_live_process() or epoch != self._reset_epoch or (still_idle and not still_idle()):
             return
         exe, cwd, persona, key, env = plan
         if not _b._is_test_runtime():
             from app.game_guard import check_agy_ready
             check_agy_ready()
         _install_agy_persona(cwd, persona.text)
-        await self._warm_pool.prewarm(key, exe=exe, env=env, enforce_guards=not _b._is_test_runtime())
+        resume_id = self._warm_pool.parked_conversation_id(key) or (
+            self._conversation_id if self._conversation_key == key else None
+        )
+        await self._warm_pool.prewarm(
+            key, exe=exe, env=env, enforce_guards=not _b._is_test_runtime(),
+            resume_conversation_id=resume_id,
+        )
 
     def warm_conversation_id(
         self, route: RouteDecision, attachments: list[Path] | None = None, *, prompt: str = "",
         project_dirs: Sequence[str | Path] = (), topic_key: str = "default",
+        attach_scope_dir: Path | None = None, staging_enforced: bool = False,
     ) -> str | None:
         if not self.uses_warm_pool(route):
             return None
         paths = attachments or []
         cwd = resolve_agy_execution_cwd(prompt, attachments=paths, project_dirs=project_dirs)
         allowed_dirs = safe_project_workspace_dirs(project_dirs) if project_dirs else None
-        key = self._execution_key(route, cwd, paths, allowed_dirs or None, topic_key=topic_key,
-                                  repo_access=_needs_agy_repo_access(prompt, paths), persona_hash=compile_persona().sha256)
+        key = self._execution_key(
+            route, cwd, paths, allowed_dirs or None, topic_key=topic_key,
+            repo_access=_needs_agy_repo_access(prompt, paths),
+            attach_scope_dir=attach_scope_dir,
+            staging_enforced=staging_enforced,
+            persona_hash=compile_persona().sha256,
+        )
         return self._warm_pool.conversation_id(key)
 
     async def ask(
@@ -292,14 +351,20 @@ class AgyRunner:
         on_progress: Callable[[str], None] | None = None,
         warm_handoff: Callable[[str | None], str] | None = None,
         scope_prompt: str | None = None,
+        scope_attachments: Sequence[Path] | None = None,
         project_dirs: Sequence[str | Path] = (),
         topic_key: str = "default",
+        attach_scope_dir: Path | None = None,
+        staging_enforced: bool = False,
+        game_checked: bool = False,
     ) -> str:
         import app.backends as _b
 
-        game_on, game_reason = _b.is_fullscreen_or_game_active()
-        if game_on:
-            raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Antigravity CLI ({game_reason})。")
+        t_ask_enter = time.monotonic()
+        if not game_checked:
+            game_on, game_reason = _b.is_fullscreen_or_game_active()
+            if game_on:
+                raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Antigravity CLI ({game_reason})。")
         refresh_windows_path_env()
         exe = _b._find_agy_exe()
         if not exe:
@@ -307,6 +372,9 @@ class AgyRunner:
 
         current_prompt = prompt if scope_prompt is None else scope_prompt
         attachments = [path.expanduser().resolve() for path in attachments or []]
+        access_attachments = attachments if scope_attachments is None else [
+            Path(path).expanduser().resolve() for path in scope_attachments
+        ]
         allowed_dirs = safe_project_workspace_dirs(project_dirs)
         cwd = resolve_agy_execution_cwd(current_prompt, attachments=attachments, project_dirs=allowed_dirs)
         data_dir = get_data_dir(auto_bootstrap=False)
@@ -317,8 +385,13 @@ class AgyRunner:
         detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not allowed_dirs else ""
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
-        key = self._execution_key(route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
-                                  repo_access=_needs_agy_repo_access(current_prompt, attachments), persona_hash=persona.sha256)
+        key = self._execution_key(
+            route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
+            repo_access=_needs_agy_repo_access(current_prompt, access_attachments),
+            attach_scope_dir=attach_scope_dir,
+            staging_enforced=staging_enforced,
+            persona_hash=persona.sha256,
+        )
         turn_prompt = f"{prompt}{tail_block}" + (f"\n{detic}" if detic else "")
         epoch = self._reset_epoch
 
@@ -363,18 +436,24 @@ class AgyRunner:
         try:
             # Persisted IDs without a matching runtime scope can still seed a cold turn through the ledger.
             conv_id = self._conversation_id if self._conversation_scope == key[1:] else None
+            warm_resume_id = self._conversation_id if self._conversation_key == key else None
             loaded_cards = self._loaded_cards if conv_id else {}
             if self.uses_warm_pool(route):
+                t_pool_enter = time.monotonic()
                 try:
                     answer, conv_id = await self._warm_pool.ask(
                         key, exe=exe, env=child_env, build_payload=build_payload,
                         wall_timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
                         enforce_guards=not _b._is_test_runtime(),
                         on_progress=on_progress,
+                        resume_conversation_id=warm_resume_id,
+                        game_checked=True,
                     )
                 except AgyWarmError as exc:
                     if exc.invalid_model and not _b._is_test_runtime():
                         self._refresh_models()
+                    if self._conversation_key == key and not self._warm_pool.parked_conversation_id(key):
+                        self._conversation_key = None
                     if not exc.retry_one_off:
                         raise
                     conv_id = None
@@ -388,12 +467,31 @@ class AgyRunner:
                     self._remember_conversation(conv_id, key)
                     self._loaded_cards.update(new_card_hashes)
                     self._active_in_ram = True
+                    timing = dict(self._warm_pool.last_timing)
+                    if timing:
+                        origin = getattr(active, "submitted_at", None) if active else None
+                        base_t = float(origin) if isinstance(origin, (int, float)) else t_ask_enter
+                        preflight_ms = max(0, round((t_pool_enter - base_t) * 1000)) + int(timing.get("prep_ms") or 0)
+                        timing["preflight_ms"] = preflight_ms
+                        self.last_timing = timing
+                        if active and active.supervised:
+                            ttft_val = timing.get("ttft_ms")
+                            ttft_str = f"{int(ttft_val)}ms" if ttft_val is not None else "none"
+                            rss_val = timing.get("rss_mb")
+                            rss_str = f"{rss_val:.1f}MB" if isinstance(rss_val, (int, float)) else "na"
+                            active.cli_timings.append(
+                                f"agy(warm={int(timing.get('warm') or 0)},preflight={preflight_ms}ms,"
+                                f"spawn={int(timing.get('spawn_ms') or 0)}ms,init={int(timing.get('init_ms') or 0)}ms,"
+                                f"wait={int(timing.get('wait_ms') or 0)}ms,llm={int(timing.get('llm_ms') or 0)}ms,"
+                                f"ttft={ttft_str},calls={int(timing.get('calls') or 0)},rss={rss_str})"
+                            )
                     return answer or "已完成，无额外输出。"
 
             if conv_id is None:
                 self._retire_previous_one_off(None)
                 self._conversation_id = None
                 self._conversation_scope = None
+                self._conversation_key = None
                 self._loaded_cards.clear()
             payload, new_cards = build_payload(conv_id, loaded_cards)
             return await self._ask_one_off(
@@ -425,6 +523,7 @@ class AgyRunner:
             self._loaded_cards.clear()
         self._conversation_id = conv_id
         self._conversation_scope = scope
+        self._conversation_key = key
 
     def _retire_previous_one_off(self, next_id: str | None) -> None:
         previous = self._one_off_conversation_id
@@ -510,6 +609,7 @@ class AgyRunner:
         self._one_off_conversation_id = None
         self._conversation_id = None
         self._conversation_scope = None
+        self._conversation_key = None
         self._loaded_cards.clear()
         await self._warm_pool.clear_async()
         if old_id is not None:
@@ -574,12 +674,16 @@ class CodexRunner:
         recent_handoff: str = "",
         *,
         project_dirs: Sequence[str | Path] = (),
+        attach_scope_dir: Path | None = None,
+        staging_enforced: bool = False,
+        game_checked: bool = False,
     ) -> str:
         import app.backends as _b
 
-        game_on, game_reason = _b.is_fullscreen_or_game_active()
-        if game_on:
-            raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Codex CLI ({game_reason})，自动切换纯内存 HTTPS 通道。")
+        if not game_checked:
+            game_on, game_reason = _b.is_fullscreen_or_game_active()
+            if game_on:
+                raise _b.GameGuardActiveError(f"GameGuard 已拦截本地 Codex CLI ({game_reason})，自动切换纯内存 HTTPS 通道。")
 
         refresh_windows_path_env()
         base_cmd = _b._find_codex_cmd()
@@ -631,11 +735,24 @@ class CodexRunner:
         data_dir = get_data_dir(auto_bootstrap=False)
         if data_dir.exists() and not data_dir.is_relative_to(cwd):
             extra_dirs.append(str(data_dir))
-        if not project_dirs and _b.THESIS_DIR.exists():
-            extra_dirs.append(str(_b.THESIS_DIR))
+        scope_resolved = attach_scope_dir.expanduser().resolve() if attach_scope_dir is not None else None
+        enforce_staging = bool(staging_enforced or scope_resolved is not None)
+        if enforce_staging and scope_resolved is not None and scope_resolved.is_dir():
+            root_resolved = _b.ROOT_DIR.resolve()
+            if project_dirs:
+                from app.hud_attachments import resolve_attach_root
+
+                stage = resolve_attach_root().resolve()
+                allow_scope = scope_resolved.is_relative_to(stage) or not scope_resolved.is_relative_to(root_resolved)
+            else:
+                allow_scope = scope_resolved != root_resolved
+            if allow_scope and str(scope_resolved) not in extra_dirs:
+                extra_dirs.append(str(scope_resolved))
         for p in attachments:
             if p.suffix.lower() in _b.IMAGE_EXTS and p.exists():
                 cmd.extend(["-i", str(p)])
+            if enforce_staging:
+                continue
             parent = str(p.parent)
             if (
                 parent not in extra_dirs and Path(parent) != _b.ROOT_DIR

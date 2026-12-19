@@ -18,24 +18,18 @@ class TestScreenContext(unittest.TestCase):
         self.assertEqual(screen_context.sanitize_window_title("密码本.txt"), "[敏感窗口已脱敏]")
         self.assertEqual(screen_context.sanitize_window_title("jarvis_hud.py - VS Code"), "jarvis_hud.py - VS Code")
 
-    def test_snapshot_bbox_fallback(self) -> None:
+    def test_snapshot_requires_explicit_target(self) -> None:
         from PIL import Image
 
-        fake_img = Image.new("RGB", (64, 64), color=(10, 20, 30))
-        with tempfile.TemporaryDirectory() as tmp:
-            attach_dir = Path(tmp)
-            with mock.patch("PIL.ImageGrab.grab") as m_grab:
-                m_grab.side_effect = [RuntimeError("bbox out of bounds"), fake_img]
-                out = screen_context.capture_screen_snapshot(attach_dir, target_rect=(0, 0, 500, 400))
-                self.assertTrue(out.exists())
-                self.assertEqual(m_grab.call_count, 2)
-                self.assertEqual(m_grab.call_args_list[0].kwargs.get("bbox"), (0, 0, 500, 400))
-                self.assertEqual(m_grab.call_args_list[1].kwargs, {"all_screens": True})
-
-            with mock.patch("PIL.ImageGrab.grab", return_value=fake_img) as m_grab2:
-                out2 = screen_context.capture_screen_snapshot(attach_dir, target_rect=(0, 0, 50, 40))
-                self.assertTrue(out2.exists())
-                m_grab2.assert_called_once_with(all_screens=True)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("PIL.ImageGrab.grab") as grab:
+            root = Path(tmp)
+            for target in (None, (0, 0, 50, 40)):
+                with self.assertRaises(ValueError):
+                    screen_context.capture_screen_snapshot(root, target_rect=target)
+            grab.assert_not_called()
+            grab.return_value = Image.new("RGB", (64, 64))
+            self.assertTrue(screen_context.capture_screen_snapshot(root, full_screen=True).exists())
+            grab.assert_called_once_with(all_screens=True)
 
 
 class TestMemoryIndexRecall(unittest.TestCase):

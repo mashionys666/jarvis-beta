@@ -39,6 +39,7 @@ from core.settings import (  # noqa: E402
 
 APP_DIR = Path(__file__).resolve().parent
 ATTACH_DIR = get_attachment_cache_dir(get_data_dir(auto_bootstrap=False))
+_INIT_ATTACH_DIR = ATTACH_DIR
 ENV_FILE = installed_state_dir(ROOT_DIR) / ".env"
 
 

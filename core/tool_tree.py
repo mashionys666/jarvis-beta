@@ -59,8 +59,10 @@ _PATTERNS = {
 }
 _EXPLAIN = re.compile(
     r"原理|是什么|什么是|为什么|(?:有|哪)(?:什么|些)?类型|区别|对比|怎么工作|讲讲|教我|"
+    r"解释|介绍|了解|教程|流程|步骤|怎么(?:注册|使用|安装|配置|写|学|用)|"
     r"长难句|怎么理解|示意图|流程图|画.{0,3}图|"
-    r"\b(?:what is|how does|explain|difference between|diagram|circuit)\b", re.IGNORECASE,
+    r"\b(?:what is|how does|explain|difference between|diagram|circuit|walkthrough|tutorial|guide)\b",
+    re.IGNORECASE,
 )
 # Switching and explicit continuation may be expressed jointly with another request.
 _SESSION = re.compile(

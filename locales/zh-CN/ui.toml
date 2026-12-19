@@ -403,6 +403,7 @@ mode_gpt = "GPT"
 status_ready = "待命"
 status_busy = "处理中"
 
+snapshot_unavailable = "未能截取原窗口，请点击「截图」手动框选。"
 tip_snapshot = "框选截图并标注 · 右键或 Ctrl+Shift+S 截取原窗口"
 tip_attachments = "选择文件（Ctrl+O）· Ctrl+V 粘贴图片或文件"
 orb_pin_off = "收为常驻悬浮球"

@@ -40,9 +40,11 @@ from core.settings import get_setting
 ROOT_DIR = Path(__file__).resolve().parent.parent
 VAULT_DIR = ROOT_DIR / "memory" / "vault"
 VAULT_INDEX = VAULT_DIR / "INDEX.md"
+_INIT_ROOT_DIR = ROOT_DIR
+_INIT_VAULT_INDEX = VAULT_INDEX
 
 _NET_CACHE: dict[str, float | bool | str] = {"ts": 0.0, "ok": True}
-_NET_CACHE_TTL = 45.0
+_NET_CACHE_TTL = 90.0
 
 
 def _probe_via_proxy(proxy_url: str, target_host: str, target_port: int = 443, timeout: float = 1.5) -> bool:
@@ -78,12 +80,19 @@ def _proxy_connect(connection: socket.socket, host: str, port: int, *, socks: bo
 
 
 def _is_overseas_reachable() -> bool:
-    from app.game_guard import detect_local_proxy_url
+    from app.game_guard import (
+        detect_local_proxy_url,
+        has_recent_google_oauth_reachable,
+        record_google_oauth_reachable,
+    )
 
     proxy_url = detect_local_proxy_url() or ""
     now = time.monotonic()
     if _NET_CACHE.get("proxy") == proxy_url and now - float(_NET_CACHE["ts"]) < _NET_CACHE_TTL:
         return bool(_NET_CACHE["ok"])
+    if has_recent_google_oauth_reachable(proxy_url, max_age_sec=_NET_CACHE_TTL):
+        _NET_CACHE.update(ts=now, ok=True, proxy=proxy_url)
+        return True
     hosts = ("generativelanguage.googleapis.com", "api.openai.com")
     ok = bool(proxy_url and any(_probe_via_proxy(proxy_url, host, 443, timeout=1.5) for host in reversed(hosts)))
     if not ok:
@@ -95,6 +104,8 @@ def _is_overseas_reachable() -> bool:
             except OSError:
                 continue
     _NET_CACHE.update(ts=now, ok=ok, proxy=proxy_url)
+    if ok:
+        record_google_oauth_reachable(proxy_url, reason="overseas_probe")
     return ok
 
 
@@ -1317,16 +1328,51 @@ def _decide_non_audio_route(
     return RouteDecision("agy", t["fast"], "medium", _short_tag(t["fast"], "M"), f"AUTO·日常极速 {t['fast']}", _with_domestic((fb_carbon_m, fb_sol_m)))
 
 
-def match_vault_cards(prompt: str, exclude: set[str] | None = None, max_cards: int = 2) -> list[tuple[str, str]]:
+_GENERIC_FOLLOWUP_RE = re.compile(
+    r"^(?:然后呢|下一步(?:呢|干什么|做什么|点哪里)?|继续(?:吧|说|呢)?|再说说|我点哪里|点哪里|"
+    r"还有呢|还有吗|好的|好啊|谢谢|感谢|明白|明白了|收到|嗯+|哦+|你好|您好|在吗|哈喽|"
+    r"hi|hello|ok|okay|thanks|next|continue)$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_vault_index() -> tuple[Path, Path]:
+    from core.paths import get_data_dir
+
+    if VAULT_INDEX != _INIT_VAULT_INDEX:
+        base = ROOT_DIR if ROOT_DIR != _INIT_ROOT_DIR else VAULT_INDEX.parent.parent.parent
+        return VAULT_INDEX, base
+    if ROOT_DIR != _INIT_ROOT_DIR:
+        return ROOT_DIR / "memory" / "vault" / "INDEX.md", ROOT_DIR
+    base = get_data_dir(auto_bootstrap=False)
+    return base / "memory" / "vault" / "INDEX.md", base
+
+
+def match_vault_cards(
+    prompt: str,
+    exclude: set[str] | None = None,
+    max_cards: int = 2,
+    *,
+    allow_fts: bool = True,
+) -> list[tuple[str, str]]:
+    from core.triage_guard import extract_unpasted_text
+
+    if max_cards <= 0:
+        return []
+    unpasted = extract_unpasted_text(prompt or "")
+    if not unpasted.strip():
+        return []
+
     skip = set(exclude or set())
     result: list[tuple[str, str]] = []
     seen: set[str] = set()
+    vault_index, base_dir = _resolve_vault_index()
 
-    if VAULT_INDEX.exists():
-        low = prompt.lower()
+    if vault_index.exists():
+        low = unpasted.lower()
         row_re = re.compile(r"^\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|\s*([^|]+?)\s*\|")
         matched: list[tuple[int, str, Path]] = []
-        for line in VAULT_INDEX.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in vault_index.read_text(encoding="utf-8", errors="replace").splitlines():
             m = row_re.match(line)
             if not m:
                 continue
@@ -1336,7 +1382,9 @@ def match_vault_cards(prompt: str, exclude: set[str] | None = None, max_cards: i
             keywords = [k.strip().lower() for k in re.split(r"[、,，/\s]+", kw_str) if k.strip()]
             score = sum(1 for kw in keywords if kw in low)
             if score > 0:
-                card_path = ROOT_DIR / rel_path
+                card_path = base_dir / rel_path
+                if not card_path.exists():
+                    card_path = vault_index.parent / fname
                 if card_path.exists():
                     matched.append((score, fname, card_path))
 
@@ -1346,23 +1394,30 @@ def match_vault_cards(prompt: str, exclude: set[str] | None = None, max_cards: i
             result.append((fname, "\n".join(lines).strip()))
             seen.add(fname)
 
-    remaining = max_cards - len(result)
-    if remaining > 0:
-        try:
-            from scripts.memory_index import search_memory
+    # Strong INDEX.md keyword match -> never pad remaining slots with weak FTS5 hits.
+    if result or not allow_fts:
+        return result
 
-            fts_hits = search_memory(
-                prompt,
-                scopes=("vault",),
-                limit=remaining,
-                exclude_fnames=skip | seen,
-            )
-            for fname, content, _bm25 in fts_hits:
-                if fname not in seen:
-                    result.append((fname, content))
-                    seen.add(fname)
-        except Exception:
-            pass
+    stripped = re.sub(r"[\s，,。！!？?、；;：:\"'`()（）【】\[\]~～·….-]+", "", unpasted)
+    has_alnum4 = bool(re.search(r"[A-Za-z0-9]{4,}", unpasted))
+    if not stripped or _GENERIC_FOLLOWUP_RE.match(stripped) or (len(stripped) <= 8 and not has_alnum4):
+        return []
+
+    try:
+        from scripts.memory_index import search_memory
+
+        fts_hits = search_memory(
+            unpasted,
+            scopes=("vault",),
+            limit=max_cards,
+            exclude_fnames=skip | seen,
+        )
+        for fname, content, _bm25 in fts_hits:
+            if fname not in seen:
+                result.append((fname, content))
+                seen.add(fname)
+    except Exception:
+        pass
 
     return result
 

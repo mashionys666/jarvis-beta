@@ -124,8 +124,8 @@ from app.orchestrator_helpers import (  # noqa: E402
     _ChannelState, _DRAWER_PURE_WRITE_RE, _DRAWER_QUESTION_HINT_RE, _DRAWER_TOPIC_QUERY_RE, _STATUS_EN_PAIRS,
     _active_creator_prompt_block, _detect_and_revert_core_changes, _format_attachment_prompt, _is_boss_creator, _l,
     _localize_status, _prefetch_memory_drawer_context, _resolve_active_ring0_guard, _runtime_identity_note,
-    _snapshot_core_files, _strip_escalate_tags, brain_not_ready_message, extract_project_dirs_from_prompt,
-    resolve_cloud_sync_endpoint, restore_checkpoint_into_turn,
+    _snapshot_core_files, _strip_escalate_tags, brain_not_ready_message,
+    extract_project_dirs_from_prompt, resolve_cloud_sync_endpoint, restore_checkpoint_into_turn,
 )
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner  # noqa: E402
 
@@ -221,8 +221,12 @@ class SessionOrchestrator(_OrchestratorExecution):
         self._compacting_slots: set[str] = set()
         self._enable_cloud_sync = (not _is_test_runtime()) if enable_cloud_sync is None else bool(enable_cloud_sync)
         self._last_cloud_sync_mono = 0.0
+        self._cloud_sync_cooldown_until = 0.0
         self._cloud_pull_since_ts = 0.0
         self._cloud_sync_in_flight = False
+        self._cached_guard_alerts: list[str] = []
+        self._cold_guard_in_flight = False
+        self._bg_preflight_tasks: set[asyncio.Task] = set()
         self._startup_dream_delay_sec = max(0.0, float(startup_dream_delay_sec))
         self._game_poll_sec = max(0.01, float(game_poll_sec))
         self._offline_poll_sec = max(0.01, float(offline_poll_sec))
@@ -251,41 +255,6 @@ class SessionOrchestrator(_OrchestratorExecution):
     @staticmethod
     def _resolve_cloud_sync_endpoint() -> tuple[str, str]:
         return resolve_cloud_sync_endpoint()
-
-    def _sync_cloud_context_blocking(self, *, timeout: float = 3.0) -> int:
-        if not self._enable_cloud_sync:
-            return 0
-        try:
-            from app.peer_bridge import PeerRelayClient
-            ledger = self._ensure_ledger()
-            data = PeerRelayClient().post(
-                "/api/diplomat/primary/context", {"since": float(self._cloud_pull_since_ts)}, timeout=timeout,
-            )
-            ecs_turns = data.get("ecs_turns") if isinstance(data, dict) else None
-            inserted = 0
-            if isinstance(ecs_turns, list) and ecs_turns:
-                inserted = ledger.merge_cloud_turns(ecs_turns)
-                max_ts = max(float(it.get("ts") or 0.0) for it in ecs_turns if isinstance(it, dict))
-                if max_ts > self._cloud_pull_since_ts:
-                    self._cloud_pull_since_ts = max_ts
-            self._last_cloud_sync_mono = time.monotonic()
-            return inserted
-        except Exception:
-            return 0
-
-    def _schedule_cloud_context_sync(self) -> None:
-        if not self._enable_cloud_sync or self._cloud_sync_in_flight:
-            return
-        self._cloud_sync_in_flight = True
-
-        async def _job() -> None:
-            try:
-                await asyncio.to_thread(self._sync_cloud_context_blocking, timeout=3.0)
-            finally:
-                self._cloud_sync_in_flight = False
-
-        if self._loop.is_running():
-            self._loop.create_task(_job())
 
     def _summarize_for_working_memory_sync(self, prev_summary: str, turns: list[dict]) -> str:
         blocks = []
@@ -547,7 +516,17 @@ class SessionOrchestrator(_OrchestratorExecution):
                 return
             ch.pending_ledger_reset = False
 
-    async def _destroy_channel(self, ch: _ChannelState, reason: str, sweep_done: bool = True) -> None:
+    async def _destroy_channel(
+        self,
+        ch: _ChannelState,
+        reason: str,
+        sweep_done: bool = True,
+        *,
+        protected_attachments: Sequence[Path] = (),
+    ) -> None:
+        old_topic_key = getattr(ch, "last_topic_key", "topic:0")
+        old_nonce = getattr(ch, "session_nonce", "")
+        protected: list[Path] = [Path(p) for p in protected_attachments]
         if ch.name == "desktop":
             base = self._journal_data_dir()
             with suppress(OSError, ValueError):
@@ -561,6 +540,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         ch.pending_ledger_reset = True
         for r in ch.runners.values():
             await r.destroy(f"[{ch.name}] {reason}")
+        self._cleanup_scope(ch.name, old_topic_key, old_nonce, protected_paths=protected)
         ch.turn_count = 0
         if ch.pending_evolution is not None:
             await self._discard_pending_evolution(ch)
@@ -845,12 +825,14 @@ class SessionOrchestrator(_OrchestratorExecution):
         *,
         on_partial: Callable[[str], None] | None = None,
         stop: TurnHandle | None = None,
-        voice_without_transcript: bool = False,
+        voice_without_transcript: bool | None = None,
         scope_prompt: str | None = None,
         project_dirs: Sequence[str | Path] = (),
+        submitted_at: float | None = None,
     ) -> None:
+        t_submit = time.monotonic() if submitted_at is None else submitted_at
         text = raw_text.strip()
-        attachments = attachments or []
+        attachments = list(attachments or [])
         if not text and not attachments:
             return
         text = text or "请帮我看看附带的图片/文件。"
@@ -868,16 +850,24 @@ class SessionOrchestrator(_OrchestratorExecution):
                 wrapper_prefix = text[: len(text) - len(user_utterance)] if user_utterance and text.endswith(user_utterance) else ""
                 has_audio_early = any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
                 allow_unconfigured_audio = has_audio_early and not is_skill_lit("core.brain")
-                if has_audio_early and not (allow_unconfigured_audio or can_route_native_audio(ch.sticky_mode or self._mode)):
+                transcribe = has_audio_early and not (allow_unconfigured_audio or can_route_native_audio(ch.sticky_mode or self._mode))
+                # Only the mobile voice protocol can supply a spoken instruction.
+                if transcribe and ch.name == "mobile" and voice_without_transcript is not None:
                     from app.voice_stt import transcribe_turn_audio
-                    recognized = user_utterance if raw_text.strip() and not voice_without_transcript else ""
-                    transcript, attachments = await transcribe_turn_audio(attachments, recognized)
-                    if not transcript:
-                        return on_done(f"{get_owner_title(self._journal_data_dir())}，暂时无法转写这条语音。\n可以在微信里长按语音转文字再发送，或在桌面安装离线语音识别后重试。")
-                    text, user_utterance, scope_prompt, has_audio_early = wrapper_prefix + transcript, transcript, transcript, False
+                    voice = [p for p in attachments if p.suffix.lower() in AUDIO_EXTS]
+                    if len(voice) == 1 and not voice_without_transcript and user_utterance.strip():
+                        attachments.remove(voice[0])
+                        transcribe = has_audio_early = False
+                    elif voice_without_transcript and len(voice) == 1:
+                        parts = await transcribe_turn_audio(voice)
+                        if not parts[0]:
+                            return on_done("暂时无法转写这条语音。\n请在微信中转成文字后重发，或检查离线语音识别。")
+                        attachments.remove(voice[0])
+                        text, user_utterance, scope_prompt = wrapper_prefix + parts[0], parts[0], parts[0]
+                        transcribe = has_audio_early = False
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
-                tainted_turn = ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
+                tainted_turn = transcribe or ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
                 local = await self._local_turn(ch, raw_text, original_user_text, control_text, wrapper_prefix,
                                                project_dirs, attachments, tainted_turn, has_audio_early)
                 if local is not None:
@@ -886,10 +876,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
                     return on_done(_l("已关闭小提示。", "Hints are off."))
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
-                now_att = time.monotonic()
-                ch.recent_attachments = [(ts, p) for ts, p in ch.recent_attachments if now_att - ts <= 600 and p.is_file()]
-                if attachments:
-                    ch.recent_attachments = (ch.recent_attachments + [(now_att, p) for p in attachments if p.is_file()])[-4:]
+                ch.prune_recent_attachments()
                 diplomatic = await handle_diplomatic_turn(ch, scope_prompt, attachments, ledger_fn=lambda: None if is_fullscreen_or_game_active()[0] else self._ensure_ledger())
                 if isinstance(diplomatic, str):
                     ch.last_active = time.monotonic()
@@ -946,6 +933,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if not lexical_reset:
                     evolution_reply = await self._maybe_handle_evolution(ch, scope_prompt)
                     if evolution_reply is not None:
+                        if attachments:
+                            ch.record_direct_attachments(attachments)
                         ch.last_active = time.monotonic()
                         on_done(evolution_reply)
                         return
@@ -998,7 +987,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     raw_reset, raw_remainder = parse_new_topic_intent(user_utterance)
                     if raw_reset:
                         reset_remainder = raw_remainder
-                    await self._destroy_channel(ch, "用户指令：新话题/重开窗口", sweep_done=True)
+                    await self._destroy_channel(
+                        ch, "用户指令：新话题/重开窗口", sweep_done=True, protected_attachments=attachments,
+                    )
                     ch.last_active = time.monotonic()
                     if not reset_remainder and not attachments:
                         cur_lbl = get_mode_label(ch.sticky_mode or self._mode)
@@ -1202,34 +1193,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                     user_utterance = scope_prompt
                 if not game_active:
                     self._flush_pending_ledger_reset(ch)
-                guard_alerts: list[str] = []
+                guard_alerts = self._cold_turn_alerts(ch, game_active)
                 recent_handoff = ""
-                if not ch.any_alive() and not game_active:
-                    try:
-                        gres = await self._safe_memory_guard(sweep_done_today=False)
-                        guard_alerts = gres.get("alerts", [])
-                    except Exception:
-                        pass
-                    if self._enable_cloud_sync and (time.monotonic() - self._last_cloud_sync_mono) > 90.0:
-                        try:
-                            await asyncio.to_thread(self._sync_cloud_context_blocking, timeout=1.5)
-                        except Exception:
-                            pass
-
-                # 5. 智能路由（极速优先 + 自主升档）+ 按需匹配 Vault 胶囊 + 核心准则防擅改快照守卫
-                effective_mode = "auto" if force_once_mode == "auto" else (force_once_mode or ch.sticky_mode or self._mode)
-                explicit_requested_mode: str | None = None
-                if force_once_mode in ("claude", "sonnet", "gpt", "gemini", "orchestra") or (
-                    force_once_mode and force_once_mode.startswith("custom:")
-                ):
-                    explicit_requested_mode = force_once_mode
-                elif force_once_mode is None and (
-                    ch.sticky_mode in ("claude", "sonnet", "gpt", "gemini", "orchestra")
-                    or (ch.sticky_mode and ch.sticky_mode.startswith("custom:"))
-                ):
-                    explicit_requested_mode = ch.sticky_mode
-
-                has_audio = any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
+                requested = force_once_mode if force_once_mode is not None else ch.sticky_mode
+                effective_mode = requested or self._mode
+                explicit_requested_mode = requested if requested and (
+                    requested in ("claude", "sonnet", "gpt", "gemini", "orchestra") or requested.startswith("custom:")
+                ) else None
+                has_audio = not transcribe and any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
                 has_image = any(p.suffix.lower() in IMAGE_EXTS for p in attachments)
                 sticky_eff_active = (
                     (ch.sticky_effort or ("high" if ch.sticky_high_tier else None))
@@ -1266,8 +1237,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                 )
                 if intent and intent.action == "route" and not reuse_previous and ch.last_route and not ch.sticky_mode:
                     if time.monotonic() - ch.last_active > 600:
+                        old_topic_key = getattr(ch, "last_topic_key", "topic:0")
+                        old_nonce = getattr(ch, "session_nonce", "")
                         ch.advance_topic()
-                vault_cards = match_vault_cards(user_utterance or text, max_cards=2)
+                        self._cleanup_scope(ch.name, old_topic_key, old_nonce, protected_paths=attachments)
+                vault_cards = match_vault_cards(user_utterance or text, max_cards=2, allow_fts=not reuse_previous)
                 drawer_prefetch_ctx = _prefetch_memory_drawer_context(
                     user_utterance or text,
                     engine=self._memory_tree_engine,
@@ -1280,15 +1254,25 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if extra_hint := "\n".join(filter(None, (unlit_hint, format_pending_diplomat_hint(ch)))):
                     drawer_prefetch_ctx = f"{drawer_prefetch_ctx}\n{extra_hint}".strip()
 
+                recordings = None
+                if transcribe:
+                    recordings, context, failed = await self._recording_context(ch, attachments)
+                    if failed:
+                        return on_done(_l(f"录音未能完整转写（{failed}），本次未提交。请检查文件和离线语音识别后重试。",
+                                          f"Audio transcription incomplete ({failed}). Nothing submitted. Check the files and offline recognition."))
+                    text += context
+                    attachments = [p for p in attachments if p.suffix.lower() not in AUDIO_EXTS]
                 core_snap = {} if game_active else _snapshot_core_files(self._ring0_guard)
 
                 t0 = time.monotonic()
                 initial_tag = ""
                 was_interrupted = ch.last_turn_interrupted
                 ch.last_turn_interrupted = False
+                prev_att_state = (list(ch.recent_attachments), dict(ch.recent_attachment_meta), ch.last_attachment_outcome)
                 style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir(), session=ch, may_rewrite=not (tainted_turn or game_active or diplomatic))
                 if ch.name == "desktop":
                     actions = desktop_actions.DesktopTurn(self._journal_data_dir(), supervised=True)
+                    actions.submitted_at = t_submit  # type: ignore[attr-defined]
                     actions.lang = get_lang(actions.base)
                     actions.approve = getattr(self, "approve_owner_push", None)
                     action_token = desktop_actions.CURRENT.set(actions)
@@ -1298,13 +1282,16 @@ class SessionOrchestrator(_OrchestratorExecution):
                     "drawer_context": drawer_prefetch_ctx,
                     "game_active": game_active,
                     "game_reason": game_reason,
+                    "game_checked": True,
                     "user_text": original_user_text,
                     "tainted": tainted_turn or checkpoint is not None or isinstance(diplomatic, GenerationPlan),
                     "checkpoint_allowed": not isinstance(diplomatic, GenerationPlan),
                 }
+                if recordings is not None:
+                    execution_options.update(recordings=recordings, checkpoint_allowed=False)
                 if stop and not (diplomatic or checkpoint or voice_without_transcript):
                     execution_options["stop"] = stop
-                if on_partial and not (diplomatic or voice_without_transcript):
+                if on_partial and not (diplomatic or checkpoint or voice_without_transcript):
                     execution_options["on_partial"] = on_partial
                 try:
                     full_reply, actual_route = await self._execute_with_fallback(
@@ -1382,7 +1369,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                         ch.last_turn_interrupted = was_interrupted
                         ch.active_project_dirs = previous_dirs
                         # A later "send that file" must not select an abandoned attachment.
-                        ch.recent_attachments = [(ts, p) for ts, p in ch.recent_attachments if ts != now_att]
+                        ch.recent_attachments, ch.recent_attachment_meta, ch.last_attachment_outcome = prev_att_state
                     if self._ring0_guard is not None:
                         try:
                             self._ring0_guard.verify_and_restore(restore=True)
@@ -1427,6 +1414,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                         runner.record_host_reply(proposal, full_reply)
                 if not (tainted_turn or touched_core or diplomatic) and (staged := await asyncio.to_thread(finish_peer_tool_proposal, ch, full_reply)):
                     full_reply = staged
+                ch.last_turn_had_action = bool(
+                    getattr(ch, "last_turn_had_action", False)
+                    or (actions and (actions.rows or actions.uncertain))
+                    or host_completed
+                    or getattr(ch, "unresolved_action", None)
+                    or getattr(ch, "pending_diplomat", None)
+                    or getattr(ch, "pending_evolution", None)
+                )
 
                 disclosure_line = ""
                 if explicit_requested_mode and not is_route_matching_mode(actual_route, explicit_requested_mode):
@@ -1568,7 +1563,7 @@ class SessionOrchestrator(_OrchestratorExecution):
             async def _close_all() -> None:
                 if self._has_session_event is not None:
                     self._has_session_event.set()
-                for t in (self._watchdog_task, self._startup_dream_task, self._prewarm_task):
+                for t in (self._watchdog_task, self._startup_dream_task, self._prewarm_task, *list(self._bg_preflight_tasks)):
                     if t and not t.done():
                         t.cancel()
                         try:
