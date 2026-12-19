@@ -1030,6 +1030,9 @@ class _OrchestratorExecution:
                             call_prompt, route, vault_cards, guard_alerts,
                             attachments=call_attachments, recent_handoff=route_handoff, **runner_kwargs,
                         )
+                        effective_route = getattr(runner, "last_effective_route", None)
+                        if isinstance(effective_route, RouteDecision) and effective_route.provider == route.provider:
+                            route = effective_route
                         final = reply if isinstance(reply, str) else ""
                     finally:
                         HTTP_STOP.reset(stop_token)

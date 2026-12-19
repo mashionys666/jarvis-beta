@@ -1019,7 +1019,10 @@ async def run_agy_async(
         from app.desktop_actions import CURRENT
         turn = CURRENT.get()
         if turn and turn.cli_pending:
-            if streamed.failed and not streamed.work_seen and is_agy_quota_429(streamed.error):
+            if not streamed.work_seen and (
+                (streamed.failed and is_agy_quota_429(streamed.error))
+                or ((proc.returncode != 0 or streamed.failed) and (invalid_model or quota_exhausted))
+            ):
                 await asyncio.to_thread(turn.rejected)
             elif proc.returncode == 0 and streamed.terminal and not streamed.failed:
                 turn.cli_routing_only = streamed.routing_only
