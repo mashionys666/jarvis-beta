@@ -1071,17 +1071,7 @@ def get_provider_display_tag(provider_id: str, model: str | None, effort: str = 
         if m_baked:
             baked = (m_baked.group(1) or m_baked.group(2) or "").lower()
             eff_short = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}.get(baked, eff_short)
-        for key, lbl in (
-            ("hydrogen", "Hydro"),
-            ("carbon", "Carbon"),
-            ("neon", "Neon"),
-            ("argon", "Argon"),
-            ("opus", "Opus"),
-            ("sonnet", "Sonnet"),
-        ):
-            if key in mlow:
-                return f"{lbl}·{eff_short}"
-        return f"AGY·{eff_short}"
+        return f"{model_sync.agy_display_label(m)}·{eff_short}"
     if provider_id == "codex":
         if "astra" in mlow:
             return f"Astra·{eff_short}"
@@ -1194,8 +1184,13 @@ def _slots_summary(cfg, builtin, customs, config_path, env_path):
         provider = target["provider_id"]
         if provider not in ("codex", "agy"):
             return _effective_api_target(target, config_path=config_path, env_path=env_path)
+        avail = connected.get(provider, {}).get("models", [])
         model = model_sync.resolve_cli_model(provider, target.get("model", ""), target.get("model_policy"),
-                                             available=connected.get(provider, {}).get("models", []))
+                                             available=avail)
+        if model and avail and model not in avail:
+            reconciled = model_sync.reconcile_model_name(model, avail)
+            if reconciled:
+                model = reconciled
         return {**target, "model": model}
 
     slots_out: list[dict[str, Any]] = []

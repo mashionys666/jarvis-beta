@@ -737,23 +737,8 @@ def extract_switch_intent(prompt: str) -> tuple[str | None, bool, bool]:
 
 
 def _short_tag(model_name: str, suffix: str) -> str:
-    low = model_name.lower()
-    eff_suf = suffix
-    m_baked = re.search(r"\(\s*(xhigh|high|medium|low)\s*\)\s*$|-(xhigh|high|medium|low)\s*$", low)
-    if m_baked:
-        baked = (m_baked.group(1) or m_baked.group(2) or "").lower()
-        eff_suf = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}.get(baked, suffix)
-    for key, label in (
-        ("hydrogen", "Hydro"),
-        ("carbon", "Carbon"),
-        ("neon", "Neon"),
-        ("argon", "Argon"),
-        ("opus", "Opus"),
-        ("sonnet", "Sonnet"),
-    ):
-        if key in low:
-            return f"{label}·{eff_suf}"
-    return f"AGY·{eff_suf}"
+    eff = {"L": "low", "M": "medium", "H": "high", "XH": "xhigh"}.get((suffix or "").upper(), "medium")
+    return get_provider_display_tag("agy", model_name, eff)
 
 
 def _has_domestic_key() -> tuple[bool, str]:
@@ -882,6 +867,12 @@ def _target_to_route_node(target: dict | None, reason_label: str) -> RouteDecisi
     effort = str(target.get("effort") or "medium").strip().lower()
     if prov in ("codex", "agy"):
         eff_model = model_sync.resolve_cli_model(prov, eff_model, target.get("model_policy"))
+        if eff_model:
+            catalog = model_sync.get_catalog_models(prov)
+            if catalog and eff_model not in catalog:
+                reconciled = model_sync.reconcile_model_name(eff_model, catalog)
+                if reconciled:
+                    eff_model = reconciled
     if prov == "domestic" and not eff_model:
         _, eff_model = _has_domestic_key()
     tag = get_provider_display_tag(prov, eff_model, effort)

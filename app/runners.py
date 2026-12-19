@@ -15,10 +15,11 @@ import threading
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from app import config, desktop_actions
+from app import config, desktop_actions, model_sync
 from app.api_tool_loop import plain_api_reply, run_api_tool_loop
 from app.cli_stream import PREVIEW
 from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
@@ -150,6 +151,25 @@ def _prepend_python_dir_to_env(env: dict[str, str]) -> None:
         pass
 
 
+def _reconcile_route_with_catalog(
+    route: RouteDecision,
+    available: Sequence[str] | None = None,
+) -> RouteDecision:
+    if route.provider not in ("agy", "codex") or not route.model:
+        return route
+    catalog = list(available) if available is not None else model_sync.get_catalog_models(route.provider)
+    if not catalog:
+        return route
+    reconciled = model_sync.reconcile_model_name(route.model, catalog)
+    if not reconciled or reconciled == route.model:
+        return route
+    from app.brain_config import get_provider_display_tag
+
+    new_tag = get_provider_display_tag(route.provider, reconciled, route.effort)
+    new_reason = route.reason.replace(route.model, reconciled) if route.model in route.reason else route.reason
+    return replace(route, model=reconciled, tag=new_tag, reason=new_reason)
+
+
 class AgyRunner:
     """驱动本机 Antigravity CLI（Gemini 3.8 Flash / Gemini 4 Neon / Claude Opus 5.5 账号态）。"""
 
@@ -172,6 +192,7 @@ class AgyRunner:
         self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
         self.last_ring0_restored: list[str] = []
         self.last_timing: dict[str, Any] = {}
+        self.last_effective_route: RouteDecision | None = None
 
     @property
     def is_alive(self) -> bool:
@@ -288,6 +309,7 @@ class AgyRunner:
 
         if route.provider != "agy" or self.has_live_process() or not self.uses_warm_pool(route):
             return
+        route = _reconcile_route_with_catalog(route)
         epoch = self._reset_epoch
 
         def prepare():
@@ -327,6 +349,7 @@ class AgyRunner:
     ) -> str | None:
         if not self.uses_warm_pool(route):
             return None
+        route = _reconcile_route_with_catalog(route)
         paths = attachments or []
         cwd = resolve_agy_execution_cwd(prompt, attachments=paths, project_dirs=project_dirs)
         allowed_dirs = safe_project_workspace_dirs(project_dirs) if project_dirs else None
@@ -370,6 +393,8 @@ class AgyRunner:
         if not exe:
             raise RuntimeError("未找到本机 agy.exe。")
 
+        route = _reconcile_route_with_catalog(route)
+        self.last_effective_route = route
         current_prompt = prompt if scope_prompt is None else scope_prompt
         attachments = [path.expanduser().resolve() for path in attachments or []]
         access_attachments = attachments if scope_attachments is None else [
@@ -440,8 +465,9 @@ class AgyRunner:
             loaded_cards = self._loaded_cards if conv_id else {}
             if self.uses_warm_pool(route):
                 t_pool_enter = time.monotonic()
+                warm_outcome: tuple[str, str] | None = None
                 try:
-                    answer, conv_id = await self._warm_pool.ask(
+                    warm_outcome = await self._warm_pool.ask(
                         key, exe=exe, env=child_env, build_payload=build_payload,
                         wall_timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
                         enforce_guards=not _b._is_test_runtime(),
@@ -450,15 +476,48 @@ class AgyRunner:
                         game_checked=True,
                     )
                 except AgyWarmError as exc:
-                    if exc.invalid_model and not _b._is_test_runtime():
-                        self._refresh_models()
                     if self._conversation_key == key and not self._warm_pool.parked_conversation_id(key):
                         self._conversation_key = None
-                    if not exc.retry_one_off:
+                    if exc.invalid_model:
+                        fresh_models = await asyncio.to_thread(self._refresh_models_sync)
+                        candidate = _reconcile_route_with_catalog(route, available=fresh_models) if fresh_models else route
+                        if candidate.model and candidate.model != route.model:
+                            route = candidate
+                            self.last_effective_route = route
+                            model_hint = route.model or route.provider
+                            detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not allowed_dirs else ""
+                            tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
+                            turn_prompt = f"{prompt}{tail_block}" + (f"\n{detic}" if detic else "")
+                            key = self._execution_key(
+                                route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
+                                repo_access=_needs_agy_repo_access(current_prompt, access_attachments),
+                                attach_scope_dir=attach_scope_dir,
+                                staging_enforced=staging_enforced,
+                                persona_hash=persona.sha256,
+                            )
+                            warm_resume_id = self._conversation_id if self._conversation_key == key else None
+                            try:
+                                warm_outcome = await self._warm_pool.ask(
+                                    key, exe=exe, env=child_env, build_payload=build_payload,
+                                    wall_timeout=_b.CLI_WALL_TIMEOUT_SEC, idle_timeout=_b.CLI_IDLE_TIMEOUT_SEC,
+                                    enforce_guards=not _b._is_test_runtime(),
+                                    on_progress=on_progress,
+                                    resume_conversation_id=warm_resume_id,
+                                    game_checked=True,
+                                )
+                            except AgyWarmError as retry_exc:
+                                if self._conversation_key == key and not self._warm_pool.parked_conversation_id(key):
+                                    self._conversation_key = None
+                                raise RuntimeError(f"Antigravity ({route.tag}) 执行失败：{retry_exc}") from retry_exc
+                        else:
+                            raise RuntimeError(f"Antigravity ({route.tag}) 模型不可用：{route.model or 'unknown'}") from exc
+                    elif not exc.retry_one_off:
                         raise
-                    conv_id = None
-                    loaded_cards = {}
-                else:
+                    else:
+                        conv_id = None
+                        loaded_cards = {}
+                if warm_outcome is not None:
+                    answer, conv_id = warm_outcome
                     if epoch != self._reset_epoch:
                         raise asyncio.CancelledError
                     active = desktop_actions.CURRENT.get()
@@ -516,6 +575,17 @@ class AgyRunner:
         except Exception:
             pass
 
+    @staticmethod
+    def _refresh_models_sync() -> list[str]:
+        import app.backends as _b
+
+        if _b._is_test_runtime():
+            return []
+        try:
+            return model_sync.refresh_agy_models_sync()
+        except Exception:
+            return []
+
     def _remember_conversation(self, conv_id: str, key: AgySessionKey) -> None:
         scope = key[1:]
         if self._conversation_id != conv_id or self._conversation_scope != scope:
@@ -571,8 +641,6 @@ class AgyRunner:
             result = _b.CliResult("agy", track_conversation)
             result.feed(out.encode("utf-8"))
             answer = result.finish()
-            if active and active.supervised and not result.terminal:
-                raise desktop_actions.NoAnswer
         finally:
             if reported_id:
                 keep_session = epoch == self._reset_epoch and self._conversation_id == reported_id
@@ -588,7 +656,7 @@ class AgyRunner:
 
         if result.failed:
             raise RuntimeError(f"Antigravity ({route.tag}) 执行失败。")
-        if active and active.supervised and not answer.strip():
+        if active and active.supervised and (not result.terminal or not answer.strip()):
             raise desktop_actions.NoAnswer
         self._loaded_cards.update(new_cards)
         self._active_in_ram = True
@@ -659,6 +727,7 @@ class CodexRunner:
         self._loaded_cards: set[str] = set()
         self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
         self.last_ring0_restored: list[str] = []
+        self.last_effective_route: RouteDecision | None = None
 
     @property
     def is_alive(self) -> bool:
@@ -690,6 +759,8 @@ class CodexRunner:
         if not base_cmd:
             raise RuntimeError("未找到本机 codex CLI。")
 
+        route = _reconcile_route_with_catalog(route)
+        self.last_effective_route = route
         attachments = attachments or []
         allowed_dirs = safe_project_workspace_dirs(project_dirs)
         cwd = Path(allowed_dirs[0]) if allowed_dirs else _b.ROOT_DIR

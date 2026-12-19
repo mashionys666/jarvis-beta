@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -148,17 +149,17 @@ def _pick_best_codex(slugs: list[str], variant: str) -> str | None:
 def _derive_tiers(models: list[str], codex_slugs: list[str] | None = None) -> dict[str, str]:
     tiers = dict(DEFAULT_TIERS)
     if models:
-        fast = _pick_best(models, ("hydrogen", "argon", "neon"), "Low")
-        h_med = _pick_best(models, ("hydrogen", "carbon", "neon"), "Medium")
-        h_high = _pick_best(models, ("hydrogen", "carbon", "neon"), "High")
-        h_xhigh = _pick_best(models, ("hydrogen", "neon"), "XHigh")
-        c_low = _pick_best(models, ("carbon", "hydrogen", "neon"), "Low")
-        c_med = _pick_best(models, ("carbon", "neon", "hydrogen"), "Medium")
-        c_high = _pick_best(models, ("carbon", "neon"), "High")
-        n_low = _pick_best(models, ("neon", "carbon", "hydrogen"), "Low")
-        n_med = _pick_best(models, ("neon", "carbon", "hydrogen"), "Medium")
-        n_high = _pick_best(models, ("neon", "carbon", "hydrogen"), "High")
-        n_xhigh = _pick_best(models, ("neon", "hydrogen"), "XHigh")
+        fast = _pick_best(models, ("hydrogen", "argon", "neon", "gemini"), "Low")
+        h_med = _pick_best(models, ("hydrogen", "carbon", "neon", "gemini"), "Medium")
+        h_high = _pick_best(models, ("hydrogen", "carbon", "neon", "gemini"), "High")
+        h_xhigh = _pick_best(models, ("hydrogen", "neon", "gemini"), "XHigh")
+        c_low = _pick_best(models, ("carbon", "hydrogen", "neon", "gemini"), "Low")
+        c_med = _pick_best(models, ("carbon", "neon", "hydrogen", "gemini"), "Medium")
+        c_high = _pick_best(models, ("carbon", "neon", "gemini"), "High")
+        n_low = _pick_best(models, ("neon", "carbon", "hydrogen", "gemini"), "Low")
+        n_med = _pick_best(models, ("neon", "carbon", "hydrogen", "gemini"), "Medium")
+        n_high = _pick_best(models, ("neon", "carbon", "hydrogen", "gemini"), "High")
+        n_xhigh = _pick_best(models, ("neon", "hydrogen", "gemini"), "XHigh")
         s_low = _pick_best(models, ("claude sonnet", "sonnet", "claude"), "Low")
         s_med = _pick_best(models, ("claude sonnet", "sonnet", "claude"), "Medium")
         s_high = _pick_best(models, ("claude sonnet", "sonnet", "claude"), "High")
@@ -314,8 +315,121 @@ def cli_models(provider: str, path=None) -> list[str]:
     return list(codex if provider == "codex" else agy)
 
 
+def get_catalog_models(provider: str, path=None) -> list[str]:
+    """Return cached/live CLI models for `provider` without blocking on subprocesses."""
+    return cli_models(provider, path=path)
+
+
+def refresh_agy_models_sync(path=None) -> list[str]:
+    """Synchronously probe live `agy models` and persist `.model_catalog.json` atomically."""
+    target = path if path is not None else CACHE_FILE
+    fresh = probe_agy_models()
+    if not fresh:
+        return []
+    with _refresh_lock:
+        try:
+            _old, previous_codex, _last = _read_catalog(target, _stamp(target))
+            codex = _probe_codex_models() or previous_codex
+            now = time.time()
+            write_json(target, {
+                "updated_at": now,
+                "agy_updated_at": now,
+                "models": fresh,
+                "codex_models": codex,
+                "tiers": _derive_tiers(fresh, codex),
+            })
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return list(fresh)
+
+
+_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:\(\s*(none|minimal|low|medium|high|xhigh|max)\s*\)|-(none|minimal|low|medium|high|xhigh|max))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _model_signature(name: str) -> tuple[frozenset[str], str]:
+    """Extract structural (non-numeric word tokens, trailing effort) with zero alias maps."""
+    text = (name or "").strip()
+    effort = ""
+    match = _EFFORT_SUFFIX_RE.search(text)
+    if match:
+        effort = (match.group(1) or match.group(2) or "").lower()
+        text = text[:match.start()].strip()
+    tokens = frozenset(
+        tok for tok in re.split(r"[\s_\-()/:.]+", text.lower())
+        if tok and not tok.isdigit()
+    )
+    return tokens, effort
+
+
+_GENERIC_MODEL_TOKENS = frozenset({
+    "gemini", "claude", "gpt", "google", "anthropic", "openai", "model", "preview", "experimental",
+})
+
+
+def agy_display_label(model: str) -> str:
+    """Extract a compact display name for any Antigravity model without a static alias table."""
+    m = (model or "").strip()
+    mlow = m.lower()
+    for key, lbl in (
+        ("hydrogen", "Hydro"),
+        ("carbon", "Carbon"),
+        ("neon", "Neon"),
+        ("argon", "Argon"),
+        ("opus", "Opus"),
+        ("sonnet", "Sonnet"),
+    ):
+        if key in mlow:
+            return lbl
+    base = _EFFORT_SUFFIX_RE.sub("", m).strip()
+    for tok in re.split(r"[\s_\-()/:.]+", base):
+        if tok and not tok.isdigit() and re.search(r"[A-Za-z]", tok) and tok.lower() not in _GENERIC_MODEL_TOKENS:
+            label = tok[:10]
+            return label.capitalize() if label.islower() else label
+    return "AGY"
+
+
+def reconcile_model_name(requested: str, available: Sequence[str]) -> str | None:
+    """Reconcile a configured model string against a live catalog purely by structural signature."""
+    req = (requested or "").strip()
+    avail = [m for m in (available or ()) if isinstance(m, str) and m.strip()]
+    if not req or not avail:
+        return None
+    if req in avail:
+        return req
+    req_cf = req.casefold()
+    for cand in avail:
+        if cand.casefold() == req_cf:
+            return cand
+    req_tokens, req_effort = _model_signature(req)
+    if not req_tokens:
+        return None
+    matches: list[tuple[str, str]] = []
+    for cand in avail:
+        cand_tokens, cand_effort = _model_signature(cand)
+        if cand_tokens != req_tokens:
+            continue
+        if req_effort:
+            if cand_effort == req_effort:
+                matches.append((cand, cand_effort))
+        else:
+            matches.append((cand, cand_effort))
+    if not matches:
+        return None
+    if not req_effort:
+        plain = [cand for cand, eff in matches if not eff]
+        if plain:
+            return max(plain, key=_version_key)
+        medium = [cand for cand, eff in matches if eff == "medium"]
+        if medium:
+            return max(medium, key=_version_key)
+    return max((cand for cand, _ in matches), key=_version_key)
+
+
 def resolve_cli_model(provider: str, model: str, policy=None, *, available=None) -> str:
-    """Only advance the numeric version. Preserve family, variant and AGY's effort suffix."""
+    """Advance numeric versions or reconcile renamed live labels. Preserve family, variant and effort."""
     if not model or len(model) > 128 or policy == "pinned" or not _stable(model):
         return model
     available = cli_models(provider) if available is None else available
@@ -328,12 +442,20 @@ def resolve_cli_model(provider: str, model: str, policy=None, *, available=None)
 
         return resolve_model("", model, policy=policy, ids=available)
     version = re.search(r"\d+(?:\.\d+)*", model)
-    if not version or not re.fullmatch(r"\d{1,2}(?:\.\d{1,3})*", version.group()):
-        return model
-    template = re.compile(re.escape(model[:version.start()]) + r"\d{1,2}(?:\.\d{1,3})*"
-                          + re.escape(model[version.end():]), re.I)
-    newer = (m for m in available if template.fullmatch(m) and _version_key(m) > _version_key(model))
-    return max(newer, key=_version_key, default=model)
+    if version and re.fullmatch(r"\d{1,2}(?:\.\d{1,3})*", version.group()):
+        template = re.compile(re.escape(model[:version.start()]) + r"\d{1,2}(?:\.\d{1,3})*"
+                              + re.escape(model[version.end():]), re.I)
+        newer = (m for m in available if template.fullmatch(m) and _version_key(m) > _version_key(model))
+        advanced = max(newer, key=_version_key, default=None)
+        if advanced is not None:
+            return advanced
+    if model not in available:
+        reconciled = reconcile_model_name(model, available)
+        if reconciled is not None:
+            req_ver, cand_ver = _version_key(model), _version_key(reconciled)
+            if cand_ver == (0,) or req_ver == (0,) or cand_ver >= req_ver:
+                return reconciled
+    return model
 
 
 def get_model_tiers(force_refresh: bool = False) -> dict[str, str]:

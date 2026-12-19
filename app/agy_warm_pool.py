@@ -463,6 +463,10 @@ class AgyWarmSession:
             if isinstance(exc, _AuthenticationError):
                 self._raise_auth_failure()
             raise
+        except AgyWarmError as exc:
+            if exc.invalid_model and sent and active and active.cli_pending and not self._work_seen:
+                await asyncio.to_thread(active.rejected)
+            raise
         except asyncio.TimeoutError as exc:
             message = str(exc) or "CLI wall timeout"
             if self.turn_count == 0 and not sent and time.monotonic() - started < 10.0:
@@ -471,13 +475,21 @@ class AgyWarmSession:
                 raise asyncio.TimeoutError(message) from exc
             raise
         except _TransportError as exc:
+            if not sent and self.stderr_task is not None and not self.stderr_task.done():
+                with suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(self.stderr_task), timeout=0.25)
             if self._auth_seen:
                 self._raise_auth_failure()
             if self._quota_exhausted:
                 raise AgyQuotaExhaustedError() from None
             raise AgyWarmError(
                 str(exc), invalid_model=self._invalid_model,
-                retry_one_off=not sent and self.turn_count == 0 and time.monotonic() - started < 10.0,
+                retry_one_off=(
+                    not self._invalid_model
+                    and not sent
+                    and self.turn_count == 0
+                    and time.monotonic() - started < 10.0
+                ),
             ) from exc
         finally:
             self._busy = False
