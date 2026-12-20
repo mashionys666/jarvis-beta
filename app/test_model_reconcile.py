@@ -134,6 +134,90 @@ class ModelReconcileTests(unittest.TestCase):
         self.assertEqual(summary["effective_slots"]["fast"]["primary"]["model"], "Gemini Hydrogen (Medium)")
         self.assertEqual(self.config.read_bytes(), raw_before)
 
+    def test_policy_survives_slot_build_and_preflight(self):
+        from app.runners import _reconcile_route_with_catalog
+        cases = [
+            ("agy", "Claude Opus 5.5 (High)", "pinned", "Claude Opus 5.4 (High)"),
+            ("agy", "Claude Opus 5.5 (High)", "auto", "Claude Opus 5.4 (High)"),
+            ("agy", "Claude Opus 5.5 (High)", "pinned", "Claude Opus 6 (High)"),
+            ("codex", "gpt-6.3-sol", "auto", "gpt-6.2-sol"),
+            ("codex", "gpt-6.2-sol", "pinned", "gpt-6.3-sol"),
+            ("codex", "gpt-6.2-2026-09-30", "auto", "gpt-6.4-2026-09-30"),
+            ("agy", "Gemini 4 Hydrogen (Low)", "auto", "Gemini Helium (Low)"),
+            ("agy", "Gemini 4 Echo (Low)", "auto", "Gemini 5 Echo (High)"),
+            ("agy", "Gemini 4 Echo (Low)", "auto", "Echo Gemini (Low)"),
+        ]
+        for provider, old, policy, candidate in cases:
+            primary = dict(provider_id=provider, model=old, model_policy=policy)
+            with self.subTest(old=old, candidate=candidate), mock.patch.object(
+                    model_sync, "cli_models", return_value=[candidate]):
+                route = router._slot_to_route({"primary": primary}, "test", append_domestic=False)
+                self.assertEqual(route.model_policy, policy)
+                self.assertEqual(route.model, old)
+                self.assertEqual(_reconcile_route_with_catalog(route, [candidate]).model, old)
+
+    def test_discovery_expires_and_never_implies_a_selection(self):
+        old = "Gemini Aurora (Low)"
+        other = "Gemini Polar (Low)"
+        fresh = [old, other, "Gemini Alpha (Low)", "Claude Opus (Low)", "Gemini Polar (High)"]
+        with mock.patch.object(model_sync.time, "time", return_value=1000000):
+            model_sync._save_catalog(self.catalog, [old], [], 1)
+            self.assertEqual(model_sync.model_options("agy", old, "low")["options"], [])
+            model_sync._save_catalog(self.catalog, fresh, [], 2)
+            model_sync._save_catalog(self.catalog, fresh, [], 3)
+            self.assertEqual(model_sync.model_options("agy", old, "low")["options"],
+                             [{"model": other, "new": True}])
+            self.assertEqual(model_sync.resolve_cli_model("agy", old, "auto"), old)
+        with mock.patch.object(model_sync.time, "time", return_value=1700000):
+            self.assertFalse(model_sync.model_options("agy", old, "low")["options"][0]["new"])
+
+    def test_never_retry_if_any_work_or_ambiguous_disconnect(self):
+        from app.cli_stream import CliResult
+        for event in ["step_update", "tool_call", "unrecognized_event"]:
+            stream = CliResult("agy")
+            stream.feed((json.dumps({"event": event}) + "\n").encode())
+            stream.finish()
+            self.assertTrue(stream.work_seen)
+        for failure in ("step_update", "disconnect", "unknown"):
+            for supervised in (True, False):
+                with self.subTest(failure=failure, supervised=supervised):
+                    self._simulate_failure(failure, supervised)
+
+    def _simulate_failure(self, failure, supervised):
+        runner = AgyRunner(enable_warm_pool_in_test=True)
+        route = router.RouteDecision("agy", "Gemini 4 Tide (Medium)", "medium", "Tide", "synthetic")
+        turn = desktop_actions.DesktopTurn(self.root, supervised=supervised)
+        async def ask(key, **kw):
+            ss = warm.AgyWarmSession(key, 1, mock.Mock())
+            ss.conversation_id = "trial"
+            ss._proc = SimpleNamespace(stdin=mock.Mock(drain=mock.AsyncMock()))
+            ss._invalid_model = True
+            events = [(failure, {"step_type": "tool_call"}),
+                      ("result", {"status": "ERROR", "error": "invalid model selection"})]
+            if failure == "disconnect":
+                events = [warm._TransportError("disconnect")]
+            ss._read_frame = mock.AsyncMock(side_effect=events)
+            return await ss.ask("fake.exe", {}, lambda *a: ("fixture", {}), wall_timeout=2,
+                                idle_timeout=1, enforce_guards=False)
+        async def run():
+            token = desktop_actions.CURRENT.set(turn)
+            try:
+                await runner.ask("test", route, [], [])
+            finally:
+                desktop_actions.CURRENT.reset(token)
+        with (mock.patch.object(backends, "_find_agy_exe", return_value="mock.exe"),
+              mock.patch.object(backends, "is_fullscreen_or_game_active", return_value=(False, "")),
+              mock.patch.object(runner, "_refresh_models_sync", return_value=["Gemini Tide (Medium)"]) as refresh,
+              mock.patch.object(runner._warm_pool, "ask", side_effect=ask) as calls,
+              mock.patch.object(runner, "_ask_one_off", new=mock.AsyncMock()) as single):
+            with self.assertRaises(warm.AgyWarmError) as raised:
+                asyncio.run(run())
+        self.assertTrue(raised.exception.work_uncertain)
+        self.assertEqual(turn.cli_pending, supervised)
+        calls.assert_awaited_once()
+        single.assert_not_awaited()
+        refresh.assert_not_called()
+
     def test_warm_session_invalid_model_disables_retry_one_off_and_clears_pending_before_work(self):
         # Case 1: Startup failure (not sent) with invalid model -> retry_one_off MUST be False
         session = warm.AgyWarmSession(("Gemini 4 Hydrogen (Medium)", (), str(self.root), "p"), 1, mock.Mock())

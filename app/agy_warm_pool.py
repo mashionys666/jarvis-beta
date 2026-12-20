@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
 from app import game_guard
-from app.cli_stream import PREVIEW, routing_frame
+from app.cli_stream import PREVIEW, routing_frame, work_possible
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
@@ -72,6 +72,7 @@ class AgyWarmError(RuntimeError):
         super().__init__(message)
         self.retry_one_off = retry_one_off
         self.invalid_model = invalid_model
+        self.work_uncertain = False
 
 
 class _TransportError(RuntimeError):
@@ -244,12 +245,16 @@ class AgyWarmSession:
             except (ValueError, RecursionError) as exc:
                 raise _TransportError("Antigravity 返回了无效的流式帧。") from exc
             if not isinstance(event, dict):
+                self._work_seen = True
                 self._routing_only = False
                 continue
             kind = event.get("event") or event.get("type")
             if isinstance(kind, str):
                 nested = event.get(kind)
+                if isinstance(nested, dict):
+                    self._work_seen |= work_possible(kind, nested) or work_possible(kind, event)
                 return kind, {**nested, **event} if isinstance(nested, dict) else event
+            self._work_seen = True
             self._routing_only = False
         if self._auth_seen:
             raise _AuthenticationError
@@ -347,11 +352,11 @@ class AgyWarmSession:
         while True:
             kind, frame = await self._read_frame(idle_timeout)
             now_frame = time.monotonic()
+            self._work_seen |= work_possible(kind, frame)
             self._routing_only &= kind != "init" and routing_frame(kind, frame)
             if preview := PREVIEW.get():
                 preview.agy_frame(kind, frame, self._routing_only)
             if kind == "step_update":
-                self._work_seen = True
                 step_type = frame.get("step_type")
                 if step_type not in ("user_input", "system_message") and t_first_model is None:
                     t_first_model = now_frame
@@ -464,6 +469,7 @@ class AgyWarmSession:
                 self._raise_auth_failure()
             raise
         except AgyWarmError as exc:
+            exc.work_uncertain = sent and self._work_seen
             if exc.invalid_model and sent and active and active.cli_pending and not self._work_seen:
                 await asyncio.to_thread(active.rejected)
             raise
@@ -482,7 +488,7 @@ class AgyWarmSession:
                 self._raise_auth_failure()
             if self._quota_exhausted:
                 raise AgyQuotaExhaustedError() from None
-            raise AgyWarmError(
+            error = AgyWarmError(
                 str(exc), invalid_model=self._invalid_model,
                 retry_one_off=(
                     not self._invalid_model
@@ -490,7 +496,9 @@ class AgyWarmSession:
                     and self.turn_count == 0
                     and time.monotonic() - started < 10.0
                 ),
-            ) from exc
+            )
+            error.work_uncertain = sent
+            raise error from exc
         finally:
             self._busy = False
         if self.turn_count:

@@ -1092,6 +1092,8 @@ class _OrchestratorExecution:
                 raise
             except Exception as exc:
                 active = desktop_actions.CURRENT.get()
+                if getattr(exc, "work_uncertain", False) and not (active and active.supervised):
+                    raise desktop_actions.NoAnswer from exc
                 if active and active.supervised and (active.rows or active.cli_pending or isinstance(exc, TimeoutError)):
                     # Startup can time out before the CLI receives anything. Reuse only a
                     # distinct configured backup. Do not treat an unknown delivery as a retry.
