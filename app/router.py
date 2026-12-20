@@ -134,6 +134,7 @@ class RouteDecision:
     quota_slot: str | None = field(default=None, compare=False, repr=False)
     unshifted_route: RouteDecision | None = field(default=None, compare=False, repr=False)
     model_policy: str | None = None
+    subscription_origin: RouteDecision | None = field(default=None, compare=False, repr=False)
 
 
 class _QuotaShiftSession(Protocol):
@@ -492,7 +493,8 @@ def is_route_matching_mode(route: RouteDecision, requested_mode: str) -> bool:
     if req == "claude":
         return route.provider == "agy" and any(k in mlow for k in ("claude", "opus", "sonnet"))
     if req == "gemini":
-        return route.provider == "agy" and not any(k in mlow for k in ("claude", "opus", "sonnet"))
+        return route.provider == "watergate_gemini" or (
+            route.provider == "agy" and not any(k in mlow for k in ("claude", "opus", "sonnet")))
     if req == "gpt":
         return route.provider in ("codex", "watergate", "watergate_openai")
     if req == "orchestra":
@@ -923,6 +925,8 @@ def _slot_to_route(scfg: dict, reason_prefix: str, *, append_domestic: bool) -> 
 def _apply_agy_quota_shift(
     route: RouteDecision, slot: str, session: _QuotaShiftSession | None, *, remember_slot: bool = False,
 ) -> RouteDecision:
+    if route.provider == "agy" and _subscription_enabled("gemini"):
+        return route
     if (
         slot not in ("research", "research_deep", "workload")
         or route.provider != "agy"
@@ -1130,6 +1134,10 @@ def decide_route(
     return route
 
 
+def _subscription_enabled(vendor):
+    return bool(((get_brain_config().get("subscription_fallback") or {}).get(vendor) or {}).get("enabled"))
+
+
 def _decide_non_audio_route(
     clean_prompt: str, mode: str, cap: str, is_deep: bool, req_effort: str | None,
     selected_model: str | None = None,
@@ -1144,7 +1152,9 @@ def _decide_non_audio_route(
             config = defaults.get(slot, {})
             chosen_primary_id = str((config.get("primary") or {}).get("provider_id") or "")
             fallback = defaults.get("fallback", {}).get("primary") or {}
-            if (fallback.get("provider_id") == "domestic" and not is_direct_provider_id(chosen_primary_id)
+            protected = ((chosen_primary_id == "agy" and _subscription_enabled("gemini"))
+                         or (chosen_primary_id == "codex" and _subscription_enabled("openai")))
+            if (not protected and fallback.get("provider_id") == "domestic" and not is_direct_provider_id(chosen_primary_id)
                     and not _is_overseas_reachable()):
                 direct_backup = next((target for key in ("fallback_1", "fallback_2", "backup")
                                       if (target := config.get(key)) and is_direct_provider_id(target.get("provider_id"))
@@ -1160,7 +1170,9 @@ def _decide_non_audio_route(
         label = domestic_model_label(dom_model)
         return RouteDecision("domestic", dom_model, "medium", label, f"手动指定国内 {label}")
     direct_mode = is_direct_provider_id(str(mode or ""))
-    if has_dom and not direct_mode and not _is_overseas_reachable():
+    protected = ((mode in ("auto", "gemini") and _subscription_enabled("gemini"))
+                 or (mode in ("auto", "gpt") and _subscription_enabled("openai")))
+    if has_dom and not direct_mode and not protected and not _is_overseas_reachable():
         fb_slot = resolve_configured_slot_route("fallback", "未连海外代理·配置舱保底")
         if fb_slot is not None:
             return fb_slot

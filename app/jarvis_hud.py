@@ -655,6 +655,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 self._dismiss_startup_actions()
             self._attachments[path] = project_dir
             self._render_attachments()
+            self._prepare_draft()
 
     def _remove_attachment(self, path: Path) -> None:
         if path in self._attachments:
@@ -840,6 +841,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if not self._busy or self._busy_since_mono <= 0.0:
             return False
         cur = time.monotonic() if now_mono is None else float(now_mono)
+        stream = getattr(self, "_reply_stream", None)
+        if stream is not None and hasattr(stream, "feedback"):
+            if stream.preview is not None:
+                return False
+            message = stream.feedback.desktop(english=getattr(self, "_ui_lang", "") == "en")
+            if message:
+                self._on_progress(message)
+            return bool(message)
         if (cur - self._busy_since_mono) >= 8.0 and not self._slow_hint_shown:
             self._slow_hint_shown = True
             self._status_text = hud_text("busy_hint")
@@ -1200,7 +1209,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 lambda text: self._on_reply_done(text, before=before))
             self._orb_mode.finish_request(event_id, handler, result, error)
 
-        stream.handle = self.orchestrator.submit(
+        from app.turn_feedback import submit_tracked
+        stream.handle = submit_tracked(self.orchestrator, stream.feedback,
             full_prompt,
             on_stopped=lambda: self._post_ui(finish, None, False, True),
             on_partial=stream.publish,

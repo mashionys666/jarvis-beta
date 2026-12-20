@@ -60,7 +60,7 @@ def estimate_tokens(text: str) -> int:
 
 def _format_turn_block(turn: dict) -> str:
     ts_val = float(turn.get("ts") or 0.0)
-    tstr = datetime.fromtimestamp(ts_val).strftime("%H:%M") if ts_val > 0 else "--:--"
+    tstr = datetime.fromtimestamp(ts_val).strftime("%Y-%m-%d %H:%M") if ts_val > 0 else "--:--"
     ch_label = "微信" if turn.get("channel") == "mobile" else ("桌面" if turn.get("channel") == "desktop" else str(turn.get("channel") or ""))
     origin = turn.get("origin") or "local"
     engine = str(turn.get("engine") or "")
@@ -556,6 +556,16 @@ class ContextLedger:
         selected.reverse()
         return selected
 
+    def session_handoff(self, channel: str, family: str, continuing_ref: str | None) -> tuple[str, int]:
+        """Pair the context with its read position, not the eventual reply's position."""
+        with self._lock:
+            through = self.latest_seq()
+            if continuing_ref:
+                text, _ = self.build_delta_context(channel, family, current_session_ref=continuing_ref)
+            else:
+                text, _ = self.build_seed_context(channel, resume_adjacent=True)
+            return text, through
+
     def build_delta_context(
         self,
         channel: str,
@@ -606,11 +616,14 @@ class ContextLedger:
         max_age_hours: float = 24.0,
         max_turns: int = 30,
         min_fallback_turns: int = 5,
+        channel_only: bool = False,
+        resume_adjacent: bool = False,
     ) -> tuple[str, int]:
-        """Seed a fresh or ephemeral session with the working memory card plus recent turns (24h window + min-turn fallback)."""
+        """Seed with working memory and recent turns. CLI sessions can bridge a day boundary."""
         with self._lock:
             reset_seq = self.get_channel_reset_seq(channel)
-            wm = self.get_working_memory(self._summary_scope(channel, reset_seq))
+            # Shared desktop/phone summaries may include another channel's private text.
+            wm = {} if channel_only else self.get_working_memory(self._summary_scope(channel, reset_seq))
             wm_text = str(wm.get("summary_text") or "").strip()
             wm_cov = int(wm.get("covered_until_seq") or 0)
 
@@ -625,11 +638,11 @@ class ContextLedger:
                 """
                 SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
                 FROM turns
-                WHERE seq > ?
+                WHERE seq > ? AND (? IS NULL OR channel = ?)
                 ORDER BY seq DESC
                 LIMIT ?
                 """,
-                (turn_floor, max(1, int(max_turns))),
+                (turn_floor, channel if channel_only else None, channel, max(1, int(max_turns))),
             ).fetchall()
             turns = [{k: r[k] for k in r.keys()} for r in reversed(tail_rows)]
 
@@ -647,14 +660,23 @@ class ContextLedger:
                 ).fetchall()
                 turns = [{k: r[k] for k in r.keys()} for r in reversed(fallback_rows)]
 
+            adjacent = None
             if turns and max_age_hours > 0:
-                cutoff_ts = time.time() - float(max_age_hours) * 3600.0
+                window = float(max_age_hours) * 3600.0
+                cutoff_ts = time.time() - window
                 fresh_turns = [t for t in turns if float(t.get("ts") or 0.0) >= cutoff_ts]
-                if len(fresh_turns) >= 4:
-                    turns = fresh_turns
+                if len(fresh_turns) < 4:
+                    turns = turns[-max(4, int(min_fallback_turns)):]
                 else:
-                    # 近 24h 内不足 4 轮真实对话时，兜底保留最近 min_fallback_turns (默认 5 轮) 兼顾跨日衔接
-                    turns = turns[-max(4, int(min_fallback_turns)) :]
+                    # Only the immediately preceding turn can bridge two windows.
+                    # Never search further back across a device or topic boundary.
+                    if resume_adjacent and not channel_only and fresh_turns[0]["channel"] == channel:
+                        index = turns.index(fresh_turns[0])
+                        if index:
+                            prior = turns[index - 1]
+                            if prior["channel"] == channel and prior["ts"] >= cutoff_ts - window:
+                                adjacent = prior
+                    turns = fresh_turns
 
             if not parts and not turns:
                 return "", 0
@@ -664,8 +686,13 @@ class ContextLedger:
             chosen = self._select_whole_turns_within_budget(turns, budget, min_turns=1)
             if chosen:
                 parts.append("[近期完整对话记录]")
-                for t in chosen:
-                    parts.append(_format_turn_block(t))
+                blocks = [_format_turn_block(t) for t in chosen]
+                if adjacent and len(chosen) == len(turns) and adjacent["est_tokens"] <= budget:
+                    # Charge the rendered labels and dates too. Today's turns always win.
+                    extra = _format_turn_block(adjacent)
+                    if estimate_tokens("\n\n".join([*parts, extra, *blocks])) <= max_recent_tokens:
+                        blocks.insert(0, extra)
+                parts.extend(blocks)
             text = "\n\n".join(parts).strip()
             return text, estimate_tokens(text)
 

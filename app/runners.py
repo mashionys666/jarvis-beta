@@ -26,6 +26,7 @@ from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy
 from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy, codex_windows_exec_args
 from app.router import RouteDecision, domestic_model_label
+from app.subscription_signals import FailureSignal, SubscriptionRejected, reject_before_work
 from app.transcript import format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
@@ -181,6 +182,7 @@ class AgyRunner:
         self._conversation_id: str | None = None
         self._one_off_conversation_id: str | None = None
         self._conversation_scope: tuple | None = None
+        self.handoff_seq: int | None = None
         self._conversation_key: AgySessionKey | None = None
         self._model_family: str = "gemini"
         self._active_in_ram: bool = False
@@ -373,6 +375,7 @@ class AgyRunner:
         *,
         on_progress: Callable[[str], None] | None = None,
         warm_handoff: Callable[[str | None], str] | None = None,
+        dialogue_family: str = "",
         scope_prompt: str | None = None,
         scope_attachments: Sequence[Path] | None = None,
         project_dirs: Sequence[str | Path] = (),
@@ -384,6 +387,7 @@ class AgyRunner:
         import app.backends as _b
 
         t_ask_enter = time.monotonic()
+        self.handoff_seq = None
         if not game_checked:
             game_on, game_reason = _b.is_fullscreen_or_game_active()
             if game_on:
@@ -391,7 +395,7 @@ class AgyRunner:
         refresh_windows_path_env()
         exe = _b._find_agy_exe()
         if not exe:
-            raise RuntimeError("未找到本机 agy.exe。")
+            raise SubscriptionRejected(FailureSignal("unavailable"), "未找到本机 agy.exe。")
 
         route = _reconcile_route_with_catalog(route)
         self.last_effective_route = route
@@ -407,7 +411,7 @@ class AgyRunner:
         model_hint = route.model or route.provider
         if not allowed_dirs:
             _install_agy_persona(cwd, persona.text)
-        detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not allowed_dirs else ""
+        detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not (allowed_dirs or dialogue_family) else ""
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
         key = self._execution_key(
@@ -436,6 +440,7 @@ class AgyRunner:
                 payload = _b.build_cold_start_prompt(
                     turn_prompt, vault_cards=new_cards, guard_alerts=guard_alerts,
                     include_agents=False, recent_handoff=handoff, model_hint=model_hint, include_persona=bool(allowed_dirs),
+                    dialogue_family=dialogue_family,
                 )
             else:
                 payload = _b.build_continuation_prompt(
@@ -526,14 +531,14 @@ class AgyRunner:
                     answer, conv_id = warm_outcome
                     if epoch != self._reset_epoch:
                         raise asyncio.CancelledError
-                    active = desktop_actions.CURRENT.get()
-                    if active and active.supervised and not answer.strip():
+                    if not answer.strip():
                         raise desktop_actions.NoAnswer
                     self._remember_conversation(conv_id, key)
                     self._loaded_cards.update(new_card_hashes)
                     self._active_in_ram = True
                     timing = dict(self._warm_pool.last_timing)
                     if timing:
+                        active = desktop_actions.CURRENT.get()
                         origin = getattr(active, "submitted_at", None) if active else None
                         base_t = float(origin) if isinstance(origin, (int, float)) else t_ask_enter
                         preflight_ms = max(0, round((t_pool_enter - base_t) * 1000)) + int(timing.get("prep_ms") or 0)
@@ -546,11 +551,12 @@ class AgyRunner:
                             rss_str = f"{rss_val:.1f}MB" if isinstance(rss_val, (int, float)) else "na"
                             active.cli_timings.append(
                                 f"agy(warm={int(timing.get('warm') or 0)},preflight={preflight_ms}ms,"
+                                f"prime_wait={int(timing.get('prime_wait_ms') or 0)}ms,"
                                 f"spawn={int(timing.get('spawn_ms') or 0)}ms,init={int(timing.get('init_ms') or 0)}ms,"
                                 f"wait={int(timing.get('wait_ms') or 0)}ms,llm={int(timing.get('llm_ms') or 0)}ms,"
                                 f"ttft={ttft_str},calls={int(timing.get('calls') or 0)},rss={rss_str})"
                             )
-                    return answer or "已完成，无额外输出。"
+                    return answer
 
             if conv_id is None:
                 self._retire_previous_one_off(None)
@@ -653,6 +659,8 @@ class AgyRunner:
                 register_jarvis_agy_session(reported_id, active=keep_session)
                 if keep_session:
                     self._one_off_conversation_id = reported_id
+        if result.rejection:
+            await reject_before_work(result.rejection)
         if (rc != 0 or result.failed) and (is_agy_quota_429(err) or is_agy_quota_429(result.error)):
             raise AgyQuotaExhaustedError()
         if rc != 0:
@@ -662,11 +670,11 @@ class AgyRunner:
 
         if result.failed:
             raise RuntimeError(f"Antigravity ({route.tag}) 执行失败。")
-        if active and active.supervised and (not result.terminal or not answer.strip()):
+        if not answer.strip() or (active and active.supervised and not result.terminal):
             raise desktop_actions.NoAnswer
         self._loaded_cards.update(new_cards)
         self._active_in_ram = True
-        return answer or "已完成，无额外输出。"
+        return answer
 
     async def destroy(self, reason: str) -> None:
         import app.backends as _b
@@ -748,6 +756,7 @@ class CodexRunner:
         attachments: list[Path] | None = None,
         recent_handoff: str = "",
         *,
+        dialogue_family: str = "",
         project_dirs: Sequence[str | Path] = (),
         attach_scope_dir: Path | None = None,
         staging_enforced: bool = False,
@@ -763,7 +772,7 @@ class CodexRunner:
         refresh_windows_path_env()
         base_cmd = _b._find_codex_cmd()
         if not base_cmd:
-            raise RuntimeError("未找到本机 codex CLI。")
+            raise SubscriptionRejected(FailureSignal("unavailable"), "未找到本机 codex CLI。")
 
         route = _reconcile_route_with_catalog(route)
         self.last_effective_route = route
@@ -783,6 +792,7 @@ class CodexRunner:
             guard_alerts=guard_alerts,
             include_agents=False,
             include_persona=False,
+            dialogue_family=dialogue_family,
             recent_handoff=recent_handoff,
         )
         cmd = [
@@ -791,6 +801,9 @@ class CodexRunner:
             "exec",
             "--json",
             "--ephemeral",
+            # Skip the analytics flush on each short-lived desktop process.
+            # Still drain both pipes and require a successful exit before delivery.
+            "-c", "analytics.enabled=false",
             "--skip-git-repo-check",
             "-s",
             "workspace-write",
@@ -871,8 +884,7 @@ class CodexRunner:
                     except Exception:
                         pass
 
-        active = desktop_actions.CURRENT.get()
-        if active and active.supervised and not out.strip():
+        if not out.strip():
             raise desktop_actions.NoAnswer
         self._active = True
         self._recent_turns.append((prompt, out))
@@ -881,7 +893,7 @@ class CodexRunner:
         for f, _ in vault_cards:
             self._loaded_cards.add(f)
 
-        return out or "已完成，无额外输出。"
+        return out
 
     async def ask_in_evolution_worktree(self, prompt: str, route: RouteDecision, worktree: Path) -> str:
         """Run a fresh workspace-write turn with the evolution worktree as its sole workspace."""
@@ -947,11 +959,16 @@ class CodexRunner:
                 if active and active.supervised:
                     active.cli_routing_only = bool(result.routing_only and result.terminal and result.answer and not result.failed)
                     first = f"{result.first_frame_at - spawned:.2f}s" if result.first_frame_at is not None else "n/a"
+                    finished = time.monotonic()
+                    drain = f"{finished - result.terminal_at:.2f}s" if result.terminal_at is not None else "n/a"
                     active.cli_timings.append(
-                        f"codex spawn={spawned - started:.2f}s first_frame={first} total={time.monotonic() - started:.2f}s "
+                        f"codex spawn={spawned - started:.2f}s first_frame={first} total={finished - started:.2f}s "
+                        f"after_terminal={drain} "
                         f"commands={result.command_count} failed={result.command_failures}"
                     )
                 if proc.returncode != 0 or result.failed:
+                    if result.rejection and not (final_file.is_file() and final_file.stat().st_size):
+                        await reject_before_work(result.rejection)
                     raise RuntimeError(f"GPT ({route.tag}) 失败（exit={proc.returncode}）。")
                 if active and active.supervised and not result.terminal:
                     if final_file.is_file() and (final := final_file.read_text(encoding="utf-8").strip()):
@@ -1105,10 +1122,12 @@ class DomesticOpenAIRunner:
             tainted=tainted or bool(attachments), on_status=on_progress,
             retry_round=retry_round, allow_tools=allow_tools,
         )
+        if not reply or not reply.strip():
+            raise desktop_actions.NoAnswer
         self._recent_turns.append((prompt, reply))
         if len(self._recent_turns) > 3:
             self._recent_turns = self._recent_turns[-3:]
-        return reply or "已完成。"
+        return reply
 
     async def destroy(self, reason: str) -> None:
         self._recent_turns.clear()
@@ -1186,10 +1205,12 @@ class OpenAIWatergateRunner:
             is_fast=(route.effort == "low"),
         )
         reply = plain_api_reply(wg_resp.text)
+        if not reply.strip():
+            raise desktop_actions.NoAnswer
         self._recent_turns.append((prompt, reply))
         if len(self._recent_turns) > 3:
             self._recent_turns = self._recent_turns[-3:]
-        return reply or "已完成。"
+        return reply
 
     async def destroy(self, reason: str) -> None:
         self._recent_turns.clear()

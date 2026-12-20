@@ -12,7 +12,7 @@ from uuid import uuid4
 from app.config import clamp_boss_view
 from app.style.clarity_check import asks_for_identifiers, check_clarity, prose_only
 from app.style.clarity_rewrite import maybe_rewrite
-from app.style.policy import TurnStylePolicy, _preferred_style, maybe_consume_hint, resolve_turn_style_policy
+from app.style.policy import TurnStylePolicy, _preferred_style, resolve_turn_style_policy
 from app.tool_budget import strip_leaked_tool_markup
 from core.i18n import get_lang
 from core.paths import get_data_dir, require_plain_path
@@ -96,9 +96,6 @@ def finalize_channel_delivery(
     raw = strip_leaked_tool_markup(full_reply)
     raw = _prepare_answer(raw, style_policy, channel, data_dir, already_streamed=already_streamed)
     visual = bool(_VISUAL.search(raw))
-    hint = maybe_consume_hint(style_policy, data_dir=data_dir, has_visual=visual)
-    if hint:
-        raw = f"{raw.rstrip()}\n\n{hint}"
     out_dir = visual_cache_dir(data_dir) if visual and style_policy.allow_visual_aid else None
     if channel == "mobile":
         from core.render.wechat_fmt import render_wechat_delivery

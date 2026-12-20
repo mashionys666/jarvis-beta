@@ -15,6 +15,8 @@ from typing import Any, NamedTuple, NoReturn
 
 from app import game_guard
 from app.cli_stream import PREVIEW, routing_frame, work_possible
+from app.turn_feedback import TURN_EVENT, agy_stage, progress_hint as _progress_hint
+from app.subscription_signals import FailureSignal, protocol_rejection, reject_before_work
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
@@ -25,36 +27,6 @@ _LIVE_IDS: set[str] = set()
 _PARKED_IDS: set[str] = set()
 _LIVE_IDS_LOCK = threading.Lock()
 _PROGRESS_INTERVAL = 1.2
-
-
-_ATTACHMENT_HINT_EXTS = frozenset({
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
-    ".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".txt", ".md", ".zip",
-    ".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac",
-})
-
-
-def _progress_hint(frame: dict) -> str:
-    step_type = frame.get("step_type")
-    if not isinstance(step_type, str):
-        return ""
-    if step_type in ("agent_response", "assistant", "assistant_response"):
-        return "正在整理答复…"
-    if "tool" in step_type or "function" in step_type:
-        tool_info = frame.get("tool_info")
-        name = str(
-            (tool_info.get("name") if isinstance(tool_info, dict) else "")
-            or frame.get("tool_name")
-            or ""
-        ).strip().lower()
-        if name in ("read_file", "view_file") and isinstance(tool_info, dict):
-            params = tool_info.get("parameters") or tool_info.get("args") or {}
-            if isinstance(params, dict):
-                raw_path = str(params.get("Path") or params.get("path") or params.get("AbsolutePath") or "")
-                if raw_path and (".attachments" in raw_path.lower() or Path(raw_path).suffix.lower() in _ATTACHMENT_HINT_EXTS):
-                    return "正在查看附件…"
-        return "正在调用工具…"
-    return ""
 
 
 def live_agy_conversation_ids() -> set[str]:
@@ -80,7 +52,9 @@ class _TransportError(RuntimeError):
 
 
 class _AuthenticationError(RuntimeError):
-    pass
+    def __init__(self, *, rejected=False):
+        super().__init__()
+        self.rejected = rejected
 
 
 class AgyWarmSession:
@@ -207,6 +181,16 @@ class AgyWarmSession:
         self._quota_exhausted |= is_agy_quota_429(message)
         self._invalid_model |= "invalid model" in message.lower()
 
+    async def _observe_result_error(self, frame: dict) -> None:
+        if frame.get("status") in ("ERROR", "FAILED") and not self._work_seen:
+            if signal := protocol_rejection("agy", frame):
+                if signal.kind == "auth":
+                    raise _AuthenticationError(rejected=True)
+                await reject_before_work(signal)
+        self._observe_diagnostic(str(frame.get("error") or ""))
+        if self._auth_seen:
+            raise _AuthenticationError
+
     async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
         tail = ""
         try:
@@ -238,6 +222,7 @@ class AgyWarmSession:
                 break
             if not line.lstrip().startswith((b"{", b"[")):
                 self._routing_only = False
+                self._work_seen |= bool(line.strip())
                 self._observe_diagnostic(line.decode("utf-8", errors="replace"))
                 continue
             try:
@@ -252,8 +237,10 @@ class AgyWarmSession:
             if isinstance(kind, str):
                 nested = event.get(kind)
                 if isinstance(nested, dict):
-                    self._work_seen |= work_possible(kind, nested) or work_possible(kind, event)
-                return kind, {**nested, **event} if isinstance(nested, dict) else event
+                    self._work_seen |= work_possible(kind, nested)
+                    self._work_seen |= any(event[k] != nested[k] for k in nested.keys() & event.keys())
+                    event = {**nested, **event}
+                return kind, event
             self._work_seen = True
             self._routing_only = False
         if self._auth_seen:
@@ -319,9 +306,8 @@ class AgyWarmSession:
                     return
                 raise _TransportError("Antigravity 初始化帧缺少会话 ID。")
             if kind == "result":
-                self._observe_diagnostic(str(frame.get("error") or ""))
-                if self._auth_seen:
-                    raise _AuthenticationError
+                self._work_seen |= work_possible(kind, frame)
+                await self._observe_result_error(frame)
                 raise _TransportError("Antigravity 尚未完成流式会话初始化。")
 
     async def _send(
@@ -352,7 +338,7 @@ class AgyWarmSession:
         while True:
             kind, frame = await self._read_frame(idle_timeout)
             now_frame = time.monotonic()
-            self._work_seen |= work_possible(kind, frame)
+            self._work_seen |= kind == "init" or work_possible(kind, frame)
             self._routing_only &= kind != "init" and routing_frame(kind, frame)
             if preview := PREVIEW.get():
                 preview.agy_frame(kind, frame, self._routing_only)
@@ -370,23 +356,28 @@ class AgyWarmSession:
                         deltas.append(delta)
                     if frame.get("state") == "DONE":
                         llm_calls += 1
-                if on_progress is not None and (hint := _progress_hint(frame)):
+                # Capture every return before throttling. The tracked UI coalesces
+                # events after counting them. Legacy callers still get text hints.
+                if (report := TURN_EVENT.get()) is not None:
+                    with suppress(Exception):
+                        if stage := agy_stage(frame):
+                            report(stage)
+                elif on_progress is not None and (hint := _progress_hint(frame)):
                     if now_frame - last_progress_at >= _PROGRESS_INTERVAL:
                         last_progress_at = now_frame
                         with suppress(Exception):
                             on_progress(hint)
             elif kind == "result":
+                conv_id = frame.get("conversation_id")
+                if conv_id and conv_id != self.conversation_id:
+                    self._work_seen = True
+                    raise AgyWarmError("Antigravity 返回了不同的会话 ID。")
                 status = frame.get("status")
                 if status != "SUCCESS":
-                    self._observe_diagnostic(str(frame.get("error") or ""))
-                    if self._auth_seen:
-                        raise _AuthenticationError
+                    await self._observe_result_error(frame)
                     if self._quota_exhausted:
                         raise AgyQuotaExhaustedError()
                     raise AgyWarmError("Antigravity 执行失败。", invalid_model=self._invalid_model)
-                conv_id = frame.get("conversation_id")
-                if conv_id and conv_id != self.conversation_id:
-                    raise AgyWarmError("Antigravity 返回了不同的会话 ID。")
                 t_result = time.monotonic()
                 first_m = t_first_model if t_first_model is not None else t_result
                 self._last_send_timing = {
@@ -401,8 +392,12 @@ class AgyWarmSession:
                 answer = response.strip() if isinstance(response, str) else ""
                 return answer or "".join(deltas).strip()
 
-    def _raise_auth_failure(self) -> NoReturn:
+    def _raise_auth_failure(self, *, confirmed: bool = False) -> NoReturn:
         self._discard(self)
+        if self._work_seen and not confirmed:
+            from app.desktop_actions import NoAnswer
+
+            raise NoAnswer
         if self._enforce_guards:
             offline, reason = game_guard._should_treat_auth_fail_as_offline(
                 self._env, enforce_network_guard=True, cred_mtime_fn=game_guard.get_agy_credential_mtime,
@@ -410,6 +405,8 @@ class AgyWarmSession:
             if offline:
                 raise game_guard.AgyOfflineError(f"OfflineGuard: agy 刷新时网络中断 ({reason})，保留原凭据不熔断。")
             game_guard.trip_agy_auth_breaker("Authentication required")
+        if confirmed:
+            raise game_guard.AgyAuthRejected(FailureSignal("auth"), game_guard.AGY_REAUTH_HINT)
         raise game_guard.AgyAuthCircuitOpenError(f"Authentication required: {game_guard.AGY_REAUTH_HINT}")
 
     async def ask(
@@ -463,10 +460,11 @@ class AgyWarmSession:
         try:
             reply, new_cards = await asyncio.wait_for(exchange(), wall_timeout)
         except (AgyQuotaExhaustedError, _AuthenticationError) as exc:
-            if sent and active and active.cli_pending and not self._work_seen:
+            confirmed = isinstance(exc, AgyQuotaExhaustedError) or exc.rejected
+            if confirmed and sent and active and active.cli_pending and not active.rows and not self._work_seen:
                 await asyncio.to_thread(active.rejected)
             if isinstance(exc, _AuthenticationError):
-                self._raise_auth_failure()
+                self._raise_auth_failure(confirmed=not sent or exc.rejected)
             raise
         except AgyWarmError as exc:
             exc.work_uncertain = sent and self._work_seen
@@ -485,7 +483,7 @@ class AgyWarmSession:
                 with suppress(Exception):
                     await asyncio.wait_for(asyncio.shield(self.stderr_task), timeout=0.25)
             if self._auth_seen:
-                self._raise_auth_failure()
+                self._raise_auth_failure(confirmed=not sent)
             if self._quota_exhausted:
                 raise AgyQuotaExhaustedError() from None
             error = AgyWarmError(
@@ -741,6 +739,7 @@ class AgyWarmPool:
             self._active_task = asyncio.current_task()
             session = None
             parked = None
+            prime_wait = 0.0
             try:
                 if self._prime:
                     expected_resume = self._parked_conversations.get(key) or resume_conversation_id
@@ -752,7 +751,8 @@ class AgyWarmPool:
                             key, exe, env, enforce_guards, wall_timeout,
                             resume_id=expected_resume, game_checked=game_checked,
                         )
-                        wall_timeout -= time.monotonic() - before
+                        prime_wait = time.monotonic() - before
+                        wall_timeout -= prime_wait
                         if session:
                             self._sessions[key] = session
                             if expected_resume and self._parked_conversations.get(key) == expected_resume:
@@ -802,4 +802,7 @@ class AgyWarmPool:
                 del self._sessions[key]
                 await session.aclose()
             self.last_timing = dict(session.last_timing)
+            # A warm process can still be in its handshake when Send is pressed.
+            # Only charge the part the user actually waited for.
+            self.last_timing["prime_wait_ms"] = round(prime_wait * 1000)
             return reply

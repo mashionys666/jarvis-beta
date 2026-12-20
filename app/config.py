@@ -159,6 +159,7 @@ def build_cold_start_sections(
     api_mode: bool = False,
     model_hint: str = "",
     include_persona: bool = True,
+    dialogue_family: str = "",
 ) -> tuple[str, str]:
     """拆分字节级稳定的 (static_system, semi_static_context)，不含任何分钟级动态时间戳或本轮用户输入。"""
     data_dir = get_data_dir().resolve()
@@ -174,6 +175,11 @@ def build_cold_start_sections(
     ]
     if include_persona:
         static_blocks.insert(0, _compose_persona(data_dir, lang, model_hint))
+    elif not api_mode and lang == "zh-CN" and dialogue_family in ("gemini", "openai"):
+        # The CLI already receives the user's runtime persona. Keep the execution,
+        # capability and tool instructions intact; avoid a second writing manual.
+        static_blocks.insert(0, get_persona_prompt(f"dialogue_{dialogue_family}", lang, data_dir=data_dir,
+                                                   include_identity=False))
     elif not api_mode and static_blocks:
         # CLI runners own their persona. Replace the prose guidance in the existing execution block.
         _, separator, rest = static_blocks[0].partition(". When " if lang == "en" else "。当")
@@ -266,6 +272,7 @@ def build_cold_start_prompt(
     api_mode: bool = False,
     model_hint: str = "",
     include_persona: bool = True,
+    dialogue_family: str = "",
 ) -> str | tuple[str, str]:
     """四层懒加载冷启动组装：只读 TODAY + profile + rules + vault/INDEX + 命中胶囊（严禁读 logs/）。
 
@@ -279,7 +286,7 @@ def build_cold_start_prompt(
         guard_alerts=guard_alerts,
         include_agents=include_agents,
         recent_handoff=recent_handoff,
-        api_mode=api_mode, model_hint=model_hint, include_persona=include_persona,
+        api_mode=api_mode, model_hint=model_hint, include_persona=include_persona, dialogue_family=dialogue_family,
     )
     eff_time = build_time_context() if time_context is None else time_context
     clean_user = (user_prompt or "").strip()
@@ -453,7 +460,7 @@ def clamp_boss_view(text: str, max_lines: int = 5) -> str:
         return text
     cleaned = [ln.rstrip() for ln in lines if ln.strip()]
     if not cleaned:
-        return "办妥了，细节已留底备查。"
+        return "未收到完整答复，执行结果尚未确认。"
     if len(cleaned) <= max_lines:
         return "\n".join(cleaned)
     tail = cleaned[-1] if cleaned[-1].lstrip().startswith("→") else ""
@@ -490,7 +497,7 @@ def format_wechat_body(text: str, max_lines: int = 5, max_chars: int = 2800) -> 
     prose = _HUD_CLAMP_TAIL.sub("", "\n".join(lines))
     cleaned = [ln.rstrip() for ln in prose.strip().splitlines() if ln.strip()]
     if not cleaned:
-        return "已完成。"[:max_chars]
+        return "未收到完整答复，执行结果尚未确认。"[:max_chars]
     max_lines = max(1, max_lines)
     if len(cleaned) > max_lines:
         cleaned = cleaned[:max_lines]

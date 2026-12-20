@@ -11,7 +11,7 @@ import subprocess
 from core import proc as jarvis_proc
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +37,7 @@ _HTTP_429 = re.compile(
 class AgyQuotaBucket:
     remaining_fraction: float
     reset_time: datetime
+    measured_zero: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class AgyQuotaSnapshot:
     claude_5h: AgyQuotaBucket | None = None
     claude_weekly: AgyQuotaBucket | None = None
     stale: bool = False
+    credential_mtime: float = field(default=0.0, repr=False, compare=False)
 
 
 class AgyQuotaExhaustedError(RuntimeError):
@@ -113,7 +115,7 @@ def parse_agy_usage_json(
             except ValueError:
                 return None
             buckets[bucket_id] = (
-                AgyQuotaBucket(float(min(1.0, max(0.0, fraction))), reset_time)
+                AgyQuotaBucket(float(min(1.0, max(0.0, fraction))), reset_time, measured_zero=fraction == 0)
                 if reset_time > now else None
             )
     if buckets.keys() != _BUCKET_FIELDS.keys():
@@ -158,9 +160,13 @@ def _fetch_agy_quota(timeout: float) -> AgyQuotaSnapshot | None:
 def _refresh_locked(timeout: float) -> AgyQuotaSnapshot | None:
     global _cached
     try:
+        from app.game_guard import get_agy_credential_mtime
+
+        stamp = get_agy_credential_mtime()
         snap = _fetch_agy_quota(timeout)
         if snap is not None:
-            _cached = time.monotonic(), snap
+            verified = stamp if stamp and stamp == get_agy_credential_mtime() else 0.0
+            _cached = time.monotonic(), replace(snap, credential_mtime=verified)
         return get_cached_agy_quota(allow_background_refresh=False)
     finally:
         _refresh_lock.release()
@@ -182,6 +188,27 @@ def _start_background_refresh(expected_cache: tuple[float, AgyQuotaSnapshot] | N
 
 def _live_bucket(bucket: AgyQuotaBucket | None, now: datetime) -> AgyQuotaBucket | None:
     return bucket if bucket is not None and bucket.reset_time > now else None
+
+
+def gemini_exhaustion_seconds(credential_mtime: float) -> float | None:
+    """Only a fresh zero measured by this account's CLI can trigger paid takeover.
+
+    Read the unmodified snapshot. Synthetic 429 overrides, display clamping,
+    stale data and credentials changed during refresh are not authorization.
+    """
+    cached = _cached
+    if cached is None or not credential_mtime:
+        return None
+    stamp, raw = cached
+    age = time.monotonic() - stamp
+    if not 0 <= age < TTL_SEC or raw.stale or raw.credential_mtime != credential_mtime:
+        return None
+    now = _utcnow()
+    remaining = [
+        (b.reset_time - now).total_seconds() for b in (raw.gemini_5h, raw.gemini_weekly)
+        if b and b.measured_zero and b.remaining_fraction == 0 and b.reset_time > now
+    ]
+    return min(max(remaining), TTL_SEC - age) if remaining else None
 
 
 def get_cached_agy_quota(*, allow_background_refresh: bool = True) -> AgyQuotaSnapshot | None:

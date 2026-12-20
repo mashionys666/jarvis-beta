@@ -89,6 +89,7 @@
 #releaseDialog::backdrop { background: color-mix(in srgb, var(--bg) 52%, transparent); }
 #releaseDialog p { white-space: pre-line; overflow-wrap: anywhere; }
 #releaseDialog h3 { margin-top: 0; }
+#releaseDialog .release-version { font-size: 16px; font-weight: 600; color: var(--pri); font-variant-numeric: tabular-nums; }
 #releaseDialog button {
   cursor: pointer; color: var(--cyan); background: var(--glass-hi); border: 1px solid var(--bd-hi);
   border-radius: 18px; padding: 6px 12px; margin-right: 5px; font: inherit;

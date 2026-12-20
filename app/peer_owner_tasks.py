@@ -11,6 +11,7 @@ from pathlib import Path
 from app.doc_extract import AUDIO_EXTS, IMAGE_EXTS, sanitize_attachment_filename
 from app.hud_attachments import get_attachment_cache_dir
 from app.mobile_gateway import _get_wechat_slow_notice_sec, build_wechat_slow_notice
+from app.turn_feedback import TurnFeedback, submit_tracked
 from core.cloud_task_lease import LEASE_RENEW_INTERVAL_SEC, LEASE_TTL_SEC, MAX_LEASE_RUN_SEC
 from core.identity import (
     ensure_agent_identity, identity_matches_key, private_json_lock, read_private_json,
@@ -159,6 +160,7 @@ class OwnerTasks:
                 self.on_exchange(task["text"], text)
 
         finished_flag = threading.Event()
+        feedback = TurnFeedback()
         slow_timer = None
 
         def _renew_loop() -> None:
@@ -176,10 +178,12 @@ class OwnerTasks:
             threading.Thread(target=finish, args=(text,), name="JarvisOwnerWeChatReply", daemon=True).start()
 
         def _push_slow_notice() -> None:
-            if finished_flag.is_set():
+            if finished_flag.wait(feedback.notice_delay()):
                 return
             try:
-                client.post("/api/tenant/push", {"body": build_wechat_slow_notice(self.data_dir)}, timeout=10)
+                notice = build_wechat_slow_notice(self.data_dir, feedback=feedback)
+                if not finished_flag.is_set():
+                    client.post("/api/tenant/push", {"body": notice}, timeout=10)
             except Exception:
                 pass
 
@@ -191,7 +195,7 @@ class OwnerTasks:
         if renewable:
             threading.Thread(target=_renew_loop, name="JarvisLeaseRenew", daemon=True).start()
         try:
-            self.orchestrator.submit(task["text"], completed, completed, attachments=attachments, channel="mobile", **options)
+            submit_tracked(self.orchestrator, feedback, task["text"], completed, completed, attachments=attachments, channel="mobile", **options)
         except Exception:
             finished_flag.set()
             if slow_timer is not None:

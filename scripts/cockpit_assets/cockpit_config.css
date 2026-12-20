@@ -102,6 +102,13 @@
   .cfg-inline-status:empty { display: none; }
   .cfg-rewrite-copy { display: grid; gap: 4px; min-width: 0; }
   .cfg-rewrite-status { padding-bottom: 9px; overflow-wrap: anywhere; }
+  .cfg-fallback summary { cursor: pointer; padding: 14px 0; overflow-wrap: anywhere; }
+  .cfg-fallback summary .tag { margin-left: 8px; white-space: normal; }
+  .cfg-fallback form { display: grid; gap: 10px; padding: 0 0 16px; }
+  .cfg-fallback-rates { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); }
+  .cfg-fallback input[type=checkbox] { accent-color: var(--acc); vertical-align: middle; }
+  .cfg-fallback [role=status] { color: var(--warn); }
+  .cfg-fallback [role=status]:empty { display: none; }
   .cfg-account-dot { width: 7px; height: 7px; border-radius: 50%; align-self: center; flex: none; }
   .cfg-account-dot.ok { background: var(--ok); }
   .cfg-account-dot.warn { background: var(--warn); }

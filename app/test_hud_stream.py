@@ -161,6 +161,53 @@ class StreamTests(unittest.TestCase):
         self.assertFalse(p.stop.winfo_ismapped())
         self.assertFalse(h._pending_streams)
 
+    def test_progress_belongs_to_its_question_and_never_evicts_history(self):
+        from core.turn_feedback import Phase, TurnFeedback
+
+        h, first = self.hud, self.kwargs
+        active = h._reply_stream
+        clock = [0]
+        active.feedback = TurnFeedback(clock=lambda: clock[0])
+        active.feedback.observe(Phase.SEARCH)
+        h._submit_text("Queued question", [])
+        second = h._pending_streams[1]
+        history = list(h._bubbles)
+        clock[0] = 9
+        self.assertTrue(h._refresh_busy_hint())
+        self.step()
+        self.assertIn("Searching", h._thinking_widget.get("1.0", "end-1c"))
+        rows = list(h._chat_rows)
+        self.assertEqual(rows[-3:], [id(active.question), id(active.hint), id(second.question)])
+        self.assertEqual(h._bubbles, history)
+        active.feedback.observe(Phase.COMPOSE)
+        clock[0] += 5
+        self.assertTrue(h._refresh_busy_hint())
+        self.step()
+        self.assertEqual(h._bubbles, history)
+        self.assertIn("Preparing reply", h._thinking_widget.get("1.0", "end-1c"))
+        first["on_partial"]("Preview")
+        self.step()
+        self.assertIsNone(active.hint)
+        self.assertEqual(list(h._chat_rows)[-2:], [id(active.preview), id(second.question)])
+        first["on_done"]("Final")
+        self.step()
+        self.assertIsNone(h._thinking_widget)
+        self.assertEqual([b.text for b in h._bubbles][-2:], ["Final", "Queued question"])
+
+    def test_hidden_hint_does_not_redraw_or_survive_a_reset(self):
+        h = self.hud
+        self.panel.toggle()
+        with patch.object(h, "_render_bubbles") as render:
+            h._on_progress("First task only")
+            render.assert_not_called()
+        self.panel.toggle()
+        self.step()
+        self.assertEqual(h._thinking_widget.get("1.0", "end-1c"), "First task only")
+        h.trigger_reset()
+        self.step()
+        self.assertIsNone(h._thinking_widget)
+        self.assertNotIn("First task only", [b.text for b in h._bubbles])
+
     def test_stopped_turn_cannot_replace_draft_or_reappear(self):
         from app.api_tool_loop import TurnHandle
 

@@ -31,6 +31,12 @@ let tourPage = '', tourAnswers = {}, tourRealName = '', tourSavedTitle = '';
 let tourShouldGreet = false, tourConfigured = false, tourApi = 'dom';
 
 function tourLabels() {
+  const version = document.getElementById('installedVersion');
+  if (version) {
+    if (!version.dataset.version) version.textContent = uiT('topbar.version_unknown');
+    version.title = uiT('topbar.installed') + ' ' + version.textContent + ' · ' + tourCopy().update;
+    version.setAttribute('aria-label', version.title);
+  }
   const labels = {
     'tour-guide': uiT('overview.guide') || tourCopy().guide,
     'tour-update': tourCopy().update,
@@ -353,10 +359,24 @@ function tourFinish() {
   });
 }
 
+function versionChange(remote) {
+  const local = document.getElementById('installedVersion')?.dataset?.version;
+  const target = String(remote || '').replace(/^v/i, '');
+  if (!local) return target ? uiT('topbar.version_unknown') + ' → v' + target : '';
+  const current = local ? 'v' + local : '';
+  return target && target !== local ? [current, 'v' + target].filter(Boolean).join(' → ') : current;
+}
+
 async function showUpdate(){
   const t=tourCopy(), dialog=document.getElementById('releaseDialog');
   if (!dialog || updateApplying) return;
   dialog.replaceChildren();tourElement('h3',dialog,t.update);
+  const version = tourElement('p', dialog, '', 'release-version');
+  const display = remote => {
+    const text = versionChange(remote);
+    version.textContent = text ? uiT('topbar.installed') + ' ' + text : uiT('topbar.version_unknown');
+  };
+  display();
   const info=tourElement('p',dialog,'…');
   tourElement('p',dialog,t.protect);
   tourButton(dialog,t.close,()=>dialog.close());dialog.showModal();
@@ -364,7 +384,8 @@ async function showUpdate(){
     if(!isLive()){info.textContent=t.offline;return;}
     const res=await apiCall('/api/update/check');
     const data=res.data, badge=data.release_integrity || tourRelease;
-    info.textContent=[badge?.[CUR_LANG==='en'?'badge_en':'badge_zh'],data.is_author_private_repo?t.owner:data.remote_short_sha,
+    if (data.update_available && data.remote_version) display(data.remote_version);
+    info.textContent=[badge?.[CUR_LANG==='en'?'badge_en':'badge_zh'],data.is_author_private_repo?t.owner:(!data.remote_version && data.remote_short_sha),
       data.remote_message,data.error,data.message,(!data.message && !data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
       (data.git_head || badge?.modified_files?.length)?t.backup:''].filter(Boolean).join('\n');
     if (data.update_available) {
@@ -460,7 +481,7 @@ function renderUpdateBubble(data) {
     message = failed ? updateLastError : summary || t.protect;
     label = failed ? t.retry_apply : t.apply;
   }
-  const verTag = data.remote_version ? ('v' + String(data.remote_version).replace(/^v/i, '')) : (data.remote_short_sha ? ('#' + data.remote_short_sha) : '');
+  const verTag = data.remote_version ? versionChange(data.remote_version) : (data.remote_short_sha ? ('#' + data.remote_short_sha) : '');
   if (verTag) tourElement('span', titleWrap, verTag, 'update-bubble-ver mono');
   tourElement('div', box, message, 'update-bubble-msg');
   if (active) {

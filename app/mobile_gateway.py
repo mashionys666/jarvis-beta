@@ -65,11 +65,12 @@ def _get_wechat_slow_notice_sec() -> float:
     return seconds if math.isfinite(seconds) else WECHAT_SLOW_NOTICE_SEC
 
 
-def build_wechat_slow_notice(data_dir: Path | None = None) -> str:
+def build_wechat_slow_notice(data_dir: Path | None = None, *, feedback=None) -> str:
+    from core.turn_feedback import Phase
     owner = get_owner_title(data_dir)
-    if get_lang(data_dir) == "en":
-        return f"One moment, {owner} — this takes a deeper look. I'll send the full answer right over once ready."
-    return f"稍等，{owner}，这个问题稍复杂，正在深入核对处理，整理好马上发您。"
+    english = get_lang(data_dir) == "en"
+    message = feedback.mobile(english=english) if feedback else Phase.WAIT.text(english)
+    return f"{owner}, {message}" if english else f"{owner}，{message}"
 
 
 def stage_outbox_file(src_path: Path, ttl_hours: int = 24) -> str:
@@ -516,7 +517,7 @@ class MobileGatewayServer:
                 handed_off = False
                 result: dict[str, object] = {"ok": False, "reply": ""}
 
-                def _deliver_late_to_wechat(reply_text: str, _ok_flag: bool) -> None:
+                def _deliver_late_to_wechat(reply_text: str) -> None:
                     if gateway._on_exchange:
                         try:
                             gateway._on_exchange(display_q, reply_text)
@@ -528,39 +529,26 @@ class MobileGatewayServer:
                     except Exception:
                         pass
 
-                def _on_done(reply_text: str) -> None:
-                    nonlocal handed_off
+                def _complete(reply_text: str, ok: bool) -> None:
                     with handoff_lock:
-                        if handed_off:
-                            late = True
-                        else:
-                            result["ok"] = True
-                            result["reply"] = reply_text
-                            done_evt.set()
-                            late = False
+                        if done_evt.is_set():
+                            return
+                        late = handed_off
+                        if not late:
+                            result.update(ok=ok, reply=reply_text)
+                        done_evt.set()
                     if late:
-                        threading.Thread(target=_deliver_late_to_wechat, args=(reply_text, True), daemon=True).start()
-
-                def _on_err(err_text: str) -> None:
-                    nonlocal handed_off
-                    with handoff_lock:
-                        if handed_off:
-                            late = True
-                        else:
-                            result["ok"] = False
-                            result["reply"] = err_text
-                            done_evt.set()
-                            late = False
-                    if late:
-                        threading.Thread(target=_deliver_late_to_wechat, args=(err_text, False), daemon=True).start()
+                        threading.Thread(target=_deliver_late_to_wechat, args=(reply_text,), daemon=True).start()
 
                 voice_options = {"voice_without_transcript": True} if (
                     source == "wechat" and body.get("voice_without_transcript") is True
                 ) else {}
-                gateway._orch.submit(
+                from app.turn_feedback import TurnFeedback, submit_tracked
+                feedback = TurnFeedback()
+                submit_tracked(gateway._orch, feedback,
                     safe_prompt,
-                    on_done=_on_done,
-                    on_error=_on_err,
+                    on_done=lambda text: _complete(text, True),
+                    on_error=lambda text: _complete(text, False),
                     attachments=attachments,
                     channel="mobile",
                     **voice_options,
@@ -568,15 +556,20 @@ class MobileGatewayServer:
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
                 slow_notice_sent = False
                 slow_sec = _get_wechat_slow_notice_sec() if source == "wechat" else 0.0
+
+                def _push_if_pending() -> None:
+                    if done_evt.wait(feedback.notice_delay()):
+                        return
+                    title = get_agent_display_name()
+                    notice = build_wechat_slow_notice(feedback=feedback)
+                    if not done_evt.is_set():
+                        send_wechat(title, notice)
+
                 if 0 < slow_sec < wait_limit:
                     done_evt.wait(timeout=slow_sec)
                     if not done_evt.is_set():
                         slow_notice_sent = True
-                        threading.Thread(
-                            target=send_wechat,
-                            args=(get_agent_display_name(), build_wechat_slow_notice()),
-                            daemon=True,
-                        ).start()
+                        threading.Thread(target=_push_if_pending, daemon=True).start()
                         done_evt.wait(timeout=max(0.1, wait_limit - slow_sec))
                 else:
                     done_evt.wait(timeout=wait_limit)

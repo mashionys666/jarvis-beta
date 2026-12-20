@@ -57,6 +57,7 @@ from app.brain_config import (  # noqa: E402
     update_dotenv_vars,
 )
 from app.config import ENV_FILE  # noqa: E402
+from app.subscription_settings import save_builtin  # noqa: E402
 from core import proc as jarvis_proc
 from core.arch_graph import (  # noqa: E402
     build_architecture_graph,
@@ -1289,6 +1290,9 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             from app.personal_ledger import cockpit
             self._send_json(*cockpit(self.server.effective_data_dir, body))
             return
+        if path == "/api/config/subscription-fallback":
+            from app.subscription_settings import cockpit
+            return self._send_json(*cockpit(self.server.config_path, self.server.env_path, body))
         if path == "/api/config/save":
             if "routing_slots" in body or "preset" in body:
                 self._handle_routing_save(body)
@@ -1344,6 +1348,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"ok": False, "error": error})
         action = str(body.get("action") or "upsert_custom").strip().lower()
         cfg = get_brain_config(self.server.config_path)
+        cfg.pop("subscription_fallback", None)  # Do not reinstate a concurrently revoked policy.
 
         if action == "save_builtin":
             pid = str(body.get("id") or body.get("provider_id") or "").strip()
@@ -1396,7 +1401,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                     prev_ov["models"] = [str(x).strip() for x in body["models"] if str(x).strip()]
                 ov_map["watergate_openai"] = prev_ov
                 cfg["builtin_overrides"] = ov_map
-                save_brain_config(cfg, config_path=self.server.config_path)
+                save_builtin(cfg, "openai", self.server.config_path, self.server.env_path)
                 append_blackbox("配置舱更新 OpenAI 备用接口", f"- base_url: `{base_url}` | cap: `${cap:.2f}`")
 
             elif pid == "watergate_gemini":
@@ -1419,7 +1424,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                     prev_ov["models"] = [str(x).strip() for x in body["models"] if str(x).strip()]
                 ov_map["watergate_gemini"] = prev_ov
                 cfg["builtin_overrides"] = ov_map
-                save_brain_config(cfg, config_path=self.server.config_path)
+                save_builtin(cfg, "gemini", self.server.config_path, self.server.env_path)
                 append_blackbox("配置舱更新 Gemini 备用接口", f"- cap: `${cap:.2f}`")
             else:
                 self._send_json(400, {"ok": False, "error": f"未知的内置渠道: {pid}"})
@@ -1473,15 +1478,13 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             )
 
         _refresh_static_cockpit_html_safe(self.server.config_path)
-        state = get_masked_cockpit_state(
-            config_path=self.server.config_path,
-            env_path=self.server.env_path,
-        )
+        state = get_masked_cockpit_state(config_path=self.server.config_path, env_path=self.server.env_path)
         notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
         self._send_json(200, {"ok": True, "message": "已保存生效", "state": state, "saved_ref": saved_ref})
 
     def _handle_routing_save(self, body: dict[str, Any]) -> None:
         cfg = get_brain_config(self.server.config_path)
+        cfg.pop("subscription_fallback", None)
         preset = str(body.get("preset") or "").strip()
         if preset:
             slots = build_routing_preset(
@@ -1500,10 +1503,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         save_brain_config(cfg, config_path=self.server.config_path)
         _refresh_static_cockpit_html_safe(self.server.config_path)
-        state = get_masked_cockpit_state(
-            config_path=self.server.config_path,
-            env_path=self.server.env_path,
-        )
+        state = get_masked_cockpit_state(config_path=self.server.config_path, env_path=self.server.env_path)
         notify_hud_identity_changed(self.server.effective_data_dir, action="RELOAD_CONFIG")
         self._send_json(200, {"ok": True, "message": "模型分配已保存，下一句对话立即生效！", "state": state})
 

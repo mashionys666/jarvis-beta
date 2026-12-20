@@ -15,12 +15,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from core import proc as jarvis_proc
+from core.failover_budget import FailoverDenied, current_budget, metered_request
 from app.api_tool_loop import _extract_output_text_from_items, check_http_stop, plain_api_reply, run_api_tool_loop
 from app.config import ENV_FILE
 from app.cli_stream import PREVIEW
@@ -330,6 +332,8 @@ def build_protocol_request(
 def _chat_stream(open_request, request, timeout, on_delta):
     """Enable Chat SSE for one tool-free turn, preserving endpoints that only return JSON."""
     payload = json.loads(request.data)
+    if current_budget():
+        payload["stream_options"] = {"include_usage": True}
     streamed = urllib.request.Request(
         request.full_url, data=json.dumps({**payload, "stream": True}, ensure_ascii=False).encode("utf-8"),
         headers={**request.headers, "Accept": "text/event-stream"}, method="POST",
@@ -340,7 +344,7 @@ def _chat_stream(open_request, request, timeout, on_delta):
     except urllib.error.HTTPError as exc:
         # Only an explicit, pre-inference rejection of the stream option may be
         # retried as JSON. Never replay after a 401, rate limit, or broken pipe.
-        if exc.code not in {400, 422, 501}:
+        if current_budget() or exc.code not in {400, 422, 501}:
             raise
         body = exc.read(4096)
         exc.close()
@@ -361,6 +365,8 @@ def _chat_stream(open_request, request, timeout, on_delta):
 def _parse_chat_stream(response, on_delta):
     stream = response if callable(getattr(response, "readline", None)) else BytesIO(response.read())
     parts = []
+    usage = None
+    incomplete = False
     for raw in iter(stream.readline, b""):
         check_http_stop()
         line = raw.decode("utf-8-sig").strip()
@@ -376,10 +382,17 @@ def _parse_chat_stream(response, on_delta):
         event = json.loads(payload)
         if event.get("error"):
             raise RuntimeError("Chat stream error")
+        if event.get("usage"):
+            usage = event["usage"]
         choices = event.get("choices") or []
-        if not choices:
+        if not choices or incomplete:
             continue
         choice = choices[0]
+        if current_budget() and choice.get("finish_reason") in ("length", "content_filter"):
+            # The usage-only event follows the last choice. Drain it, but never
+            # deliver a truncated answer or execute a partial tool call.
+            incomplete = True
+            continue
         if choice.get("finish_reason") == "length":
             raise RuntimeError("Incomplete Chat stream")
         delta = choice.get("delta") or {}
@@ -392,8 +405,15 @@ def _parse_chat_stream(response, on_delta):
             parts.append(part)
             on_delta(part)
     else:
-        raise RuntimeError("Incomplete Chat stream")
-    return {"choices": [{"message": {"role": "assistant", "content": "".join(parts)}}]}
+        if not current_budget() or not usage:
+            raise RuntimeError("Incomplete Chat stream")
+        incomplete = True
+    reply = {"choices": [{"message": {"role": "assistant", "content": "".join(parts)}}]}
+    if incomplete:
+        reply["choices"][0]["finish_reason"] = "incomplete"
+    if usage:
+        reply["usage"] = usage
+    return reply
 
 
 def _parse_responses_sse_or_json(
@@ -573,6 +593,9 @@ def execute_protocol_call_sync(
 
     if not api_key or not api_key.strip():
         raise RuntimeError("未配置 API Key。")
+    budget = current_budget()
+    if budget and (image_parts or tool_request is None):
+        raise FailoverDenied("自动接管仅支持已授权的文字对话。")
     protocol = (protocol or "openai").strip().lower()
     use_responses_fallback = (
         protocol == "openai" and tool_request is None
@@ -581,6 +604,8 @@ def execute_protocol_call_sync(
     )
     protocols = ("openai", "openai_responses") if use_responses_fallback else (protocol,)
     openers = _bc.build_smart_openers(base_url, use_proxy)
+    if budget:
+        openers = openers[:1]
     t0 = time.perf_counter()
     last_err: Exception | None = None
     for active_protocol in protocols:
@@ -597,29 +622,49 @@ def execute_protocol_call_sync(
             temperature=temperature,
             effort=effort,
         )
+        if budget:
+            output_limit = budget.prepare(active_protocol, url, headers, payload, model, api_key)
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         for idx, opener in enumerate(openers):
             check_http_stop()
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-            attempt_timeout = min(timeout_sec, 12.0) if (idx == 0 and len(openers) > 1) else timeout_sec
+            attempt_timeout = min(timeout_sec, 12.0) if (not budget and idx == 0 and len(openers) > 1) else timeout_sec
+            if budget:
+                # A redirect or a second proxy attempt would escape this authorization.
+                opener.add_handler(_NoModelRedirect())
+                charge = metered_request(budget, body_bytes, output_limit, check_http_stop)
+            else:
+                charge = nullcontext()
             try:
-                if on_delta and active_protocol == "openai" and not payload.get("tools"):
-                    data = _chat_stream(opener.open, req, attempt_timeout, on_delta)
-                else:
-                    with opener.open(req, timeout=attempt_timeout) as resp:
-                        if active_protocol == "openai_responses":
-                            response_headers = getattr(resp, "headers", None) or {}
-                            content_type = str(response_headers.get("Content-Type") or "")
-                            data = _parse_responses_sse_or_json(
-                                resp, content_type=content_type, on_delta=None if payload.get("tools") else on_delta,
-                            )
-                        else:
-                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                with charge as settle:
+                    if on_delta and active_protocol == "openai" and not payload.get("tools"):
+                        data = _chat_stream(opener.open, req, attempt_timeout, on_delta)
+                    else:
+                        with opener.open(req, timeout=attempt_timeout) as resp:
+                            if active_protocol == "openai_responses":
+                                response_headers = getattr(resp, "headers", None) or {}
+                                content_type = str(response_headers.get("Content-Type") or "")
+                                data = _parse_responses_sse_or_json(
+                                    resp, content_type=content_type, on_delta=None if payload.get("tools") else on_delta,
+                                )
+                            else:
+                                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if settle:
+                        settle(data)
+                        if not isinstance(data, Mapping) or data.get("error"):
+                            raise FailoverDenied("备用 API 回复异常，请检查连接。")
+                        choice = (data.get("choices") or data.get("candidates") or [{}])[0]
+                        if (choice.get("finish_reason") not in (None, "stop", "tool_calls")
+                                or choice.get("finishReason") not in (None, "STOP")
+                                or (data.get("promptFeedback") or {}).get("blockReason")):
+                            raise FailoverDenied("备用 API 未能完成本次答复，未重试。")
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if not isinstance(data, Mapping):
                     raise RuntimeError("响应 JSON 非对象格式")
                 reply = data if tool_request is not None else _bc.parse_protocol_response(active_protocol, data)
                 return reply, elapsed_ms
+            except FailoverDenied:
+                raise
             except urllib.error.HTTPError as he:
                 if use_responses_fallback and active_protocol == "openai" and he.code in {400, 404, 405, 502, 504}:
                     he.close()
@@ -815,6 +860,9 @@ class CustomApiRunner:
     ) -> str:
         import app.brain_config as _bc
 
+        budget = current_budget()
+        if budget and (attachments or self.provider_id != f"watergate_{budget.provider}"):
+            raise FailoverDenied("自动接管仅支持已授权的官方文字通道，不会忽略附件。")
         spec = self._resolve_runtime_spec(getattr(route, "model", None))
         image_parts: list[tuple[str, str]] = []
         att_notes: list[str] = []
@@ -848,7 +896,7 @@ class CustomApiRunner:
             split_layout=True,
             api_mode=True,
         )
-        history = () if recent_handoff else tuple(self._recent_turns[-3:])
+        history = () if recent_handoff or budget else tuple(self._recent_turns[-3:])
         inference = dict(
             protocol=spec["protocol"],
             base_url=spec["base_url"],
@@ -861,7 +909,7 @@ class CustomApiRunner:
             use_proxy=spec["use_proxy"],
             max_tokens=max_output_tokens or 4096,
             temperature=0.3,
-            effort=str(getattr(route, "effort", "medium") or "medium"),
+            effort=budget.effort if budget else str(getattr(route, "effort", "medium") or "medium"),
             timeout_sec=110.0,
         )
         if spec["protocol"] in {"openai", "openai_responses", "anthropic", "gemini"}:
@@ -874,6 +922,8 @@ class CustomApiRunner:
                 preview = PREVIEW.get() if active_proto in ("openai", "openai_responses") else None
 
                 def send(request: dict) -> str | Mapping:
+                    if budget is not current_budget():
+                        raise FailoverDenied("自动接管授权已失效。")
                     kwargs = preview.http_options(request, spec["api_key"]) if preview else {}
                     return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request), **kwargs)[0]
 
@@ -888,6 +938,8 @@ class CustomApiRunner:
             try:
                 clean_reply = await _run_loop_for_proto(spec["protocol"])
             except Exception as exc:
+                if budget:
+                    raise
                 low_model = (spec["model"] or "").strip().lower()
                 can_upgrade_responses = (
                     spec["protocol"] == "openai"
@@ -901,6 +953,8 @@ class CustomApiRunner:
         else:
             reply, _ms = await asyncio.to_thread(_bc.execute_protocol_call_sync, **inference)
             clean_reply = plain_api_reply(str(reply))
+        if budget:
+            return clean_reply
         self._recent_turns.append((prompt, clean_reply))
         if len(self._recent_turns) > 3:
             self._recent_turns = self._recent_turns[-3:]

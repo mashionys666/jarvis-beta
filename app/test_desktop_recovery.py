@@ -334,7 +334,7 @@ class Recovery(TestCase):
         from app import backends
         route = backends.RouteDecision("codex", "fixture", "medium", "Fixture", "offline")
 
-        async def run(complete):
+        async def run(complete, exit_code=0):
             async def spawn(*args, **kw):
                 stdout = asyncio.StreamReader()
                 stdout.feed_data(b'{"type":"item.completed","item":{"type":"agent_message","text":"draft"}}\n')
@@ -344,7 +344,7 @@ class Recovery(TestCase):
                 stderr = asyncio.StreamReader()
                 stderr.feed_eof()
                 return SimpleNamespace(stdin=mock.Mock(drain=mock.AsyncMock()), stdout=stdout, stderr=stderr,
-                                       pid=1, returncode=0, wait=mock.AsyncMock(return_value=0))
+                                       pid=1, returncode=exit_code, wait=mock.AsyncMock(return_value=exit_code))
 
             turn = actions.DesktopTurn(self.base, supervised=True)
             token = actions.CURRENT.set(turn)
@@ -357,6 +357,8 @@ class Recovery(TestCase):
 
         with self.assertRaises(actions.NoAnswer):
             asyncio.run(run(False))
+        with self.assertRaisesRegex(RuntimeError, "exit=7"):
+            asyncio.run(run(True, exit_code=7))
         self.assertIn("No final reply", self.submit("继续"))
         self.assertEqual(asyncio.run(run(True)), "draft")
         self.send.assert_not_called()

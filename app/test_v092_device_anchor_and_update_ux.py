@@ -280,6 +280,11 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function setup(failedPolls = 1) {
   const body = new Element('body');
+  const installed = new Element('button');
+  installed.id = 'installedVersion';
+  installed.dataset = { version: '0.9.1' };
+  installed.textContent = 'v0.9.1';
+  body.appendChild(installed);
   const dialog = new Element('dialog');
   dialog.id = 'releaseDialog';
   body.appendChild(dialog);
@@ -341,6 +346,9 @@ async function main() {
   await ui.run('document.hidden = true; autoCheckCockpitUpdate()');
   assert.equal(ui.checks, 0);
   await ui.run('document.hidden = false; autoCheckCockpitUpdate()');
+  assert.equal(ui.byClass('update-bubble-ver').textContent, 'v0.9.1 → v0.9.2');
+  assert.equal(ui.getElementById('installedVersion').textContent, 'v0.9.1');
+  assert.equal(ui.run('versionChange("0.9.1")'), 'v0.9.1');
   await ui.run('autoCheckCockpitUpdate()');
   assert.equal(ui.checks, 1);
   await ui.run('lastUpdateCheck -= 6 * 3600000; autoCheckCockpitUpdate()');
@@ -350,6 +358,7 @@ async function main() {
   assert.equal(ui.getElementById('updateToastBubble'), undefined);
   await ui.run('showUpdate()');
   assert.ok(ui.dialog.open);
+  assert.equal(ui.byClass('release-version').textContent.trim(), 'v0.9.1 → v0.9.2');
   const applyButton = ui.button('Apply update');
   const applied = applyButton.onclick();
   assert.ok(!ui.dialog.open);

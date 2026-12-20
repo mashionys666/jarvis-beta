@@ -417,6 +417,14 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(value.startswith("developer_instructions=") for value in cmd))
             self.assertNotIn("--- AGENTS.md ---", prompt)
             self.assertEqual(cwd, ROOT)
+            from core.i18n import get_persona_prompt
+            gpt_style = get_persona_prompt("dialogue_openai", "zh-CN", data_dir=self.data, include_identity=False)
+            gemini_style = get_persona_prompt("dialogue_gemini", "zh-CN", data_dir=self.data, include_identity=False)
+            with mock.patch("app.config.get_lang", return_value="zh-CN"):
+                await codex.ask("自然对话", route, [], [], dialogue_family="openai")
+            actual = run.await_args.args[1]
+            self.assertEqual(actual.count(gpt_style), 1)
+            self.assertNotIn(gemini_style, actual)
             await codex.ask("Project chat", route, [], [], project_dirs=[project])
             cmd, _, cwd, *_ = run.await_args.args
             self.assertEqual(cwd, project)
@@ -428,6 +436,15 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
                 key = warm.await_args.args[0]
                 self.assertEqual(Path(key[2]), runtime)
                 self.assertIn(str(ROOT), key[1])
+                await agy.ask("自然对话", RouteDecision("agy", "Gemini", "low", "AGY", "test"),
+                              [], [], dialogue_family="gemini")
+                build = warm.await_args.kwargs["build_payload"]
+                with mock.patch("app.config.get_lang", return_value="zh-CN"):
+                    cold = build(None, {})[0]
+                    followup = build("existing", {})[0]
+                self.assertEqual(cold.count(gemini_style), 1)
+                self.assertNotIn(gpt_style, cold)
+                self.assertNotIn(gemini_style, followup)
             self.assertTrue((runtime / "AGENTS.md").is_file())
         self.assertEqual(external_agents.read_text(encoding="utf-8"), "Project conventions\n")
 

@@ -131,6 +131,31 @@ def sign_release_manifest(root_dir: Path, *, version: str,
     return manifest
 
 
+def _signed_metadata(manifest: Path, signature: Path, pubkey_hex: str | None) -> dict | None:
+    if any(os.path.lexists(path) and linked(path) for path in (manifest.parent, manifest, signature)):
+        raise ValueError("Linked release metadata path")
+    if not (os.path.lexists(manifest) or os.path.lexists(signature)):
+        return None
+    if not manifest.is_file() or not signature.is_file():
+        raise ValueError("Incomplete release metadata")
+    raw = manifest.read_bytes()
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex or lineage.GENESIS_ROOT_PUBKEY_HEX))
+    pub.verify(signature.read_bytes(), raw)
+    metadata = json.loads(raw)
+    if not isinstance(metadata["files"], dict):
+        raise ValueError("invalid inventory")
+    return metadata
+
+
+def installed_version(root_dir: Path = ROOT_DIR, *, pubkey_hex: str | None = None) -> str:
+    """Signed local version for display only. No network or full inventory walk."""
+    try:
+        metadata = _signed_metadata(*release_paths(root_dir), pubkey_hex)
+        return normalize_release_version(metadata["version"]) if metadata else ""
+    except (InvalidSignature, ValueError, KeyError, TypeError, OSError):
+        return ""
+
+
 def verify_release_manifest(root_dir: Path = ROOT_DIR, *, pubkey_hex: str | None = None) -> dict:
     def result(status, zh, en, modified=None):
         return dict(status=status, badge_zh=zh, badge_en=en, intact=status == "official_intact",
@@ -140,18 +165,10 @@ def verify_release_manifest(root_dir: Path = ROOT_DIR, *, pubkey_hex: str | None
         return result("forked", "独立衍生分支", "Derived Fork")
     try:
         manifest, signature = release_paths(root_dir)
-        if any(os.path.lexists(path) and linked(path) for path in (manifest.parent, manifest, signature)):
-            raise ValueError("Linked release metadata path")
-        if not (os.path.lexists(manifest) or os.path.lexists(signature)):
+        metadata = _signed_metadata(manifest, signature, pubkey_hex)
+        if metadata is None:
             return result("unsigned_dev", "开发工作区", "Dev Workspace")
-        if not manifest.is_file() or not signature.is_file():
-            raise ValueError("Incomplete release metadata")
-        raw = manifest.read_bytes()
-        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex or lineage.GENESIS_ROOT_PUBKEY_HEX))
-        pub.verify(signature.read_bytes(), raw)
-        expected = json.loads(raw)["files"]
-        if not isinstance(expected, dict):
-            raise ValueError("invalid inventory")
+        expected = metadata["files"]
     except (InvalidSignature, ValueError, KeyError, TypeError, OSError):
         return result("invalid_signature", "签名校验未通过", "Invalid Signature")
     actual = _inventory(root_dir, legacy=manifest.parent == root_dir)

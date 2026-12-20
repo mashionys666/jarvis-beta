@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +34,10 @@ from core.identity import get_owner_title
 from core.orchestra import AgentTask
 from core.task_journal import save_task_checkpoint
 from app import desktop_actions
+from app import turn_feedback
+from app.subscription_fallback import HandoffBlocked, SubscriptionAttempt, check_handoff_scope
+from app.subscription_signals import vendor_of
+from core.failover_budget import FailoverDenied
 from app.config import VALID_MODES
 
 
@@ -301,6 +305,23 @@ class _OrchestratorExecution:
         with suppress(RuntimeError):
             self._loop.call_soon_threadsafe(schedule)
 
+    async def _close_all(self) -> None:
+        if self._has_session_event is not None:
+            self._has_session_event.set()
+        for t in (self._watchdog_task, self._startup_dream_task, self._prewarm_task, *list(self._bg_preflight_tasks)):
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        # on_done can race the final receipt write on immediate shutdown.
+        for _ in range(25):
+            if not self._any_busy():
+                break
+            await asyncio.sleep(0.01)
+        await self._destroy_all("应用退出", sweep_done=False)
+
     async def _prewarm_desktop(self) -> None:
         import app.backends as _b
 
@@ -339,6 +360,9 @@ class _OrchestratorExecution:
         if eligible():
             try:
                 route = await asyncio.to_thread(fast_route)
+                health = getattr(self, "_subscription_health", None)
+                if route and health and health.cooling(route):
+                    return
                 if route and route.provider == "agy" and eligible():
                     scope_dir = None
                     with suppress(OSError, ValueError):
@@ -637,14 +661,8 @@ class _OrchestratorExecution:
         game_active: bool = False,
         game_reason: str = "",
     ) -> tuple[RouteDecision, ...]:
-        """组装『1. 订阅 OAuth 主力优先 -> 2. OpenAI $40 API 水闸顶班 -> 3. 国内 DeepSeek 断网兜底』执行链。
-
-        全屏游戏静音护盾开启时：100% 剥离本地 CLI 子进程（agy / codex），强制走纯进程内 HTTPS（DeepSeek / ApiWatergate）。
-        """
+        """Only use existing policy routes. An API key alone is never takeover consent."""
         import app.backends as _b
-
-        wg = getattr(self.policy, "watergate", None)
-        can_use_oai_api = wg is not None and wg.checkout_api_key_for_cli("openai") is not None
 
         if game_active:
             fb_slot = _b.resolve_configured_slot_route("fallback", f"全屏游戏零打扰 ({game_reason})")
@@ -663,47 +681,15 @@ class _OrchestratorExecution:
                 tag=f"{label}·静音",
                 reason=f"全屏游戏零打扰模式 ({game_reason})：零子进程直连 {label} HTTPS",
             )
-            if can_use_oai_api:
-                is_deep = primary.effort in ("high", "xhigh")
-                wg_model = "gpt-6.2-astra" if is_deep else "gpt-6.2-sol"
-                wg_route = _b.RouteDecision(
-                    provider="watergate",
-                    model=wg_model,
-                    effort=primary.effort,
-                    tag="API·静音",
-                    reason=f"全屏游戏零打扰备援 ({game_reason})：{wg_model}",
-                )
-                return (dom_route, wg_route)
             return (dom_route,)
 
-        raw_chain = list((primary, *primary.fallbacks))
-        if primary.provider == "domestic":
-            return tuple(raw_chain)
-
-        if can_use_oai_api and not any(r.provider == "watergate" for r in raw_chain):
-            codex_idx = next((i for i, r in enumerate(raw_chain) if r.provider == "codex"), None)
-            if codex_idx is not None:
-                ref = raw_chain[codex_idx]
-                wg_model = ref.model or ("gpt-6.2-astra" if ref.effort in ("high", "xhigh") else "gpt-6.2-sol")
-                wg_effort = ref.effort
-                insert_at = codex_idx + 1
-            else:
-                is_deep = primary.effort in ("high", "xhigh")
-                wg_model = "gpt-6.2-astra" if is_deep else "gpt-6.2-sol"
-                wg_effort = primary.effort
-                dom_idx = next((i for i, r in enumerate(raw_chain) if r.provider == "domestic"), None)
-                insert_at = dom_idx if dom_idx is not None else len(raw_chain)
-
-            wg_tag = "API·Astra" if "astra" in wg_model.lower() else "API·Sol"
-            wg_route = _b.RouteDecision(
-                provider="watergate",
-                model=wg_model,
-                effort=wg_effort,
-                reason=f"订阅配额耗尽自动切 OpenAI 赠金 API 顶班：{wg_model}",
-                tag=wg_tag,
-            )
-            raw_chain.insert(insert_at, wg_route)
-
+        raw_chain = (primary, *primary.fallbacks)
+        if primary.provider in ("agy", "codex"):
+            # Official API backups require the separate, metered subscription
+            # decision even when persisted by an older automatic preset.
+            raw_chain = tuple(r for r in raw_chain if r.provider not in (
+                "watergate", "watergate_openai", "watergate_gemini",
+            ))
         if _b.is_agy_auth_tripped()[0]:
             filtered = [r for r in raw_chain if r.provider != "agy"]
             if filtered:
@@ -761,6 +747,7 @@ class _OrchestratorExecution:
         stop: TurnHandle | None = None,
         owner_scope: str = "",
         recordings: PreparedAttachments | None = None,
+        interactive_task: str = "",
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
@@ -775,7 +762,15 @@ class _OrchestratorExecution:
         if primary.provider == "unconfigured" or (not _b._is_test_runtime() and not _b.is_skill_lit("core.brain")):
             raise _b.BrainNotReadyError(_b.brain_not_ready_message())
         agy_pre_tripped = (not game_active) and (primary.provider == "agy") and _b.is_agy_auth_tripped()[0]
-        chain = self._build_execution_chain(primary, game_active=game_active, game_reason=game_reason)
+        # Only owner-initiated desktop/mobile turns can create a paid handoff.
+        if primary.subscription_origin:
+            raise HandoffBlocked("备用通道已处理过本轮请求，未重复提交。")
+        takeover = None if game_active or owner_scope or not include_history else (
+            SubscriptionAttempt.create(self, primary, interactive_task)
+        )
+        chain = [primary] if takeover else self._build_execution_chain(
+            primary, game_active=game_active, game_reason=game_reason,
+        )
         topic_key = getattr(ch, "last_topic_key", "default")
         session_nonce = getattr(ch, "session_nonce", "")
         if recordings is not None:
@@ -852,10 +847,20 @@ class _OrchestratorExecution:
         active_attempt: int | None = None
         last_progress_at = float("-inf")
         last_step = ""
+        feedback = turn_feedback.CURRENT.get()
 
-        def publish(attempt: int, hint: str) -> None:
+        def publish(attempt: int, hint) -> None:
             nonlocal last_progress_at, last_step
             if active_attempt != attempt or not hint:
+                return
+            if feedback is not None:
+                if hint is turn_feedback.FINAL_FRAME:
+                    feedback.finishing()
+                    return
+                stage = turn_feedback.phase_of(hint)
+                if stage:
+                    feedback.observe(stage)
+                    last_step = stage.text()
                 return
             last_step = hint
             now = _b.time.monotonic()
@@ -888,17 +893,34 @@ class _OrchestratorExecution:
                 if not save_progress():
                     active.keep_receipt = True
 
+        if takeover:
+            chain[0] = takeover.plan()
         for idx, route in enumerate(chain):
+            via_api = route.subscription_origin is not None
+            if stop and stop.stopped:
+                if takeover:
+                    takeover.health.finish(takeover.lease)
+                raise asyncio.CancelledError
+            if via_api:
+                active = desktop_actions.CURRENT.get()
+                if active and (active.cli_pending or active.rows or active.api or active.uncertain):
+                    raise desktop_actions.NoAnswer
+                if attachments or recordings or getattr(ch, "active_project_dirs", ()):
+                    raise HandoffBlocked("订阅暂不可用，本次需要附件或本机工作区，未转交备用 API。")
             if route.provider == "agy" and (agy_auth_expired or agy_offline_seen) and idx > 0:
                 continue
-            is_fallback_hop = (idx > 0) or agy_pre_tripped
+            is_fallback_hop = via_api or (idx > 0) or agy_pre_tripped
             prefix = "备援 · " if is_fallback_hop else ""
             self._emit_status(f"{ch_prefix}{prefix}{route.tag}", channel=ch.name)
             call_prompt = f"{prompt}\n\n{drawer_context}" if drawer_context else prompt
             if skipped_prompt_banner:
                 call_prompt = f"{skipped_prompt_banner}{call_prompt}"
-            if style_policy and style_policy.prompt_directive:
-                call_prompt = f"{call_prompt}\n\n{style_policy.prompt_directive}"
+            family = ""
+            if (style_policy and style_policy.adaptive_dialogue and not owner_scope and not tainted
+                    and not (attachments or recordings or getattr(ch, "active_project_dirs", None))):
+                family = vendor_of(route) or ""
+            if style_policy and (directive := style_policy.directive_for(family)):
+                call_prompt = f"{call_prompt}\n\n{directive}"
             if (is_fallback_hop or game_active) and route.provider == "domestic" and primary.provider != "domestic":
                 label = domestic_model_label(route.model, route.tag)
                 call_prompt = (
@@ -913,6 +935,8 @@ class _OrchestratorExecution:
             if turn_started is None:
                 turn_started = attempt_started
             active_attempt = idx
+            if feedback is not None:
+                feedback.observe(turn_feedback.Phase.WAIT)
 
             def on_progress(hint: str, attempt: int = idx) -> None:
                 if threading.get_ident() == loop_thread:
@@ -948,11 +972,15 @@ class _OrchestratorExecution:
                     warm = getattr(ch, "runners", {}).get("agy")
                     if route.provider != "agy" and isinstance(warm, _b.AgyRunner):
                         await warm.park()
-                    runner = ch.get_runner(route.provider)
+                    # Bind an ephemeral HTTP runner. An OpenAI primary can otherwise
+                    # resolve to a different transport with a different credential.
+                    runner = _b.CustomApiRunner(route.provider) if via_api else ch.get_runner(route.provider)
                     route_handoff = handoff_ctx
                     runner_kwargs: dict[str, object] = {}
                     safe_game_checked = bool(game_checked and not game_active)
                     if isinstance(runner, (_b.AgyRunner, _b.CodexRunner)):
+                        if family:
+                            runner_kwargs["dialogue_family"] = family
                         if getattr(ch, "active_project_dirs", None):
                             runner_kwargs["project_dirs"] = ch.active_project_dirs
                         runner_kwargs["attach_scope_dir"] = scope_dir
@@ -978,24 +1006,34 @@ class _OrchestratorExecution:
                                 if not route_handoff:
                                     def warm_handoff(conv_id: str | None) -> str:
                                         try:
-                                            if conv_id and conv_id == persisted_id:
-                                                context, _ = ledger.build_delta_context(
-                                                    ch.name, family, current_session_ref=conv_id, max_tokens=4000,
-                                                )
-                                            else:
-                                                context, _ = ledger.build_seed_context(ch.name, max_recent_tokens=4000)
+                                            context, runner.handoff_seq = ledger.session_handoff(
+                                                ch.name, family, conv_id if conv_id == persisted_id else None,
+                                            )
                                             return context
                                         except Exception:
+                                            runner.handoff_seq = int(sess.get("last_seq_seen") or 0)
                                             return ""
 
                                     runner_kwargs["warm_handoff"] = warm_handoff
                             except Exception:
                                 pass
+                    elif via_api and can_load_history:
+                        try:
+                            seed, _ = self._ensure_ledger().build_seed_context(
+                                ch.name, max_recent_tokens=4000, channel_only=True,
+                            )
+                        except Exception as exc:
+                            raise HandoffBlocked("本机上下文暂时不可用，已暂停接管。") from exc
+                        route_handoff = "\n\n".join(dict.fromkeys(filter(None, (seed, route_handoff))))
                     elif can_load_history and not route_handoff:
                         try:
-                            route_handoff, _ = self._ensure_ledger().build_seed_context(ch.name, max_recent_tokens=4000)
+                            route_handoff, _ = self._ensure_ledger().build_seed_context(
+                                ch.name, max_recent_tokens=4000, resume_adjacent=isinstance(runner, _b.CodexRunner),
+                            )
                         except Exception:
                             route_handoff = ""
+                    if via_api:
+                        check_handoff_scope(call_prompt, route_handoff)
                     direct_api = isinstance(runner, (_b.DomesticOpenAIRunner, _b.CustomApiRunner))
                     if direct_api:
                         params = inspect.signature(runner.ask).parameters
@@ -1005,7 +1043,7 @@ class _OrchestratorExecution:
                             ("user_text", scope_prompt if user_text is None else user_text),
                             ("tainted", tainted or bool(call_attachments)),
                             ("max_output_tokens", style_policy.max_output_tokens if style_policy else None),
-                            ("retry_round", retry_round + int(is_fallback_hop)),
+                            ("retry_round", retry_round + int(is_fallback_hop and not via_api)),
                             ("allow_tools", allow_tools),
                         ):
                             if accepts_var_kw or k in params:
@@ -1016,18 +1054,21 @@ class _OrchestratorExecution:
                     if preview_ok and runner_allows_prose_preview(runner):
                         preview = ReplyPreview(on_partial)
                     token = PREVIEW.set(preview)
+                    phase_token = turn_feedback.TURN_EVENT.set(on_progress if feedback is not None else None)
                     stop_token = HTTP_STOP.set(stop if direct_api and not retry_round else None)
                     final = ""
                     try:
-                        reply = await runner.ask(
-                            call_prompt, route, vault_cards, guard_alerts,
-                            attachments=call_attachments, recent_handoff=route_handoff, **runner_kwargs,
-                        )
+                        with takeover.meter(self.policy, runner) if via_api else nullcontext():
+                            reply = await runner.ask(
+                                call_prompt, route, vault_cards, guard_alerts,
+                                attachments=call_attachments, recent_handoff=route_handoff, **runner_kwargs,
+                            )
                         effective_route = getattr(runner, "last_effective_route", None)
                         if isinstance(effective_route, RouteDecision) and effective_route.provider == route.provider:
                             route = effective_route
                         final = reply if isinstance(reply, str) else ""
                     finally:
+                        turn_feedback.TURN_EVENT.reset(phase_token)
                         HTTP_STOP.reset(stop_token)
                         PREVIEW.reset(token)
                         if preview:
@@ -1043,8 +1084,7 @@ class _OrchestratorExecution:
                     )
                     if ch.orchestra_handoff:
                         ch.orchestra_handoff.clear()
-                active = desktop_actions.CURRENT.get()
-                if active and active.supervised and (not isinstance(reply, str) or not reply.strip()):
+                if not isinstance(reply, str) or not reply.strip():
                     raise desktop_actions.NoAnswer
                 if route.provider == "agy":
                     self._last_auth_warn_ts = 0.0
@@ -1056,18 +1096,14 @@ class _OrchestratorExecution:
                         game_reason=game_reason,
                         agy_auth_expired=agy_auth_expired,
                     )
-                if is_fallback_hop:
-                    err_summary = str(last_err or "agy auth circuit open")
-                    if route.provider == "watergate":
-                        _b.append_blackbox(
-                            f"订阅配额耗尽自动切 OpenAI 赠金 API 顶班 [{ch.name}]",
-                            f"- 原定: `{primary.tag}` 失败 (`{err_summary}`)\n- 顶班: `{route.tag}` (`{route.model}` via `ApiWatergate`) 成功",
-                        )
-                    else:
-                        _b.append_blackbox(
-                            f"自动路由兜底成功 [{ch.name}]",
-                            f"- 原定: `{primary.tag}` 失败 (`{err_summary}`)\n- 切换: `{route.tag}` 成功",
-                        )
+                if via_api:
+                    ch.last_fallback_reason = route.reason
+                    _b.append_blackbox(f"订阅接管 [{ch.name}]", f"- {takeover.vendor} / {takeover.reason}")
+                elif is_fallback_hop:
+                    _b.append_blackbox(
+                        f"自动路由兜底成功 [{ch.name}]",
+                        f"- 原定: {primary.tag} / {type(last_err).__name__} / {route.tag}",
+                    )
                     if agy_auth_expired:
                         now_ts = _b.time.monotonic()
                         if self._last_auth_warn_ts == 0.0 or (now_ts - self._last_auth_warn_ts) >= 43200.0:
@@ -1075,6 +1111,8 @@ class _OrchestratorExecution:
                             reply = f"{reply}\n（顺带提醒，{get_owner_title(self._journal_data_dir())}：{_b.AGY_REAUTH_HINT}）"
                 if rejected_notice:
                     reply = f"{rejected_notice}\n{reply}" if reply else rejected_notice
+                if takeover and not via_api:
+                    takeover.health.finish(takeover.lease, success=True)
                 return reply, route
             except asyncio.CancelledError:
                 if not (stop and stop.stopped):
@@ -1085,6 +1123,11 @@ class _OrchestratorExecution:
                 raise
             except Exception as exc:
                 active = desktop_actions.CURRENT.get()
+                if getattr(exc, "work_uncertain", False) and takeover:
+                    interrupted()
+                    if active and active.supervised:
+                        raise desktop_actions.NoAnswer from exc
+                    raise HandoffBlocked("尚未查到本次操作的结果，已暂停重试以免重复执行。") from exc
                 if getattr(exc, "work_uncertain", False) and not (active and active.supervised):
                     raise desktop_actions.NoAnswer from exc
                 if active and active.supervised and (active.rows or active.cli_pending or isinstance(exc, TimeoutError)):
@@ -1103,8 +1146,18 @@ class _OrchestratorExecution:
                     if rejected_notice:
                         summary = f"{rejected_notice}\n{summary}" if summary else rejected_notice
                     return summary, route
+                if takeover:
+                    if (not via_api and not getattr(exc, "work_uncertain", False)
+                            and not (active and (active.cli_pending or active.api or active.uncertain))
+                            and takeover.rejected(exc)):
+                        chain.append(takeover.api_route())
+                        continue
+                    if via_api:
+                        if isinstance(exc, (HandoffBlocked, FailoverDenied)):
+                            raise
+                        raise HandoffBlocked("备用 API 未返回完整答复，未重复提交。请检查备用连接和所选型号。") from exc
                 last_err = exc
-                if route.provider == "agy" and getattr(exc, "status_code", None) == 429:
+                if not takeover and route.provider == "agy" and getattr(exc, "status_code", None) == 429:
                     quota_group = "3p" if "claude" in (route.model or "").lower() else "gemini"
                     mark_agy_bucket_exhausted_429(quota_group)
                 now = _b.time.monotonic()
@@ -1139,6 +1192,8 @@ class _OrchestratorExecution:
                 continue
             finally:
                 active_attempt = None
+                if takeover:
+                    takeover.health.finish(takeover.lease)
         if not _b.is_skill_lit("core.brain"):
             raise _b.BrainNotReadyError(_b.brain_not_ready_message())
         raise RuntimeError(f"所有候选模型均执行失败：{last_err}")

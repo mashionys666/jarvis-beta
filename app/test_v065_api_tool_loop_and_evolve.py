@@ -73,6 +73,22 @@ class ApiToolLoopTests(unittest.IsolatedAsyncioTestCase):
         progress.assert_called_once()
         self.assertIn("待办", progress.call_args.args[0])
 
+    async def test_one_observation_per_executed_call_and_no_raw_output(self):
+        from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
+        events = []
+        token = TURN_EVENT.set(events.append)
+        args = {"action": "list"}
+        payload = {"messages": [{"role": "user", "content": "列出待办"}]}
+        send = mock.Mock(side_effect=[_call("todo_manage", args), _reply("没有拿到结果。")])
+        try:
+            with mock.patch("app.api_tool_loop.execute_structured_tool",
+                            return_value={"ok": False, "message": "private"}) as execute:
+                await api_tool_loop.run_api_tool_loop(send, payload, endpoint="stop", data_dir=self.data_dir)
+            execute.assert_called_once()
+            self.assertEqual(events, [Phase.TOOL, ToolReturn.FAILED])
+        finally:
+            TURN_EVENT.reset(token)
+
     async def test_stop_checks_claim_before_reporting_success(self):
         payload = {"messages": [{"role": "user", "content": "加一条待办"}]}
         send = mock.Mock(side_effect=[

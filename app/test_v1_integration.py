@@ -422,7 +422,8 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
 
     def test_hud_and_config_humanized_copy_and_wordless_rhythm(self) -> None:
         # 1. Config clamp_boss_view & format_wechat_body
-        self.assertEqual(clamp_boss_view(""), "办妥了，细节已留底备查。")
+        for render in (clamp_boss_view, format_wechat_body):
+            self.assertIn("尚未确认", render(""))
         six_lines = "\n".join(f"第{i}行结论" for i in range(1, 7))
         clamped = clamp_boss_view(six_lines, max_lines=5)
         self.assertIn("…（细节我都留着底，需要细看随时叫我）", clamped)
@@ -460,6 +461,30 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
         # At 8.2s (>= 8s): transitions to calm plain phrase
         self.assertTrue(dummy._refresh_busy_hint(now_mono=108.2))
         self.assertEqual(dummy._status_text, "稍等，正在核对细节")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows named pipes")
+    def test_rapid_hud_requests_only_retry_missing_pipe_before_send(self):
+        from core import ipc_bus as bus
+
+        client = bus.IpcBusClient(transport="pipe")
+        with (mock.patch.object(bus, "_k32") as kernel,
+              mock.patch.object(bus.ctypes, "get_last_error", return_value=2) as err,
+              mock.patch.object(bus, "_pipe_send_frame") as send,
+              mock.patch.object(bus, "_pipe_recv_frame", return_value={"ok": True})):
+            kernel.CreateFileW.side_effect = [None, 41]
+            self.assertEqual(client.send_raw_frame({"id": "a"}), {"ok": True})
+            send.assert_called_once_with(41, {"id": "a"})
+            kernel.CreateFileW.reset_mock()
+            kernel.CreateFileW.side_effect = None
+            kernel.CreateFileW.return_value = None
+            with self.assertRaises(bus.IpcBusError):
+                client.send_raw_frame({"id": "b"})
+            self.assertEqual(kernel.CreateFileW.call_count, 3)
+            err.return_value = 5
+            with self.assertRaises(bus.IpcAuthError):
+                client.send_raw_frame({"id": "c"})
+            self.assertEqual(kernel.CreateFileW.call_count, 4)
+            self.assertEqual(send.call_count, 1)
 
     def test_jarvis_ctl_single_entrypoint_named_pipe_ipc_and_native_build_plan(self) -> None:
         # 1. Verify VBS compatibility shims all point to unified jarvis_ctl.py

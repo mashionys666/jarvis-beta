@@ -24,7 +24,7 @@ from scripts.notify_wechat import read_desktop_wechat_reply
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SLOW_NOTICE = "稍等，Sir，这个问题稍复杂，正在深入核对处理，整理好马上发您。"
+SLOW_NOTICE = "Sir，我还在等这次请求的结果，有了答复就告诉您。"
 FINAL_REPLY = "完整答复。"
 RELAY_URL = "https://zhende.ai"
 MODEL = "gpt-6.2-sol"
@@ -44,8 +44,15 @@ class DeferredOrchestrator:
     def __init__(self) -> None:
         self.callback = queue.Queue()
         self.finished_at = None
+        self.phase = None
+        self.finishing = False
 
     def submit(self, prompt, on_done, on_error, **kwargs) -> None:
+        if self.phase:
+            from app.turn_feedback import CURRENT
+            CURRENT.get().observe(self.phase)
+            if self.finishing:
+                CURRENT.get().finishing()
         self.callback.put(on_done)
 
     def finish(self) -> None:
@@ -103,6 +110,17 @@ class WeChatProgressTests(unittest.TestCase):
         self.assertEqual(self._mobile_request(0.2), {"ok": True, "reply": FINAL_REPLY})
         self.send_wechat.assert_not_called()
 
+    def test_local_and_paired_finalization_beat_the_notice_without_delaying_delivery(self) -> None:
+        from core.turn_feedback import Phase
+        self.orchestrator.phase = Phase.COMPOSE
+        self.orchestrator.finishing = True
+        self.orchestrator.finish_after(self, 0.24)
+        self.assertEqual(self._mobile_request(0.06), {"ok": True, "reply": FINAL_REPLY})
+        self.send_wechat.assert_not_called()
+        client, posts, _, _ = self._start_paired_turn(0.06, 0.24)
+        self.assertEqual(posts.get(timeout=2)[0], "/api/tenant/reply")
+        client.post.assert_called_once()
+
     def test_slow_owner_turn_pushes_once_and_returns_final_reply(self) -> None:
         self.orchestrator.finish_after(self, 0.35)
         self.assertEqual(self._mobile_request(0.12), {"ok": True, "reply": FINAL_REPLY})
@@ -111,6 +129,35 @@ class WeChatProgressTests(unittest.TestCase):
         self.assertGreaterEqual(pushed_at - self.started_at, 0.11)
         self.assertLess(pushed_at, self.orchestrator.finished_at)
         self.send_wechat.assert_called_once()
+
+    def test_progress_uses_this_turn_and_drops_a_notice_if_answer_won(self) -> None:
+        from core.turn_feedback import Phase
+
+        self.orchestrator.phase = Phase.SEARCH
+        self.orchestrator.finish_after(self, 0.35)
+        self.assertEqual(self._mobile_request(0.07), {"ok": True, "reply": FINAL_REPLY})
+        self.assertEqual(self.pushes.get(timeout=2)[:2], ("Jarvis", "Sir，" + Phase.SEARCH.text()))
+        self.send_wechat.reset_mock()
+        worker = []
+
+        def finish_during_format(**kwargs):
+            worker.append(threading.current_thread())
+            self.orchestrator.finish()
+            return "Stale notice"
+
+        with mock.patch.object(mobile_gateway, "build_wechat_slow_notice", side_effect=finish_during_format):
+            self.assertEqual(self._mobile_request(0.04), {"ok": True, "reply": FINAL_REPLY})
+        worker[0].join(2)
+        self.send_wechat.assert_not_called()
+
+    def test_handed_off_turn_sends_one_final_even_with_repeated_callbacks(self) -> None:
+        self.assertTrue(self._mobile_request(0.02, wait_limit=0.16)["async_handoff"])
+        self.assertEqual(self.pushes.get(timeout=2)[:2], ("Jarvis", SLOW_NOTICE))
+        done = self.orchestrator.callback.get(timeout=2)
+        done(FINAL_REPLY)
+        done("Duplicate")
+        self.assertEqual(self.pushes.get(timeout=2)[:2], ("Jarvis", FINAL_REPLY))
+        self.assertEqual(self.send_wechat.call_count, 2)
 
     def test_late_owner_reply_suppresses_duplicate_handoff_notice(self) -> None:
         result = self._mobile_request(0.04, wait_limit=0.16)
@@ -137,7 +184,7 @@ class WeChatProgressTests(unittest.TestCase):
         data_dir = Path("test-instance")
         self.assertEqual(
             mobile_gateway.build_wechat_slow_notice(data_dir),
-            "One moment, Boss — this takes a deeper look. I'll send the full answer right over once ready.",
+            "Boss, I'm still waiting for the result. I'll let you know when it's ready.",
         )
         self.owner_title.assert_called_once_with(data_dir)
         self.lang.assert_called_once_with(data_dir)
@@ -192,6 +239,15 @@ class WeChatProgressTests(unittest.TestCase):
         self.assertEqual(client.post.call_count, 2)
         self.owner_title.assert_called_once_with(data_dir)
         self.lang.assert_called_once_with(data_dir)
+
+    def test_paired_completion_during_format_suppresses_late_notice(self) -> None:
+        with mock.patch.object(peer_owner_tasks, "build_wechat_slow_notice",
+                               side_effect=lambda *a, **kw: self.orchestrator.finish() or "Stale notice"), \
+             mock.patch.object(self.orchestrator, "finish_after"):
+            client, posts, cancel, _ = self._start_paired_turn(0.1, 1)
+            self.assertEqual(posts.get(timeout=3)[0], "/api/tenant/reply")
+            cancel.assert_called_once()
+        client.post.assert_called_once()
 
 
 def sse_event(kind: str, **fields) -> bytes:

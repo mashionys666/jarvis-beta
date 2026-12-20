@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import replace
+from uuid import uuid4
 from pathlib import Path
 from typing import Callable
 
@@ -101,7 +103,7 @@ from app.tools import build_unlit_skill_hint  # noqa: E402
 from app.transcript import format_turn  # noqa: E402
 from app.style.delivery import finalize_channel_delivery  # noqa: E402
 from app.channel_selection import UnavailableSelection, channel_mode, config_revision, parse_channel_switch, probe_selection
-from app.style.policy import is_hint_opt_out, maybe_consume_hint, resolve_turn_style_policy  # noqa: E402
+from app.style.policy import is_hint_opt_out, resolve_turn_style_policy, save_hint_opt_out  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
@@ -875,7 +877,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if local is not None:
                     return on_done(local)
                 if is_hint_opt_out(control_text) and control_text.strip() == original_user_text.strip():
-                    maybe_consume_hint(data_dir=self._journal_data_dir(), user_text=control_text)
+                    if not save_hint_opt_out(self._journal_data_dir()):
+                        return on_done(_l("当前版本没有自动小提示，旧版偏好未能保存。",
+                                          "Automatic tips are off. The preference for older versions wasn't saved."))
                     return on_done(_l("已关闭小提示。", "Hints are off."))
                 ch_prefix = "iPhone · " if ch.name == "mobile" else ""
                 ch.prune_recent_attachments()
@@ -1055,6 +1059,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                     else:
                         run_env = "Local, directly online" if en_ui else "本机在线直连"
                         next_brain = f"{probe.model or probe.provider} ({probe.tag})"
+                        from app.subscription_fallback import forecast
+                        next_brain = forecast(self, probe, next_brain, en_ui)
                     if en_ui:
                         eff_label_map = {
                             "low": "Low tier locked",
@@ -1272,6 +1278,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     actions.approve = getattr(self, "approve_owner_push", None)
                     action_token = desktop_actions.CURRENT.set(actions)
                 execution_options = {
+                    "interactive_task": (actions.key if actions else uuid4().hex) if ch.name in ("desktop", "mobile") else "",
                     "style_policy": style_policy,
                     "scope_prompt": scope_prompt,
                     "drawer_context": drawer_prefetch_ctx,
@@ -1302,7 +1309,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     initial_tag = actual_route.tag
                     # 若极速模型自判难度超标输出 [ESCALATE:...]，跨模式通用拦截并同族无感升档重算
                     esc_m = ESCALATE_RE.search(full_reply) if (
-                        not game_active and actual_route.provider != "domestic"
+                        not game_active and not actual_route.subscription_origin and actual_route.provider != "domestic"
                         and (not actions or actions.can_escalate(actual_route.provider, full_reply))
                     ) else None
                     if esc_m and len(full_reply.strip()) < 100:
@@ -1372,6 +1379,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                             pass
                     raise
                 elapsed = time.monotonic() - t0
+                if actual_route.subscription_origin:
+                    style_policy = replace(style_policy, may_rewrite=False)
 
                 full_reply, inline_ctl = session_ctl.extract_and_strip_session_ctl(full_reply)
                 cli_ctl = session_ctl.consume_pending_session_ctl(channel=ch.name)
@@ -1433,7 +1442,7 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 ch.turn_count += 1
                 if active_ctl is None:
-                    ch.last_route = actual_route
+                    ch.last_route = actual_route.subscription_origin or actual_route
                     ch.route_config_revision = revision
                     if not follow_up:
                         ch.last_slot = intent.slot if intent else "fast"
@@ -1470,11 +1479,16 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 else 2500
                             )
                             new_est = base_tok + estimate_tokens(scope_prompt) + estimate_tokens(full_reply)
+                            # Other channels can finish after prompt assembly but before our reply.
+                            # The next delta already skips this CLI's own turn by session_ref.
+                            seen = agy_runner.handoff_seq
+                            if seen is None or seen == new_seq - 1:
+                                seen = new_seq - int(host_completed)
                             ledger.save_session(
                                 ch.name,
                                 fam,
                                 conversation_id=sess_ref,
-                                last_seq_seen=new_seq - int(host_completed),
+                                last_seq_seen=seen,
                                 est_context_tokens=new_est,
                             )
                             if new_est >= self.settings.soft_context_tokens:
@@ -1539,7 +1553,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                 ch.last_turn_interrupted = True
                 if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
                     return on_done(_l("已恢复受保护文件，请检查其他操作结果。", "Protected files restored. Check other actions."))
-                on_done(await asyncio.to_thread(actions.interrupted))
+                # Mobile uses the same CLI stream but has no desktop receipt object.
+                on_done(await asyncio.to_thread(actions.interrupted) if actions else _l(
+                    "还没有完整答复。请先核对执行结果，避免重复操作。",
+                    "No final reply. Check the outcome before resubmitting."))
             except BrainNotReadyError as exc:
                 append_blackbox(f"大脑未点火引导 [{ch.name}]", "- core.brain 未点亮：已引导用户前往驾驶舱完成「管家激活」")
                 self._emit_status("待机 · 大脑未点火", channel=ch.name)
@@ -1562,21 +1579,9 @@ class SessionOrchestrator(_OrchestratorExecution):
     def shutdown(self) -> None:
         self._stop_event.set()
         if self._loop.is_running():
-            async def _close_all() -> None:
-                if self._has_session_event is not None:
-                    self._has_session_event.set()
-                for t in (self._watchdog_task, self._startup_dream_task, self._prewarm_task, *list(self._bg_preflight_tasks)):
-                    if t and not t.done():
-                        t.cancel()
-                        try:
-                            await t
-                        except asyncio.CancelledError:
-                            pass
-                await self._destroy_all("应用退出", sweep_done=False)
-
-            fut = asyncio.run_coroutine_threadsafe(_close_all(), self._loop)
+            fut = asyncio.run_coroutine_threadsafe(self._close_all(), self._loop)
             try:
-                fut.result(timeout=4.0)
+                fut.result(timeout=6.0)  # the warm CLI itself has a four second close grace
             except Exception:
                 pass
             self._loop.call_soon_threadsafe(self._loop.stop)
