@@ -160,7 +160,7 @@ def _reconcile_route_with_catalog(
     catalog = list(available) if available is not None else model_sync.get_catalog_models(route.provider)
     if not catalog:
         return route
-    reconciled = model_sync.reconcile_model_name(route.model, catalog)
+    reconciled = model_sync.resolve_cli_model(route.provider, route.model, route.model_policy, available=catalog)
     if not reconciled or reconciled == route.model:
         return route
     from app.brain_config import get_provider_display_tag
@@ -478,9 +478,15 @@ class AgyRunner:
                 except AgyWarmError as exc:
                     if self._conversation_key == key and not self._warm_pool.parked_conversation_id(key):
                         self._conversation_key = None
+                    turn = desktop_actions.CURRENT.get()
+                    if exc.work_uncertain or (turn and (turn.cli_pending or turn.rows)):
+                        # Never resubmit a turn that may have performed an external action.
+                        raise
                     if exc.invalid_model:
                         fresh_models = await asyncio.to_thread(self._refresh_models_sync)
                         candidate = _reconcile_route_with_catalog(route, available=fresh_models) if fresh_models else route
+                        if epoch != self._reset_epoch:
+                            raise asyncio.CancelledError
                         if candidate.model and candidate.model != route.model:
                             route = candidate
                             self.last_effective_route = route

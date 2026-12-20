@@ -252,6 +252,55 @@ def _read_catalog(path: Path, stamp):
             age if type(age) in (float, int) else 0)
 
 
+def _save_catalog(path, models, codex, last):
+    """Keep only the current directory and a short-lived diff. Partial probes never erase it."""
+    now = time.time()
+    old, previous, _ = _read_catalog(path, _stamp(path))
+    prior = _read(path) if _stamp(path) else {}
+    changes = {}
+    for provider, before, after in (("agy", old, models), ("codex", previous, codex)):
+        seen = prior.get("discovered", {})
+        dates = seen.get(provider) if isinstance(seen, dict) else None
+        prior_dates = dates if isinstance(dates, dict) else {}
+        added = set(after) - set(before) if before else set()
+        changes[provider] = {}
+        for name in after:
+            stamp = now if name in added else prior_dates.get(name)
+            if isinstance(stamp, (int, float)) and 0 <= now - stamp <= 7 * 86400 and _stable(name):
+                changes[provider][name] = stamp
+    write_json(path, {"updated_at": now, "agy_updated_at": last, "models": models,
+                      "codex_models": codex, "tiers": _derive_tiers(models, codex), "discovered": changes})
+
+
+def model_options(provider, model, effort, path=None):
+    """Offer compatible alternatives from the local CLI directory. No prompt or paid probe."""
+    path = path or CACHE_FILE
+    rows = _read(path) if _stamp(path) else {}
+    agy, codex, _ = _read_catalog(path, _stamp(path))
+    catalog = agy if provider == "agy" else codex if provider == "codex" else []
+    if not catalog or not model or not model.strip():
+        return {}
+    recent = rows.get("discovered")
+    dates = recent.get(provider) if isinstance(recent, dict) else {}
+    dates = dates if isinstance(dates, dict) else {}
+    now = time.time()
+    matches = []
+    for name in catalog:
+        if name == model or not _stable(name):
+            continue
+        if provider == "agy":
+            match = _EFFORT_SUFFIX_RE.search(name)
+            if not match or (match.group(1) or match.group(2)).lower() != effort:
+                continue
+            if model.split()[0].lower() != name.split()[0].lower():
+                continue
+        stamp = dates.get(name)
+        new = isinstance(stamp, (int, float)) and 0 <= now - stamp <= 7 * 86400
+        if new or provider == "agy":
+            matches.append({"model": name, "new": new})
+    return {"listed": model in catalog, "options": sorted(matches, key=lambda x: not x["new"])}
+
+
 def _refresh(path: Path, discover_agy: bool):
     try:
         fresh = probe_agy_models() if discover_agy else []
@@ -261,8 +310,7 @@ def _refresh(path: Path, discover_agy: bool):
             return False
         models = fresh or old
         now = time.time()
-        write_json(path, {"updated_at": now, "agy_updated_at": now if fresh else last,
-                          "models": models, "codex_models": codex, "tiers": _derive_tiers(models, codex)})
+        _save_catalog(path, models, codex, now if fresh else last)
         return bool(fresh)
     except (OSError, RuntimeError, ValueError):
         # Discovery is best-effort. Never replace a good directory with a failed probe.
@@ -331,13 +379,7 @@ def refresh_agy_models_sync(path=None) -> list[str]:
             _old, previous_codex, _last = _read_catalog(target, _stamp(target))
             codex = _probe_codex_models() or previous_codex
             now = time.time()
-            write_json(target, {
-                "updated_at": now,
-                "agy_updated_at": now,
-                "models": fresh,
-                "codex_models": codex,
-                "tiers": _derive_tiers(fresh, codex),
-            })
+            _save_catalog(target, fresh, codex, now)
         except (OSError, RuntimeError, ValueError):
             pass
     return list(fresh)
@@ -349,21 +391,6 @@ _EFFORT_SUFFIX_RE = re.compile(
 )
 
 
-def _model_signature(name: str) -> tuple[frozenset[str], str]:
-    """Extract structural (non-numeric word tokens, trailing effort) with zero alias maps."""
-    text = (name or "").strip()
-    effort = ""
-    match = _EFFORT_SUFFIX_RE.search(text)
-    if match:
-        effort = (match.group(1) or match.group(2) or "").lower()
-        text = text[:match.start()].strip()
-    tokens = frozenset(
-        tok for tok in re.split(r"[\s_\-()/:.]+", text.lower())
-        if tok and not tok.isdigit()
-    )
-    return tokens, effort
-
-
 _GENERIC_MODEL_TOKENS = frozenset({
     "gemini", "claude", "gpt", "google", "anthropic", "openai", "model", "preview", "experimental",
 })
@@ -372,17 +399,9 @@ _GENERIC_MODEL_TOKENS = frozenset({
 def agy_display_label(model: str) -> str:
     """Extract a compact display name for any Antigravity model without a static alias table."""
     m = (model or "").strip()
-    mlow = m.lower()
-    for key, lbl in (
-        ("hydrogen", "Hydro"),
-        ("carbon", "Carbon"),
-        ("neon", "Neon"),
-        ("argon", "Argon"),
-        ("opus", "Opus"),
-        ("sonnet", "Sonnet"),
-    ):
-        if key in mlow:
-            return lbl
+    # Preserve the familiar short badge; other labels come directly from the catalog.
+    if "hydrogen" in m.lower():
+        return "Hydro"
     base = _EFFORT_SUFFIX_RE.sub("", m).strip()
     for tok in re.split(r"[\s_\-()/:.]+", base):
         if tok and not tok.isdigit() and re.search(r"[A-Za-z]", tok) and tok.lower() not in _GENERIC_MODEL_TOKENS:
@@ -391,71 +410,59 @@ def agy_display_label(model: str) -> str:
     return "AGY"
 
 
-def reconcile_model_name(requested: str, available: Sequence[str]) -> str | None:
-    """Reconcile a configured model string against a live catalog purely by structural signature."""
-    req = (requested or "").strip()
-    avail = [m for m in (available or ()) if isinstance(m, str) and m.strip()]
-    if not req or not avail:
+_RELEASE_NUMBER = re.compile(r"(?<!\S)\d{1,2}(?:\.\d{1,3})*(?=\s|$)")
+
+
+def _display_alias(requested, models):
+    """A single version disappeared from a display label. No ID, effort or family substitution."""
+    versions = list(_RELEASE_NUMBER.finditer(requested))
+    if len(versions) != 1 or len(re.findall(r"\d+(?:\.\d+)*", requested)) != 1:
         return None
-    if req in avail:
-        return req
-    req_cf = req.casefold()
-    for cand in avail:
-        if cand.casefold() == req_cf:
-            return cand
-    req_tokens, req_effort = _model_signature(req)
-    if not req_tokens:
+    plain = _RELEASE_NUMBER.sub("", requested)
+    words = plain.casefold().split()
+    # A provider name and a reasoning suffix alone are ambiguous.
+    if len(_EFFORT_SUFFIX_RE.sub("", plain).split()) < 2:
         return None
-    matches: list[tuple[str, str]] = []
-    for cand in avail:
-        cand_tokens, cand_effort = _model_signature(cand)
-        if cand_tokens != req_tokens:
-            continue
-        if req_effort:
-            if cand_effort == req_effort:
-                matches.append((cand, cand_effort))
-        else:
-            matches.append((cand, cand_effort))
-    if not matches:
-        return None
-    if not req_effort:
-        plain = [cand for cand, eff in matches if not eff]
-        if plain:
-            return max(plain, key=_version_key)
-        medium = [cand for cand, eff in matches if eff == "medium"]
-        if medium:
-            return max(medium, key=_version_key)
-    return max((cand for cand, _ in matches), key=_version_key)
+    hits = {m for m in models if m.casefold().split() == words}
+    return hits.pop() if len(hits) == 1 else None
 
 
 def resolve_cli_model(provider: str, model: str, policy=None, *, available=None) -> str:
-    """Advance numeric versions or reconcile renamed live labels. Preserve family, variant and effort."""
-    if not model or len(model) > 128 or policy == "pinned" or not _stable(model):
+    """One policy for the dashboard, live routing, prewarm, and post-rejection refresh."""
+    if not model or len(model) > 128 or provider not in ("codex", "agy") or not _stable(model):
         return model
-    available = cli_models(provider) if available is None else available
-    if not available or (policy != "auto" and model in available):
-        # Older custom slots have no pin flag. Respect the choice while it is still offered.
+    if available is None:
+        available = cli_models(provider)
+    models = [m for m in available or () if isinstance(m, str) and 0 < len(m) <= 128 and _stable(m)]
+    if not models or (model in models and policy != "auto"):
         return model
     if provider == "codex":
-        # Reuse the same snapshot and version rules for CLI and API model IDs.
         from core.api_catalog import resolve_model
+        return resolve_model("", model, policy=policy, ids=models)
+    exact = next((m for m in models if m.casefold() == model.casefold()), None)
+    if not exact:
+        alias = _display_alias(model, models)
+        if alias:
+            return alias
+    if policy == "pinned" or (exact and policy != "auto"):
+        return exact or model
+    versions = list(_RELEASE_NUMBER.finditer(model))
+    if len(versions) != 1 or len(re.findall(r"\d+(?:\.\d+)*", model)) != 1:
+        return exact or model
+    version = versions[0]
+    template = re.compile(re.escape(model[:version.start()]) + r"\d{1,2}(?:\.\d{1,3})*"
+                          + re.escape(model[version.end():]), re.I)
+    newer = (m for m in models if template.fullmatch(m) and _version_key(m) > _version_key(model))
+    return max(newer, key=_version_key, default=exact or model)
 
-        return resolve_model("", model, policy=policy, ids=available)
-    version = re.search(r"\d+(?:\.\d+)*", model)
-    if version and re.fullmatch(r"\d{1,2}(?:\.\d{1,3})*", version.group()):
-        template = re.compile(re.escape(model[:version.start()]) + r"\d{1,2}(?:\.\d{1,3})*"
-                              + re.escape(model[version.end():]), re.I)
-        newer = (m for m in available if template.fullmatch(m) and _version_key(m) > _version_key(model))
-        advanced = max(newer, key=_version_key, default=None)
-        if advanced is not None:
-            return advanced
-    if model not in available:
-        reconciled = reconcile_model_name(model, available)
-        if reconciled is not None:
-            req_ver, cand_ver = _version_key(model), _version_key(reconciled)
-            if cand_ver == (0,) or req_ver == (0,) or cand_ver >= req_ver:
-                return reconciled
-    return model
+
+def reconcile_model_name(requested: str, available: Sequence[str]) -> str | None:
+    """Compatibility for callers without a route. Never select an older, unrelated or missing ID."""
+    if not requested or not available:
+        return None
+    provider = "agy" if " " in requested else "codex"
+    resolved = resolve_cli_model(provider, requested, available=available)
+    return resolved if resolved in available else None
 
 
 def get_model_tiers(force_refresh: bool = False) -> dict[str, str]:

@@ -11,6 +11,15 @@ from contextlib import suppress
 from contextvars import ContextVar
 
 
+def work_possible(kind, frame):
+    """Only a handshake or clean rejection can precede a safe resubmission."""
+    if kind not in ("init", "result", None) or not isinstance(frame, dict):
+        return True
+    if kind is None and "status" not in frame and "response" not in frame:
+        return True
+    return any(frame.get(key) for key in ("tool_calls", "tool_call", "function_call", "step_type", "response"))
+
+
 def routing_frame(kind, frame):
     """Only known, non-acting agy events can participate in a routing handoff."""
     if not isinstance(frame, dict) or any(frame.get(k) for k in ("tool_calls", "tool_call", "function_call")):
@@ -236,6 +245,7 @@ class CliResult:
         try:
             event = json.loads(text)
         except ValueError:
+            self.work_seen = True
             self.routing_only = False
             # A damaged JSON frame must never become part of the public answer.
             if text.lstrip().startswith(("{", "[{")):
@@ -247,6 +257,7 @@ class CliResult:
         self._structured = True
         self._plain.clear()
         if not isinstance(event, dict):
+            self.work_seen = True
             self.routing_only = False
             return
         if self.first_frame_at is None:
@@ -275,7 +286,7 @@ class CliResult:
                 # Nested and top-level fields both participate in the preview gate.
                 merged = {**event, **frame}
                 preview.agy_frame(kind, merged, self.routing_only and routing_frame(kind, merged))
-            self.work_seen |= kind == "step_update"
+            self.work_seen |= work_possible(kind, event) or work_possible(kind, frame)
             if kind == "step_update" and frame.get("step_type") == "agent_response":
                 delta = frame.get("text_delta")
                 if isinstance(delta, str):

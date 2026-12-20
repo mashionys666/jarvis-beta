@@ -133,6 +133,7 @@ class RouteDecision:
     branches: tuple[OrchestraBranch, ...] = ()
     quota_slot: str | None = field(default=None, compare=False, repr=False)
     unshifted_route: RouteDecision | None = field(default=None, compare=False, repr=False)
+    model_policy: str | None = None
 
 
 class _QuotaShiftSession(Protocol):
@@ -867,16 +868,11 @@ def _target_to_route_node(target: dict | None, reason_label: str) -> RouteDecisi
     effort = str(target.get("effort") or "medium").strip().lower()
     if prov in ("codex", "agy"):
         eff_model = model_sync.resolve_cli_model(prov, eff_model, target.get("model_policy"))
-        if eff_model:
-            catalog = model_sync.get_catalog_models(prov)
-            if catalog and eff_model not in catalog:
-                reconciled = model_sync.reconcile_model_name(eff_model, catalog)
-                if reconciled:
-                    eff_model = reconciled
     if prov == "domestic" and not eff_model:
         _, eff_model = _has_domestic_key()
     tag = get_provider_display_tag(prov, eff_model, effort)
-    return RouteDecision(prov, eff_model or None, effort, tag, f"{reason_label}：{eff_model or prov}")
+    return RouteDecision(prov, eff_model or None, effort, tag, f"{reason_label}：{eff_model or prov}",
+                         model_policy=target.get("model_policy"))
 
 
 def resolve_configured_slot_route(slot_name: str, reason_prefix: str = "配置舱编排") -> RouteDecision | None:
@@ -909,14 +905,7 @@ def _slot_to_route(scfg: dict, reason_prefix: str, *, append_domestic: bool) -> 
     tail = tuple(nodes[1:])
     if append_domestic and head.provider != "domestic" and not any(x.provider == "domestic" for x in tail):
         tail = _with_domestic(tail)
-    return RouteDecision(
-        provider=head.provider,
-        model=head.model,
-        effort=head.effort,
-        tag=head.tag,
-        reason=head.reason,
-        fallbacks=tail,
-    )
+    return replace(head, fallbacks=tail)
 
 
 def _apply_agy_quota_shift(

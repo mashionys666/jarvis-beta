@@ -1449,6 +1449,25 @@ function getProviderCatalogForRouting() {
   return list;
 }
 
+function dailyModelChoices(slotKey) {
+  const saved = CFG_STATE.effective_slots?.fast?.primary;
+  const current = draftRoutingSlots.fast?.primary;
+  const choices = CFG_STATE.daily_choices;
+  if (slotKey !== 'fast' || !current || !saved || !choices ||
+      current.provider_id !== saved.provider_id || current.model !== saved.model ||
+      current.effort !== saved.effort) return '';
+  const catalog = getProviderCatalogForRouting().find(x => x.id === current.provider_id);
+  if (!catalog) return '';
+  const buttons = (choices.options || []).filter(x => catalog.models.includes(x.model)).slice(0, 5)
+    .map(x => `<button type="button" class="cbtn" data-model="${esc(x.model)}"
+       onclick="onSlotModelChange('fast','primary',this.dataset.model)">${x.new ? esc(uiT('model_management.recent'))+' · ' : ''}${esc(x.model)}</button>`);
+  if (!buttons.length && choices.listed !== false) return '';
+  return `<div style="padding:4px 0 10px 0;font-size:12px;color:var(--mut)">
+    ${choices.listed === false ? '<span style="color:var(--warn)">'+esc(uiT('model_management.not_listed'))+'</span> ' : ''}
+    ${buttons.length ? esc(uiT('model_management.alternatives')) : ''}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${buttons.join('')}</div></div>`;
+}
+
 function renderRoutingTab() {
   if (!CFG_STATE) return;
   const catalog = getProviderCatalogForRouting();
@@ -1522,6 +1541,7 @@ function renderRoutingTab() {
         <button class="cbtn ok" onclick="testSlotPrimary('${esc(sd.slot)}', this)">${esc(uiT('model_management.test_slot'))}</button>
       </div>
       ${renderTierSelector(sd.slot, 'primary', false)}
+      ${dailyModelChoices(sd.slot)}
       ${renderTierSelector(sd.slot, 'fallback_1', true)}
       ${renderTierSelector(sd.slot, 'fallback_2', true)}
       <div class="test-res" id="tres_slot_${esc(sd.slot)}"></div>

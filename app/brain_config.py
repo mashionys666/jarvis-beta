@@ -1187,10 +1187,6 @@ def _slots_summary(cfg, builtin, customs, config_path, env_path):
         avail = connected.get(provider, {}).get("models", [])
         model = model_sync.resolve_cli_model(provider, target.get("model", ""), target.get("model_policy"),
                                              available=avail)
-        if model and avail and model not in avail:
-            reconciled = model_sync.reconcile_model_name(model, avail)
-            if reconciled:
-                model = reconciled
         return {**target, "model": model}
 
     slots_out: list[dict[str, Any]] = []
@@ -1434,6 +1430,9 @@ def get_masked_cockpit_state(
         "routing_slots": saved_slots,
         "effective_slots": effective_slots,
         "overview": overview,
+        "daily_choices": model_sync.model_options(
+            daily.get("provider_id"), daily.get("model"), daily.get("effort"), MODEL_CACHE_FILE
+        ) if (daily := (effective_slots.get("fast") or {}).get("primary")) else {},
         "cli_installed": {p["id"]: p["installed"] for p in builtin_providers if p["kind"] == "oauth"},
         "builtin_providers": builtin_providers,
         "custom_providers": masked_customs,
