@@ -169,7 +169,7 @@ def build(version: str, *, offline: bool = False, signed_source: Path | None = N
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.2.4", help="numeric major.minor.patch")
+    parser.add_argument("--version", default="1.2.5", help="numeric major.minor.patch")
     parser.add_argument("--offline", action="store_true", help="only use verified files from build/windows-cache")
     parser.add_argument("--signed-source", type=Path, help="public export with the matching signed release inventory")
     args = parser.parse_args()

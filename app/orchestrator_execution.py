@@ -333,15 +333,7 @@ class _OrchestratorExecution:
         def fast_route():
             if _b.is_fullscreen_or_game_active()[0] or not inspect_agy_status().get("logged_in"):
                 return None
-            mode_now = ch.sticky_mode or self._mode
-            if mode_now == "gemini":
-                sticky_eff = ch.sticky_effort or ("high" if ch.sticky_high_tier else None)
-                return _b.decide_route(
-                    "", mode="gemini",
-                    force_deep=bool(ch.sticky_high_tier or sticky_eff in ("high", "xhigh")),
-                    explicit_effort=sticky_eff, allow_quota_shift=False,
-                )
-            return _b.decide_route("", mode="auto", preclassified_slot="fast", allow_quota_shift=False)
+            return _b.probe_selection(ch, ch.sticky_mode or self._mode, _b.decide_route)
 
         # Foreground routing and its original error handling always take precedence.
         if eligible():
@@ -372,6 +364,7 @@ class _OrchestratorExecution:
 
         if act == "set_mode":
             ch.clear_routing_context()
+            ch.selected_model = None
             target_m = str(ctl.get("mode") or "auto").strip().lower()
             target_e = ctl.get("effort")
             if target_m == "auto":

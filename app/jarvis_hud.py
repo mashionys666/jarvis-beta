@@ -1243,7 +1243,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._orb_mode.note_group_task(q)
         self._dismiss_startup_actions()
         self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · {self.owner_title}"))
-        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {self._last_route_tag}",
+        badge = getattr(a, "turn_badge", "Mobile" if from_phone else self._last_route_tag)
+        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {badge}",
                                         appeared_at=time.monotonic()))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]

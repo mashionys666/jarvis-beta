@@ -504,6 +504,38 @@ def send_wechat(
     return False, " | ".join(errors)
 
 
+def send_chat_reply(title: str, body: str) -> tuple[bool, str]:
+    """Return to the owner's conversation. Never replay a possibly accepted POST."""
+    import time
+    from scripts.blackbox_trim import append_blackbox
+
+    delivery = getattr(body, "wechat", None)
+    multi = (isinstance(body, RelayedWeChatReply) or
+             (delivery and (delivery.images or len(delivery.chunks) > 1)))
+    status = "unconfirmed"
+    for attempt in (1, 2):
+        try:
+            ok, detail = send_wechat(title, body, single_recipient=True)
+        except Exception:
+            ok, detail = False, "unconfirmed"
+        if ok:
+            status = "accepted"
+        elif detail == "WECOM_PRE_SEND_UNAVAILABLE" and not multi:
+            if attempt == 1:
+                time.sleep(0.5)
+                continue
+            status = "not_sent"
+        break
+    # Errors from providers can contain credentials, identifiers or message content.
+    code = re.match(r"^(WECOM_[A-Z_]+|PUSHPLUS_OK)(?:\((-?\d{1,8})\))?(?=[: ]|$)", str(detail))
+    result = code[0] if code else "other"
+    try:
+        append_blackbox("微信会话回复", f"- status={status} code={result} attempts={attempt}")
+    except Exception:
+        pass  # Failure to write the receipt must never cause another send.
+    return ok, result
+
+
 def send_wechat_delivery(title: str, chunks: list[str], images: list[Path]) -> tuple[bool, str]:
     """Send ordered, preformatted chunks and native images through one configured channel."""
     from app.config import load_dotenv

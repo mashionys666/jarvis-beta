@@ -45,7 +45,7 @@ from core.tenant_media import encode_images  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
-from scripts.notify_wechat import send_wechat  # noqa: E402
+from scripts.notify_wechat import send_chat_reply as send_wechat  # noqa: E402
 
 MOBILE_PORT = 47292
 WECHAT_SYNC_WAIT_SEC = 150.0
@@ -502,11 +502,12 @@ class MobileGatewayServer:
 
                 source = str(body.get("source") or "shortcut").strip().lower()
                 display_q = str(body.get("display_label") or text or "[移动多媒体]").strip()
+                reply_path = "当前就在本人微信会话中，回复会自动回到这里，无需另行推送。" if source == "wechat" else ""
 
                 # 远程入口安全降权边界提示（避免使用“代码”等会误导意图分类的字眼，且底层有快照强回滚兜底）
                 safe_prompt = (
                     "【来源：远程移动入口（允许查信息、记待办/胶囊、产图/文档、日常助理及通过 pc_ctl 白名单操控本机"
-                    "——其中关机/重启/睡眠/强杀进程须先向老板二次确认；严禁静默删改核心系统配置或泄露凭据）】\n"
+                    f"——其中关机/重启/睡眠/强杀进程须先向老板二次确认；严禁静默删改核心系统配置或泄露凭据）{reply_path}】\n"
                     f"{text}"
                 )
 
@@ -612,7 +613,7 @@ class MobileGatewayServer:
                 reply_str = str(result["reply"])
                 if gateway._on_exchange:
                     try:
-                        gateway._on_exchange(display_q, reply_str)
+                        gateway._on_exchange(display_q, result["reply"])
                     except Exception:
                         pass
                 append_blackbox(f"移动网关请求 [{source}]", f"- from: `{client_ip}`\n- text: {display_q[:120]}")

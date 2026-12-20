@@ -651,6 +651,10 @@ def is_routing_meta_question(prompt: str) -> bool:
     )
 
 
+def switch_clauses(text: str) -> list[str]:
+    return re.split(r"[,，:：;；。]|\b(?:and then|then)\b|然后|顺便", text, flags=re.IGNORECASE)
+
+
 def has_attached_switch_task(prompt: str) -> bool:
     """Distinguish a settings-only utterance from an accompanying task or question."""
     text = _strip_system_wrapper(prompt)
@@ -662,7 +666,7 @@ def has_attached_switch_task(prompt: str) -> bool:
     ):
         return True
     # Bare switches can include a vocative or politeness marker after a comma.
-    pieces = re.split(r"[,，:：;；。]|\b(?:and then|then)\b|然后|顺便", text, flags=re.IGNORECASE)
+    pieces = switch_clauses(text)
     if len(pieces) == 1:
         return False
     tail = pieces[-1].strip(" .!?！？，")
@@ -758,7 +762,15 @@ def _with_domestic(fallbacks: tuple[RouteDecision, ...]) -> tuple[RouteDecision,
     return fallbacks
 
 
-def _explicit_gemini_tier(text: str, english: str, cjk: str) -> bool:
+_GEMINI_TIER_ALIASES = {"hydrogen": "氢", "neon": "氖", "carbon": "碳"}
+
+
+def gemini_tier_name(token: str) -> str:
+    return next((name for name, alias in _GEMINI_TIER_ALIASES.items() if token == alias), token)
+
+
+def _explicit_gemini_tier(text: str, english: str) -> bool:
+    cjk = _GEMINI_TIER_ALIASES[english]
     model_context = r"(?:模型|模式|档位?|通道|低档|中档|高档|低配|中配|高配)"
     return bool(re.search(
         rf"(?<![a-z0-9_]){english}(?![a-z0-9_])|(?<![\u3400-\u9fff]){cjk}\s*{model_context}|"
@@ -1077,6 +1089,7 @@ def decide_route(
     has_image: bool | None = None,
     allow_quota_shift: bool = True,
     allow_unconfigured_audio: bool = False,
+    selected_model: str | None = None,
 ) -> RouteDecision:
     """五层规范路由：日常/语音 Hydrogen 秒回 -> 调研/写作 Carbon·M/H & Neon·H -> 编码/烧Token重活 GPT-6.2 -> 仅点名/极难上 Claude。"""
     clean_prompt = _strip_system_wrapper(prompt)
@@ -1109,7 +1122,7 @@ def decide_route(
         is_deep = True
         if cap == "fast":
             cap = "research"
-    route = _decide_non_audio_route(clean_prompt, mode, cap, is_deep, req_effort)
+    route = _decide_non_audio_route(clean_prompt, mode, cap, is_deep, req_effort, selected_model)
     needs_vision = has_attachments if has_image is None else has_image
     if allow_quota_shift and not needs_vision and _is_auto_quota_session(mode, session):
         slot = "research_deep" if cap == "research" and is_deep else cap
@@ -1119,6 +1132,7 @@ def decide_route(
 
 def _decide_non_audio_route(
     clean_prompt: str, mode: str, cap: str, is_deep: bool, req_effort: str | None,
+    selected_model: str | None = None,
 ) -> RouteDecision:
     # A supplied tier catalog represents the caller's simulated CLI fleet.
     if mode == "auto" and get_model_tiers is model_sync.get_model_tiers:
@@ -1221,9 +1235,13 @@ def _decide_non_audio_route(
             r_eff, suf = "medium", "M"
         return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Claude·{m}", _with_domestic((fb_neon_h, fb_astra_h)))
     if mode == "gemini":
-        has_explicit_hydro = _explicit_gemini_tier(clean_prompt, "hydrogen", "氢")
-        has_explicit_neon = _explicit_gemini_tier(clean_prompt, "neon", "氖")
-        has_explicit_carbon = not has_explicit_neon and _explicit_gemini_tier(clean_prompt, "carbon", "碳")
+        if selected_model:
+            pinned = _target_to_route_node(dict(provider_id="agy", model=selected_model,
+                                                effort=req_effort, model_policy="pinned"), "Gemini·会话指定")
+            return replace(pinned, fallbacks=_with_domestic((fb_sol_h if is_deep else fb_sol_m,)))
+        has_explicit_hydro = _explicit_gemini_tier(clean_prompt, "hydrogen")
+        has_explicit_neon = _explicit_gemini_tier(clean_prompt, "neon")
+        has_explicit_carbon = not has_explicit_neon and _explicit_gemini_tier(clean_prompt, "carbon")
         if req_effort is not None:
             suf = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}[req_effort]
             if has_explicit_hydro:
@@ -1246,6 +1264,10 @@ def _decide_non_audio_route(
             fb_g = fb_sol_h if req_effort in ("high", "xhigh") else fb_sol_m
             return RouteDecision("agy", m, req_effort, _short_tag(m, suf), f"Gemini·{m}", _with_domestic((fb_g,)))
         if cap == "fast" and not is_deep and not has_explicit_neon and not has_explicit_carbon:
+            if not has_explicit_hydro:
+                daily = resolve_configured_slot_route("fast", "Gemini·配置舱日常")
+                if daily and daily.provider == "agy" and (daily.model or "").casefold().startswith("gemini "):
+                    return daily
             return RouteDecision("agy", t["fast"], "low", _short_tag(t["fast"], "L"), f"Gemini·极速 {t['fast']}", _with_domestic((fb_carbon_m, fb_sol_m)))
         if has_explicit_carbon and not bool(re.search(r"高一点|强一点|好一点|聪明|满血|旗舰|升档|neon", clean_prompt, re.IGNORECASE)):
             m = t["carbon_med"]
