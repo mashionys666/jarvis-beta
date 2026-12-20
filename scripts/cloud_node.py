@@ -56,7 +56,7 @@ from scripts.cloud_runtime import (  # noqa: E402
     spool_worker_callback, write_waf_event,
 )
 from scripts.mail_watch import get_active_pending_followups, resolve_pending_followups  # noqa: E402
-from scripts.notify_wechat import WECOM_ORIGIN, read_desktop_wechat_reply, send_wechat  # noqa: E402
+from scripts.notify_wechat import WECOM_ORIGIN, read_desktop_wechat_reply, send_chat_reply as send_wechat  # noqa: E402
 from scripts.wecom_crypto import parse_encrypted_post, verify_echostr  # noqa: E402
 
 DESKTOP_TUNNEL_BASE = "http://127.0.0.1:47292"

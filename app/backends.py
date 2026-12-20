@@ -92,7 +92,7 @@ from app.router import (  # noqa: E402
     is_route_matching_mode,
     match_vault_cards,
     parse_new_topic_intent,
-    parse_standalone_switch,
+    switch_clauses,
     resolve_configured_slot_route,
     reuse_route_for_quota,
 )
@@ -100,6 +100,7 @@ from app.semantic_router import classify_turn_intent, select_authorized_session_
 from app.tools import build_unlit_skill_hint  # noqa: E402
 from app.transcript import format_turn  # noqa: E402
 from app.style.delivery import finalize_channel_delivery  # noqa: E402
+from app.channel_selection import UnavailableSelection, channel_mode, config_revision, parse_channel_switch, probe_selection
 from app.style.policy import is_hint_opt_out, maybe_consume_hint, resolve_turn_style_policy  # noqa: E402
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
@@ -419,8 +420,8 @@ class SessionOrchestrator(_OrchestratorExecution):
     def _emit_status(self, text: str, channel: str = "desktop") -> None:
         if not self._on_status:
             return
-        # 桌面正在推理时，手机端状态不覆盖桌面实时进度条
-        if channel != "desktop" and self._channels["desktop"].busy:
+        # Mobile exchanges carry their own badge. They do not change the desktop mode.
+        if channel != "desktop":
             return
         try:
             self._on_status(_localize_status(text))
@@ -789,6 +790,7 @@ class SessionOrchestrator(_OrchestratorExecution):
             return
         self._mode = mode
         self._channels["desktop"].clear_routing_context()
+        self._channels["desktop"].selected_model = None
         self._channels["desktop"].sticky_mode = None if mode == "auto" else mode
         self._channels["desktop"].sticky_high_tier = False
         self._channels["desktop"].sticky_effort = None
@@ -850,7 +852,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 wrapper_prefix = text[: len(text) - len(user_utterance)] if user_utterance and text.endswith(user_utterance) else ""
                 has_audio_early = any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
                 allow_unconfigured_audio = has_audio_early and not is_skill_lit("core.brain")
-                transcribe = has_audio_early and not (allow_unconfigured_audio or can_route_native_audio(ch.sticky_mode or self._mode))
+                transcribe = has_audio_early and not (allow_unconfigured_audio or can_route_native_audio(channel_mode(ch, self._mode)))
                 # Only the mobile voice protocol can supply a spoken instruction.
                 if transcribe and ch.name == "mobile" and voice_without_transcript is not None:
                     from app.voice_stt import transcribe_turn_audio
@@ -953,8 +955,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                     game_state = is_fullscreen_or_game_active()
                     if not game_state[0]:
                         checkpoint = saved
-                standalone_target, standalone_eff = (
-                    parse_standalone_switch(control_text) if not attachments else (None, None)
+                standalone_target, standalone_eff, choice = (
+                    parse_channel_switch(control_text) if not attachments and not tainted_turn else (None, None, None)
                 )
                 slash = re.match(r"^/(\w+)\b", control_text, re.IGNORECASE)
                 deterministic_slash = slash and slash[1].lower() in {
@@ -972,7 +974,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                         desktop_turn=ch.name == "desktop",
                         mobile_turn=ch.name == "mobile",
                         local_only=locked and not has_audio_early,
-                        current_mode=ch.sticky_mode or self._mode,
+                        current_mode=channel_mode(ch, self._mode),
                         last_route_summary=(
                             {"model": previous.model, "slot": ch.last_slot, "effort": previous.effort}
                             if previous else None
@@ -992,7 +994,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     )
                     ch.last_active = time.monotonic()
                     if not reset_remainder and not attachments:
-                        cur_lbl = get_mode_label(ch.sticky_mode or self._mode)
+                        cur_lbl = get_mode_label(channel_mode(ch, self._mode))
                         self._emit_status(f"{ch_prefix}新会话 · {cur_lbl}", channel=ch.name)
                         on_done(format_reset_reply())
                         return
@@ -1009,33 +1011,16 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 # 2A. 纯切换模型短指令（0 Token 即刻持久锁定当前通道 sticky_mode / sticky_effort，杜绝下一条掉回 Hydrogen）
                 if standalone_target is not None:
-                    ch.clear_routing_context()
+                    await self._apply_inner_session_ctl(ch, dict(action="set_mode", mode=standalone_target, effort=standalone_eff))
+                    ch.selected_model = choice
                     ch.last_active = time.monotonic()
                     if standalone_target == "auto":
-                        ch.sticky_mode = None
-                        ch.sticky_high_tier = False
-                        ch.sticky_effort = "low" if standalone_eff == "low" else None
-                        if ch.name == "desktop":
-                            self._mode = "auto"
-                            self._emit_mode("auto")
                         lbl_auto = "AUTO · 轻量锁定" if ch.sticky_effort == "low" else "AUTO 智能调度"
                         self._emit_status(f"{ch_prefix}在线 · {lbl_auto}", channel=ch.name)
                         on_done(format_switch_reply("auto", ch.sticky_effort))
                         return
-                    ch.sticky_mode = standalone_target
-                    ch.sticky_effort = standalone_eff
-                    ch.sticky_high_tier = standalone_eff in ("high", "xhigh")
-                    hud_mode = "claude" if standalone_target == "sonnet" else standalone_target
-                    if ch.name == "desktop" and hud_mode in VALID_MODES:
-                        self._mode = hud_mode
-                        self._emit_mode(hud_mode)
                     lbl = get_mode_label(standalone_target)
-                    locked_probe = decide_route(
-                        "你好",
-                        mode=standalone_target,
-                        force_deep=ch.sticky_high_tier,
-                        explicit_effort=ch.sticky_effort,
-                    )
+                    locked_probe = probe_selection(ch, standalone_target, decide_route)
                     status_badge = (
                         locked_probe.tag if is_route_matching_mode(locked_probe, standalone_target) else lbl
                     ) or lbl
@@ -1047,14 +1032,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                 status_requested = intent.action == "query_status" if intent else is_model_status_query(control_text)
                 if status_requested:
                     game_active_now, game_reason_now = is_fullscreen_or_game_active()
-                    eff_now = ch.sticky_mode or self._mode
-                    sticky_eff_now = ch.sticky_effort or ("high" if ch.sticky_high_tier else None)
-                    probe = decide_route(
-                        "你好",
-                        mode=eff_now,
-                        force_deep=ch.sticky_high_tier,
-                        explicit_effort=sticky_eff_now,
-                    )
+                    eff_now = channel_mode(ch, self._mode)
+                    probe = probe_selection(ch, eff_now, decide_route)
                     en_ui = get_lang() == "en"
                     if game_active_now:
                         dom_m = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
@@ -1141,6 +1120,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     if control_text.lower() == prefix or control_text.lower().startswith(prefix + " "):
                         ch.clear_routing_context()
                         if mname == "auto":
+                            ch.selected_model = None
                             ch.sticky_mode = None
                             ch.sticky_high_tier = False
                             ch.sticky_effort = None
@@ -1160,6 +1140,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 on_done(format_switch_reply("auto"))
                             else:
                                 ch.sticky_mode = mname
+                                ch.selected_model = None
                                 ch.sticky_high_tier = False
                                 ch.sticky_effort = None
                                 on_done(format_switch_reply(mname))
@@ -1171,13 +1152,19 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if intent and intent.action in ("switch_model", "restore_auto"):
                     force_once_mode = "auto" if intent.action == "restore_auto" else intent.target_mode
                     force_once_effort = intent.effort
+                    if force_once_mode == "gemini" and not tainted_turn:
+                        _, level, choice = parse_channel_switch(switch_clauses(control_text)[0])
+                        if choice:
+                            force_once_effort = level
                     ch.clear_routing_context()
                     if force_once_mode == "auto" or intent.persistent_lock:
                         await self._apply_inner_session_ctl(ch, {
                             "action": "set_mode", "mode": force_once_mode, "effort": force_once_effort,
                         })
+                        ch.selected_model = choice
                         if not attachments and not has_attached_switch_task(user_utterance):
-                            on_done(format_switch_reply(force_once_mode, force_once_effort))
+                            probe = probe_selection(ch, force_once_mode, decide_route) if choice else None
+                            on_done(format_switch_reply(force_once_mode, force_once_effort, probe))
                             return
 
                 previous_dirs = ch.active_project_dirs
@@ -1196,7 +1183,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 guard_alerts = self._cold_turn_alerts(ch, game_active)
                 recent_handoff = ""
                 requested = force_once_mode if force_once_mode is not None else ch.sticky_mode
-                effective_mode = requested or self._mode
+                effective_mode = requested or channel_mode(ch, self._mode)
                 explicit_requested_mode = requested if requested and (
                     requested in ("claude", "sonnet", "gpt", "gemini", "orchestra") or requested.startswith("custom:")
                 ) else None
@@ -1213,12 +1200,17 @@ class SessionOrchestrator(_OrchestratorExecution):
                     and force_once_mode in (None, ch.sticky_mode)
                     and effective_effort not in ("low", "medium")
                 )
-                reuse_previous = (
+                revision = config_revision()
+                follow_up = (
                     ch.last_route is not None and not has_audio and (
                         ch.last_turn_interrupted if checkpoint is not None
                         else intent is not None and intent.action == "continue_prev"
                     )
                 )
+                reuse_previous = follow_up and (checkpoint is not None or (
+                    revision == ch.route_config_revision and
+                    (not ch.selected_model or ch.last_route.model == ch.selected_model)
+                ))
                 eff_pre_slot = (
                     "fast"
                     if (effective_mode == "auto" and ch.sticky_effort == "low" and force_once_mode is None)
@@ -1228,11 +1220,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                         else None
                     )
                 )
+                if follow_up and not reuse_previous:
+                    eff_pre_slot = ch.last_slot
                 route = reuse_route_for_quota(
                     ch.last_route, effective_mode, ch.last_slot, ch, allow_quota_shift=not (game_active or has_image),
                 ) if reuse_previous else decide_route(
                     "" if getattr(intent, "via", "") == "daily" else text, mode=effective_mode, has_attachments=bool(attachments), has_audio=has_audio,
                     force_deep=force_deep, explicit_effort=effective_effort, preclassified_slot=eff_pre_slot,
+                    selected_model=ch.selected_model if force_once_mode is None else choice,
                     session=ch, has_image=has_image, allow_quota_shift=not game_active, allow_unconfigured_audio=allow_unconfigured_audio,
                 )
                 if intent and intent.action == "route" and not reuse_previous and ch.last_route and not ch.sticky_mode:
@@ -1439,7 +1434,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                 ch.turn_count += 1
                 if active_ctl is None:
                     ch.last_route = actual_route
-                    if not reuse_previous:
+                    ch.route_config_revision = revision
+                    if not follow_up:
                         ch.last_slot = intent.slot if intent else "fast"
                     ch.recent_dialogue.append((scope_prompt, full_reply))
                     del ch.recent_dialogue[:-3]
@@ -1523,14 +1519,20 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if isinstance(diplomatic, GenerationPlan):
                     on_done(finish_generation(ch, diplomatic, full_reply))
                 else:
-                    on_done(desktop_actions.deliver(
+                    delivered = desktop_actions.deliver(
                         actions, full_reply, finalize_channel_delivery,
                         style_policy=style_policy, channel=ch.name, data_dir=self._journal_data_dir(),
                         disclosure=disclosure_line, provenance=provenance_line if ch.name == "mobile" else "",
-                    ))
+                    )
+                    if ch.name == "mobile" and hasattr(delivered, "wechat"):
+                        delivered.turn_badge = f"{mode_tag} ({elapsed:.1f}s)"
+                    on_done(delivered)
                     if actions and not actions.uncertain and not ch.last_turn_interrupted and not touched_core:
                         await asyncio.to_thread(actions.returned)
 
+            except UnavailableSelection:
+                on_done(_l("模型目录中无法唯一确定这个型号和档位，已保留原设置。请在后台查看可选型号。",
+                           "No unique matching model and effort. Current selection unchanged."))
             except desktop_actions.NoAnswer:
                 # Keep a partial response out of the transcript, style pass and session controls.
                 session_ctl.consume_pending_session_ctl(channel=ch.name)

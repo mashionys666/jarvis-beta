@@ -310,6 +310,8 @@ class _ChannelState:
         self.cash_receipt = None
         self.orchestra_handoff: list[tuple[str, str]] = []
         self.sticky_mode: str | None = None
+        self.selected_model: str | None = None
+        self.route_config_revision = None
         self.sticky_high_tier: bool = False
         self.sticky_effort: str | None = None
         self.quota_shifted: bool = False
