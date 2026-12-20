@@ -768,6 +768,87 @@ function renderAccountConnections() {
   }
 }
 
+function fallbackText(key, values) {
+  return uiT('subscription_fallback.' + key, values);
+}
+
+function renderSubscriptionFallback(vendor) {
+  const rule = CFG_STATE.subscription_fallback?.[vendor];
+  if (!rule) return '';
+  const api = CFG_STATE.builtin_providers.find(p => p.id === 'watergate_' + vendor);
+  const name = vendor === 'openai' ? 'OpenAI' : 'Gemini';
+  const t = (key, values) => esc(fallbackText(key, values));
+  const status = rule.enabled ? 'enabled' : rule.reconnect ? 'reconnect' : 'disabled';
+  const catalog = api?.catalog_models || [];
+  const rate = key => {
+    const max = key === 'monthly_usd' ? api?.monthly_cap_usd : null;
+    return `<label class="cfg-lbl">${t(key, {max})}
+      <input class="cfg-inp mono" name="${key}" type="number" required step="any" min="0.000001"
+        ${max ? 'max="' + esc(max) + '"' : ''} value="${esc(rule[key] ?? '')}"/>
+    </label>`;
+  };
+  return `<details class="cfg-setting-item cfg-fallback" id="cfgFallback_${vendor}">
+    <summary><span class="d-name">${t('title', {vendor: name})}</span>
+      <span class="tag ${rule.enabled ? 'ok' : rule.reconnect ? 'warn' : ''}">${t(status, {model:rule.accepted_model, cap:rule.monthly_usd})}</span>
+    </summary>
+    <form data-vendor="${vendor}" data-revision="${esc(rule.revision)}" onsubmit="event.preventDefault(); saveSubscriptionFallback(this, true)">
+      <div class="d-desc">${t('intro')}</div>
+      ${rule.ready ? `<label class="cfg-lbl">${t('model')}
+        <input class="cfg-inp mono" list="fbModels_${vendor}" name="accepted_model" maxlength="160" required
+          oninput="updateFallbackHint(this.form)" value="${esc(rule.accepted_model || '')}" />
+      </label>
+      <datalist id="fbModels_${vendor}">${catalog.map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist>
+      <div class="d-desc" role="status">${!catalog.length ? t('no_catalog')
+        : rule.accepted_model && !catalog.includes(rule.accepted_model) ? t('mismatch') : ''}</div>
+      <div class="cfg-fallback-rates">${['task_usd','monthly_usd','input_per_million','output_per_million'].map(rate).join('')}</div>
+      <div class="d-desc">${t('prices')}</div>
+      <label class="d-desc"><input type="checkbox" name="allow_default_effort" ${rule.allow_default_effort ? 'checked' : ''}/> ${t('effort')}</label>
+      <label class="d-desc"><input type="checkbox" name="confirm_charge" required/> ${t('consent', {vendor:name, key:api.api_key_masked})}</label>`
+      : `<span class="d-desc">${t('missing')}</span>`}
+      <div class="cfg-row">
+        ${rule.ready ? `<button class="cbtn pri" type="submit">${t('enable')}</button>`
+          : `<button type="button" class="cbtn" onclick="focusApiKeyForm('${vendor === 'openai' ? 'oai' : 'gem'}')">${t('configure')}</button>`}
+        ${rule.enabled || rule.reconnect ? `<button type="button" class="cbtn" onclick="saveSubscriptionFallback(this.form, false)">${t('disable')}</button>` : ''}
+      </div>
+    </form>
+  </details>`;
+}
+
+function updateFallbackHint(form) {
+  const model = form.elements.accepted_model.value.trim();
+  const catalog = form.elements.accepted_model.list.options;
+  form.querySelector('[role=status]').textContent = !catalog.length ? fallbackText('no_catalog')
+    : model && !Array.from(catalog).some(option => option.value === model) ? fallbackText('mismatch') : '';
+}
+
+async function saveSubscriptionFallback(form, enabled) {
+  const {vendor, revision} = form.dataset;
+  const body = {vendor, revision, enabled};
+  if (enabled) {
+    body.accepted_model = form.elements.accepted_model.value.trim();
+    for (const key of ['task_usd','monthly_usd','input_per_million','output_per_million']) {
+      body[key] = form.elements[key].valueAsNumber;
+    }
+    body.allow_default_effort = form.elements.allow_default_effort.checked;
+    body.confirm_charge = form.elements.confirm_charge.checked;
+  }
+  const buttons = form.querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  try {
+    const {ok, data} = await apiCall('/api/config/subscription-fallback', 'POST', body);
+    if (!ok || !data.settings) return showCfgToast(fallbackText(data.reason || 'failed'), false);
+    if (!CFG_STATE) return;
+    CFG_STATE.subscription_fallback[vendor] = data.settings;
+    const panel = document.getElementById('cfgFallback_' + vendor);
+    if (panel) panel.outerHTML = renderSubscriptionFallback(vendor);
+    showCfgToast(fallbackText('saved'));
+  } catch (_) {
+    showCfgToast(fallbackText('failed'), false);
+  } finally {
+    buttons.forEach(b => b.disabled = false);
+  }
+}
+
 function renderResponseStyle() {
   const current = CFG_STATE.response_style || 'adaptive';
   const choices = ['adaptive', 'concise', 'detailed'].map(style => `
@@ -1126,6 +1207,8 @@ function renderProvidersTab() {
       </div>
       ${renderResponseStyle()}
       ${renderRewriteMode()}
+      ${renderSubscriptionFallback('gemini')}
+      ${renderSubscriptionFallback('openai')}
     </div>
     <div id="cfgAccountConnections"></div>
     <div class="cfg-account-guide">

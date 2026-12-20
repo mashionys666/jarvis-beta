@@ -15,8 +15,10 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from app.desktop_actions import CURRENT, NoAnswer
+from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
 from app.tool_budget import budget_tool_output, micro_compact_messages, strip_leaked_tool_markup
 from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
+from core.failover_budget import FailoverDenied, current_budget
 from core.i18n import get_lang
 from core.triage_guard import extract_trusted_header
 
@@ -360,6 +362,12 @@ async def run_api_tool_loop(
         return await asyncio.to_thread(send, request)
 
     scope = extract_trusted_header(user_text) if tainted else user_text
+    metered = current_budget() is not None
+    if metered and allow_tools and not tools_available and get_api_tool_schemas(
+        lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=retry_round,
+    ):
+        # A previous manual API rejection must not downgrade a takeover to plain chat.
+        raise FailoverDenied("备用 API 暂不支持本轮所需工具，已暂停接管。")
     schemas = []
     allowed = set()
     responses = protocol == "openai_responses"
@@ -400,7 +408,7 @@ async def run_api_tool_loop(
             try:
                 response = await infer(request)
             except Exception as exc:
-                if round_index or not schemas or not _tools_rejected(exc):
+                if metered or round_index or not schemas or not _tools_rejected(exc):
                     raise
                 with _cache_lock:
                     if _cache_generation == gen_at_start:
@@ -458,7 +466,10 @@ async def run_api_tool_loop(
                     result = {"ok": False, "message": "这项操作当前不可用，或缺少有效信息。"}
                 else:
                     now = time.monotonic()
-                    if on_status and now - last_status_at >= 1.2:
+                    tracked = TURN_EVENT.get()
+                    if tracked:
+                        tracked(Phase.TOOL)
+                    elif on_status and now - last_status_at >= 1.2:
                         try:
                             on_status(f"正在执行 · {get_tool_display_name(name, lang)}")
                         except Exception:
@@ -471,6 +482,9 @@ async def run_api_tool_loop(
                         )
                     except (OSError, RuntimeError, ValueError):
                         result = {"ok": False, "message": "这项操作遇到本地执行错误。"}
+                    if tracked:
+                        failed = result.get("ok") is False and result.get("status") != "confirmation_required"
+                        tracked(ToolReturn.FAILED if failed else ToolReturn.RECEIVED)
                     if (name == "notify_wechat" and desktop and desktop.supervised
                             and desktop.host_result is not None and len(details) == 1):
                         return desktop.host_result

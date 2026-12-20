@@ -38,6 +38,7 @@ from core.cockpit_overview import cockpit_brand_name, public_slots_overview  # n
 from core.i18n import LOCALES_DIR, _load as _load_i18n_toml, get_lang, normalize_lang  # noqa: E402
 from core.settings import tomllib  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_vault_dir, installed_state_dir  # noqa: E402
+from core.release_integrity import installed_version  # noqa: E402
 from core.toolchain import rendering_overview  # noqa: E402
 from core.settings import get_cloud_host, get_worker_root  # noqa: E402
 from core.skill_guides import get_all_skill_guides  # noqa: E402
@@ -545,6 +546,8 @@ def build_cockpit_html(
         return html.escape(label.format(agent_name=agent_name, **values))
 
     is_en = eff_lang == "en"
+    local_version = installed_version(ROOT_DIR)
+    version_label = "v" + html.escape(local_version) if local_version else U("topbar.version_unknown")
     env_map = load_dotenv() if env_path is None else load_dotenv(env_path)
     env = env_path or ENV_FILE
     slots_overview = public_slots_overview(resolve_effective_slots_summary(config_path=config_path, env_path=env))
@@ -739,6 +742,7 @@ def build_cockpit_html(
       <span class="pulse-dot"></span>
       <span class="brand-title" id="brandTitle">{brand_name}</span>
       <span class="brand-console-tag" data-ui="topbar.console_tag">{U('topbar.console_tag')}</span>
+      <button type="button" id="installedVersion" class="brand-version mono" data-version="{html.escape(local_version)}" onclick="showUpdate()">{version_label}</button>
     </div>
     <div class="kpi-strip">
       <button type="button" class="kpi-pill" id="brainPill" onclick="openDrawer('brain')">

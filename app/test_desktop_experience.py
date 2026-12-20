@@ -83,6 +83,46 @@ class ComposerTests(unittest.TestCase):
         hud.trigger_reset()
         self.assertIsNone(hud._last_draft)
 
+    def test_draft_can_rearm_expired_handshake_without_transmitting_input(self):
+        hud = self.hud
+        hud._brain_lit = True
+        launch = hud.orchestrator.prewarm_desktop
+        launch.reset_mock()
+        self.entry.insert("1.0", "private draft")
+        hud.root.update()
+        self.entry.insert("end", " still editing")
+        image = self.folder / "unused.png"
+        image.touch()
+        hud._add_attachment(image)
+        hud.root.update()
+        launch.assert_called_once_with()
+        hud._last_draft_prime -= 91
+        self.entry.delete("1.0", "end")
+        hud.root.update()
+        launch.assert_called_once_with()
+        launch.reset_mock()
+        self.entry.insert("1.0", "next draft")
+        hud.root.update()
+        launch.assert_called_once_with()
+        hud.orchestrator.submit.assert_not_called()
+
+    def test_attachment_only_handshake_skips_projects_and_inactive_desktop(self):
+        hud = self.hud
+        hud._brain_lit = True
+        launch = hud.orchestrator.prewarm_desktop
+        launch.reset_mock()
+        file = self.folder / "placeholder.pdf"
+        file.touch()
+        hud._add_attachment(file, project_dir=self.folder)
+        hud._remove_attachment(file)
+        for state in ({"_busy": True}, {"_brain_lit": False}, {"_visible": False}):
+            with patch.multiple(hud, **state):
+                hud._prepare_draft()
+        launch.assert_not_called()
+        hud._add_attachment(file)
+        launch.assert_called_once_with()
+        hud.orchestrator.submit.assert_not_called()
+
     def test_long_paste_keeps_input_usable_and_does_not_send(self):
         text = "test" * 3000 + "\nend"
         self.entry.insert("1.0", text)

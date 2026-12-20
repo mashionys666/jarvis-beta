@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from uuid import uuid4
 
 from app.style.clarity_check import asks_for_identifiers, prose_only
@@ -49,7 +46,6 @@ _ACTION = re.compile(
     r"(?:please\s+)?(?:add|cancel|pause|resume|open|close|delete|set|schedule|remind|"
     r"record|send|defer|restart)\b|(?:every day|every week|on weekdays)\b)", re.IGNORECASE,
 )
-_STUDY = re.compile(r"自学|学习|伴学|学英语|案例|长难句|\b(?:study|lesson|learn)\b", re.IGNORECASE)
 _OPT_OUT = re.compile(r"(?:关闭小提示|不再提示|别提示|(?:disable|turn off) (?:the )?hints)[。.!！]?", re.IGNORECASE)
 _QUESTION = re.compile(r"[?？]|\b(?:what|why|how|which|who|when|where|can|could|is|are)\b|吗|如何|怎么|哪些|多少", re.IGNORECASE)
 _BUTLER_CHANNELS = frozenset({"desktop", "mobile", "scheduled"})
@@ -101,9 +97,7 @@ _DIRECTIVE = {
                  "State the outcome plainly, then the affected scope, the remedy, and its cost."),
 }
 
-_WEEK = 7 * 24 * 3600
-
-_TEACH_ZH = """【本轮讲解】先给直观解释，再用原因或例子讲透。按信息顺序组织，有操作顺序才分步。
+_TEACH_ZH = """【本轮讲解】优先遵守对方要求的篇幅和形式。按需要选用解释、例子或图示。
 有助理解或被要求画图时，使用以下任一三反引号围栏块，首行是类型名，限 6–12 行。电路使用符号块，正文不要画 ASCII 连线。
 - ```circuit：title: 标题，subtitle: 副标题（可选），loop: +5V -> R1(330Ω 限流电阻) -> LED1(发光二极管) -> GND，可选 branch: 另一条链，notes: 后接 - 要点。
 - ```flowchart：title: 标题，A[起点] -> B[操作] -> C[结果]（或逐行编号），notes: 后接 - 要点。
@@ -124,12 +118,20 @@ class TurnStylePolicy:
     max_output_tokens: int
     prompt_directive: str
     allow_visual_aid: bool
-    hint_candidate: str = ""
     shape: str = "question"
     user_text: str = ""
     reply_scope: str = ""
     reply_turn: int = 0
     may_rewrite: bool = True
+    adaptive_dialogue: bool = False
+
+    def directive_for(self, dialogue_family: str) -> str:
+        # The generic suffix can turn a conversational remark into a request
+        # for advice. Never drop a follow-up's evidence or explicit structure.
+        if dialogue_family and self.adaptive_dialogue and self.shape in ("question", "chat"):
+            if self.prompt_directive in _DIRECTIVE[self.shape]:
+                return ""
+        return self.prompt_directive
 
 
 def _instance_path(data_dir: Path | None) -> Path:
@@ -228,7 +230,6 @@ def resolve_turn_style_policy(
         turn = session.turn_count + 1
         followup = _followup_context(text, channel=channel, session=session, scope=scope,
                                      data_dir=data_dir, english=english)
-    hint = ""
     if setup:
         kind, lines, tokens, visual = "guided_setup", None, 1400, False
         if shape == "teach":
@@ -241,8 +242,6 @@ def resolve_turn_style_policy(
         directive = _TEACH_EN if english else _TEACH_ZH
         if preference == "concise" and not background_plan:
             directive += ("\nKeep the prose to 16 short lines." if english else "\n正文至多 16 行短句，围栏块另计。")
-        if not background_plan:
-            hint = "study_plan" if _STUDY.search(text) else "visual_aid"
     else:
         directive = _DIRECTIVE[shape][english]
         if background_plan or (shape == "question" and preference == "detailed" and _QUESTION.search(text)):
@@ -253,68 +252,25 @@ def resolve_turn_style_policy(
             kind, lines, tokens, visual = "brief_action", (4 if channel == "mobile" else 5), 900, False
     if followup:
         directive = f"{directive}\n\n{followup}"
-    return TurnStylePolicy(kind, lines, tokens, directive, visual, hint, shape, supplied_text, scope, turn, may_rewrite)
-
-
-class HintEngine:
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._used = False
-
-    def maybe_consume(
-        self, policy: TurnStylePolicy | None = None, *, data_dir: Path | None = None,
-        user_text: str = "", has_visual: bool = False, has_active_study_plan: bool | None = None,
-        now: float | None = None, allow_test: bool = False,
-    ) -> str:
-        if os.environ.get("JARVIS_TEST_MODE") == "1" and not allow_test:
-            return ""
-        opt_out = bool(_OPT_OUT.fullmatch(user_text.strip()))
-        topic = policy.hint_candidate if policy is not None else ""
-        if not opt_out and (topic not in {"study_plan", "visual_aid"} or (topic == "visual_aid" and has_visual)):
-            return ""
-        base = _instance_path(data_dir)
-        if not opt_out and topic == "study_plan" and has_active_study_plan is None:
-            from core.cron_plans import list_plans
-            try:
-                has_active_study_plan = any(p.get("enabled") and p.get("mode") == "agent_prompt" for p in list_plans(base))
-            except (OSError, ValueError):
-                return ""
-        if not opt_out and topic == "study_plan" and has_active_study_plan:
-            return ""
-        stamp = time.time() if now is None else now
-        try:
-            path = require_plain_path(base / "memory" / ".style_hints.json")
-            with self._lock:
-                if self._used and not opt_out:
-                    return ""
-                with file_lock(require_plain_path(path.with_suffix(".lock"))):
-                    state = read_json(path, {})
-                    state = state if isinstance(state, dict) else {}
-                    if opt_out:
-                        state["opt_out"] = True
-                        write_json(path, state)
-                        return ""
-                    last = state.get(topic)
-                    if state.get("opt_out") or (isinstance(last, (int, float)) and stamp - last < _WEEK):
-                        return ""
-                    state[topic] = stamp
-                    write_json(path, state)
-                    self._used = True
-        except (OSError, ValueError):
-            return ""
-        if get_lang(base) == "en":
-            return ("💡 Say “Teach me one hardware example every day at 8 a.m.” to schedule a lesson."
-                    if topic == "study_plan" else "💡 Say “Add a diagram” for a schematic or comparison card.")
-        return ("💡 小提示：可以说『每天早上8点给我讲一个硬件案例』设为自动伴学计划"
-                if topic == "study_plan" else "💡 小提示：需要配套电路图或对比速查卡时，直接说『配张图』即可")
-
-
-_HINTS = HintEngine()
+    adaptive = (not english and not background_plan and channel in ("desktop", "mobile")
+                and preference == "adaptive" and not setup)
+    return TurnStylePolicy(kind, lines, tokens, directive, visual, shape, supplied_text, scope, turn,
+                           may_rewrite, adaptive)
 
 
 def is_hint_opt_out(user_text: str) -> bool:
     return bool(_OPT_OUT.fullmatch(user_text.strip()))
 
 
-def maybe_consume_hint(policy: TurnStylePolicy | None = None, **options) -> str:
-    return _HINTS.maybe_consume(policy, **options)
+def save_hint_opt_out(data_dir: Path | None = None) -> bool:
+    """Keep the explicit opt-out for clients restored to an earlier version."""
+    try:
+        path = require_plain_path(_instance_path(data_dir) / "memory" / ".style_hints.json")
+        with file_lock(require_plain_path(path.with_suffix(".lock"))):
+            state = read_json(path, {})
+            if not isinstance(state, dict):
+                return False
+            write_json(path, {**state, "opt_out": True})
+        return True
+    except (OSError, ValueError):
+        return False

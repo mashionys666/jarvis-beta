@@ -66,7 +66,7 @@ from app.http_providers import (  # noqa: E402
     should_use_proxy as should_use_proxy,
     test_provider_connectivity as test_provider_connectivity,
 )
-from app import model_sync  # noqa: E402
+from app import model_sync, subscription_settings  # noqa: E402
 from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, _version_key, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
@@ -429,6 +429,7 @@ def _default_config_dict() -> dict[str, Any]:
         "active_preset": "system_default",
         "response_style": "adaptive",
         "builtin_overrides": {},
+        "subscription_fallback": {},
         "custom_providers": [],
         "routing_slots": {},
     }
@@ -596,6 +597,7 @@ def get_brain_config(config_path: Path | None = None) -> dict[str, Any]:
                 for item in raw_list
                 if isinstance(item, Mapping)
             ]
+        cfg["subscription_fallback"] = subscription_settings.normalize(raw.get("subscription_fallback"))
         cfg["routing_slots"] = _sanitize_routing_slots(raw.get("routing_slots"), accept_style=False)
         _apply_preset_policy(cfg["routing_slots"], cfg["active_preset"])
         cfg["response_style"] = _response_style(raw.get("response_style"))
@@ -615,9 +617,7 @@ def save_brain_config(cfg: Mapping[str, Any], *, config_path: Path | None = None
     payload["version"] = 1
     payload["updated_at"] = round(time.time(), 3)
     payload["active_preset"] = str(cfg.get("active_preset") or "custom")
-    payload["builtin_overrides"] = (
-        dict(cfg["builtin_overrides"]) if isinstance(cfg.get("builtin_overrides"), Mapping) else {}
-    )
+    payload["builtin_overrides"] = dict(cfg["builtin_overrides"]) if isinstance(cfg.get("builtin_overrides"), Mapping) else {}
     raw_list = cfg.get("custom_providers")
     if isinstance(raw_list, list):
         payload["custom_providers"] = [
@@ -635,8 +635,10 @@ def save_brain_config(cfg: Mapping[str, Any], *, config_path: Path | None = None
             payload["updated_at"] = round(time.time(), 3)
             payload["response_style"] = style_update
         else:
-            value = cfg["response_style"] if "response_style" in cfg else get_brain_config(target)["response_style"]
-            payload["response_style"] = _response_style(value)
+            existing = get_brain_config(target)
+            policies = cfg.get("subscription_fallback", existing.get("subscription_fallback"))
+            payload["subscription_fallback"] = subscription_settings.normalize(policies)
+            payload["response_style"] = _response_style(cfg.get("response_style", existing["response_style"]))
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -992,7 +994,9 @@ def _connected_slots(connected, config_path, env_path):
     if not connected:
         return {}
     if "agy" in connected and "codex" in connected:
-        return build_routing_preset("default_dual_oauth", config_path=config_path, env_path=env_path)
+        slots = build_routing_preset("default_dual_oauth", config_path=config_path, env_path=env_path)
+        slots["fallback"]["fallback_1"] = None
+        return slots
     codex_models = connected.get("codex", {}).get("models", [])
     tiers = _derive_tiers(connected.get("agy", {}).get("models", []), codex_models)
     # Prefer models in the user's live catalog over a hard-coded major-version list.
@@ -1032,12 +1036,14 @@ def _connected_slots(connected, config_path, env_path):
         if slot == "fallback":
             targets.sort(key=lambda target: target["provider_id"] != "domestic")
         if targets:
+            targets = [targets[0], *(t for t in targets[1:] if not t["provider_id"].startswith("watergate_"))]
             slots[slot] = dict(zip(("primary", "fallback_1", "fallback_2"), [*targets, None, None]))
     return slots
 
 
 def build_connected_default_slots(*, config_path: Path | None = None, env_path: Path = ENV_FILE) -> dict:
-    connected = _load_connected_catalog(config_path, env_path)
+    cfg = get_brain_config(config_path)
+    connected = subscription_settings.auto_catalog(cfg, *_provider_catalog(cfg, read_dotenv_map(env_path)))
     return _connected_slots(connected, config_path, env_path)
 
 
@@ -1051,7 +1057,7 @@ def resolve_auto_default_slots(*, config_path: Path | None = None, env_path: Pat
         env_map = os.environ
     else:
         env_map = read_dotenv_map(env_path)
-    connected = _connected_catalog(*_provider_catalog(cfg, env_map))
+    connected = subscription_settings.auto_catalog(cfg, *_provider_catalog(cfg, env_map))
     if "agy" in connected and "codex" in connected:
         return None
     return _connected_slots(connected, config_path, env_path or ENV_FILE)
@@ -1156,7 +1162,7 @@ def resolve_effective_slots_summary(
 def _slots_summary(cfg, builtin, customs, config_path, env_path):
     saved_slots = cfg.get("routing_slots") or {}
     connected = _connected_catalog(builtin, customs)
-    default_preview = _connected_slots(connected, config_path, env_path)
+    default_preview = _connected_slots(subscription_settings.auto_catalog(cfg, builtin, customs), config_path, env_path)
 
     custom_map: dict[str, Mapping[str, Any]] = {}
     custom_aliases: list[dict[str, str]] = []
@@ -1426,6 +1432,7 @@ def get_masked_cockpit_state(
         "active_preset": cfg.get("active_preset") or "system_default",
         "has_custom_routing": bool(saved_slots),
         "response_style": cfg["response_style"],
+        "subscription_fallback": subscription_settings.masked(cfg, env_map),
         "slot_definitions": list(BRAIN_SLOT_DEFINITIONS),
         "routing_slots": saved_slots,
         "effective_slots": effective_slots,

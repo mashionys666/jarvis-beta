@@ -21,7 +21,7 @@ from unittest import mock
 from app import brain_config, plan_scheduler
 from app.api_tool_loop import run_api_tool_loop
 from app.style.delivery import finalize_channel_delivery
-from app.style.policy import HintEngine, resolve_turn_style_policy
+from app.style.policy import is_hint_opt_out, resolve_turn_style_policy, save_hint_opt_out
 from core import proc as jarvis_proc
 from core import cron_plans
 from core.bg_tasks import drain_bg_notifications
@@ -200,16 +200,27 @@ class StyleTests(LocalCase):
         self.assertEqual(first.encode("utf-8"), second.encode("utf-8"))
         self.assertIn(teaching.prompt_directive, dynamic)
 
-    def test_hint_is_one_per_session_cools_down_and_persists_opt_out(self) -> None:
-        policy = resolve_turn_style_policy("为什么二极管会导通？", data_dir=self.base)
-        engine = HintEngine()
-        self.assertEqual(engine.maybe_consume(policy, data_dir=self.base, now=100), "")
-        self.assertIn("配张图", engine.maybe_consume(policy, data_dir=self.base, now=100, allow_test=True))
-        self.assertFalse(engine.maybe_consume(policy, data_dir=self.base, now=700_000, allow_test=True))
-        self.assertFalse(HintEngine().maybe_consume(policy, data_dir=self.base, now=200, allow_test=True))
-        self.assertTrue(HintEngine().maybe_consume(policy, data_dir=self.base, now=700_000, allow_test=True))
-        engine.maybe_consume(data_dir=self.base, user_text="关闭小提示", allow_test=True)
-        self.assertFalse(HintEngine().maybe_consume(policy, data_dir=self.base, now=1_400_000, allow_test=True))
+    def test_production_delivery_does_not_advertise_features_in_an_answer(self) -> None:
+        for channel, question in (("desktop", "一句话讲讲印刷里的出血是什么。"),
+                                  ("mobile", "学习谱曲，能讲讲什么是弱起吗？")):
+            policy = resolve_turn_style_policy(question, channel=channel, data_dir=self.base)
+            self.assertTrue(policy.allow_visual_aid)
+            body = "这是完整解释。"
+            # The retired tip injector was silent in test mode. Exercise delivery without that guard.
+            with mock.patch.dict(os.environ, JARVIS_TEST_MODE="0"):
+                reply = finalize_channel_delivery(body, channel=channel, data_dir=self.base, style_policy=policy)
+            self.assertEqual(str(reply), body)
+            self.assertEqual(getattr(reply, "raw_markdown", body), body)
+            self.assertFalse((self.base / "memory/.style_hints.json").exists())
+
+    def test_tip_opt_out_is_still_saved_for_rollback_without_erasing_state(self) -> None:
+        self.assertTrue(is_hint_opt_out("关闭小提示"))
+        self.assertFalse(is_hint_opt_out("帮我解释一下关闭小提示这个选项"))
+        path = self.base / "memory/.style_hints.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"visual_aid": 100}', encoding="utf-8")
+        self.assertTrue(save_hint_opt_out(self.base))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"visual_aid": 100, "opt_out": True})
 
 
 class RenderTests(LocalCase):

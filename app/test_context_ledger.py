@@ -233,6 +233,43 @@ class TestContextLedgerCore(unittest.TestCase):
             finally:
                 ledger.close()
 
+    def test_four_fresh_turns_keep_the_prior_day_within_scope_and_budget(self) -> None:
+        from datetime import datetime
+
+        db = ContextLedger(Path(self.enterContext(tempfile.TemporaryDirectory())) / "day.db")
+        self.addCleanup(db.close)
+        earlier = time.time() - 36 * 3600
+        for channel in ("desktop", "mobile"):
+            db.mark_channel_reset("desktop")
+            db.append_turn(origin="local", channel=channel, engine="agy", model="A",
+                           user_text="prior-day limit 630", assistant_text="noted", ts=earlier)
+            for i in range(4):
+                db.append_turn(origin="local", channel="desktop", engine="codex", model="B",
+                               user_text=f"change {i}", assistant_text="draft only")
+            seed, _ = db.session_handoff("desktop", "gemini", None)
+            self.assertEqual("630" in seed, channel == "desktop")
+            self.assertEqual(datetime.fromtimestamp(earlier).strftime("%Y-%m-%d") in seed, channel == "desktop")
+            self.assertEqual(seed.count("draft only"), 4)
+            self.assertNotIn("630", db.build_seed_context("desktop", max_recent_tokens=1, resume_adjacent=True)[0])
+            self.assertNotIn("630", db.build_seed_context("desktop", max_turns=4, resume_adjacent=True)[0])
+            self.assertNotIn("630", db.build_seed_context("desktop", channel_only=True, resume_adjacent=True)[0])
+            self.assertNotIn("draft only", db.build_seed_context("mobile", channel_only=True)[0])
+            for i in range(10):
+                db.append_turn(origin="local", channel="desktop", engine="agy", model="A",
+                               user_text=f"more changes {i}", assistant_text="still a draft")
+            plain, cost = db.build_seed_context("desktop")
+            self.assertNotIn("630", plain)
+            self.assertEqual(db.build_seed_context("desktop", max_recent_tokens=cost, resume_adjacent=True)[0], plain)
+            longer, _ = db.build_seed_context("desktop", resume_adjacent=True)
+            self.assertEqual("630" in longer, channel == "desktop")
+            db.mark_channel_reset("desktop")
+            self.assertEqual(db.build_seed_context("desktop", resume_adjacent=True), ("", 0))
+
+        for hours in (72, 9, 8, 7, 6):
+            db.append_turn(origin="local", channel="desktop", engine="agy", model="A",
+                           user_text=f"old-{hours}", assistant_text="noted", ts=time.time() - hours * 3600)
+        self.assertNotIn("old-72", db.session_handoff("desktop", "gemini", None)[0])
+
     def test_auto_isolates_default_ledger_in_test_runtime(self) -> None:
         from app.context_ledger import DEFAULT_LEDGER_PATH
 
@@ -259,6 +296,12 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
                 if "--conversation" in cmd:
                     conv_arg = cmd[cmd.index("--conversation") + 1]
                 asked.append((conv_arg, stdin_bytes.decode("utf-8", errors="replace")))
+                if len(asked) in (1, 6):
+                    # The desktop reply lands while the phone is still generating.
+                    orch._ensure_ledger().append_turn(
+                        origin="local", channel="desktop", engine="codex", model="B",
+                        user_text=f"ConcurrentEdit{len(asked)}", assistant_text="new constraint",
+                    )
                 return 0, json.dumps({"response": "收到Sir", "conversation_id": "persisted-conv-99"}), ""
 
             with (
@@ -267,6 +310,12 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
                 mock.patch.object(backends, "run_memory_guard", return_value={"alerts": []}),
                 mock.patch.object(backends, "_find_agy_exe", return_value="agy.exe"),
                 mock.patch.object(backends, "run_agy_async", side_effect=_fake_run_agy),
+                # Mobile has its own AUTO preference. Supply a CLI-only catalog so
+                # a local login or API key cannot decide whether this test runs.
+                mock.patch("app.router.resolve_auto_default_slots", return_value={
+                    slot: {"primary": {"provider_id": "agy", "model": "Gemini Fixture (Medium)"}}
+                    for slot in ("fast", "research", "research_deep", "workload", "apex")
+                }),
                 mock.patch.object(backends, "_find_codex_cmd", return_value=None),
                 mock.patch("app.runners.compute_scope_skill_index_hash", return_value="fixture-skill-index"),
                 mock.patch.object(backends, "append_blackbox", lambda *a, **k: None),
@@ -290,6 +339,9 @@ class TestOrchestratorSessionLifecycle(unittest.TestCase):
                     self.assertIsNone(asked[0][0])
                     for i in range(1, 12):
                         self.assertEqual(asked[i][0], "persisted-conv-99")
+                    for i in (1, 6):
+                        self.assertIn(f"ConcurrentEdit{i}", asked[i][1])
+                        self.assertNotIn(f"ConcurrentEdit{i}", asked[i + 1][1])
 
                     # Now park channel due to idle timeout -> is_alive becomes False, YET SQLite pointer remains!
                     ch = orch._channels["mobile"]

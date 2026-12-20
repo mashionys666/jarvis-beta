@@ -156,6 +156,18 @@ class LayoutTests(unittest.TestCase):
         self.key = Ed25519PrivateKey.generate()
         self.key_hex = self.key.public_key().public_bytes_raw().hex()
 
+    def test_displayed_version_reads_signed_local_metadata_without_inventory_walk(self):
+        def label():
+            with patch.object(release, "_inventory", side_effect=AssertionError("unexpected scan")):
+                return release.installed_version(self.root, pubkey_hex=self.key_hex)
+        self.assertEqual(label(), "")
+        release.sign_release_manifest(self.root, version="v2.3.4", private_key_bytes=self.key.private_bytes_raw())
+        self.assertEqual(label(), "2.3.4")
+        manifest = self.root / release.MANIFEST_FILENAME
+        manifest.write_bytes(manifest.read_bytes().replace(b"2.3.4", b"9.9.9"))
+        self.assertEqual(label(), "")
+        self.assertEqual(release.verify_release_manifest(self.root, pubkey_hex=self.key_hex)["status"], "invalid_signature")
+
     def test_strict_signed_export_has_only_expected_visible_files(self):
         target = self.root / "public"
         stdout = io.StringIO()

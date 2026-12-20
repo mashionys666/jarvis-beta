@@ -10,14 +10,24 @@ from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
 
+from app.subscription_signals import FailureSignal, protocol_rejection
+from app.turn_feedback import FINAL_FRAME, TURN_EVENT, observe_event
+
 
 def work_possible(kind, frame):
     """Only a handshake or clean rejection can precede a safe resubmission."""
-    if kind not in ("init", "result", None) or not isinstance(frame, dict):
+    if not isinstance(frame, dict) or any(frame.get(key) for key in (
+        "tool_calls", "tool_call", "function_call", "tool_info", "tool_name", "subagent_info",
+        "response", "text_delta", "item",
+    )):
+        return True
+    if kind == "step_update" and frame.get("step_type") == "user_input":
+        return False
+    if kind not in ("init", "result", None):
         return True
     if kind is None and "status" not in frame and "response" not in frame:
         return True
-    return any(frame.get(key) for key in ("tool_calls", "tool_call", "function_call", "step_type", "response"))
+    return bool(frame.get("step_type"))
 
 
 def routing_frame(kind, frame):
@@ -205,12 +215,15 @@ class CliResult:
         self.failed = False
         self.terminal = False
         self.work_seen = False
+        self.rejection: FailureSignal | None = None
+        self._codex_error: FailureSignal | None = None
         self.routing_only = provider in {"agy", "codex"}
         self.error = ""
         self._line = bytearray()
         self._plain: list[str] = []
         self._structured = False
         self.first_frame_at = None
+        self.terminal_at = None
         self.command_count = self.command_failures = 0
 
     @property
@@ -236,9 +249,14 @@ class CliResult:
 
     def _accept(self, line: bytes) -> None:
         text = line.decode("utf-8", errors="replace").rstrip("\r")
+        if text.strip() and self.rejection is not None:
+            # Output after a rejection makes the event sequence ambiguous.
+            self.rejection = None
+            self.work_seen = True
         if not text.lstrip().startswith(("{", "[")):
             if text.strip():
                 self.routing_only = False
+                self.work_seen = True
             if not self._structured:
                 self._plain.append(text)
             return
@@ -262,9 +280,25 @@ class CliResult:
             return
         if self.first_frame_at is None:
             self.first_frame_at = time.monotonic()
+        if not self.terminal:
+            with suppress(Exception):
+                observe_event(self.provider, event)
         if self.provider == "codex":
             kind = event.get("type")
             item = event.get("item")
+            self.work_seen |= (
+                kind not in ("thread.started", "turn.started", "error", "turn.failed")
+                or any(event.get(k) for k in ("item", "tool_calls", "tool_call", "function_call", "response", "text_delta"))
+                or self.terminal
+            )
+            if kind in ("turn.failed", "error") and not self.work_seen:
+                signal = protocol_rejection("codex", event)
+                if not signal or (self._codex_error and self._codex_error.kind != signal.kind):
+                    self.work_seen = True
+                elif kind == "turn.failed":
+                    self.rejection = signal
+                else:
+                    self._codex_error = signal
             safe = (kind in ("thread.started", "turn.started", "turn.completed") and item is None
                     or kind in ("item.started", "item.completed") and isinstance(item, dict)
                     and item.get("type") in ("reasoning", "agent_message"))
@@ -278,6 +312,7 @@ class CliResult:
             frame = data if isinstance(data, dict) else event
             conv = frame.get("conversation_id") or frame.get("session_id")
             if isinstance(conv, str) and conv and conv != self.conversation_id:
+                self.work_seen |= bool(self.conversation_id)
                 self.conversation_id = conv
                 if self._on_conversation:
                     self._on_conversation(conv)
@@ -286,7 +321,12 @@ class CliResult:
                 # Nested and top-level fields both participate in the preview gate.
                 merged = {**event, **frame}
                 preview.agy_frame(kind, merged, self.routing_only and routing_frame(kind, merged))
-            self.work_seen |= work_possible(kind, event) or work_possible(kind, frame)
+            self.work_seen |= self.terminal or work_possible(kind, frame) or (
+                frame is not event and (
+                    any(event[k] != frame[k] for k in frame.keys() & event.keys())
+                    or work_possible(kind, {**frame, **event})
+                )
+            )
             if kind == "step_update" and frame.get("step_type") == "agent_response":
                 delta = frame.get("text_delta")
                 if isinstance(delta, str):
@@ -296,17 +336,25 @@ class CliResult:
                 self.failed |= frame.get("status") not in (None, "OK", "SUCCESS") or event.get("is_error") is True
                 if self.failed:
                     self.error = str(frame.get("error") or "")
+                    if not self.work_seen and frame.get("status") in ("ERROR", "FAILED"):
+                        self.rejection = protocol_rejection("agy", frame)
                 result = frame.get("response", event.get("result"))
                 if isinstance(result, str):
                     self.answer = result
         elif event.get("type") == "turn.completed":
+            if not self.terminal:
+                self.terminal_at = time.monotonic()
+                if (notify := TURN_EVENT.get()) and self.answer.strip() and not self.failed:
+                    with suppress(Exception):
+                        notify(FINAL_FRAME)
             self.terminal = True
         elif event.get("type") == "item.completed":
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "command_execution":
                 self.command_count += 1
                 self.command_failures += int(item.get("status") == "failed" or item.get("exit_code") not in (0, None))
-            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            if (isinstance(item, dict) and item.get("type") == "agent_message"
+                    and item.get("phase") in (None, "final_answer") and isinstance(item.get("text"), str)):
                 self.answer = item["text"]
         elif event.get("type") in ("turn.failed", "error"):
             self.failed = True

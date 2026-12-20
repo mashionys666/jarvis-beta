@@ -92,6 +92,7 @@ if sys.platform == "win32":
 
     _ERROR_PIPE_CONNECTED = 535
     _ERROR_PIPE_BUSY = 231
+    _ERROR_FILE_NOT_FOUND = 2
     _ERROR_ACCESS_DENIED = 5
     _ERROR_BROKEN_PIPE = 109
 
@@ -721,6 +722,7 @@ class IpcBusClient:
             if sys.platform != "win32":
                 raise IpcBusError("Named pipe client requires Windows")
             deadline = time.monotonic() + timeout
+            missing_retries = 2
             h_pipe = None
             while True:
                 cand = _k32.CreateFileW(
@@ -738,6 +740,12 @@ class IpcBusClient:
                 err = ctypes.get_last_error()
                 if err == _ERROR_ACCESS_DENIED:
                     raise IpcAuthError("IPC_AUTH_DENIED: kernel DACL rejected pipe open")
+                # A fast WAKE can finish before the next pipe instance exists.
+                # Retry only opening the handle, never a submitted command.
+                if err == _ERROR_FILE_NOT_FOUND and missing_retries and time.monotonic() + .012 < deadline:
+                    missing_retries -= 1
+                    time.sleep(.012)
+                    continue
                 if err == _ERROR_PIPE_BUSY and time.monotonic() < deadline:
                     wait_ms = max(50, int((deadline - time.monotonic()) * 1000))
                     _k32.WaitNamedPipeW(self.pipe_name, min(wait_ms, 500))

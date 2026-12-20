@@ -117,6 +117,15 @@
     letter-spacing: 0.5px; white-space: nowrap;
   }
 
+  .brand-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand-version {
+    flex: none; max-width: 32vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12px; line-height: 1.5; padding: 4px 9px; border-radius: 20px; cursor: pointer;
+    border: 1px solid rgba(var(--pri-rgb), .26); color: var(--pri); background: rgba(var(--pri-rgb), .07);
+  }
+  .brand-version:hover, .brand-version:focus-visible {
+    background: rgba(var(--pri-rgb), .16); border-color: var(--pri);
+  }
   .kpi-strip {
     display: flex; align-items: center; gap: 9px; flex-wrap: nowrap;
     min-width: 0; overflow-x: auto; padding: 5px 4px;

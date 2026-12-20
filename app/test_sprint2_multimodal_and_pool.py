@@ -488,6 +488,9 @@ class WarmAgyPoolTests(unittest.IsolatedAsyncioTestCase):
         process._frame({"event": "init", "conversation_id": "pending"})
         self.assertEqual(await asyncio.wait_for(turn, 2), "ok")
         await task
+        self.assertEqual(self.runner.last_timing["warm"], 1)
+        self.assertGreater(self.runner.last_timing["prime_wait_ms"], 0)
+        self.assertEqual(self.runner.last_timing["init_ms"], 0)
         self.proc.assert_awaited_once()
 
     async def test_prewarming_preserves_first_turn_model_memory_and_handoff(self):
@@ -568,6 +571,19 @@ class WarmAgyPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(unused.payloads)
         self.assertIsNotNone(unused.returncode)
         self.assertFalse(pool._parked_conversations)
+
+    async def test_warm_stream_keeps_fast_progress_events_on_the_owning_turn(self):
+        from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
+        frames = [{"event": "step_update", "step_update": {"step_type": "tool", "state": state}}
+                  for state in ("ACTIVE", "DONE") * 3]
+        self.proc.return_value = _FakeAgyProcess("hot", [frames + [_agy_result("hot", "done")]])
+        events = []
+        token = TURN_EVENT.set(events.append)
+        try:
+            self.assertEqual(await self._ask("check"), "done")
+        finally:
+            TURN_EVENT.reset(token)
+        self.assertEqual(events, [Phase.TOOL, ToolReturn.RECEIVED] * 3)
 
     async def test_one_process_cold_then_continuation(self):
         thinking = {"event": "step_update", "step_update": {"step_type": "thinking", "text_delta": "private"}}

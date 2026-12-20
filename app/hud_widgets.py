@@ -686,6 +686,18 @@ class _HudChatWidgets(ChatScrolling):
         if self.input_text.edit_modified():
             self.input_text.edit_modified(False)
             self._schedule_input_height()
+            if not self._placeholder_active and self.input_text.compare("end-1c", ">", "1.0"):
+                self._prepare_draft()
+
+    def _prepare_draft(self) -> None:
+        """Re-arm an expired startup handshake on actual input. Never pass a draft."""
+        if not (self._visible and self._brain_lit) or self._busy:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_draft_prime", -math.inf) < 90 or any(self._attachments.values()):
+            return
+        self._last_draft_prime = now
+        self.orchestrator.prewarm_desktop()
 
     def _schedule_input_height(self):
         # Text modifications and resize notifications often arrive in the same Tk turn.
@@ -722,10 +734,8 @@ class _HudChatWidgets(ChatScrolling):
             self._slow_hint_shown = True
             self._status_text = text
             self._draw_status_badge()
-            if self._reply_stream.preview is not None:
-                return
-            if not self._bubbles or self._bubbles[-1].role != "thinking" or self._bubbles[-1].text != text:
-                self._add_bubble("thinking", text, "")
+            if self._reply_stream.preview is None:
+                self._reply_stream.pending_hint = text
 
     def _show_bg_notifications(self) -> bool:
         if not self._visible or self._busy:
@@ -929,13 +939,15 @@ class _HudChatWidgets(ChatScrolling):
             self._bind_history_keys(c)
         previous = self._chat_rows
         layout = cw, self._ui_lang, t.copy()
-        live = getattr(getattr(self, "_reply_stream", None), "preview", None)
+        stream = getattr(self, "_reply_stream", None)
+        live = getattr(stream, "preview", None)
+        transient = live or getattr(stream, "hint", None)
         bubbles = self._bubbles
-        if live is not None:
+        if transient is not None:
             bubbles = [b for b in bubbles if b.role != "thinking"]
-            question = self._reply_stream.question
-            index = next((i + 1 for i, b in enumerate(bubbles) if b is question), len(bubbles))
-            bubbles.insert(index, live)
+            index = next((i + 1 for i, b in enumerate(bubbles) if b is stream.question), None)
+            if index is not None:
+                bubbles.insert(index, transient)
         snapshots = {id(b): (layout, "live" if b is live else b.layout_key()) for b in bubbles}
         anchor = reading_anchor(previous, snapshots, old_top)
         kept = {}

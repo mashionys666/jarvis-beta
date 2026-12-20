@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.cli_stream import CliResult, drain_cli_process
+from app.subscription_signals import FailureSignal, SubscriptionRejected, reject_before_work
 from core import proc as jarvis_proc
 from core.agy_quota import is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
@@ -81,7 +82,7 @@ AGY_AUTH_FAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
-AGY_REAUTH_HINT = "本机 agy 登录已过期，请在终端执行 agy（或会话内输入 /login）重新授权；已自动熔断切换至 API/DeepSeek 通道。"
+AGY_REAUTH_HINT = "Antigravity 需要重新登录。请打开 agy 或在会话中输入 /login 重新授权。"
 
 COMMON_LOCAL_PROXY_PORTS: tuple[int, ...] = (7890, 7897, 7891, 10809, 10808, 2080)
 DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1"
@@ -93,6 +94,10 @@ class GameGuardActiveError(RuntimeError):
 
 class AgyAuthCircuitOpenError(RuntimeError):
     """本机 agy 登录态已过期或处于熔断保护期，禁止拉起 agy.exe。"""
+
+
+class AgyAuthRejected(AgyAuthCircuitOpenError, SubscriptionRejected):
+    """Authentication prevented submission or the CLI explicitly refused it."""
 
 
 class AgyOfflineError(RuntimeError):
@@ -906,7 +911,7 @@ def check_agy_ready(
             raise GameGuardActiveError(f"GameGuard 已拦截本地 agy.exe ({game_reason})，自动切换纯内存 HTTPS 通道。")
     tripped, reason = is_agy_auth_tripped(state_file=state_file, cred_mtime_fn=cred_mtime_fn)
     if tripped:
-        raise AgyAuthCircuitOpenError(f"Authentication required (熔断生效中: {reason})。{AGY_REAUTH_HINT}")
+        raise AgyAuthRejected(FailureSignal("auth"), f"Authentication required (熔断生效中: {reason})。{AGY_REAUTH_HINT}")
     if enforce_network_guard:
         ok, net_reason = is_google_oauth_reachable(env, timeout=2.8, cache_ttl_sec=90.0, retries=1)
         if not ok:
@@ -1018,6 +1023,12 @@ async def run_agy_async(
         answer = streamed.finish()
         from app.desktop_actions import CURRENT
         turn = CURRENT.get()
+        if streamed.rejection:
+            if streamed.rejection.kind != "auth":
+                await reject_before_work(streamed.rejection)
+            auth_hit = True
+            if turn and turn.cli_pending and not turn.rows:
+                await asyncio.to_thread(turn.rejected)
         if turn and turn.cli_pending:
             if not streamed.work_seen and (
                 (streamed.failed and is_agy_quota_429(streamed.error))
@@ -1040,12 +1051,20 @@ async def run_agy_async(
         err_str = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
 
     if auth_hit or (streamed is None and proc.returncode != 0 and is_agy_auth_error_text(f"{err_str}\n{out_str}")):
+        if streamed and streamed.work_seen:
+            # A downstream tool can report its own login error. It neither
+            # proves the CLI account expired nor authorizes future paid turns.
+            from app.desktop_actions import NoAnswer
+
+            raise NoAnswer
         is_off, off_reason = _should_treat_auth_fail_as_offline(
             child_env, enforce_network_guard=net_guard, cred_mtime_fn=cred_mtime_fn
         )
         if is_off:
             raise AgyOfflineError(f"OfflineGuard: agy 刷新时网络中断 ({off_reason})，保留原凭据不熔断。")
         trip_agy_auth_breaker("Authentication required", state_file=state_file, cred_mtime_fn=cred_mtime_fn)
+        if streamed and streamed.rejection:
+            raise AgyAuthRejected(streamed.rejection, AGY_REAUTH_HINT)
         raise AgyAuthCircuitOpenError(f"Authentication required: {AGY_REAUTH_HINT}")
 
     # 若 JSON 输出为 status=ERROR 且含认证失败文案，同样触发熔断

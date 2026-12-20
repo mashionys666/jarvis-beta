@@ -5,6 +5,7 @@ import threading
 import time
 
 from app.hud_widgets import ChatBubble
+from core.turn_feedback import TurnFeedback
 
 
 class ReplyStream:
@@ -16,9 +17,12 @@ class ReplyStream:
         self._lock = threading.Lock()
         self._pending = None
         self.preview = None
+        self.hint = None
+        self.pending_hint = ""
         self.handle = None
         self.question = None
         self.started = time.monotonic()
+        self.feedback = TurnFeedback()
         self.received = 0.0
 
     @property
@@ -42,7 +46,11 @@ class ReplyStream:
         hud._conversation._title()
         with self._lock:
             text, self._pending = self._pending, None
+        hint, self.pending_hint = self.pending_hint, ""
         if text is None:
+            if hint and self.preview is None and (not self.hint or self.hint.text != hint):
+                self.hint = ChatBubble("thinking", hint, "")
+                hud._render_bubbles(scroll_to_bottom=hud._chat_following())
             return
         previous = self.preview
         if not text:
@@ -50,6 +58,7 @@ class ReplyStream:
             self.received = 0.0
         elif previous is None:
             self.received = time.monotonic()
+            self.hint = None
             self.preview = ChatBubble("thinking", text, "")
         else:
             old = previous.text
