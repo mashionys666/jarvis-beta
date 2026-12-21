@@ -73,7 +73,7 @@ class StructureTests(LocalCase):
         )
         jarvis_proc.run([sys.executable, "-B", "-c", code], cwd=_ROOT, check=True, timeout=15)
 
-    def test_domains_shrink_serialized_schemas_with_full_fallback(self) -> None:
+    def test_domains_shrink_serialized_schemas_with_index_fallback(self) -> None:
         from app.tools import TOOL_SPECS, get_api_tool_schemas
 
         names = {"session_ctl"} | set().union(*TOOL_DOMAINS.values())
@@ -88,7 +88,8 @@ class StructureTests(LocalCase):
             full = get_api_tool_schemas("en")
             focused = get_api_tool_schemas("en", user_text="schedule a reminder")
             recovered = get_api_tool_schemas("en", user_text="schedule a reminder", retry_round=1)
-        self.assertEqual(full, recovered)
+        self.assertEqual(focused, recovered)
+        self.assertIn("work_manual", {t["function"]["name"] for t in recovered})
         self.assertLess(len(json.dumps(focused)), len(json.dumps(full)) / 2)
 
     def test_group_folding_retains_six_layers_and_thirteen_cards(self) -> None:
@@ -129,7 +130,29 @@ out.reopenedChildren = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g
 
 
 class ApiLoopTests(unittest.IsolatedAsyncioTestCase):
-    async def test_retry_advertises_full_schemas_without_duplicate_tool_calls(self) -> None:
+    async def test_session_proposal_belongs_to_one_turn_only(self) -> None:
+        from app.tools import execute_structured_tool
+        args = {"action": "set-mode", "mode": "gemini", "pick": "Example"}
+        proposal = {"id": "a", "function": {"name": "session_ctl", "arguments": json.dumps(args)}}
+        write = {"id": "b", "function": {"name": "todo_manage", "arguments": "{}"}}
+        async def run(calls):
+            sender = mock.Mock(return_value={"choices": [{"message": {"tool_calls": calls}}]})
+            answer = await run_api_tool_loop(
+                sender, {"messages": [{"role": "user", "content": "让 Example 接班"}]},
+                endpoint="offline-session", user_text="让 Example 接班", retry_round=1,
+            )
+            sender.assert_called_once()
+            return answer
+        with mock.patch("app.tools._api_tool_names", return_value={"session_ctl", "todo_manage"}):
+            self.assertEqual(await run([proposal]), "[SESSION_CTL:pick=Example]")
+            self.assertEqual(execute_structured_tool("session_ctl", args, tainted=True)["status"], "blocked")
+            self.assertFalse(execute_structured_tool("session_ctl", dict(args, channel="mobile"))["ok"])
+            with mock.patch("app.api_tool_loop.execute_structured_tool") as executed:
+                for batch in ([write, proposal], [proposal, write]):
+                    self.assertNotIn("SESSION_CTL:", await run(batch))
+                executed.assert_not_called()
+
+    async def test_retry_preserves_manual_without_duplicate_tool_calls(self) -> None:
         exposed = {"todo_manage", "timer_remind", "plan_schedule", "memory_drawer", "session_ctl"}
         responses = [
             "已添加待办",
@@ -149,7 +172,7 @@ class ApiLoopTests(unittest.IsolatedAsyncioTestCase):
                 endpoint="fixture-v080", user_text="提醒我交报告",
             )
         tool_count = [len(call.args[0]["tools"]) for call in sender.call_args_list]
-        self.assertEqual(tool_count, [3, 5, 5])
+        self.assertEqual(tool_count, [4, 4, 4])
         self.assertEqual([call.args[0]["max_tokens"] for call in sender.call_args_list], [2000, 2000, 400])
         self.assertEqual(answer, responses[-1])
         execute.assert_called_once()
@@ -174,7 +197,8 @@ class StyleTests(LocalCase):
         self.assertEqual(resolve_turn_style_policy("还剩多少？", data_dir=self.base).kind, "brief_action")
         explicit = resolve_turn_style_policy("详细讲讲三极管原理", data_dir=self.base)
         self.assertEqual((explicit.kind, explicit.max_output_tokens), ("structured_teaching", 2000))
-        self.assertIn("16", explicit.prompt_directive)
+        self.assertIn("简洁", explicit.prompt_directive)
+        self.assertNotIn("16 行", explicit.prompt_directive)
 
     def test_brief_structured_and_guided_delivery(self) -> None:
         short = resolve_turn_style_policy("明早提醒我学习二极管", data_dir=self.base)
@@ -387,7 +411,7 @@ class RelayTests(LocalCase):
         orch._any_busy.return_value = False
         orch.submit.side_effect = lambda prompt, done, fail, **kwargs: done(_LESSON + "\n[PLAN_PROGRESS: 二极管基础]")
         with mock.patch("app.plan_scheduler.is_skill_lit", return_value=True):
-            self.assertEqual(outbox_sync.prebake_upcoming_plans(orch, lambda: False, data_dir=self.desktop,
+            self.assertEqual(plan_scheduler.prebake_upcoming_plans(orch, lambda: False, data_dir=self.desktop,
                                                                now=clock, client=self.client), 1)
         orch.submit.assert_called_once()
         self.assertTrue(outbox_sync.has_delegated_occurrence(plan["id"], due.date().isoformat(), data_dir=self.desktop))
@@ -434,8 +458,8 @@ class RelayTests(LocalCase):
                                    start_date=due.date().isoformat(), data_dir=self.desktop)
         outbox_sync.sync_outbox_receipts(data_dir=self.desktop, now=now, client=self.client)
         inputs = dict(data_dir=self.desktop, now=now, client=self.client, idle=lambda: False)
-        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, **inputs), 7)
-        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, **inputs), 0)
+        self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, **inputs), 7)
+        self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, **inputs), 0)
         dispatcher = self.hub._outbox
         with dispatcher._changed:
             for day in range(3):
@@ -488,7 +512,7 @@ class RelayTests(LocalCase):
         plan = cron_plans.add_plan("Demo", f"daily@{due:%H:%M}", "static_remind", "fixture",
                                    start_date=due.date().isoformat(), data_dir=self.desktop)
         self.wecom.push = mock.Mock(return_value=False)
-        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, data_dir=self.desktop,
+        self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, data_dir=self.desktop,
                                                            now=now, client=self.client), 1)
         dispatcher = self.hub._outbox
         with dispatcher._changed:
@@ -537,7 +561,7 @@ class RelayTests(LocalCase):
                                   start_date=due.date().isoformat(), data_dir=self.desktop)
         relay = mock.Mock(wraps=self.client)
         relay.post.side_effect = self.post
-        self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, data_dir=self.desktop,
+        self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, data_dir=self.desktop,
                                                            now=clock, client=relay), 1)
         sent = next(call.args[1] for call in relay.post.call_args_list if call.args[0].endswith("upsert"))
         cron_plans.defer_plan(plan["id"], today=due.date(), data_dir=self.desktop)

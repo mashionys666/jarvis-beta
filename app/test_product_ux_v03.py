@@ -187,8 +187,10 @@ class CockpitTests(unittest.TestCase):
                 header = [attrs.get("id") for _, attrs, parents in dom.tags
                           if parents and "kpi-strip" in (parents[-1].get("class") or "").split()]
                 self.assertCountEqual(header, [
-                    "brainPill", "todoPill", "radarBellBtn", "langToggleBtn", "cfgLaunchBtn", "tour-guide",
+                    "brainPill", "todoPill", "methodBookBtn", "radarBellBtn", "langToggleBtn", "cfgLaunchBtn", "tour-guide",
                 ])
+                self.assertNotEqual("hidden" in dom.element("methodBookBtn")[0],
+                                    "hidden" in dom.element("radarBellBtn")[0])
                 self.assertTrue(dom.element("cfgLaunchBtn")[0].get("aria-label"))
                 dom.element("kpiTodosVal")
                 nodes = [attrs.get("data-node") for _, attrs, _ in dom.tags

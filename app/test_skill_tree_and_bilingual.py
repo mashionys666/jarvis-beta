@@ -247,6 +247,18 @@ class SkillNodeDeclarationTests(IsolatedCase):
 
 
 class CleanCloneTests(IsolatedCase):
+    def test_blocked_probes_never_contact_provider_or_poison_recovery(self):
+        for sid in ("wechat.duplex", "cloud.standby", "brain.orchestra"):
+            node = next(n for n in skill_nodes.SKILL_NODES if n.id == sid)
+            with mock.patch.object(node, "probe") as network:
+                result = skill_registry.probe_skill(sid, "en")
+                network.assert_not_called()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["state"], "BLOCKED")
+            self.assertEqual(result["skill"]["missing_deps"], list(node.depends_on))
+            self.assertIsNone(result["skill"]["last_probe"])
+            self.assertFalse(result["steps"][0]["ok"])
+
     def test_everything_dark_and_tier2_blocked(self) -> None:
         for sid in _EXPECTED_IDS:
             self.assertFalse(skill_registry.is_skill_lit(sid), sid)
@@ -280,14 +292,16 @@ class CleanCloneTests(IsolatedCase):
         self.assertFalse(daemons.should_start_memory_sync())
         self.assertFalse(daemons.should_push_notifications())
 
-    def test_unlit_hint_guides_three_steps(self) -> None:
+    def test_unlit_hint_states_requirements_without_scripting_the_reply(self) -> None:
         en = tools.build_unlit_skill_hint("please send this to my WeChat", "en")
         zh = tools.build_unlit_skill_hint("把这个发到我微信", "zh-CN")
         self.assertIn("Skill Matrix", en)
-        self.assertIn("1)", en)
-        self.assertIn("3)", en)
+        self.assertIn("credentials", en)
+        self.assertIn("Probe", en)
+        self.assertNotIn("3 steps", en)
         self.assertIn("能力矩阵", zh)
-        self.assertIn("③", zh)
+        self.assertIn("探测", zh)
+        self.assertNotIn("3 步", zh)
         self.assertIn("Feishu", tools.build_unlit_skill_hint("create a feishu doc", "en"))
         self.assertIn("Worker", tools.build_unlit_skill_hint("dispatch the worker", "en"))
         self.assertEqual(tools.build_unlit_skill_hint("what is the weather today", "en"), "")
@@ -1013,11 +1027,13 @@ class HudBilingualTests(IsolatedCase):
 
     def test_blackbox_dir_follows_data_dir(self) -> None:
         hud = self._stub_hud()
-        opened: list[str] = []
-        with mock.patch.object(jarvis_hud.os, "startfile", side_effect=opened.append, create=True):
+        hud.root = mock.Mock()
+        with mock.patch("app.blackbox_viewer.show_blackbox") as show, \
+                mock.patch.object(jarvis_hud.os, "startfile", create=True) as external:
             hud.open_blackbox()
-        self.assertTrue(opened)
-        self.assertTrue(Path(opened[0]).resolve().is_relative_to(self.tmp))
+        show.assert_called_once_with(hud.root, self.tmp / "logs/blackbox", hud.THEME, hud._ui_lang)
+        external.assert_not_called()
+        self.assertFalse((self.tmp / "logs/blackbox").exists())
 
 
 def get_lang_for_stub() -> str:

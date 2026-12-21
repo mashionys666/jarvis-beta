@@ -96,7 +96,7 @@ def _projection(base, today):
 
 def configure(base, enabled, *, client=None):
     """Local desktop consent. On revocation stop reads first, then replace with zero rows."""
-    from app.peer_bridge import PeerRelayClient
+    from core.peer_relay import PeerRelayClient
     from core.state_sync import _STATE_SYNC_ROUTE
     relay = peer_settings.get_relay_settings(base)[0]
     if not peer_settings.brief_enabled(base, relay) and not enabled:
@@ -119,7 +119,7 @@ def configure(base, enabled, *, client=None):
 
 def tick(base, client=None, *, force=False):
     """Independent opt-in. Do not even read tasks before checking the pinned grant."""
-    from app.peer_bridge import PeerRelayClient
+    from core.peer_relay import PeerRelayClient
     from core.state_sync import _STATE_SYNC_ROUTE
     if client is None and os.environ.get("JARVIS_TEST_MODE") == "1":
         return False

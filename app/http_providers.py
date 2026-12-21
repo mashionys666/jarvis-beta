@@ -857,6 +857,7 @@ class CustomApiRunner:
         max_output_tokens: int | None = None,
         retry_round: int = 0,
         allow_tools: bool = True,
+        project_mode: bool = False,
     ) -> str:
         import app.brain_config as _bc
 
@@ -894,7 +895,7 @@ class CustomApiRunner:
             include_agents=False,
             recent_handoff=recent_handoff,
             split_layout=True,
-            api_mode=True,
+            api_mode=True, project_mode=project_mode,
         )
         history = () if recent_handoff or budget else tuple(self._recent_turns[-3:])
         inference = dict(

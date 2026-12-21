@@ -1222,6 +1222,12 @@ def _decide_non_audio_route(
             reason=f"点名双脑交响推演 ({t['neon_high']} + {g_deep})",
             tiers=t,
         )
+    if selected_model and mode in ("gemini", "gpt", "claude", "sonnet"):
+        provider = "codex" if mode == "gpt" else "agy"
+        pinned = _target_to_route_node(dict(provider_id=provider, model=selected_model,
+                                           effort=req_effort, model_policy="pinned"), "会话指定")
+        backup = (fb_neon_h if is_deep else fb_carbon_m) if mode == "gpt" else (fb_sol_h if is_deep else fb_sol_m)
+        return replace(pinned, fallbacks=_with_domestic((backup,)))
     if mode == "sonnet":
         eff_s = req_effort or ("high" if is_deep else "medium")
         if eff_s == "low":
@@ -1247,10 +1253,6 @@ def _decide_non_audio_route(
             r_eff, suf = "medium", "M"
         return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Claude·{m}", _with_domestic((fb_neon_h, fb_astra_h)))
     if mode == "gemini":
-        if selected_model:
-            pinned = _target_to_route_node(dict(provider_id="agy", model=selected_model,
-                                                effort=req_effort, model_policy="pinned"), "Gemini·会话指定")
-            return replace(pinned, fallbacks=_with_domestic((fb_sol_h if is_deep else fb_sol_m,)))
         has_explicit_hydro = _explicit_gemini_tier(clean_prompt, "hydrogen")
         has_explicit_neon = _explicit_gemini_tier(clean_prompt, "neon")
         has_explicit_carbon = not has_explicit_neon and _explicit_gemini_tier(clean_prompt, "carbon")

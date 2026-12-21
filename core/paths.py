@@ -112,8 +112,10 @@ def get_butler_runtime_dir(data_dir: Path | None = None) -> Path:
     if override:
         target = Path(override)
     else:
-        base = require_plain_path(data_dir) if data_dir is not None else None
-        if base is not None and not base.is_relative_to(root):
+        # A launched CLI only has the active instance in its environment.
+        # Resolve it just like Cockpit does when given the directory explicitly.
+        base = require_plain_path(data_dir if data_dir is not None else get_data_dir(auto_bootstrap=False))
+        if not base.is_relative_to(root):
             target = base / "butler_runtime"
         else:
             local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
@@ -146,9 +148,9 @@ def get_data_dir(*, auto_bootstrap: bool = True) -> Path:
         target = Path(raw).expanduser().resolve()
         if auto_bootstrap and os.environ.get("JARVIS_AUTO_BOOTSTRAP", "").strip() == "1":
             if not is_instance_initialized(target):
-                from core.bootstrap import ensure_instance_initialized
+                from core.instance_seed import seed_instance
 
-                ensure_instance_initialized(target)
+                seed_instance(ROOT_DIR, target)
         return target
 
     inst = ROOT_DIR / "instance"
@@ -159,9 +161,9 @@ def get_data_dir(*, auto_bootstrap: bool = True) -> Path:
         return ROOT_DIR
 
     if auto_bootstrap:
-        from core.bootstrap import ensure_instance_initialized
+        from core.instance_seed import seed_instance
 
-        ensure_instance_initialized(inst)
+        seed_instance(ROOT_DIR, inst)
     return inst
 
 

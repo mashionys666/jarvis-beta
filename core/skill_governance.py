@@ -6,10 +6,12 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from core.file_store import atomic_write_text, file_lock, read_json, write_json
@@ -20,6 +22,7 @@ SCOPE_BUDGETS = {"workshop": 1200, "runtime": 600}
 MAX_INDEX_TOKENS = 60
 MAX_DESCRIPTION_CHARS = 180
 MAX_SKILL_LINES = 120
+MAX_METHOD_BYTES = 8192
 PROTECTED_SKILLS = frozenset({"memory-consolidation"})
 _DEVICES = {"con", "prn", "aux", "nul", *(f"{kind}{n}" for kind in ("com", "lpt") for n in range(1, 10))}
 _KEYS = {"name", "description", "protected", "archive_exempt", "scope"}
@@ -373,8 +376,60 @@ def stage_portable_skill(skill: Path, staged: Path, target: Path) -> None:
     _queue_proposal(_logs(staged), root, slug, "runtime", content, reason)
 
 
-def decide_skill_proposal(proposal_id: str, action: str, *, expected_sha256: str | None = None, data_dir: Path | None = None) -> dict:
-    if action not in {"approve", "reject"}:
+def validate_method_content(content: str) -> None:
+    from core.triage_guard import contains_private_data
+    if len(content.encode("utf-8")) > MAX_METHOD_BYTES or contains_private_data(content):
+        raise ValueError("方法包含疑似隐私信息或超过 8 KiB，请先精简脱敏。")
+
+
+@lru_cache(maxsize=8)
+def _shared_index(ledger: Path, revision: tuple) -> tuple[tuple[str, str, str, int], ...]:
+    """Cache only approved pointers. Drafts, reasons and full pages never enter this cache."""
+    latest = {}
+    for item in read_json(ledger, []):
+        if not isinstance(item, dict) or item.get("scope") != "runtime" or item.get("status") != "approved":
+            continue
+        slug = item.get("slug")
+        if isinstance(slug, str):
+            latest[slug] = item
+    result = []
+    for slug, item in latest.items():
+        if item.get("share_with_api") is not True:
+            continue
+        try:
+            content = item["content"]
+            if not isinstance(content, str) or _digest(content) != item["content_sha256"]:
+                continue
+            validate_method_content(content)
+            entry = _inspect_skill(slug, content, "runtime")
+            _check_limits(entry)
+            if not entry["protected"]:
+                result.append((slug, item["content_sha256"], entry["description"], entry["estimated_tokens"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return tuple(result)
+
+
+def shared_runtime_index(data_dir: Path | None = None) -> tuple[tuple[str, str, str, int], ...]:
+    """Replaced ledgers invalidate the index, including on access revocation."""
+    ledger = require_plain_path(_logs(data_dir) / "skill_proposals.json")
+    if not ledger.is_file():
+        return ()
+    info = ledger.stat()
+    if info.st_nlink != 1:
+        return ()
+    return _shared_index(ledger, (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size))
+
+
+def reviewed_body(content: str) -> str:
+    return _frontmatter(content)[1].strip()
+
+
+def decide_skill_proposal(proposal_id: str, action: str, *, expected_sha256: str | None = None, data_dir: Path | None = None,
+                          share_with_api: bool = False) -> dict:
+    if os.environ.get("JARVIS_MANAGED_TURN") == "1":
+        raise PermissionError("请从管理后台审核工作方法。")
+    if action not in {"approve", "reject", "revoke_api"}:
         raise ValueError("未知技能审批操作")
     logs = _logs(data_dir)
     with _state_lock(logs):
@@ -383,10 +438,17 @@ def decide_skill_proposal(proposal_id: str, action: str, *, expected_sha256: str
         item = next((proposal for proposal in proposals if proposal["id"] == proposal_id), None)
         if item is None:
             raise KeyError(proposal_id)
-        if action == "approve" or expected_sha256 is not None:
+        if action in {"approve", "revoke_api"} or expected_sha256 is not None:
             sha = _digest(item["content"])
             if expected_sha256 != item["content_sha256"] or not hmac.compare_digest(sha, item["content_sha256"]):
                 raise SkillProposalConflictError("技能提案内容已变更，请刷新后重试。")
+        if action == "revoke_api":
+            if item.get("scope") != "runtime" or item.get("status") != "approved":
+                raise SkillProposalConflictError("仅已挂载的日常方法可以撤回 API 查看权限。")
+            if item.pop("share_with_api", False):
+                item["rev"] += 1
+                write_json(path, proposals)
+            return item
         status = "approved" if action == "approve" else "rejected"
         if item["status"] == status:
             return item
@@ -409,7 +471,16 @@ def decide_skill_proposal(proposal_id: str, action: str, *, expected_sha256: str
                 item["slug"], content, item["scope"], root, replace=already_mounted,
             )
             item.update(admitted)
+            item.pop("share_with_api", None)
             if item["scope"] == "runtime":
+                for previous in proposals:
+                    if previous.get("scope") == "runtime" and previous.get("slug") == item["slug"]:
+                        previous.pop("share_with_api", None)
+                if share_with_api is True:
+                    validate_method_content(content)
+                    if item["protected"]:
+                        raise ValueError("受保护的技能不允许共享。")
+                    item["share_with_api"] = True
                 ensure_butler_runtime_isolated(data_dir)
             if not already_mounted:
                 atomic_write_text(target, content)

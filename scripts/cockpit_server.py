@@ -81,7 +81,7 @@ from scripts.cockpit_cli_bootstrap import (  # noqa: E402
 )
 from scripts.cockpit_identity_api import handle_identity_api, lineage_status_payload, notify_hud_identity_changed, to_plain_dict
 from scripts.cockpit_style_api import handle_style_api
-from scripts.cockpit_lifecycle import schedule_server_restart, spawn_updated_cockpit as _spawn_updated_cockpit
+from scripts.cockpit_lifecycle import handle_hud_action, schedule_server_restart, spawn_updated_cockpit as _spawn_updated_cockpit
 from scripts.cockpit_net_probe import run_environment_and_network_probe
 from scripts.cockpit_inbox_api import (
     CockpitInboxApi, _refresh_static_cockpit_html_safe, build_public_overview_payload, read_memory_tree_overview,
@@ -1168,16 +1168,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             if result["ok"] and result.get("status") == "updated":
                 self.server.schedule_update_restart()
             return
-        if path == "/api/hud/wake":
-            from jarvis_ctl import try_ipc_control_hud, spawn_detached_hud
-            greet = body.get("onboarding_greeting") is True
-            try:
-                if not try_ipc_control_hud("WAKE_ONBOARDING" if greet else "WAKE")["ok"]:
-                    spawn_detached_hud(onboarding_greeting=greet)
-            except OSError as exc:
-                self._send_json(503, {"ok": False, "error": str(exc)})
-            else:
-                self._send_json(200, {"ok": True})
+        if handle_hud_action(self, path, body):
             return
 
         # --- i18n / capability matrix endpoints ---

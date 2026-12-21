@@ -76,10 +76,14 @@ class PeerSendAllChannelsTests(unittest.IsolatedAsyncioTestCase):
             mock.patch("app.tools.find_python_cli", return_value=fake_py),
             mock.patch("app.tools._available_tools", return_value={"peer_send"}),
         ):
+            from app.work_manual import cli_pages
             rendered = tools.render_tool_schema("zh-CN")
+            page = cli_pages(["peer_send"], "zh-CN")
         self.assertNotIn("py -3 ", rendered)
         self.assertIn(f'"{fake_py}"', rendered)
-        self.assertIn("peer_cli.py", rendered)
+        self.assertNotIn("peer_cli.py", rendered)
+        self.assertIn("peer_cli.py", page)
+        self.assertIn(f'"{fake_py}"', page)
 
     async def test_gemini_protocol_runs_tool_loop_stages_and_confirms_peer_send(self):
         session = SimpleNamespace(name="mobile", pending_diplomat=None, last_diplomat_peer=None, recent_dialogue=[])

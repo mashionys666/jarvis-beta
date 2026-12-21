@@ -40,3 +40,6 @@
   .radar-actions { margin-top: 12px; }
   .radar-modal button:disabled { opacity: 0.5; cursor: default; }
   .radar-modal :focus-visible, #radarBellBtn:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
+  #methodBookBtn[hidden], #radarModal [data-radar-filter][hidden] { display: none !important; }
+  .radar-method-scope { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+  .radar-method-scope input { width: auto; flex: none; accent-color: var(--pri); }

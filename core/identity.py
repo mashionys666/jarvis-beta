@@ -37,6 +37,13 @@ class AmbiguousPeerError(ValueError):
         self.peers = peers
 
 
+def persona_aliases(name: str) -> tuple[str, ...]:
+    norm = (name or "").strip()
+    if norm == DEFAULT_AGENT_NAME or norm.strip(".").casefold() in {"jarvis", "j.a.r.v.i.s"} or norm == "贾维斯":
+        return tuple(dict.fromkeys((norm, norm.rstrip("."), DEFAULT_AGENT_NAME, "J.A.R.V.I.S", "Jarvis", "贾维斯")))
+    return (norm,) if norm else ()
+
+
 def get_identity_data_dir(data_dir: Path | str | None = None) -> Path:
     return require_plain_path(Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False))
 
@@ -301,9 +308,8 @@ def get_persona_override(data_dir=None) -> str:
     name, title, instance_id = _display_fields(data_dir)
     if not instance_id or (name, title) == (DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE):
         return ""
-    aliases = " 或 ".join(alias for alias in (DEFAULT_AGENT_NAME, "Jarvis", "贾维斯") if alias.casefold() != name.casefold())
-    return (f"【本实例专属身份】你的唯一专属名字是「{name}」（身份证号 {instance_id}），主人称呼为「{title}」；"
-            f"在一切回复、自称与落款中必须始终以「{name}」自称，严禁自称 {aliases}。")
+    # Peer identity belongs to the signed transport, not the conversation.
+    return f"【称呼偏好】助手名「{name}」，用户称呼「{title}」。"
 
 
 def sign_identity_payload(payload, *, data_dir=None) -> str:
@@ -448,7 +454,6 @@ def remove_peer(instance_id: str, *, data_dir=None) -> bool:
 
 
 def peer_name_aliases(peer: dict) -> tuple[str, ...]:
-    from core.addressing import persona_aliases
 
     names = [peer.get(field) for field in ("agent_name", "name", "owner_alias")]
     aliases = [alias for name in names if isinstance(name, str) and name.strip() for alias in persona_aliases(name.strip())]

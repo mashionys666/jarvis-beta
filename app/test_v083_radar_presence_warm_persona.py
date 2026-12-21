@@ -352,7 +352,7 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
         from app import config, tools
         from core.file_store import sha256_file
         from core.i18n import get_lang, get_persona_prompt
-        from core.persona import _TEXT, compile_persona, resolve_backend_detic
+        from core.persona import compile_persona
 
         protected = [ROOT / "memory" / "rules.md", ROOT / "AGENTS.md"]
         original = [sha256_file(path) for path in protected]
@@ -362,22 +362,25 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
         legacy = "优雅英伦管家\nAntigravity 开发窗\n极简视图（硬限 3～5 行）\n记忆门禁保留\n"
         rules.write_text(legacy, encoding="utf-8")
         default = compile_persona(self.data)
-        self.assertEqual(default.preset, "sharp_peer")
-        self.assertEqual(resolve_backend_detic("future-model", "en"), "")
-        self.assertTrue(resolve_backend_detic("gpt-6.2-sol", "en"))
+        self.assertFalse(default.preset)
+        self.assertFalse(any(default.config.values()))
+        for model in ("future-model", "gpt-next", "gemini-preview", "claude", "deepseek"):
+            self.assertEqual(compile_persona(self.data, model_hint=model), default)
         self.assertTrue(tools.execute_structured_tool("persona_customize", {
             "action": "set", "directness": "blunt", "proactivity": "low",
         }, data_dir=self.data)["ok"])
         updated = compile_persona(self.data)
         self.assertNotEqual(updated.sha256, default.sha256)
         self.assertEqual(updated.config["directness"], "blunt")
+        self.assertFalse(updated.config["warmth"])
+        self.assertFalse(updated.config["honorific_freq"])
         saved = json.loads((self.data / "instance" / "custom_persona.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, {"directness": "blunt", "proactivity": "low"})
         static, context = config.build_cold_start_sections(include_agents=False)
         lang = get_lang(self.data)
-        guidance = _TEXT[lang]["guidance"]
         contract = get_persona_prompt("cold_start_style", lang, data_dir=self.data, include_identity=False)
-        self.assertIn(updated.text.replace(guidance, contract, 1), static)
+        self.assertEqual(static.count(contract), 1)
+        self.assertIn(updated.text, static)
         self.assertIn("记忆门禁保留", context)
         self.assertNotIn("英伦管家", context)
         self.assertNotIn("硬限 3～5 行", context)
@@ -389,6 +392,24 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
         clamped = config.clamp_boss_view(full, 5)
         self.assertEqual(len(clamped.splitlines()), 5)
         self.assertTrue(clamped.endswith("→ 下一步：运行验收"))
+
+    def test_explicit_preset_and_freeform_notes_survive_model_switch(self):
+        from core.persona import compile_persona, customize_persona
+
+        default = compile_persona(self.data)
+        notes = 'Use the name "Aria" only in the salutation.\nKeep {units} verbatim.'
+        chosen = customize_persona("set", data_dir=self.data, preset="classic_butler", custom_notes=notes)
+        self.assertEqual(chosen["honorific_freq"], "frequent")
+        customize_persona("set", data_dir=self.data, warmth="warm")
+        for lang in ("zh-CN", "en"):
+            preferred = compile_persona(self.data, lang=lang, model_hint="gemini-preview")
+            self.assertEqual(preferred, compile_persona(self.data, lang=lang, model_hint="next-model"))
+            self.assertEqual(preferred.preset, "classic_butler")
+            self.assertEqual(preferred.config["warmth"], "warm")
+            self.assertEqual(preferred.config["directness"], "gentle")
+            self.assertEqual(preferred.text.count(json.dumps(notes, ensure_ascii=False)), 1)
+        customize_persona("reset", data_dir=self.data)
+        self.assertEqual(compile_persona(self.data), default)
 
     async def test_cli_persona_and_project_boundaries(self):
         from app import backends, runners
@@ -416,7 +437,8 @@ class PersonaTests(InstanceFixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn("project_doc_max_bytes=0", cmd)
             self.assertTrue(any(value.startswith("developer_instructions=") for value in cmd))
             self.assertNotIn("--- AGENTS.md ---", prompt)
-            self.assertEqual(cwd, ROOT)
+            self.assertEqual(cwd, runtime)
+            self.assertNotIn(str(ROOT), [cmd[n + 1] for n, flag in enumerate(cmd) if flag == "--add-dir"])
             from core.i18n import get_persona_prompt
             gpt_style = get_persona_prompt("dialogue_openai", "zh-CN", data_dir=self.data, include_identity=False)
             gemini_style = get_persona_prompt("dialogue_gemini", "zh-CN", data_dir=self.data, include_identity=False)

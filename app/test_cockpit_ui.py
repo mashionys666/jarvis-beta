@@ -271,6 +271,19 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
                     jar.load(raw_ck)
                     sid = jar[COOKIE_NAME].value
 
+                    # The browser may open a native viewer but never receives any log content.
+                    with mock.patch("core.ipc_bus.IpcBusClient.call", return_value={"ok": True, "secret": "hidden"}) as call:
+                        path = "/api/hud/blackbox"
+                        self.assertEqual(_req(path, method="POST", body={})[0], 401)
+                        self.assertEqual(_req(path, method="POST", body={}, cookie=sid, csrf=False)[0], 403)
+                        call.assert_not_called()
+                        self.assertEqual(_req(path, method="POST", body={"path": "../"}, cookie=sid)[0], 400)
+                        call.assert_not_called()
+                        self.assertEqual(_req(path, method="POST", body={}, cookie=sid)[:2], (200, {"ok": True}))
+                        call.assert_called_once_with("hud.blackbox", {}, timeout=0.8)
+                        call.side_effect = OSError("private")
+                        self.assertEqual(_req(path, method="POST", body={}, cookie=sid)[:2], (503, {"ok": False}))
+
                     # 3. Initial GET /api/lineage/status -> unbound + requires_root_seal + enroll_challenge
                     st_ls0, ls0, _ = _req("/api/lineage/status", cookie=sid)
                     self.assertEqual(st_ls0, 200)

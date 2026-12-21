@@ -33,7 +33,6 @@ import app.brain_config as brain_config  # noqa: E402
 import app.config as app_config  # noqa: E402
 import app.jarvis_hud as jarvis_hud  # noqa: E402
 import app.router as router  # noqa: E402
-import app.session_ctl as session_ctl  # noqa: E402
 import core.lineage as lineage  # noqa: E402
 import jarvis_ctl  # noqa: E402
 from app.config import HudSettings, clamp_boss_view, format_wechat_body  # noqa: E402
@@ -190,9 +189,10 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
                 self.assertIsNone(orch._channels["desktop"].sticky_mode)
                 self.assertEqual(orch.active_mode, "auto")
 
-                # Pending agent output needs a matching control cue from the user.
-                session_ctl.write_pending_session_ctl("set_mode", mode="sonnet", effort="high", channel="desktop")
-                self._ask_sync(orch, "收到请回复")
+                # A pending file left by an older CLI cannot intercept a different turn.
+                sctl_file.write_text(json.dumps(dict(ts=time.time(), action="set_mode", mode="sonnet",
+                                                     effort="high", channel="any")), encoding="utf-8")
+                self.assertIn("收到", self._ask_sync(orch, "收到请回复"))
                 self.assertIsNone(orch._channels["desktop"].sticky_mode)
                 self._ask_sync(orch, "切到 Sonnet 高档")
                 self.assertEqual(orch._channels["desktop"].sticky_mode, "sonnet")

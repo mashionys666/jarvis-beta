@@ -406,14 +406,17 @@ class CockpitInboxApi:
         proposal_id = body.get("id")
         action = body.get("action")
         digest = body.get("expected_sha256")
-        if not isinstance(proposal_id, str) or not proposal_id or action not in ("approve", "reject"):
+        if not isinstance(proposal_id, str) or not proposal_id or action not in ("approve", "reject", "revoke_api"):
             request._send_json(400, {"ok": False, "error": "请提供技能提案 ID 和有效操作"})
             return
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             request._send_json(400, {"ok": False, "error": "请提供预览内容的 SHA-256"})
             return
         try:
-            proposal = decide_skill_proposal(proposal_id, action, expected_sha256=digest, data_dir=self.skill_data_dir)
+            proposal = decide_skill_proposal(
+                proposal_id, action, expected_sha256=digest, data_dir=self.skill_data_dir,
+                share_with_api=body.get("share_with_api") is True,
+            )
         except SkillProposalConflictError:
             request._send_json(409, {"ok": False, "error": "该提案已更新，请刷新后再审批"})
         except FileExistsError as exc:

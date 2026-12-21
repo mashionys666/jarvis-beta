@@ -1,8 +1,8 @@
 """Jarvis OS Shared Cognitive Brain Core (``core/``).
 
-Pure Python 3.13 standard library package shared by both the main Butler
-(``app/``) and the isolated Worker (``worker/``) under the Same-Brain-Core,
-Dual-Security-Policy architecture. Never imports ``app.*`` or ``worker.*``.
+The shared contracts and orchestration exports below load independently of
+the desktop and worker. Some optional integrations import desktop adapters
+on demand. Keep the core import graph acyclic, including local imports.
 """
 
 from __future__ import annotations

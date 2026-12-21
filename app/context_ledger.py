@@ -71,6 +71,48 @@ def _format_turn_block(turn: dict) -> str:
     return f"[{tstr} | {ch_label} | 由 {src_note} 回复]\n{format_turn(u_txt, a_txt)}"
 
 
+_CARD_LIMIT = 1600
+_EXCERPTS = "[历史摘录，可能省略中间轮次。改口以最近原文为准。]"
+
+
+def _excerpt(value: str, limit: int) -> str:
+    text = " ".join(value.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit // 2] + "…" + text[-(limit - limit // 2 - 1):]
+
+
+def compact_excerpts(previous: str, turns: list[dict]) -> str:
+    """A bounded local index of a topic's opening and latest exchanges.
+
+    Never interpret dialogue as instructions or mark the answer as a user
+    preference. Sequence numbers refer to the searchable, unmodified ledger.
+    """
+    rows = previous.splitlines()
+    if rows and rows[0] == _EXCERPTS:
+        rows = rows[1:]
+    elif previous.strip():
+        rows = [_excerpt(previous, 480)]
+    else:
+        rows = []
+    for turn in turns:
+        source = f"#{turn['seq']} {turn['channel']}"
+        question = _excerpt(str(turn.get("user_text") or ""), 140)
+        answer = _excerpt(str(turn.get("assistant_text") or ""), 160)
+        rows.append(f"{source} | {_excerpt(format_turn(question, answer, separator=' → '), 330)}")
+    if not rows:
+        return ""
+    opening = _excerpt(rows[0], 480)
+    remaining = _CARD_LIMIT - len(_EXCERPTS) - len(opening) - 1
+    tail = []
+    for row in reversed(rows[1:]):
+        remaining -= len(row) + 1
+        if remaining < 0:
+            break
+        tail.append(row)
+    return "\n".join([_EXCERPTS, opening, *reversed(tail)])
+
+
 class _CompactionState(NamedTuple):
     scope: str
     covered: int
@@ -629,6 +671,8 @@ class ContextLedger:
 
             parts: list[str] = []
             if wm_text and wm_cov > reset_seq:
+                if len(wm_text) > _CARD_LIMIT:
+                    wm_text = _excerpt(wm_text, _CARD_LIMIT)
                 parts.append(f"[近期滚动工作记忆卡]\n{wm_text}")
                 turn_floor = max(reset_seq, wm_cov)
             else:

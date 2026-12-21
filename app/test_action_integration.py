@@ -146,6 +146,36 @@ class DesktopIntegration(Isolated):
             self.assertNotIn("Dormant93", text)
             self.assertIn("Current41", text)
 
+    def test_local_compaction_pages_to_snapshot_and_keeps_the_source(self):
+        ledger = self.orch._ensure_ledger()
+        self.append("Opening10")
+        for i in range(169):
+            self.append(f"Entry{i} " + "long text " * 30 + f"Tail{i}")
+        with mock.patch.dict(os.environ, {"DOMESTIC_API_KEY": "offline-only"}), \
+                mock.patch("urllib.request.build_opener", side_effect=AssertionError("No network")) as network:
+            self.assertTrue(self.compact())
+            network.assert_not_called()
+        wm = ledger.get_working_memory()
+        self.assertLessEqual(len(wm["summary_text"]), 1600)
+        self.assertEqual(wm["covered_until_seq"], ledger.latest_seq())
+        for text in ("Opening10", "Entry168", "Tail168"):
+            self.assertIn(text, wm["summary_text"])
+        self.assertIn("Tail92", ledger.search_turns("Entry92")[0]["user_text"])
+        self.append("Updated31")
+        self.assertTrue(self.compact())
+        card = ledger.get_working_memory()["summary_text"]
+        self.assertIn("Opening10", card)
+        self.assertIn("Updated31", card)
+        self.assertLessEqual(len(card), 1600)
+
+    def test_failed_page_does_not_advance_working_summary(self):
+        ledger = self.orch._ensure_ledger()
+        for i in range(82):
+            self.append(f"Entry{i}")
+        with mock.patch.object(self.orch, "_summarize_for_working_memory_sync", side_effect=["first", ""]):
+            self.assertFalse(self.compact())
+        self.assertEqual(ledger.get_working_memory()["covered_until_seq"], 0)
+
     def test_reset_during_summary_does_not_drop_new_session(self):
         ledger = self.orch._ensure_ledger()
         self.append("PreReset29")

@@ -79,6 +79,24 @@ class JanitorSandbox:
 
 
 class BrainJanitorTests(JanitorSandbox, unittest.TestCase):
+    def test_brain_root_cannot_redirect_to_another_cache(self):
+        linked = self.top / "linked-root"
+        self.link_directory(linked, self.temp_brain_dir)
+        with self.assertRaises(ValueError):
+            janitor.resolve_agy_brain_dir(linked)
+
+    def test_cli_cache_takes_precedence_without_opening_the_ide_tree(self):
+        with mock.patch.object(Path, "home", return_value=self.top):
+            cli, legacy = janitor._brain_locations()
+            legacy.mkdir(parents=True)
+            self.assertEqual(janitor.resolve_agy_brain_dir(legacy), legacy.resolve())
+            self.assertEqual(janitor._default_brain_dir(), legacy)
+            cli.mkdir(parents=True)
+            self.assertEqual(janitor._default_brain_dir(), cli)
+            self.assertEqual(janitor.resolve_agy_brain_dir(), self.temp_brain_dir)
+            for cache in (cli, legacy):
+                self.assertIsNone(janitor._sweep_root(cache))
+
     def test_unregistered_ide_folder_survives_all_limits(self):
         stranger = self.folder(hours_ago=100 * 24, size=500 * _MIB)
         owned = self.folder(hours_ago=100 * 24, owned=True)

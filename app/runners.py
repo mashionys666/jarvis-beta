@@ -31,8 +31,7 @@ from app.transcript import format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.file_store import atomic_write_text
-from core.persona import compile_persona, resolve_backend_detic
-from core.i18n import get_lang
+from core.persona import compile_persona
 from core.isolation_guard import Ring0IntegrityGuard
 from core.paths import ROOT_DIR, find_python_cli, get_dashboard_dir, get_data_dir, get_memory_dir, require_plain_path, safe_project_workspace_dirs
 from core.settings import get_setting
@@ -295,6 +294,7 @@ class AgyRunner:
         proxy_env = _b.resolve_working_proxy_env(os.environ)
         child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
         child_env["JARVIS_DATA_DIR"] = str(data_dir)
+        child_env["JARVIS_MANAGED_TURN"] = "1"
         _prepend_python_dir_to_env(child_env)
         return child_env
 
@@ -411,7 +411,6 @@ class AgyRunner:
         model_hint = route.model or route.provider
         if not allowed_dirs:
             _install_agy_persona(cwd, persona.text)
-        detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not (allowed_dirs or dialogue_family) else ""
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
         key = self._execution_key(
@@ -421,7 +420,7 @@ class AgyRunner:
             staging_enforced=staging_enforced,
             persona_hash=persona.sha256,
         )
-        turn_prompt = f"{prompt}{tail_block}" + (f"\n{detic}" if detic else "")
+        turn_prompt = f"{prompt}{tail_block}"
         epoch = self._reset_epoch
 
         new_card_hashes: dict[str, str] = {}
@@ -440,12 +439,12 @@ class AgyRunner:
                 payload = _b.build_cold_start_prompt(
                     turn_prompt, vault_cards=new_cards, guard_alerts=guard_alerts,
                     include_agents=False, recent_handoff=handoff, model_hint=model_hint, include_persona=bool(allowed_dirs),
-                    dialogue_family=dialogue_family,
+                    dialogue_family=dialogue_family, project_mode=bool(allowed_dirs),
                 )
             else:
                 payload = _b.build_continuation_prompt(
                     turn_prompt, new_cards=new_cards, extra_context=handoff,
-                    model_hint=model_hint, include_persona=bool(allowed_dirs),
+                    model_hint=model_hint, include_persona=bool(allowed_dirs), project_mode=bool(allowed_dirs),
                 )
             return str(payload), new_card_hashes
 
@@ -496,9 +495,8 @@ class AgyRunner:
                             route = candidate
                             self.last_effective_route = route
                             model_hint = route.model or route.provider
-                            detic = resolve_backend_detic(model_hint, get_lang(data_dir)) if not allowed_dirs else ""
                             tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
-                            turn_prompt = f"{prompt}{tail_block}" + (f"\n{detic}" if detic else "")
+                            turn_prompt = f"{prompt}{tail_block}"
                             key = self._execution_key(
                                 route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
                                 repo_access=_needs_agy_repo_access(current_prompt, access_attachments),
@@ -778,7 +776,7 @@ class CodexRunner:
         self.last_effective_route = route
         attachments = attachments or []
         allowed_dirs = safe_project_workspace_dirs(project_dirs)
-        cwd = Path(allowed_dirs[0]) if allowed_dirs else _b.ROOT_DIR
+        cwd = Path(allowed_dirs[0]) if allowed_dirs else ensure_butler_runtime_isolated()
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         effort_cfg = f'model_reasoning_effort="{route.effort}"'
         recent_block = ""
@@ -792,7 +790,7 @@ class CodexRunner:
             guard_alerts=guard_alerts,
             include_agents=False,
             include_persona=False,
-            dialogue_family=dialogue_family,
+            dialogue_family=dialogue_family, project_mode=bool(allowed_dirs),
             recent_handoff=recent_handoff,
         )
         cmd = [
@@ -823,7 +821,14 @@ class CodexRunner:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
         data_dir = get_data_dir(auto_bootstrap=False)
-        if data_dir.exists() and not data_dir.is_relative_to(cwd):
+        if data_dir.resolve() == _b.ROOT_DIR.resolve():
+            # Source checkouts can also be the data directory. Never grant
+            # write access to the entire checkout for a normal conversation.
+            if not allowed_dirs:
+                for path in (get_memory_dir(data_dir), get_dashboard_dir(data_dir)):
+                    if path.is_dir() and not path.is_relative_to(cwd):
+                        extra_dirs.append(str(path))
+        elif not allowed_dirs and data_dir.exists() and not data_dir.is_relative_to(cwd):
             extra_dirs.append(str(data_dir))
         scope_resolved = attach_scope_dir.expanduser().resolve() if attach_scope_dir is not None else None
         enforce_staging = bool(staging_enforced or scope_resolved is not None)
@@ -859,6 +864,7 @@ class CodexRunner:
         proxy_env = _b.resolve_working_proxy_env(os.environ)
         child_env = _b.build_sanitized_agent_env(base_env=proxy_env)
         child_env["JARVIS_DATA_DIR"] = str(data_dir)
+        child_env["JARVIS_MANAGED_TURN"] = "1"
         _prepend_python_dir_to_env(child_env)
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
@@ -1057,6 +1063,7 @@ class DomesticOpenAIRunner:
         max_output_tokens: int | None = None,
         retry_round: int = 0,
         allow_tools: bool = True,
+        project_mode: bool = False,
     ) -> str:
         import app.backends as _b
 
@@ -1090,7 +1097,7 @@ class DomesticOpenAIRunner:
             include_agents=False,
             recent_handoff=recent_handoff,
             split_layout=True,
-            api_mode=True,
+            api_mode=True, project_mode=project_mode,
             model_hint=route.model or route.provider,
         )
         messages: list[dict] = [{"role": "system", "content": sys_prompt}]
@@ -1155,6 +1162,7 @@ class OpenAIWatergateRunner:
         recent_handoff: str = "",
         *,
         max_output_tokens: int | None = None,
+        project_mode: bool = False,
     ) -> str:
         import app.backends as _b
 
@@ -1187,7 +1195,7 @@ class OpenAIWatergateRunner:
             include_agents=False,
             recent_handoff=recent_handoff,
             split_layout=True,
-            api_mode=True,
+            api_mode=True, project_mode=project_mode,
             model_hint=route.model or route.provider,
         )
         req_model = (route.model or "").strip()

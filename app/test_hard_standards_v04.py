@@ -107,7 +107,6 @@ class WorkspaceMountTests(unittest.IsolatedAsyncioTestCase):
         agy = ch.get_runner("agy")
         with (
             mock.patch.object(runners, "ensure_butler_runtime_isolated", return_value=self.runtime),
-            mock.patch.object(backends.session_ctl, "consume_pending_session_ctl", return_value=None),
             mock.patch.multiple(backends, **common),
             mock.patch.object(codex, "_run_exec", new_callable=mock.AsyncMock, return_value="done") as run_codex,
         ):

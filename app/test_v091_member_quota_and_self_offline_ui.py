@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from core import peer_relay
 from core import proc as jarvis_proc
 from app import peer_bridge
 from app.peer_bridge import PeerRelayClient, PeerRelayError
@@ -436,7 +437,7 @@ class MemberOfflineTests(unittest.TestCase):
 
         payload = {"offline_api_key": self.member_key, "offline_base_url": "https://member-model.invalid/v1",
                    "offline_model": "member-model"}
-        with mock.patch.object(peer_bridge._DIRECT, "open", wraps=peer_bridge._DIRECT.open) as opened:
+        with mock.patch.object(peer_relay._DIRECT, "open", wraps=peer_relay._DIRECT.open) as opened:
             status, saved = self._local_post(cockpit, "self-offline/save", payload)
         self.assertEqual(status, 200)
         self.assertTrue(saved["bound"])

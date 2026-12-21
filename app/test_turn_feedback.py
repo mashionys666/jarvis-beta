@@ -187,23 +187,23 @@ class DialogueTests(unittest.TestCase):
                 self.assertIn("正文", result)
 
     def test_operator_preferences_and_task_specific_evidence_take_precedence(self):
-        from dataclasses import replace
         from app.style.policy import resolve_turn_style_policy
         def select(**kwargs):
             return resolve_turn_style_policy("不想说话了。", data_dir=self.root, **kwargs)
-        policy = select(lang="zh-CN")
-        self.assertEqual(policy.directive_for("openai"), "")
-        self.assertEqual(policy.directive_for("gemini"), "")
-        self.assertEqual(policy.directive_for(""), policy.prompt_directive)
-        evidence = replace(policy, prompt_directive=policy.prompt_directive+"\noriginal data")
-        self.assertIn("original data", evidence.directive_for("gemini"))
+        for lang in ("zh-CN", "en"):
+            policy = select(lang=lang)
+            self.assertEqual(policy.prompt_directive, "")
+            self.assertTrue(policy.adaptive_dialogue)
         for explicit in ("concise","detailed"):
             with patch("app.style.policy._preferred_style", return_value=explicit):
                 self.assertFalse(select().adaptive_dialogue)
-        self.assertFalse(select(lang="en").adaptive_dialogue)
+                self.assertTrue(select().prompt_directive)
+        with patch("app.style.policy._followup_context", return_value="original data"):
+            self.assertEqual(select(session=SimpleNamespace(last_topic_key="demo", turn_count=0)).prompt_directive,
+                             "original data")
         self.assertFalse(select(background_plan=True).adaptive_dialogue)
         teaching = resolve_turn_style_policy("为什么会这样？", data_dir=self.root)
-        self.assertEqual(teaching.directive_for("openai"),teaching.prompt_directive)
+        self.assertEqual(teaching.prompt_directive, "")
         self.assertTrue(teaching.allow_visual_aid)
 
 

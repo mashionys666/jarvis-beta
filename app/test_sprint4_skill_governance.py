@@ -294,7 +294,10 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
 
         target = self._mount_fixture("old-speaker-notes", "Rehearse public presentation")
         default_runtime, _ = skills.skill_roots("runtime")
-        with mock.patch.dict(os.environ, {"JARVIS_BUTLER_RUNTIME_DIR": str(paths.get_butler_runtime_dir(self.data))}):
+        self.assertEqual(default_runtime, skills.skill_roots("runtime", self.data)[0])
+        other_root = self.top / "other-instance"
+        with mock.patch.dict(os.environ, {"JARVIS_DATA_DIR": str(other_root),
+                                          "JARVIS_BUTLER_RUNTIME_DIR": str(paths.get_butler_runtime_dir(self.data))}):
             old = (datetime.now(timezone.utc) - timedelta(days=61)).timestamp()
             os.utime(target, (old, old))
             with (
@@ -305,7 +308,9 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
                 result = memory_guard.run_memory_guard()
         self.assertIn("old-speaker-notes", result["archived_skills"])
         self.assertEqual(result["skill_audit"]["runtime"]["violations"], [])
-        self.assertFalse(default_runtime.is_dir())
+        self.assertFalse(target.exists())
+        self.assertFalse(paths.get_butler_runtime_dir(other_root).exists())
+        self.assertFalse((Path(os.environ["LOCALAPPDATA"]) / "JarvisOS" / "butler_runtime").exists())
 
 
 class TestAgyScopeFencing(SkillSandbox, unittest.IsolatedAsyncioTestCase):
@@ -540,7 +545,19 @@ class TestCockpitSkillApproval(SkillSandbox, unittest.TestCase):
         status, result = request("POST", decide, body, session=session)
         self.assertEqual((status, result["proposal"]["status"]), (200, "approved"))
         self.assertEqual(target.read_text(encoding="utf-8"), item["content"])
+        self.assertNotIn("share_with_api", result["proposal"])
         self.assertEqual(request("GET", inbox)[1]["pending_count"], 0)
+        from core.work_methods import shared_methods
+        extra = skills.propose_skill("stabilize-camera", "Stabilize camera", "Use a tripod.", data_dir=self.data)
+        approve = {"id": extra["id"], "action": "approve", "expected_sha256": extra["content_sha256"],
+                   "share_with_api": True}
+        self.assertEqual(request("POST", decide, approve, session=session)[0], 200)
+        self.assertIn("@stabilize-camera", shared_methods(self.data))
+        revoke = dict(approve, action="revoke_api")
+        self.assertEqual(request("POST", decide, revoke)[0], 401)
+        self.assertEqual(request("POST", decide, revoke, session=session)[0], 200)
+        self.assertFalse(shared_methods(self.data))
+        self.assertTrue(skills.skill_target(root, extra["slug"]).exists())
         other = skills.propose_skill("organize-diagrams", "Sort architecture diagrams", "Fixture.", data_dir=self.data)
         status, result = request("POST", decide, {"id": other["id"], "action": "reject",
                                                 "expected_sha256": other["content_sha256"]}, session=session)

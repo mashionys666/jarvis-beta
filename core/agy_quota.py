@@ -108,6 +108,11 @@ def parse_agy_usage_json(
             if type(fraction) not in (int, float) or (type(fraction) is float and not math.isfinite(fraction)):
                 return None
             reset = row.get("reset_time")
+            # Unused provider windows may have no reset timestamp. A missing
+            # horizon cannot prove any remaining quota for that bucket.
+            if reset is None:
+                buckets[bucket_id] = None
+                continue
             if not isinstance(reset, str) or "T" not in reset or not reset.endswith(("Z", "+00:00")):
                 return None
             try:
@@ -222,7 +227,11 @@ def get_cached_agy_quota(*, allow_background_refresh: bool = True) -> AgyQuotaSn
     for field, reset in _exhausted_until.items():
         if reset > now:
             buckets[field] = AgyQuotaBucket(0.0, reset)
-    if stale and allow_background_refresh:
+    # No start date for an unused bucket is not an invitation to launch a
+    # new CLI per request. Refresh on TTL or when a known window expires.
+    expired = any(getattr(raw, key) is not None and getattr(raw, key).reset_time <= now
+                  for key in _BUCKET_FIELDS.values())
+    if allow_background_refresh and (age >= TTL_SEC or expired):
         _start_background_refresh(cached)
     if not any(buckets.values()):
         return None

@@ -61,7 +61,7 @@ class ScheduledTests(unittest.TestCase):
         self.push.side_effect = [(False, "WECOM_PRE_SEND_UNAVAILABLE"), (True, "accepted")]
         with patch.object(fresh, "_fetch", return_value=data) as fetch:
             self.assertIsNone(outbox_sync._next_due(plan, now))
-            self.assertFalse(outbox_sync.prebake_upcoming_plans(self.orch, lambda: False, now=self.now,
+            self.assertFalse(plan_scheduler.prebake_upcoming_plans(self.orch, lambda: False, now=self.now,
                                                                data_dir=self.base, client=Mock()))
             fetch.assert_not_called()
             self.assertNotIn("checked_at", self.tick(4 * 86400))
@@ -136,7 +136,7 @@ class ScheduledTests(unittest.TestCase):
         clock = self.now - timedelta(hours=2)
         client = Mock(_transport_key=None)
         client.post.side_effect = PeerRelayError(0, "unreachable")
-        self.assertEqual(outbox_sync.prebake_upcoming_plans(self.orch, lambda: False, data_dir=self.base,
+        self.assertEqual(plan_scheduler.prebake_upcoming_plans(self.orch, lambda: False, data_dir=self.base,
                                                           client=client, now=clock), 0)
         self.assertEqual(client.post.call_count, 1)
         self.assertTrue(outbox_sync.claim_local_occurrence(self.plan["id"], self.now, data_dir=self.base))

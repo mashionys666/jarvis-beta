@@ -58,7 +58,7 @@ def primary_sync_status(vault: Vault) -> dict:
 def tick_primary_state_sync(*, data_dir: Path | None = None, client=None, min_interval_sec: float = 10.0) -> bool:
     if os.environ.get("JARVIS_TEST_MODE") == "1" and client is None:
         return False
-    from app.peer_bridge import PeerRelayClient
+    from core.peer_relay import PeerRelayClient
     from core.peer_settings import get_relay_settings
 
     base = require_plain_path(Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False))

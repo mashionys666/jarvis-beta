@@ -100,7 +100,8 @@ class RewriteTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.data = Path(directory.name)
-        # Exercise the rewrite path on clean installs without requiring a real provider.
+        # Exercise the explicitly enabled rewrite path without requiring a real provider.
+        clarity_rewrite.save_rewrite_mode("auto", self.data)
         # Selection and disabled/unconfigured modes are covered by test_v101_rewrite_mode.
         self.enterContext(mock.patch.object(clarity_rewrite.text_brain, "configured_http_brains", return_value=[{
             "provider_id": "fixture", "protocol": "openai", "base_url": "https://provider.invalid",
@@ -395,7 +396,7 @@ class DeliveryAndPolicyTests(unittest.TestCase):
             self.assertEqual(rewrite.call_args.kwargs["shape"], "status")
             self.assertFalse(rewrite.call_args.kwargs["already_streamed"])
 
-    def test_shape_selection_and_teaching_fences(self) -> None:
+    def test_budget_selection_does_not_prescribe_an_answer_template(self) -> None:
         for shape, prompt in (
             ("chat", "今天有点累。"), ("question", "几点开始？"), ("decision", "我该先搬还是先修？"),
             ("teach", "为什么会这样？"), ("status", "发版进度如何？"),
@@ -407,18 +408,19 @@ class DeliveryAndPolicyTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 policy = resolve_turn_style_policy(prompt, data_dir=self.data)
                 self.assertEqual(policy.shape, shape)
-                self.assertTrue(policy.prompt_directive)
-        for lang in ("zh-CN", "en"):
-            policy = resolve_turn_style_policy("为什么会这样？", data_dir=self.data, lang=lang)
+                self.assertEqual(policy.prompt_directive, "")
+        for lang, prompt in (("zh-CN", "画张流程图。"), ("en", "Explain this with a diagram.")):
+            policy = resolve_turn_style_policy(prompt, data_dir=self.data, lang=lang)
             self.assertEqual(policy.max_output_tokens, 2000)
             self.assertTrue(policy.allow_visual_aid)
             self.assertNotIn("1. / 2. / 3.", policy.prompt_directive)
+            self.assertNotIn("2,000", policy.prompt_directive)
             for fence in ("circuit", "flowchart", "card"):
                 self.assertIn("\x60\x60\x60" + fence, policy.prompt_directive)
         excluded = resolve_turn_style_policy("为什么？", channel="engineering", data_dir=self.data)
         self.assertFalse(excluded.prompt_directive)
 
-    def test_contract_examples_and_existing_injection_slot(self) -> None:
+    def test_role_appears_once_without_writing_examples_and_cli_controls_remain(self) -> None:
         checksums = {
             "en": "c35f5c7acba97150dedfc93bb7121dc517285f4a4131cb2921a0931421e550e1",
             "zh-CN": "29cedad149668343865a4edb40f5704f734b3bd110ed9a2cc2b8a10300e32195",
@@ -427,19 +429,24 @@ class DeliveryAndPolicyTests(unittest.TestCase):
             with self.subTest(lang=lang):
                 params = tomllib.loads((ROOT / "locales" / lang / "prompts.toml").read_text(encoding="utf-8"))
                 contract = get_persona_prompt("cold_start_style", lang, data_dir=self.data, include_identity=False)
-                self.assertLessEqual(len(contract.splitlines()), 25)
-                self.assertEqual(len(re.findall(r"^(?:Bad |坏「)", contract, re.M)), 4)
+                self.assertLess(len(contract.encode("utf-8")), 600)
+                self.assertNotRegex(contract, r"(?m)^(?:Bad |坏「)")
+                self.assertIn("Verify the result" if lang == "en" else "实际结果", contract)
                 self.assertEqual(hashlib.sha256(params["engineer_mode"].encode("utf-8")).hexdigest(), checksum)
                 with mock.patch.object(config, "get_data_dir", return_value=self.data), \
                         mock.patch.object(config, "get_lang", return_value=lang), \
                         mock.patch.object(config, "_assemble_cold_start", return_value=("static", "")) as assemble:
-                    for api_mode, include_persona, expected in ((True, True, 3), (False, False, 4)):
+                    for api_mode, include_persona in ((True, True), (False, False), (False, True)):
                         config.build_cold_start_sections(include_agents=False, api_mode=api_mode,
                                                          include_persona=include_persona)
-                        blocks = assemble.call_args.args[0]
-                        self.assertEqual(len(blocks), expected)
-                        marker = contract.splitlines()[1]
-                        self.assertEqual(sum(block.count(marker) for block in blocks), 1)
+                        instructions = "\n".join(assemble.call_args.args[0])
+                        self.assertEqual(instructions.count(contract), int(include_persona))
+                        if not api_mode:
+                            for protected in ("AGENTS.md", "memory/rules.md", "memory/profile.md", "dashboard/HEARTBEAT.md"):
+                                self.assertIn(protected, instructions)
+                            self.assertIn("capability_scout", instructions)
+                            self.assertIn("persona_customize", instructions)
+                        self.assertIn("[ESCALATE:", instructions)
 
     def test_new_modules_have_no_static_persona_addresses(self) -> None:
         files = [p for p in (ROOT / "app" / "style").glob("*.py")]

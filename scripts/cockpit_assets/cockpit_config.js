@@ -137,6 +137,16 @@ async function wakeDesktopHud() {
   } catch (err) { showCfgToast(err.message, false); }
 }
 
+function openBlackbox() {
+  return ensureUnlockedThen(async () => {
+    try {
+      const result = await apiCall('/api/hud/blackbox', 'POST', {});
+      if (result.ok) return;
+    } catch { /* never surface local paths or IPC details */ }
+    showCfgToast(overviewText('blackbox_unavailable'), false);
+  });
+}
+
 async function apiCall(path, method = 'GET', bodyObj = null) {
   const opts = {
     method,

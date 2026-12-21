@@ -59,6 +59,7 @@ class RewriteModeTests(unittest.TestCase):
         self.cli.assert_not_called()
 
     def test_auto_recovers_and_uses_a_live_fallback(self) -> None:
+        clarity_rewrite.save_rewrite_mode("auto", self.data)
         fallback = {**HTTP_BRAIN, "model": "fallback-model"}
         self.brains.return_value = [HTTP_BRAIN, fallback]
         self.record(HTTP_BRAIN, success=False, category="permission")
@@ -68,6 +69,7 @@ class RewriteModeTests(unittest.TestCase):
         self.assertEqual(clarity_rewrite.rewrite_mode_state(self.data)["brain_label"], HTTP_BRAIN["model"])
 
     def test_short_circuit_does_not_disable_auto(self) -> None:
+        clarity_rewrite.save_rewrite_mode("auto", self.data)
         self.brains.return_value = [HTTP_BRAIN]
         for _ in range(brain_health.FAILURE_LIMIT):
             self.record(HTTP_BRAIN, success=False)
@@ -75,6 +77,7 @@ class RewriteModeTests(unittest.TestCase):
         self.assertEqual(clarity_rewrite.rewrite_mode_state(self.data)["brain_label"], "")
 
     def test_disabled_modes_leave_the_existing_daily_budget_untouched(self) -> None:
+        clarity_rewrite.save_rewrite_mode("auto", self.data)
         budget = private_style_dir(self.data) / "rewrite_budget.json"
         self.assertEqual(self.polish(), REPLY)
         self.assertFalse(budget.exists())
@@ -91,6 +94,7 @@ class RewriteModeTests(unittest.TestCase):
             edit.assert_not_called()
 
     def test_auto_keeps_the_free_calls_and_percentage_cap(self) -> None:
+        clarity_rewrite.save_rewrite_mode("auto", self.data)
         self.brains.return_value = [HTTP_BRAIN]
         with mock.patch.object(clarity_rewrite, "_rewrite_once", return_value="Polished") as edit:
             self.assertEqual([self.polish() for _ in range(50)], ["Polished"] * 3 + [REPLY] * 46 + ["Polished"])
@@ -106,19 +110,29 @@ class RewriteModeTests(unittest.TestCase):
             self.assertEqual(self.polish(), REPLY)
             call.assert_not_called()
 
+    def test_default_does_not_forward_even_a_dense_report_with_http_configured(self) -> None:
+        self.brains.return_value = [HTTP_BRAIN]
+        with mock.patch.object(clarity_rewrite, "_rewrite_once") as edit:
+            self.assertEqual(self.polish(), REPLY)
+            self.brains.assert_not_called()
+            edit.assert_not_called()
+        for name in ("rewrite_mode.json", "rewrite_budget.json"):
+            self.assertFalse((private_style_dir(self.data) / name).exists())
+
     def test_persistence_is_instance_local_and_recovers_from_invalid_state(self) -> None:
-        self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data), "auto")
+        self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data), "off")
         clarity_rewrite.save_rewrite_mode("on", self.data)
         mode_file = private_style_dir(self.data) / "rewrite_mode.json"
         self.assertEqual(read_json(mode_file, {}), {"rewrite_mode": "on"})
-        self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data / "other-instance"), "auto")
+        self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data / "other-instance"), "off")
         with self.assertRaises(ValueError):
             clarity_rewrite.save_rewrite_mode("ON", self.data)
         self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data), "on")
         for invalid in (b"{", b"[]", b'{"rewrite_mode": []}', b'{"rewrite_mode": "invalid"}', bytes([255])):
             with self.subTest(invalid=invalid):
                 mode_file.write_bytes(invalid)
-                self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data), "auto")
+                self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data), "off")
+                self.assertEqual(self.polish(), REPLY)
         clarity_rewrite.save_rewrite_mode("off", self.data)
         self.assertEqual(clarity_rewrite.get_rewrite_mode(self.data), "off")
 
@@ -159,6 +173,9 @@ class RewriteModeTests(unittest.TestCase):
                 self.assertEqual(result["ok"], False)
         self.assertFalse((private_style_dir(self.data) / "rewrite_mode.json").exists())
         self.assertEqual(request(None, headers), (
+            200, {"mode": "off", "enabled": False, "reason": "off", "brain_label": ""},
+        ))
+        self.assertEqual(request(b'{"mode": "auto"}', headers), (
             200, {"mode": "auto", "enabled": True, "reason": "ok", "brain_label": HTTP_BRAIN["model"]},
         ))
         for invalid in (b"{", b"[]", b"{}", b'{"mode": []}', b'{"mode": "ON"}', b'{"mode": "on", "other": true}'):

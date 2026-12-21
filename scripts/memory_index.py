@@ -23,6 +23,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.redaction import redact_secrets
 from core.paths import (  # noqa: E402
     get_dashboard_dir,
     get_data_dir,
@@ -113,15 +114,6 @@ def _is_rare_alnum(token: str) -> bool:
         and not token.isdigit()
         and token not in _QUERY_STOPWORDS
     )
-_SECRET_REDACT_RE = re.compile(
-    r"(?i)(?:sk-[a-zA-Z0-9_-]{12,}|bearer\s+[a-zA-Z0-9._-]{10,}|"
-    r"(?:token|secret|password|passwd|api_key)\s*[=:]\s*[\"']?[a-zA-Z0-9._-]{6,}[\"']?)"
-)
-
-
-def redact_secrets(text: str) -> str:
-    """脱敏凭据片段，防止密钥或 token 写入 FTS 缓存或回显。"""
-    return _SECRET_REDACT_RE.sub("[REDACTED]", text or "")
 
 
 def tokenize_for_fts(text: str) -> str:

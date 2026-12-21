@@ -77,6 +77,7 @@ RING0_PROTECTED_REL_PATHS: tuple[str, ...] = (
     "core/lineage.py",
     "core/identity.py",
     "core/peer_protocol.py",
+    "core/peer_relay.py",
     "core/isolation_guard.py",
     "core/self_evolve.py",
     "core/triage_guard.py",

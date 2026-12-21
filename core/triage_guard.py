@@ -197,6 +197,12 @@ def _render_cut(text: str, start: int, end: int, redactions: list[tuple[int, int
     return "".join(parts)
 
 
+def contains_private_data(text: str) -> bool:
+    """Check the same sensitive patterns without treating Unicode normalization as a leak."""
+    normalized = _normalize(text)
+    return any(pattern.search(normalized) for pattern in (_SECRET, _ASSIGNMENT, _PHONE, _DISK_PATH))
+
+
 def redact_secrets(text: str, *, max_chars: int | None = None) -> str:
     """Redact entire credentials before slicing any outbound text."""
     normalized = _normalize(text)

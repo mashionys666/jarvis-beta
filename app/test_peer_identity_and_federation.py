@@ -137,8 +137,11 @@ class IdentityTests(_Sandbox):
                 self.assertIn(f"<title>{name} 后台</title>", rendered)
                 self.assertIn(f'id="brandTitle">{name}</span>', rendered)
         for prompt in (config.build_cold_start_prompt("hello", include_agents=False), get_persona_prompt("cold_start_style", "en")):
-            self.assertIn(f"【本实例专属身份】你的唯一专属名字是「星桥」（身份证号 {identity['instance_id']}）", prompt)
-            self.assertIn("主人称呼为「Boss」", prompt)
+            self.assertIn("星桥", prompt)
+            self.assertIn("Boss", prompt)
+            self.assertNotIn(identity["instance_id"], prompt)
+            self.assertNotIn("必须始终以", prompt)
+        self.assertEqual(ensure_agent_identity(self.a)["instance_id"], identity["instance_id"])
 
     def test_cockpit_settings_auth_and_onboarding(self):
         from core.bootstrap import save_icebreaker_answers
