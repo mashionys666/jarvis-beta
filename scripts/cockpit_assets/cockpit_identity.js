@@ -2,6 +2,7 @@ const IDENTITY_COPY = {
   'zh-CN': {
     identity:'管家身份', name:'管家名字', owner:'主人称呼', id:'身份号', key:'公钥', relay:'中继地址',
     tenant:'启用独立企业微信桥接', save:'保存', saved:'已保存身份与互联设置', peers:'可信管家',
+    timers:'新建定时提醒由服务器发到我的微信', timerHint:'仅同步提醒内容、时间和重复规则。关闭后只影响新提醒，已托管的可单独取消或收回。',
     groupHint:'输入对方的配对码即可互发消息。无需开通微信、共享模型或提供对方的 Key。',
     bridgeHint:'用于本人微信收发和定时推送，需单独绑定。云端代答另行开启。',
     alias:'让对方看到的称呼（选填）', create:'生成配对码', code:'六位配对码', claim:'确认配对',
@@ -11,6 +12,7 @@ const IDENTITY_COPY = {
   en: {
     identity:'Butler identity', name:'Butler name', owner:'Owner title', id:'Instance ID', key:'Public key', relay:'Relay origin',
     tenant:'Enable the dedicated WeCom bridge', save:'Save', saved:'Identity and peer settings saved', peers:'Trusted peers',
+    timers:'Send new timers to my WeCom from the server', timerHint:'Only the reminder, time and repeat rule are shared. Turning this off affects new timers. Cancel or reclaim existing ones separately.',
     groupHint:'Pair with a code to exchange messages. No WeCom account or shared model key required.',
     bridgeHint:'For personal chats and scheduled messages. Requires a separate binding. Offline AI replies are optional.',
     alias:'Your name as shown to peers (optional)', create:'Create code', code:'Six-digit pairing code', claim:'Pair',
@@ -741,6 +743,10 @@ async function renderIdentityTab() {
         <label class="cfg-lbl">${copy.relay}<input class="cfg-inp mono" type="text" name="relay_url" placeholder="${esc(copy.relayHint)}" maxlength="240" value="${esc(state.relay_url)}"></label>
         <label class="cfg-lbl"><input type="checkbox" name="tenant_bridge_enabled" ${state.tenant_bridge_enabled ? 'checked' : ''}> ${copy.tenant}</label>
         <p class="muted">${copy.bridgeHint}</p>
+        <div data-member-timers>
+          <label class="cfg-lbl"><input type="checkbox" name="member_timers" ${state.member_timers ? 'checked' : ''}> ${copy.timers}</label>
+          <p class="muted">${copy.timerHint}</p>
+        </div>
         <details><summary>${copy.id} · ${copy.key}</summary>
           <label class="cfg-lbl">${copy.id}<input readonly class="cfg-inp mono" value="${esc(state.instance_id)}"></label>
           <label class="cfg-lbl">${copy.key}<input readonly class="cfg-inp mono" value="${esc(state.pubkey_hex)}"></label>
@@ -778,6 +784,17 @@ async function renderIdentityTab() {
   updateIdentityPeers(state.peers);
   const profile = section.querySelector('form[data-peer-profile]');
   const bridge = profile.elements.tenant_bridge_enabled;
+  const timers = profile.elements.member_timers;
+  const updateTimers = () => {
+    const available = bridge.checked && state.tenant_bridge_enabled && state.relay_url &&
+      profile.elements.relay_url.value.trim() === state.relay_url;
+    profile.querySelector('[data-member-timers]').hidden = !available;
+    timers.disabled = !available;
+    if (!available) timers.checked = false;
+  };
+  updateTimers();
+  profile.elements.relay_url.addEventListener('input', updateTimers);
+  bridge.addEventListener('change', updateTimers);
   const updateSelfOffline = () => refreshSelfOffline(Boolean(state.relay_url), bridge.checked);
   const refreshPin = mountRelayPinControls(section.querySelector('[data-relay-pin]'), profile.elements.relay_url, () => {
     void refreshHostSlots(state.relay_url);
@@ -794,13 +811,16 @@ async function renderIdentityTab() {
     const saved = await identityRequest('', {
       action: 'save_profile',
       agent_name: agent_name.value, user_title: user_title.value, relay_url: relayValue,
-      tenant_bridge_enabled: tenant_bridge_enabled.checked
+      tenant_bridge_enabled: tenant_bridge_enabled.checked,
+      ...(!timers.disabled ? { member_timers: timers.checked } : {})
     });
     if (relay_url.value === relayValue) relay_url.value = saved.state.relay_url;
     const relayChanged = state.relay_url !== saved.state.relay_url;
     const bridgeChanged = state.tenant_bridge_enabled !== saved.state.tenant_bridge_enabled;
     state.relay_url = saved.state.relay_url;
     state.tenant_bridge_enabled = saved.state.tenant_bridge_enabled;
+    timers.checked = Boolean(saved.state.member_timers);
+    updateTimers();
     void refreshPin(state.relay_url);
     if (relayChanged) void refreshHostSlots(state.relay_url);
     if (relayChanged || bridgeChanged) void updateSelfOffline();

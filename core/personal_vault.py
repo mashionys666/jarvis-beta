@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from core.identity import canonical_json, private_json_lock, read_private_json, validate_instance_id, write_private_json
 from core.paths import ROOT_DIR, require_plain_path
 
-_RECORD = re.compile(r"(?:mirror\.json|turns\.json|tasks/(?:daily_brief\.json|offline_turns\.json|(?:inbox|outbox)/[0-9a-f]{64}\.json|staging/[0-9a-f]{32}\.(?:json|bin)))")
+_RECORD = re.compile(r"(?:mirror\.json|turns\.json|tasks/(?:member_alarms\.json|daily_brief\.json|offline_turns\.json|(?:inbox|outbox)/[0-9a-f]{64}\.json|staging/[0-9a-f]{32}\.(?:json|bin)))")
 _MAGIC = b"JVLT\x01"
 RETENTION_DAYS = 30
 

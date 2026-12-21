@@ -78,7 +78,7 @@ def get_relay_settings(data_dir=None, *, env_path: Path | None = None) -> tuple[
         return "", bridge_enabled is True
 
 
-def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir=None) -> None:
+def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir=None, timers=None) -> None:
     relay_url = normalize_relay_url(relay_url)
     if type(tenant_bridge_enabled) is not bool:
         raise ValueError("Tenant bridge setting must be a boolean")
@@ -88,8 +88,24 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
         if saved.get(RELAY_URL) != relay_url:
             saved.pop("host_handoff", None)
             saved.pop("daily_brief", None)
+            saved.pop("member_timers", None)
+        if timers is not None and type(timers) is not bool:
+            raise ValueError("Invalid timer consent")
+        if not tenant_bridge_enabled or timers is False:
+            saved.pop("member_timers", None)
+        elif timers:
+            pin = saved.get(_BOX_PINS, {}).get(relay_url)
+            if not pin:
+                raise ValueError("请先验证当前中继公钥，再启用定时提醒托管。")
+            saved["member_timers"] = [relay_url, pin]
         saved.update({RELAY_URL: relay_url, TENANT_BRIDGE: tenant_bridge_enabled})
         write_private_json(path, saved)
+
+
+def member_timer_grant(data_dir, relay_url):
+    saved = read_private_json(_settings_path(data_dir), {})
+    pin = saved.get(_BOX_PINS, {}).get(relay_url)
+    return bool(pin and saved.get("member_timers") == [relay_url, pin])
 
 
 def host_handoff_enabled(data_dir, relay_url: str) -> bool:
@@ -173,6 +189,8 @@ def reset_relay_box_pin(relay_url: str, *, data_dir=None) -> bool:
         if relay_url not in pins:
             return False
         del pins[relay_url]
+        if saved.get("member_timers") and saved["member_timers"][0] == relay_url:
+            saved.pop("member_timers")
         if saved.get("daily_brief") and saved["daily_brief"][0] == relay_url:
             saved.pop("daily_brief")
         if saved.get("host_handoff") and saved["host_handoff"][0] == relay_url:

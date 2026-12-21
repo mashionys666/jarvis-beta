@@ -166,6 +166,7 @@ def add_reminder(
     reminders_path: Path | None = None,
     *,
     cloud: bool = False,
+    local_only: bool = False,
 ) -> dict:
     clean_text = re.sub(r"\s+", " ", (text or "").strip())
     if not clean_text:
@@ -181,7 +182,16 @@ def add_reminder(
         "created_at": cur.isoformat(timespec="seconds"),
         "fired_at": "",
     }
-    if cloud is True:
+    if not local_only and reminders_path is None:
+        from core.schedule.member_timers import scope
+        from core.peer_settings import get_relay_settings
+        base = get_data_dir(auto_bootstrap=False)
+        if get_relay_settings(base)[1]:
+            route = scope(base, explicit=cloud)
+            cloud = bool(route)
+            if route:
+                item["member_route"] = route
+    if cloud is True and not local_only:
         item["cloud"] = True
     target = reminders_path or _reminders_file()
     with private_json_lock(target):
@@ -444,9 +454,15 @@ def send_reminder(it, cur):
 def _sync_to_cloud():
     """Only the signed state route can acknowledge delegation. Never send a separate receipt."""
     from core.state_sync import tick_primary_state_sync
+    from core.peer_settings import get_relay_settings
+    from core.schedule import member_timers
 
     try:
-        tick_primary_state_sync(min_interval_sec=0)
+        base = get_data_dir(auto_bootstrap=False)
+        if get_relay_settings(base)[1]:
+            member_timers.tick(base, force=True)
+        else:
+            tick_primary_state_sync(min_interval_sec=0)
     except (OSError, ValueError, RuntimeError):
         pass
 
@@ -476,6 +492,7 @@ def main() -> int:
     parser.add_argument("--sync", action="store_true", help="刷新已授权的云端状态")
     parser.add_argument("--local", metavar="ID", help="请求收回云端代发，确认交还前保持本机外发暂停")
     parser.add_argument("--cloud", action="store_true", help="明确授权本条提醒内容和时间由云端代发")
+    parser.add_argument("--local-only", action="store_true", help="仅在本机安排，不交给服务器")
     args = parser.parse_args()
 
     if args.cloud and not args.add:
@@ -483,12 +500,17 @@ def main() -> int:
     if args.add:
         if not args.at:
             parser.error("--add 需要配合 --at 使用")
-        item = add_reminder(args.add, args.at, cloud=args.cloud)
-        if args.sync or args.cloud:
+        if args.local_only and args.cloud:
+            parser.error("请选择一种提醒方式")
+        item = add_reminder(args.add, args.at, cloud=args.cloud, local_only=args.local_only)
+        if args.sync or item.get("cloud"):
             _sync_to_cloud()
             item = next((r for r in list_reminders(True) if r["id"] == item["id"]), item)
         rep = f" [{item['repeat']}]" if item["repeat"] else ""
-        print(f"reminder_added id={item['id']} fire_at={item['fire_at']}{rep} text={item['text']} delivery={_location(item)}")
+        location = _location(item)
+        if args.cloud and not item.get("cloud"):
+            location = "local_not_delegated"
+        print(f"reminder_added id={item['id']} fire_at={item['fire_at']}{rep} text={item['text']} delivery={location}")
         return 0
 
     if args.cancel:
