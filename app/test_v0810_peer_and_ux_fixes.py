@@ -67,6 +67,17 @@ class DiplomaticTurnTests(PeerFixture):
                 self.assertIsNone(await self.turn(text))
         self.assertIsNone(self.session.pending_diplomat)
 
+    async def test_prose_is_not_a_recipient_or_authority_to_send(self):
+        for prompt in (
+            "给我一句能直接转给同伴的话，写清最晚出发时间和余量，不要实际发送。",
+            "Can this be sent? Please draft a line to share.",
+            "send the translation to a colleague, in theory only",
+        ):
+            with self.subTest(prompt=prompt), mock.patch("app.diplomat_orchestrator.PeerRelayClient") as client:
+                self.assertIsNone(await self.turn(prompt))
+                self.assertIsNone(self.session.pending_diplomat)
+                client.assert_not_called()
+
     async def test_unpaired_recipient_gets_current_instructions_and_paired_peer_stages(self):
         self.assertEqual(
             await self.turn("把这份资料发给老王"),
@@ -343,19 +354,28 @@ class ReplyAndRunnerTests(PeerFixture):
         self.assertNotIn("--search", evolution_cmd)
 
     def test_capability_gap_prompts_require_plain_speech_and_explicit_scout_request(self):
+        from app import tools, work_manual
+
+        # Keep the authorization boundary in all three layers. The model
+        # chooses how to explain an obstacle without a canned error glossary.
         expectations = {
-            "zh-CN": ("严禁向用户输出", "联网未获授权", "能力缺口已登记", "后台调研未启动",
-                      "微信回执", "工具未接入", "日常人话", "仅当用户明确要求", "待用户确认"),
-            "en": ("never expose internal system jargon", "web check unauthorized", "capability gap logged",
-                   "background scout not started", "receipt pending", "tool not wired", "everyday language",
-                   "silently only when the user explicitly asks", "prepare a draft for approval"),
+            "zh-CN": ("日常语言", "未确认", "用户明确要求", "本地草稿"),
+            "en": ("everyday language", "unconfirmed", "explicitly requests", "local draft"),
         }
         for lang, phrases in expectations.items():
             with self.subTest(lang=lang):
                 path = ROOT / "locales" / lang / "prompts.toml"
                 prompt = tomllib.loads(path.read_text(encoding="utf-8"))["cold_start_capability_gap"]
-                for phrase in (*phrases, "capability_scout", "memory/vault/capabilities.md"):
+                for phrase in (*phrases, "capability_scout"):
                     self.assertIn(phrase, prompt)
+                self.assertNotIn("memory/vault/", prompt)
+                page = work_manual.cli_pages(["capability_scout"], lang)
+                self.assertIn("--record-only", page)
+                self.assertNotIn("--run", page)
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, _ = tools._tool_argv("capability_scout", "record", {"task": "example", "gap": "missing"},
+                                      Path(tmp), {})
+            self.assertIn("--record-only", argv)
 
 
 if __name__ == "__main__":

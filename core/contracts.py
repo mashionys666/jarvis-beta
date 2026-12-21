@@ -20,6 +20,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+# Shared by the local guard and the prompt builder. Learned traits borrow
+# unused space from the four core files, never increasing the total.
+MEMORY_LINES = {"today": 100, "core_l2a": 120, "persona": 35, "vault_index": 25, "vault_card": 60}
+COLD_MEMORY_LINES = sum(MEMORY_LINES[key] for key in ("today", "core_l2a", "vault_index"))
+
 # Strip C0/C1 control characters except \t (\x09) and \n (\x0a); \r is normalized first.
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _FENCED_BLOCK_RE = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)```", re.DOTALL)

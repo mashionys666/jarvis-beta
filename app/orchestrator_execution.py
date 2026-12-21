@@ -379,6 +379,75 @@ class _OrchestratorExecution:
                 import logging
                 logging.getLogger(__name__).debug("Skipping desktop prewarm (%s)", type(exc).__name__)
 
+    async def _commit_switch(self, ch, mode, effort, model, source):
+        """A selection receipt describes the saved choice, never a successful inference."""
+        from app import backends as b
+        from app.channel_selection import UnavailableSelection
+        probe = None
+        if model:
+            # No connectivity probe, CLI command or failover on a pure preference change.
+            from app.router import _target_to_route_node
+            probe = _target_to_route_node(dict(provider_id="codex" if mode == "gpt" else "agy",
+                                               model=model, effort=effort, model_policy="pinned"), "会话指定")
+            if not probe or probe.model != model or not b.is_route_matching_mode(probe, mode):
+                raise UnavailableSelection()
+        elif mode != "auto":
+            probe = b.decide_route("", mode=mode, explicit_effort=effort, allow_quota_shift=False)
+        await self._apply_inner_session_ctl(ch, dict(action="set_mode", mode=mode, effort=effort, model=model))
+        ch.last_active = time.monotonic()
+        label = b.get_mode_label(mode)
+        if probe and b.is_route_matching_mode(probe, mode):
+            label = probe.tag or label
+        self._emit_status(f"在线 · {label}", channel=ch.name)
+        with suppress(OSError, ValueError):
+            b.append_blackbox(f"会话设置 [{ch.name}]",
+                              f"- applied · {source} · {mode} · {model or effort or 'default'}")
+        return b.format_switch_reply(mode, effort, probe)
+
+    async def _finish_session_proposal(self, ch, header, reply, *, blocked, stop):
+        """The transport can only propose. Only the host authors the resulting receipt."""
+        from app import backends as b
+        from app.channel_selection import proposed_selection, UnavailableSelection
+        from app.semantic_router import _NEGATED_SWITCH_RE, select_authorized_session_control
+
+        text, inline = b.session_ctl.extract_and_strip_session_ctl(reply)
+        if not inline:
+            return text, None
+        chosen = None
+        if not blocked and not (stop and stop.stopped):
+            try:
+                chosen = select_authorized_session_control(header, inline)
+                if chosen and chosen.get("action") == "set_mode":
+                    mode, level, exact = b.parse_channel_switch(b.switch_clauses(header)[0])
+                    if exact and mode == chosen["mode"]:
+                        chosen = dict(chosen, model=exact, effort=level)
+                elif inline.get("action") == "pick" and not _NEGATED_SWITCH_RE.search(header):
+                    request = proposed_selection(header, inline)
+                    if request:
+                        name = request["model"]
+                        approve = getattr(self, "approve_model_selection", None)
+                        if ch.name == "desktop" and approve:
+                            ok = await asyncio.to_thread(
+                                approve, b._l("切换当前对话的模型", "Change model for this chat"),
+                                b._l(f"接下来使用 {name}？\n只影响桌面当前对话。", f"Use {name} for this desktop chat?"))
+                            if ok and not (stop and stop.stopped):
+                                chosen = request
+                        elif ch.name == "mobile":
+                            return b._l(f"当前模型未变。如需切换，请发送「切到 {name}」。",
+                                        f"Model unchanged. Send “switch to {name}” to confirm."), None
+            except UnavailableSelection:
+                chosen = None
+        if chosen and chosen["action"] == "reset_topic":
+            await self._apply_inner_session_ctl(ch, chosen)
+            return b.format_reset_reply(), chosen
+        if chosen:
+            result = await self._commit_switch(ch, chosen["mode"], chosen.get("effort"), chosen.get("model"), "proposal")
+            return result, chosen
+        with suppress(OSError, ValueError):
+            b.append_blackbox(f"会话设置 [{ch.name}]", "- unchanged · proposal not confirmed")
+        return b._l("当前会话设置未变。发送 /status 可查看实际模型。",
+                    "Session unchanged. Send /status to see the active model."), None
+
     async def _apply_inner_session_ctl(self, ch: _ChannelState, ctl: dict[str, str | None]) -> None:
         """执行内层大脑通过 `session_ctl` 或 `[SESSION_CTL:...]` 提交的受控状态切换。"""
         act = str(ctl.get("action") or "")
@@ -387,8 +456,8 @@ class _OrchestratorExecution:
             return
 
         if act == "set_mode":
-            ch.clear_routing_context()
-            ch.selected_model = None
+            ch.clear_routing_context(keep_dialogue=True)
+            ch.selected_model = ctl.get("model")
             target_m = str(ctl.get("mode") or "auto").strip().lower()
             target_e = ctl.get("effort")
             if target_m == "auto":
@@ -543,7 +612,7 @@ class _OrchestratorExecution:
         *,
         scope_prompt: str | None = None,
     ) -> str:
-        """通过 OrchestraEngine.parallel 并发执行双脑独立 ContextFirewall 推演并收敛为 3~5 行管家拍板结论。"""
+        """通过 OrchestraEngine.parallel 并发执行双脑独立 ContextFirewall 推演，按任务复杂度汇总结论。"""
         import app.backends as _b
 
         t0 = _b.time.perf_counter()
@@ -551,6 +620,7 @@ class _OrchestratorExecution:
             vault_cards=vault_cards,
             guard_alerts=guard_alerts,
             include_agents=False,
+            project_mode=bool(getattr(ch, "active_project_dirs", ())),
             recent_handoff=recent_handoff,
         )
         time_ctx = _b.build_time_context()
@@ -919,7 +989,7 @@ class _OrchestratorExecution:
             if (style_policy and style_policy.adaptive_dialogue and not owner_scope and not tainted
                     and not (attachments or recordings or getattr(ch, "active_project_dirs", None))):
                 family = vendor_of(route) or ""
-            if style_policy and (directive := style_policy.directive_for(family)):
+            if style_policy and (directive := style_policy.prompt_directive):
                 call_prompt = f"{call_prompt}\n\n{directive}"
             if (is_fallback_hop or game_active) and route.provider == "domestic" and primary.provider != "domestic":
                 label = domestic_model_label(route.model, route.tag)
@@ -1051,6 +1121,10 @@ class _OrchestratorExecution:
                     if isinstance(runner, _b.OpenAIWatergateRunner) and style_policy:
                         if "max_output_tokens" in inspect.signature(runner.ask).parameters:
                             runner_kwargs["max_output_tokens"] = style_policy.max_output_tokens
+                    if (getattr(ch, "active_project_dirs", ())
+                            and (direct_api or isinstance(runner, _b.OpenAIWatergateRunner))
+                            and "project_mode" in inspect.signature(runner.ask).parameters):
+                        runner_kwargs["project_mode"] = True
                     if preview_ok and runner_allows_prose_preview(runner):
                         preview = ReplyPreview(on_partial)
                     token = PREVIEW.set(preview)

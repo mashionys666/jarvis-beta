@@ -23,16 +23,24 @@ _REGISTRY_LIMIT = 2000
 _LOG = logging.getLogger(__name__)
 
 
+def _brain_locations() -> tuple[Path, Path]:
+    base = Path.home() / ".gemini"
+    return base / "antigravity-cli" / "brain", base / "antigravity" / "brain"
+
+
 def _default_brain_dir() -> Path:
-    return Path.home() / ".gemini" / "antigravity" / "brain"
+    # New CLI installations separate their caches from IDE conversations.
+    # Only choose one tree. Never scan both trees to fill a deletion quota.
+    cli, legacy = _brain_locations()
+    return cli if cli.is_dir() else legacy
 
 
 def resolve_agy_brain_dir(override: Path | None = None) -> Path:
     if override is not None:
-        return override.resolve()
+        return require_plain_path(override)
     if configured := os.environ.get("JARVIS_AGY_BRAIN_DIR"):
-        return Path(configured).resolve()
-    return _default_brain_dir().resolve()
+        return require_plain_path(Path(configured))
+    return require_plain_path(_default_brain_dir())
 
 
 def _test_mode() -> bool:
@@ -41,12 +49,12 @@ def _test_mode() -> bool:
 
 def _sweep_root(override: Path | None = None) -> Path | None:
     if not _test_mode():
-        return require_plain_path(resolve_agy_brain_dir(override))
+        return resolve_agy_brain_dir(override)
     requested = override if override is not None else os.environ.get("JARVIS_AGY_BRAIN_DIR")
     if not requested:
         return None
     candidate = Path(os.path.abspath(requested))
-    if candidate.is_relative_to(_default_brain_dir().absolute()):
+    if any(candidate.is_relative_to(p.absolute()) for p in (_default_brain_dir(), *_brain_locations())):
         return None
     return require_plain_path(candidate)
 

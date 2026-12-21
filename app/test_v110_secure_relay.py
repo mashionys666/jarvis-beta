@@ -69,7 +69,7 @@ class TransportTests(unittest.TestCase):
 
     def test_unpinned_http_never_sends(self):
         client = PeerRelayClient("http://relay.invalid:18443", data_dir=self.data)
-        with mock.patch("app.peer_bridge._DIRECT.open") as send, self.assertRaises(PeerRelayError) as denied:
+        with mock.patch("core.peer_relay._DIRECT.open") as send, self.assertRaises(PeerRelayError) as denied:
             client.post(self.route, {"private": "never"})
         send.assert_not_called()
         self.assertEqual(denied.exception.status, 426)

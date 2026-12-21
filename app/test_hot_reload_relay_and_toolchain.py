@@ -17,6 +17,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
+from core import peer_relay
 from app import brain_config, peer_bridge, router, runners, semantic_router
 from core import settings, skill_nodes, toolchain
 from core.peer_settings import normalize_relay_url
@@ -159,7 +160,7 @@ class PeerRelaySetupTests(unittest.TestCase):
     def test_relay_transport_reports_tls_connection_and_clock(self):
         url = "https://relay.example.com:18443"
         route = "/api/diplomat/inbox"
-        with mock.patch("app.peer_bridge.sign_peer_http_request", return_value={}):
+        with mock.patch("core.peer_relay.sign_peer_http_request", return_value={}):
             client = peer_bridge.PeerRelayClient(url)
             for exc, hint in (
                 (ssl.SSLError("handshake"), r"未开启 HTTPS"),
@@ -167,10 +168,10 @@ class PeerRelaySetupTests(unittest.TestCase):
                 (urllib.error.URLError(ConnectionRefusedError()), r":18443"),
                 (urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"{}")), r"relay_url.*2 分钟"),
             ):
-                with self.subTest(exc=type(exc)), mock.patch.object(peer_bridge._DIRECT, "open", side_effect=exc):
+                with self.subTest(exc=type(exc)), mock.patch.object(peer_relay._DIRECT, "open", side_effect=exc):
                     with self.assertRaisesRegex(peer_bridge.PeerRelayError, hint):
                         client.post(route, {})
-            with mock.patch.object(peer_bridge._DIRECT, "open", side_effect=TimeoutError()) as opened:
+            with mock.patch.object(peer_relay._DIRECT, "open", side_effect=TimeoutError()) as opened:
                 self.assertEqual(client.poll(), {})
                 self.assertEqual(opened.call_args.kwargs["timeout"], 26)
 

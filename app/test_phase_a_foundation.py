@@ -662,10 +662,14 @@ class DynamicDataDirTests(EnvIsolatedCase):
             self.assertEqual(heartbeat._tracked_files()[1][1], self.tmp / "life_patched.md")
 
     def test_heartbeat_add_todo_writes_temp_instance(self) -> None:
+        handwritten = self.inst / "dashboard" / "TODAY.md"
+        before = handwritten.read_bytes()
         added = heartbeat._add_todo_item("ship the quarterly report", due="2026-12-20", tier="soft")
         self.assertIn("2026-12-20", added)
-        text = (self.inst / "dashboard" / "TODAY.md").read_text(encoding="utf-8")
+        text = (self.inst / "dashboard" / "todos.md").read_text(encoding="utf-8")
         self.assertIn("ship the quarterly report", text)
+        self.assertEqual(handwritten.read_bytes(), before)
+        self.assertIn("ship the quarterly report", heartbeat.build_morning_brief(date(2026, 12, 20)))
         self.assertTrue(any((self.inst / "logs" / "blackbox").glob("*.md")))
 
 

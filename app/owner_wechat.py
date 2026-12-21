@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from core.paths import get_data_dir
 
 
-def confirm_on_desktop(hud, preview):
+def confirm_on_desktop(hud, preview, *, title="发送到本人的微信"):
     """Called off Tk's thread. Approval lives only until this invocation returns."""
     from tkinter import messagebox
 
@@ -27,7 +27,7 @@ def confirm_on_desktop(hud, preview):
             if answered.is_set() or hud._topic_epoch != epoch or not hud._visible:
                 return
             approved = messagebox.askokcancel(
-                "发送到本人的微信", preview, parent=hud.root, default=messagebox.CANCEL,
+                title, preview, parent=hud.root, default=messagebox.CANCEL,
             )
         finally:
             answered.set()

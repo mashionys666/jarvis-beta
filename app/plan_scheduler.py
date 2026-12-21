@@ -102,6 +102,17 @@ def prepare_plan_delivery(
     )
 
 
+def prebake_upcoming_plans(
+    orchestrator, should_stop, *, data_dir: Path | None = None, now: datetime | None = None,
+    client=None, idle=None,
+) -> int:
+    """The scheduler owns generation. The outbox only stages eligible occurrences."""
+    def prepare(plan, base):
+        return prepare_plan_delivery(plan, orchestrator, should_stop, data_dir=base)
+
+    return outbox_sync.stage_upcoming(prepare, should_stop, data_dir=data_dir, now=now, client=client, idle=idle)
+
+
 def tick_special_dates_local(now: datetime, *, data_dir: Path | None = None) -> None:
     if (now.hour, now.minute) < (8, 35):
         return
@@ -256,8 +267,7 @@ def tick_local_plans(
         except (OSError, RuntimeError, ValueError):
             _LOG.warning("Local plan %s failed", plan["id"], exc_info=True)
     if lane != "clock" and not should_stop():
-        outbox_sync.prebake_upcoming_plans(orchestrator, should_stop, data_dir=base, now=now, client=outbox_client,
-                                          idle=idle)
+        prebake_upcoming_plans(orchestrator, should_stop, data_dir=base, now=now, client=outbox_client, idle=idle)
 
 
 def run_local_scheduler(orchestrator, should_stop) -> None:

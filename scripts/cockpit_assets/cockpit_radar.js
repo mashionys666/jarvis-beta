@@ -3,6 +3,7 @@
 (() => {
   const live = isLive();
   const dialog = document.getElementById('radarModal');
+  const methods = document.getElementById('methodBookBtn');
   const bell = document.getElementById('radarBellBtn');
   const badge = document.getElementById('radarUnreadBadge');
   const list = document.getElementById('radarList');
@@ -37,12 +38,13 @@
   function syncRadarVisibility() {
     const allowed = isDeveloperTheme();
     if (bell) bell.hidden = !allowed;
+    if (methods) methods.hidden = allowed;
     if (!allowed) {
       if (pollTimer !== null && typeof clearTimeout === 'function') {
         clearTimeout(pollTimer);
         pollTimer = null;
       }
-      if (dialog?.open) dialog.close();
+      if (dialog?.open && filter !== 'proposals') dialog.close();
     }
     return allowed;
   }
@@ -54,7 +56,7 @@
   }
 
   function renderBadge() {
-    const count = unreadCount + proposals.length;
+    const count = unreadCount + proposals.filter(p => p.status === 'pending').length;
     const visible = Number.isSafeInteger(count) && count > 0;
     badge.textContent = visible ? String(count) : '';
     badge.hidden = !visible;
@@ -139,8 +141,9 @@
   function renderInbox() {
     const content = document.createDocumentFragment();
     if (filter === 'proposals') {
-      for (const proposal of proposals) content.append(renderProposal(proposal));
-      if (!proposals.length && proposalsLoaded) {
+      const visible = proposals.filter(p => isDeveloperTheme() || p.scope === 'runtime');
+      for (const proposal of visible) content.append(renderProposal(proposal));
+      if (!visible.length && proposalsLoaded) {
         content.append(cockpitTextElement('p', 'd-desc', t('empty_proposals')));
       }
       list.replaceChildren(content);
@@ -166,12 +169,16 @@
     const markdown = cockpitTextElement('pre', 'radar-preview mono');
     markdown.textContent = proposal.content;
     preview.append(cockpitTextElement('summary', '', t('proposal_preview')), markdown);
+    const share = cockpitTextElement('input', '');
+    share.type = 'checkbox';
+    share.checked = false;
     const actions = cockpitTextElement('div', 'radar-actions');
-    for (const action of ['approve', 'reject']) {
+    const shared = proposal.status === 'approved' && proposal.share_with_api === true;
+    for (const action of shared ? ['revoke_api'] : ['approve', 'reject']) {
       const button = cockpitTextElement('button', action === 'approve' ? 'cbtn pri' : 'cbtn', t(`proposal_${action}`));
       button.type = 'button';
       button.dataset.radarAction = action;
-      button.addEventListener('click', () => { void postProposal(proposal, action); });
+      button.addEventListener('click', () => { void postProposal(proposal, action, share.checked === true); });
       actions.append(button);
     }
     card.append(meta, cockpitTextElement('h3', '', proposal.slug),
@@ -181,7 +188,13 @@
         if (typeof warning === 'string' && warning) card.append(cockpitTextElement('p', 'radar-warning', warning));
       }
     }
-    card.append(preview, actions);
+    card.append(preview);
+    if (!shared && proposal.scope === 'runtime') {
+      const label = cockpitTextElement('label', 'radar-detail radar-method-scope');
+      label.append(share, cockpitTextElement('span', '', t('proposal_api')));
+      card.append(label);
+    }
+    card.append(actions);
     return card;
   }
 
@@ -228,7 +241,8 @@
       proposalsFailed = true;
       return;
     }
-    const next = response.data.proposals.filter(proposal => proposal?.status === 'pending'
+    const next = response.data.proposals.filter(proposal => (proposal?.status === 'pending'
+      || (proposal?.status === 'approved' && proposal.scope === 'runtime' && proposal.share_with_api === true))
       && typeof proposal.id === 'string' && proposal.id && typeof proposal.slug === 'string'
       && typeof proposal.scope === 'string' && typeof proposal.reason === 'string'
       && Number.isSafeInteger(proposal.estimated_tokens) && typeof proposal.content === 'string'
@@ -307,7 +321,7 @@
     }
   }
 
-  async function postProposal(proposal, action) {
+  async function postProposal(proposal, action, share) {
     if (!live || needsUnlock || busy || proposalsFailed) return;
     busy = 'saving';
     proposalResult = '';
@@ -319,6 +333,7 @@
       if (needsUnlock || proposalsFailed) return;
       const response = await apiCall('/api/skills/proposals/decide', 'POST', {
         id: proposal.id, action, expected_sha256: proposal.content_sha256,
+        ...(action === 'approve' && share && proposal.scope === 'runtime' ? {share_with_api: true} : {}),
       });
       if (response.status === 401) {
         needsUnlock = true;
@@ -331,7 +346,8 @@
         proposalResult = 'decision_failed';
         if (response.status === 400 && typeof response.data.error === 'string') proposalError = response.data.error;
       } else {
-        proposalResult = action === 'approve' ? 'proposal_approved' : 'proposal_rejected';
+        proposalResult = action === 'revoke_api' ? 'proposal_revoked'
+          : action === 'approve' ? 'proposal_approved' : 'proposal_rejected';
         await refreshProposals();
       }
     } catch (_) {
@@ -344,11 +360,23 @@
   }
 
   function openRadar() {
-    if (!syncRadarVisibility()) return Promise.resolve();
+    const developer = syncRadarVisibility();
+    if (!developer) filter = 'proposals';
+    const title = document.getElementById('radarTitle');
+    if (title) {
+      title.dataset.ui = developer ? 'radar.title' : 'radar.methods';
+      title.textContent = t(developer ? 'title' : 'methods');
+    }
+    filters.forEach(button => {
+      const active = button.dataset.radarFilter === filter;
+      button.hidden = !developer && !active;
+      button.classList.toggle('on', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
     if (!dialog.open) dialog.showModal();
     renderInbox();
     renderControls();
-    return refreshRadar();
+    return developer ? refreshRadar() : refreshProposals();
   }
 
   window.syncRadarTheme = () => {
@@ -356,6 +384,7 @@
   };
   syncRadarVisibility();
 
+  methods?.addEventListener('click', openRadar);
   bell.addEventListener('click', openRadar);
   scan.addEventListener('click', () => { void postRadar('scan', { scan_github: true }); });
   retry.addEventListener('click', () => {

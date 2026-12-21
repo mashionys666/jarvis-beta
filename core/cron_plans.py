@@ -100,7 +100,7 @@ def _mark_edited(plan: dict) -> None:
 
 
 def _cancel_prepared(plan: dict, data_dir: Path | None) -> None:
-    from core.schedule.outbox_sync import cancel_plan_outbox
+    from core.schedule.outbox_store import cancel_plan_outbox
 
     cancel_plan_outbox(plan["id"], data_dir=data_dir, rev=plan["updated_at"] - 1)
 

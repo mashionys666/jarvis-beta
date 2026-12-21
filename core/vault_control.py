@@ -8,7 +8,7 @@ ROUTE = "/api/diplomat/primary/vault"
 
 
 def manage_vault_remote(action, *, data_dir=None):
-    from app.peer_bridge import PeerRelayClient
+    from core.peer_relay import PeerRelayClient
 
     if action not in ("status", "enable", "disable", "clear"):
         raise ValueError("Invalid vault action")

@@ -241,7 +241,7 @@ class ButlerPolicy(OrchestraPolicy):
         flat_prompt: str,
         tiers: dict[str, str],
     ) -> TaskResult:
-        from app.runners import resolve_agy_execution_cwd
+        from core.skill_governance import ensure_butler_runtime_isolated
 
         exe = find_agy_exe()
         if not exe:
@@ -257,10 +257,8 @@ class ButlerPolicy(OrchestraPolicy):
             "--model",
             model_name,
         ]
-        cwd = resolve_agy_execution_cwd(
-            task.metadata.get("agy_scope_prompt") or "",
-            attachments=task.metadata.get("agy_scope_attachments", ()),
-        )
+        # Ephemeral tasks always start isolated. Explicit workspaces are added below.
+        cwd = ensure_butler_runtime_isolated()
         if task.execution_mode == ExecutionMode.AGENTIC_WORKSPACE and THESIS_DIR.is_dir():
             thesis_dir = THESIS_DIR.resolve()
             if thesis_dir not in (cwd, ROOT_DIR.resolve()):

@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app import brain_config, config, router
+from app.channel_selection import parse_channel_switch, UnavailableSelection
 from app.http_providers import _parse_responses_sse_or_json, iter_configured_text_brains
-from app.session_ctl import _is_test_runtime
+from app.context_ledger import _is_test_runtime
 from core.addressing import strip_address_prefix
 from core.triage_guard import TriageEnvelope, prepare_triage_envelope, redact_secrets
 
@@ -68,10 +69,26 @@ route slots (ONLY on a brand-new topic or clear jump to heavy deliverables): fas
 def _mode_cue(header: str) -> tuple[str | None, bool, str | None]:
     if not header or _NEGATED_SWITCH_RE.search(header) or router.is_routing_meta_question(header):
         return None, False, None
-    target, effort = router.parse_standalone_switch(header)
+    parts = router.switch_clauses(header)
+    lead = parts[0].strip()
+    if lead.endswith(("?", "？")):
+        return None, False, None
+    try:
+        target, effort, _ = parse_channel_switch(lead)
+    except UnavailableSelection:
+        return None, False, None
+    if not target:
+        target, effort = router.parse_standalone_switch(header)
     if target is not None:
         if target == "auto" and _LIGHTWEIGHT_RE.search(header):
             effort = "low"
+        if target != "auto" and any(p.strip() for p in parts[1:]):
+            # "Use X, do Y" names the worker for Y. Keep the previous selection
+            # for the next turn unless the owner also asked to switch.
+            command = strip_address_prefix(lead)
+            command = re.sub(router._EN_LEAD, "", command, count=1, flags=re.IGNORECASE)
+            command = re.sub(router._SWITCH_LEAD, "", command, count=1)
+            return target, bool(re.match(router._PERSISTENT_SWITCH_VERB_PREFIX, command, re.IGNORECASE)), effort
         return target, True, effort
     target, persistent, wants_high = router.extract_switch_intent(header)
     effort = router.extract_explicit_effort(header)
@@ -90,7 +107,8 @@ def enforce_control_permissions(intent: SemanticIntent, header: str) -> Semantic
         if intent.action == "restore_auto":
             if target == "auto" and (intent.effort != "low" or effort == "low"):
                 return intent
-        elif target and target == intent.target_mode and (not intent.persistent_lock or persistent):
+        elif (target and target == intent.target_mode and (not intent.persistent_lock or persistent)
+              and (not intent.effort or intent.effort == effort)):
             return intent
     elif not intent.persistent_lock:
         return intent

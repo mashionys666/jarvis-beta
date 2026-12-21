@@ -1,4 +1,4 @@
-"""Launch the replacement Cockpit process after the previous server closes."""
+"""Cockpit restart and local desktop window commands."""
 
 import subprocess
 import sys
@@ -32,3 +32,34 @@ def spawn_updated_cockpit(port: int) -> None:
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True,
     )
+
+
+def handle_hud_action(request: Any, path: str, body: dict) -> bool:
+    """Onboarding can wake the desktop. Only an unlocked owner can open local logs."""
+    if path == "/api/hud/blackbox":
+        if not request._require_unlocked():
+            return True
+        if body:
+            request._send_json(400, {"ok": False})
+            return True
+        from core.ipc_bus import IpcBusClient
+        try:
+            result = IpcBusClient().call("hud.blackbox", {}, timeout=0.8)
+            opened = isinstance(result, dict) and result.get("ok") is True
+        except (OSError, RuntimeError, ValueError):
+            opened = False
+        # Never return a path, log text or IPC diagnostics to the browser.
+        request._send_json(200 if opened else 503, {"ok": opened})
+        return True
+    if path == "/api/hud/wake":
+        from jarvis_ctl import try_ipc_control_hud, spawn_detached_hud
+        greet = body.get("onboarding_greeting") is True
+        try:
+            if not try_ipc_control_hud("WAKE_ONBOARDING" if greet else "WAKE")["ok"]:
+                spawn_detached_hud(onboarding_greeting=greet)
+        except OSError as exc:
+            request._send_json(503, {"ok": False, "error": str(exc)})
+        else:
+            request._send_json(200, {"ok": True})
+        return True
+    return False

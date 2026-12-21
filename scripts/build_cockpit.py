@@ -752,6 +752,9 @@ def build_cockpit_html(
         <span class="kpi-label" data-ui="overview.agenda">{U('overview.agenda')}</span>
         <span class="kpi-val mono{' ok' if not open_todos_count else ''}" id="kpiTodosVal">{open_todos_count}</span>
       </button>
+      <button type="button" class="arch-launch-btn" id="methodBookBtn" aria-controls="radarModal" aria-haspopup="dialog"{' hidden' if theme == 'sovereign' else ''}>
+        <span data-ui="radar.methods">{U('radar.methods')}</span>
+      </button>
       <button type="button" class="arch-launch-btn" id="radarBellBtn" aria-controls="radarModal" aria-haspopup="dialog"{' hidden' if theme != 'sovereign' else ''}>
         <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l7-7M16.9 11A5 5 0 1 1 13 7.1"/><circle cx="12" cy="12" r="1"/></svg>
         <span data-ui="radar.bell">{U('radar.bell')}</span>
@@ -805,6 +808,7 @@ def build_cockpit_html(
     <footer class="stage-foot mono">
       <button type="button" id="archLaunchBtn" onclick="openArchModal()" data-ui="topbar.arch_btn">{U('topbar.arch_btn')}</button>
       <button type="button" id="wakeHudBtn" onclick="wakeDesktopHud()" data-ui="overview.open_hud"{'' if live_server else ' hidden'}>{U('overview.open_hud')}</button>
+      <button type="button" id="blackboxBtn" onclick="openBlackbox()" data-ui="overview.blackbox"{'' if live_server else ' hidden'}>{U('overview.blackbox')}</button>
       <span><span data-ui="topbar.updated_at">{U('topbar.updated_at')}</span> <time id="brandTimeVal">{now_str[11:16]}</time></span>
       <button type="button" id="toolActivitySummary" onclick="openDrawer('kit')" hidden></button>
     </footer>

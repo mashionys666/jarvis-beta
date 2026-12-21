@@ -74,11 +74,17 @@ _SCOPE = 4096
 def prune_api_tools_for_turn(
     user_text: str, exposed_names: set[str], *, retry_round: int = 0, peer_names: Iterable[str] = (),
 ) -> set[str]:
-    """Preserve the full advertised set when the request has no clear scope."""
-    if not user_text or not user_text.strip() or retry_round > 0 or len(user_text) > _SCOPE:
-        return set(exposed_names)
+    """Legacy view for callers that only need to distinguish no-tool explanations."""
+    hints = prefetch_for_turn(user_text, peer_names=peer_names)
+    return set(exposed_names) if hints is None or retry_round else exposed_names & hints
+
+
+def prefetch_for_turn(user_text: str, *, peer_names: Iterable[str] = ()) -> set[str] | None:
+    """Optional hints, never a permission grant. None = unknown, empty = text only."""
+    if not user_text or not user_text.strip() or len(user_text) > _SCOPE:
+        return None
     if _SESSION.search(user_text):
-        return set(exposed_names)
+        return None
     domains = {domain for domain, pattern in _PATTERNS.items() if pattern.search(user_text)}
     if "peer_diplomat" not in domains and peer_names:
         low_text = user_text.casefold()
@@ -95,5 +101,6 @@ def prune_api_tools_for_turn(
     if "channels_push" in domains:
         domains.add("workspace_media")
     if not 1 <= len(domains) <= (3 if "channels_push" in domains else 2):
-        return set(exposed_names)
-    return exposed_names & set().union(*(TOOL_DOMAINS[domain] for domain in domains))
+        # Keep the paired destination available even when combining many domains.
+        return set(TOOL_DOMAINS["peer_diplomat"]) if "peer_diplomat" in domains else None
+    return set().union(*(TOOL_DOMAINS[domain] for domain in domains))

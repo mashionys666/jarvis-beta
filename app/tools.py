@@ -32,7 +32,7 @@ from core.persona import PERSONA_CHOICES, customize_persona
 from core.peer_settings import get_relay_settings  # noqa: E402
 from core.settings import get_setting, load_config_toml  # noqa: E402
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
-from core.tool_tree import prune_api_tools_for_turn  # noqa: E402
+from core.tool_tree import prefetch_for_turn  # noqa: E402
 from core.special_dates import CALENDARS, COUPLE_MODES, KINDS, RELATIONS, STORE_PATH, manage_special_dates
 from core.file_store import sha256_file  # noqa: E402
 from core.tool_audit import record_tool_call  # noqa: E402
@@ -110,8 +110,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="capability_scout",
-        purpose="能力缺口自迭代：老板要办的事当前没有工具能做时，登记缺口并后台调研可实现性（同题 30 天内直接返回旧结论），结论自动推微信",
-        command='py -3 scripts/capability_scout.py --task "<老板原话>" --gap "<缺的具体能力>"',
+        purpose="按需查看已有能力记录。仅当用户明确要求新增能力时，登记脱敏摘要，留待审核。",
+        command='py -3 scripts/capability_scout.py [--list | --record-only --task "<脱敏的任务摘要>" --gap "<能力缺口>"]',
     ),
     AtomicTool(
         name="worker_ctl",
@@ -159,8 +159,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="skill_forge",
-        purpose="提交已跑通的日常工作流供老板审批。实际采用已挂载技能时记录命中，可为现有技能追加踩坑经验",
-        command='py -3 scripts/skill_forge.py --scope runtime [--list | --propose "<slug>" --desc "<触发词>" --body "<步骤>" --reason "<理由>" | --record-hit "<slug>" | --patch-pitfall "<slug>" --note "<经验>" | --rollback "<slug>"]',
+        purpose="提议已验证、可复用的日常方法。注明适用边界、前提、步骤、核验及失败处理。脱敏，提交后等待用户审核。",
+        command='py -3 scripts/skill_forge.py --scope runtime [--propose-method "<slug>" --desc "<适用范围>" --body "<方法>" --reason "<验证依据>" | --record-hit "<slug>"]',
     ),
     AtomicTool(
         name="pc_control",
@@ -174,7 +174,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="session_ctl",
-        purpose="会话模型与话题受控切换：当理解到老板用复杂口语要求改回日常模型、切换特定模型家族或翻篇开启新话题时，合规触发持久状态切换（纯接口通道亦可在回复末尾附加 `[SESSION_CTL:<auto|sonnet|claude|gpt|gemini|reset_topic>]`）",
+        purpose="会话设置由宿主执行。明确要求切换时仅返回 [SESSION_CTL:pick=用户点名的型号] 或 [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic] 中的一项。只提议，不查源码、不运行命令、不宣告成功。",
         command='py -3 -m app.session_ctl [set-mode <auto|sonnet|claude|gpt|gemini|domestic|orchestra> [--effort low|medium|high|xhigh] | reset-topic]',
     ),
 )
@@ -195,7 +195,7 @@ PURPOSE_EN: dict[str, str] = {
     "notify_wechat": "Send the boss highlighted text, HD images or files of any format over WeChat (python-docx/openpyxl/python-pptx/fpdf2/Pillow are installed locally, and the built-in image-generator subagent can render HD images for free)",
     "feishu_doc": "Create Feishu cloud docs (auto-share and Markdown formatting), read the full text or append edits",
     "feishu_send_or_drive": "Send HD images, files or messages natively to the boss's dedicated Feishu bot chat, or archive uploads to Feishu Drive",
-    "capability_scout": "Capability-gap self-iteration: when no tool can do what the boss asks, log the gap and research feasibility in the background (same topic within 30 days returns the earlier verdict)",
+    "capability_scout": "List existing findings. Record a sanitized local draft only on explicit request for a new capability.",
     "worker_ctl": "One-way absolute control over the isolated Jarvis-Worker twin (numeric status, start/restart, graceful stop or kill, pause/resume, clear queue, quota allocation, dispatch configured pipeline jobs, approve/reject tickets, push ledger; responses pass a strict anti-injection numeric whitelist)",
     "cloud_standby_ctl": "Inspect or switch the cloud offline standby primary model (GLM with automatic DeepSeek failover; available only to the primary host butler).",
     "plan_schedule": _PLAN_PURPOSE_EN,
@@ -203,10 +203,10 @@ PURPOSE_EN: dict[str, str] = {
     "peer_send": "List paired butlers, stage a draft for a recipient, or confirm/cancel the active pending draft when the user approves or aborts in conversation. Keep the emitted marker verbatim on the last line.",
     "timer_remind": "Explicit timers follow member preferences. --local-only keeps one local. --cloud needs consent. Only cloud_held confirms handoff.",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
-    "skill_forge": "Propose proven day-to-day workflows for the boss to review, record hits on mounted skills, and save pitfalls for existing skills",
+    "skill_forge": "Propose a verified, reusable method for review. Include scope, prerequisites, steps, verification and failure handling. Omit private data.",
     "pc_control": "Whitelisted local PC control: routine actions run directly (status / remote screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown); risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
     "memory_drawer": "Dynamic drawer memory (ledger / expenses / quick notes / ideas): when the boss says to log an expense or memo, or asks about the ledger, this month's spending or the last note, call this tool first to store or query by natural date, using zero chat context",
-    "session_ctl": "Controlled session model and topic switching: when the boss asks in complex phrasing to go back to the daily model, switch model family or start a new topic, trigger a persistent state switch (API-only channels may append `[SESSION_CTL:<auto|sonnet|claude|gpt|gemini|reset_topic>]` to the reply)",
+    "session_ctl": "For an explicit session change return only [SESSION_CTL:pick=exact model words from user] or one [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic]. Host verifies and applies. Do not inspect source, run commands or report success.",
 }
 
 _HINT_PATTERNS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
@@ -239,7 +239,7 @@ def _eff_lang(lang: str | None) -> str:
 
 
 def build_unlit_skill_hint(prompt: str, lang: str | None = None) -> str:
-    """当用户提到微信/飞书/Worker 而对应技能尚未点亮时，返回 3 步解锁指引；否则返回空串。"""
+    """当用户提到微信/飞书/Worker 而对应技能尚未点亮时，提供配置入口；否则返回空串。"""
     text = prompt or ""
     if not text.strip():
         return ""
@@ -251,21 +251,13 @@ def build_unlit_skill_hint(prompt: str, lang: str | None = None) -> str:
             continue
         name = _HINT_NAMES[key][1 if en else 0]
         if en:
-            return (
-                f"[Skill not unlocked: {name}] Calmly guide the boss to unlock it in 3 steps under Cockpit > Skill Matrix: "
-                "1) open the Cockpit (Ctrl+D or tray menu) and pick the skill card; "
-                "2) fill in the credentials shown on the card and save; "
-                "3) press Probe to light it up. Do not attempt the action until then."
-            )
-        return (
-            f"【技能未点亮：{name}】请平静地引导老板在驾驶舱「能力矩阵」3 步解锁："
-            "①打开驾驶舱（Ctrl+D 或托盘菜单）并选中该技能卡；②按卡片提示填写凭据并保存；③点击「探测」点亮。点亮前不要尝试执行该动作。"
-        )
+            return f"[Skill not unlocked: {name}] Setup in Cockpit > Skill Matrix > credentials > Probe. Unavailable until enabled."
+        return f"【技能未点亮：{name}】配置入口在驾驶舱「能力矩阵」，填写凭据后点击「探测」。点亮前不可执行。"
     return ""
 
 
 def render_tool_schema(
-    lang: str | None = None, *, api_mode: bool = False, mode: str | None = None, user_text: str = ""
+    lang: str | None = None, *, api_mode: bool = False, mode: str | None = None, user_text: str = "", project_mode: bool = False
 ) -> str:
     """生成紧凑的原子工具表，供冷启动注入；外设工具仅在对应技能点亮时才出现，基础本地工具恒常在列。"""
     eff = _eff_lang(lang)
@@ -280,55 +272,9 @@ def render_tool_schema(
         if hint := build_unlit_skill_hint(user_text, eff):
             lines.append(hint)
         return "\n".join(lines)
-    exposed = _available_tools()
-    from app.desktop_actions import CURRENT
-    turn = CURRENT.get()
-    disabled = _disabled_tools()
-    # The system launcher can point to an unrelated interpreter without Jarvis dependencies.
-    resolved_py = find_python_cli()
-    cli_py = "py -3" if not resolved_py else f'"{resolved_py}"'
-    if resolved_py and Path(resolved_py).stem.lower() == "py":
-        cli_py += " -3"
-    if sys.platform == "win32" and cli_py.startswith('"'):
-        cli_py = "& " + cli_py  # PowerShell invocation operator for quoted executables
-    lines = ["[Available atomic tools (compose them yourself from the boss's intent)]" if en else "【可用原子工具（由你根据口语意图自主组合编排）】"]
-    pruned = False
-    for t in ATOMIC_TOOLS:
-        if t.name in disabled:
-            continue
-        if t.name != "persona_customize" and t.name not in BASE_LOCAL_TOOLS and t.name not in exposed:
-            pruned = True
-            continue
-        purpose = PURPOSE_EN.get(t.name, t.purpose) if en else t.purpose
-        if t.name == "notify_wechat" and turn and turn.supervised:
-            lines.append('- Owner WeChat: return ONLY {"jarvis_tool":"notify_wechat","arguments":{"title":"…","body":"…"}}. '
-                         'Optional image or file argument: existing workspace path. '
-                         'The desktop confirms and sends. Do not run a command or ask for a chat confirmation.')
-            continue
-        command = t.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.session_ctl", "app/session_ctl.py")
-        command = re.sub(r"(?<=py -3 )((?:app|scripts|core)/[a-z_]+\.py)\b",
-                         lambda match: f'"{(_ROOT / match[1]).resolve()}"', command)
-        if cli_py != "py -3":
-            command = re.sub(r"\bpy -3\b", lambda _: cli_py, command)
-        lines.append(f"- {t.name}: {purpose} -> `{command}`")
-    if pruned:
-        if en:
-            lines.append(
-                "(Some peripheral tools are not unlocked yet — WeChat/Feishu/Worker. If the boss needs them, guide a 3-step unlock "
-                "under Cockpit > Skill Matrix instead of attempting them.)"
-            )
-        else:
-            lines.append("（部分外设工具尚未点亮（微信/飞书/Worker）：老板需要时请引导其在驾驶舱「能力矩阵」3 步解锁，切勿硬跑。）")
-    if is_skill_lit("cloud.relay"):
-        if en:
-            lines.append(
-                "(Ops discipline: when restarting the cloud `jarvis-cloud.service` during a remote chat, always use "
-                "`systemd-run --on-active=6s systemctl restart jarvis-cloud.service` for a delayed restart; never restart "
-                "synchronously and cut off the current callback response stream.)"
-            )
-        else:
-            lines.append("（运维纪律：若在远程对话中需重启云端 `jarvis-cloud.service`，必须使用 `systemd-run --on-active=6s systemctl restart jarvis-cloud.service` 延迟重启，严禁同步立即重启切断当前回调响应流）")
-    return "\n".join(lines)
+    from app.work_manual import cli_index
+    return cli_index(eff, project=project_mode)
+
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -390,6 +336,15 @@ TOOL_SPECS = {
          "pattern": _enum("Tone pattern.", "chime", "melody", "alert", "focus"),
          "duration_ms": _int("Tone duration in milliseconds.", 300, 8000),
          "filename": _text("Optional output filename, without directories.", limit=200)},
+    ),
+    "skill_forge": ToolSpec(
+        "scripts/skill_forge.py", ("工作方法提案", "Propose a method"),
+        ("仅提议已验证、可复用的工作方法。去除私人内容，须用户审核后生效。", PURPOSE_EN["skill_forge"]),
+        {"propose": ("slug", "description", "body", "reason")},
+        {"slug": _text("Short lowercase identifier.", limit=40, pattern=r"^[a-z0-9][a-z0-9-]{2,39}$"),
+         "description": _text("Applicability and exclusions.", limit=180),
+         "body": _text("Prerequisites, steps, verification and failure handling. No metadata.", limit=4000),
+         "reason": _text("What was verified.", limit=300)},
     ),
     "persona_customize": ToolSpec(
         "core/persona.py", ("对话性格", "Conversation persona"),
@@ -518,9 +473,9 @@ TOOL_SPECS = {
     "capability_scout": ToolSpec(
         "scripts/capability_scout.py",
         ("能力缺口", "Capability gaps"),
-        ("登记所缺能力或查看缺口台账。登记为本地记录。", "Record a missing capability locally or list known gaps."),
+        ("查看能力记录。仅当用户明确要求新增能力时，登记脱敏的本地草稿。", PURPOSE_EN["capability_scout"]),
         {"record": ("task", "gap"), "list": ()},
-        {"task": _text("User's original task in one line."), "gap": _text("The concrete missing capability in one line.", limit=500)},
+        {"task": _text("Sanitized one-line task summary."), "gap": _text("The concrete missing capability in one line.", limit=500)},
     ),
     "pc_control": ToolSpec(
         "scripts/pc_ctl.py",
@@ -547,11 +502,12 @@ TOOL_SPECS = {
     "session_ctl": ToolSpec(
         "app/session_ctl.py",
         ("会话控制", "Session controls"),
-        ("设置会话模式或重置当前话题。", "Set the conversation mode or start a new topic."),
+        ("仅提议切换会话模型或新话题。具体型号用 pick 原样引用，宿主核验并回执。",
+         "Propose a session change only. Quote an exact name in pick. The host decides and reports the result."),
         {"set-mode": ("mode",), "reset-topic": ()},
         {"mode": _enum("Target model family or automatic routing.", "auto", "sonnet", "claude", "gpt", "gemini", "domestic", "orchestra"),
          "effort": _enum("Reasoning effort.", "low", "medium", "high", "xhigh"),
-         "channel": _enum("Target channel.", "desktop", "mobile", "any")},
+         "pick": _text("Exact model words from this user message.", limit=64)},
     ),
     "notify_wechat": ToolSpec(
         "scripts/notify_wechat.py",
@@ -622,8 +578,8 @@ _OPTIONAL_FIELDS = {
     ("pc_control", "prepare"): ("delay", "target"),
     ("pc_control", "shutdown"): ("delay",),
     ("pc_control", "reboot"): ("delay",),
-    ("session_ctl", "set-mode"): ("effort", "channel"),
-    ("session_ctl", "reset-topic"): ("channel",),
+    ("session_ctl", "set-mode"): ("effort", "pick"),
+    ("session_ctl", "reset-topic"): (),
     ("notify_wechat", "send"): ("image", "file"),
     ("feishu_doc", "doc-create"): ("content", "confirmation_code"),
     ("feishu_doc", "doc-append"): ("confirmation_code",),
@@ -758,9 +714,23 @@ def _paired_peer_aliases(data_dir: Path | str | None = None) -> tuple[str, ...]:
         return ()
 
 
+def _api_schema(definition: dict, format: str) -> dict:
+    if format != "gemini":
+        definition["parameters"]["additionalProperties"] = False
+    if format == "openai":
+        return {"type": "function", "function": definition}
+    if format in {"responses", "openai_responses"}:
+        return {"type": "function", "strict": False, **definition}
+    if format == "anthropic":
+        return {"name": definition["name"], "description": definition["description"],
+                "input_schema": definition["parameters"]}
+    return definition
+
+
 def get_api_tool_schemas(
     lang: str | None = None, *, format: str = "openai", data_dir: Path | str | None = None,
     user_text: str = "", retry_round: int = 0,
+    opened: set[str] | None = None, allow_guides: bool = True,
 ) -> list[dict]:
     """Render deterministic function tool definitions for the selected API."""
     if format not in {"openai", "anthropic", "gemini", "responses", "openai_responses"}:
@@ -768,14 +738,29 @@ def get_api_tool_schemas(
     en = _eff_lang(lang) == "en"
     schemas = []
     available = _api_tool_names(data_dir)
-    exposed = prune_api_tools_for_turn(
-        user_text, available, retry_round=retry_round,
-        peer_names=_paired_peer_aliases(data_dir),
-    )
+    # No turn = registry inspection. A live turn never expands to the whole
+    # registry on an ambiguous request, a retry, or the second tool call.
+    inspect_all = opened is None and not user_text
+    hints = prefetch_for_turn(user_text, peer_names=_paired_peer_aliases(data_dir))
+    if inspect_all:
+        exposed = set(available)
+    elif hints is None:
+        exposed = (set(available) if len(available) <= 4 else
+                   available & {"session_ctl", "todo_manage", "timer_remind", "memory_drawer"})
+    else:
+        exposed = available & hints
     from app.desktop_actions import CURRENT
     turn = CURRENT.get()
-    if turn and turn.supervised:
+    text_only = hints is not None and not hints
+    if turn and turn.supervised and not text_only:
         exposed.update(available & {"notify_wechat"})
+    exposed.update(available.intersection(opened or ()))
+    if not inspect_all and (not text_only or exposed or retry_round):
+        from app.work_manual import lookup_schema
+        from core.work_methods import shared_methods
+        methods = shared_methods(data_dir) if allow_guides and "skill_forge" in available else {}
+        if available - exposed or methods:
+            schemas.append(_api_schema(lookup_schema(available - exposed, _eff_lang(lang), methods=methods), format))
     for name in sorted(exposed):
         tool = TOOL_SPECS[name]
         actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}
@@ -788,17 +773,8 @@ def get_api_tool_schemas(
             "properties": {"action": _enum(action_desc, *actions), **deepcopy(tool.fields)},
             "required": [] if name in _DEFAULT_ACTIONS else ["action"],
         }
-        if format != "gemini":
-            params["additionalProperties"] = False
         definition = {"name": name, "description": tool.description[int(en)], "parameters": params}
-        if format == "openai":
-            schemas.append({"type": "function", "function": definition})
-        elif format in {"responses", "openai_responses"}:
-            schemas.append({"type": "function", "strict": False, **definition})
-        elif format == "anthropic":
-            schemas.append({"name": name, "description": definition["description"], "input_schema": params})
-        else:
-            schemas.append(definition)
+        schemas.append(_api_schema(definition, format))
     return schemas
 
 
@@ -993,13 +969,6 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
         return ["--record-only", *_options(args, ("task", "gap"))], ()
     if name == "pc_control":
         return _pc_argv(action, args, base), ()
-    if name == "session_ctl":
-        state = _data_path(base, "memory/.session_ctl_pending.json")
-        env["JARVIS_SESSION_CTL_FILE"] = str(state)
-        command = [action]
-        if action == "set-mode":
-            command.append(args["mode"])
-        return command + _options(args, ("channel", "effort")), ()
     if name == "memory_sync":
         _data_path(base, "memory/inbox.md")
         if action == "approve-inbox":
@@ -1055,7 +1024,7 @@ def _user_confirmed(code: str, user_text: str) -> bool:
 
 
 def _approval_preview(name: str, action: str, args: dict, files: tuple[Path, ...]) -> str:
-    from scripts.memory_index import redact_secrets
+    from core.redaction import redact_secrets
 
     def clip(value: str, limit: int = 100) -> str:
         text = " ".join(redact_secrets(value).split())
@@ -1109,7 +1078,7 @@ def _approval(
 
 
 def _process_output(name: str, action: str, process: subprocess.CompletedProcess, read_only: bool) -> dict:
-    from scripts.memory_index import redact_secrets
+    from core.redaction import redact_secrets
 
     source = process.stdout or process.stderr or ""
     if name == "todo_manage" and process.returncode == 3 and source.strip() in {"NO_MATCH", "AMBIGUOUS"}:
@@ -1119,7 +1088,7 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
     if len(output) > _OUTPUT_MAX_CHARS:
         output = output[:_OUTPUT_MAX_CHARS] + "\n[输出已截断]"
     data = None
-    if name in {"pc_control", "session_ctl", "worker_ctl"}:
+    if name in {"pc_control", "worker_ctl"}:
         try:
             value = json.loads(output)
             if isinstance(value, dict):
@@ -1183,6 +1152,12 @@ def execute_structured_tool(
         if still_active is not None and not read_only:
             if name not in _api_tool_names(data_dir) or not still_active():
                 return _tool_result("blocked", "本轮授权已失效。")
+        if name == "session_ctl":
+            from app.session_ctl import control_marker
+            marker = control_marker(action, args)
+            if not marker:
+                return _tool_result("blocked", "会话设置未变更。")
+            return _tool_result("confirmation_required", marker)
         started = None
         needs_confirmation = False
         try:
@@ -1190,6 +1165,14 @@ def execute_structured_tool(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
+            if name == "skill_forge":
+                from core.work_methods import propose_method
+                started = time.monotonic()
+                propose_method(data_dir=base, **args)
+                record_tool_call(base, tool=name, tier="write", duration_ms=round((time.monotonic() - started) * 1000), ok=True)
+                message = ("Method proposed for review in Cockpit. Not active yet." if _eff_lang(None) == "en"
+                           else "工作方法已提交，等待你在管理后台审核，尚未生效。")
+                return _tool_result("confirmation_required", message)
             if name in {"theme_customize", "persona_customize", "peer_ping", "local_workspace", "media_craft", "special_dates", "cloud_standby_ctl"}:
                 started = time.monotonic()
                 if name == "theme_customize":

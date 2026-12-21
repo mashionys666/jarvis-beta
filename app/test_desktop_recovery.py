@@ -318,10 +318,12 @@ class Recovery(TestCase):
         turn.supervised = True
         query = {"choices": [{"message": {"tool_calls": [{"id": "u", "type": "function",
             "function": {"name": "special_dates", "arguments": '{"action":"upcoming","days":3}'}}]}}]}
+        lookup = {"choices": [{"message": {"tool_calls": [{"id": "d", "type": "function",
+            "function": {"name": "work_manual", "arguments": '{"ids":["special_dates"]}'}}]}}]}
         async def run():
             token = actions.CURRENT.set(turn)
             try:
-                await api_tool_loop.run_api_tool_loop(mock.Mock(side_effect=[query, " "]),
+                await api_tool_loop.run_api_tool_loop(mock.Mock(side_effect=[lookup, query, " "]),
                     {"messages": [{"role": "user", "content": "fixture"}]}, endpoint="fixture",
                     model="fixture", credential_tag="offline", user_text="近期重要日子", data_dir=self.base, tainted=True)
             finally:

@@ -35,6 +35,33 @@ class BatchTwoTests(unittest.TestCase):
         release.sign_release_manifest(root, version="0.0.1-test", private_key_bytes=self.secret)
         return root
 
+    def test_data_lookup_only_seeds_files_without_git_or_overwriting(self):
+        from core import paths
+        import os
+
+        root = self.temp / "install"
+        data = root / "instance"
+        template = root / "templates" / "en"
+        template.mkdir(parents=True)
+        (template / "profile.md").write_text("seed", encoding="utf-8")
+        with patch.object(paths, "ROOT_DIR", root), patch.dict(
+            os.environ, JARVIS_DATA_DIR="", JARVIS_LANG="en", JARVIS_INSTALLED="0"
+        ), patch("core.self_evolve.ensure_local_git_baseline") as prepare:
+            self.assertEqual(paths.get_data_dir(auto_bootstrap=False), data)
+            self.assertFalse(data.exists())
+            self.assertEqual(paths.get_data_dir(), data)
+            profile = data / "memory" / "profile.md"
+            self.assertEqual(profile.read_text(encoding="utf-8"), "seed")
+            profile.write_text("custom", encoding="utf-8")
+            (data / ".initialized").unlink()
+            self.assertEqual(paths.get_data_dir(), data)
+            self.assertEqual(profile.read_text(encoding="utf-8"), "custom")
+            prepare.assert_not_called()
+            with patch.object(bootstrap, "ROOT_DIR", root):
+                bootstrap.ensure_instance_initialized(data, "en")
+                prepare.assert_called_once_with(root)
+            self.assertEqual(profile.read_text(encoding="utf-8"), "custom")
+
     def test_onboarding(self):
         data = self.temp / "instance"
         bootstrap.ensure_instance_initialized(data, "en")

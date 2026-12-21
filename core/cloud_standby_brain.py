@@ -392,7 +392,7 @@ def answer_cloud_standby(
 
 
 def manage_cloud_brain_remote(action: str, *, data_dir=None, target: str = "") -> dict:
-    from app.peer_bridge import PeerRelayClient
+    from core.peer_relay import PeerRelayClient
 
     payload = {"action": action}
     if action == "switch":

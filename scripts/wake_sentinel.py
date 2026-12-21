@@ -9,7 +9,6 @@ any dead/stale system proxy). When notified to wake full-power Jarvis, executes:
 from __future__ import annotations
 
 import ctypes
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -139,17 +138,9 @@ def _detached_popen(cmd: list[str], cwd: Path | None = None, *, env=None) -> Non
 
 def _append_wake_log(title: str, body: str) -> None:
     try:
-        now = datetime.now()
-        from core.paths import get_blackbox_dir
+        from scripts.blackbox_trim import append_blackbox
 
-        bb_dir = get_blackbox_dir()
-        bb_dir.mkdir(parents=True, exist_ok=True)
-        path = bb_dir / f"{now:%Y-%m-%d}.md"
-        if not path.exists():
-            path.write_text(f"# Jarvis 黑匣子审计 ({now:%Y-%m-%d})\n\n", encoding="utf-8")
-        entry = f"## {now:%H:%M:%S} · {title}\n{body.rstrip()}\n\n"
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(entry)
+        append_blackbox(title, body)
     except Exception:
         pass
 

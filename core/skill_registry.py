@@ -329,6 +329,22 @@ def probe_skill(skill_id: str, lang: str | None = None) -> dict[str, Any]:
     eff = normalize_lang(lang) if lang else get_lang()
     if node is None:
         return {"ok": False, "state": "DORMANT", "latency_ms": 0, "steps": [], "message": "unknown skill", "skill": None}
+    # Prerequisites are declared once on the node. Do not persist a failed
+    # provider check when the provider has never actually been contacted.
+    prerequisites = []
+    if node.depends_on:
+        with _STATE_LOCK:
+            detail = _view(node, eff, _load_state(), {})
+        missing = detail["missing_deps"]
+        prerequisites = [
+            {"name": dep.replace(".", "_") + "_lit", "ok": dep not in missing,
+             "ms": 0, "detail": "not lit" if dep in missing else "lit"}
+            for dep in node.depends_on
+        ]
+        if missing:
+            message = ("Missing prerequisites: " if eff == "en" else "缺少前置能力：") + ", ".join(missing)
+            return {"ok": False, "state": detail["state"], "latency_ms": 0,
+                    "steps": prerequisites, "message": message, "skill": detail}
     secrets = _secret_values(node)
     t0 = time.monotonic()
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="skill-probe")
@@ -346,7 +362,7 @@ def probe_skill(skill_id: str, lang: str | None = None) -> dict[str, Any]:
     finally:
         ex.shutdown(wait=False)
     latency = int((time.monotonic() - t0) * 1000)
-    clean_steps = [
+    clean_steps = prerequisites + [
         {
             "name": str(s.get("name", "")),
             "ok": bool(s.get("ok")),

@@ -770,6 +770,9 @@ class HudOrbMode:
         hud = self.hud
         blocked = (self.suspended or self.compact or self.pinned or not hud._visible or hud._minimizing
                    or fullscreen or hud.voice.listening or hud._voice_ui.preview.active or hud._drag_origin is not None)
+        # Waiting for a desktop answer is active reading time. Background
+        # jobs may still be busy and must not keep the window expanded.
+        blocked = blocked or getattr(hud, "_reply_stream", None) is not None
         if not blocked:
             blocked = (win32.left_button_down() or win32.cursor_in_window(hud._get_hwnd())
                        or win32.cockpit_foreground())

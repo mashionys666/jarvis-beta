@@ -88,7 +88,7 @@ from core.i18n import (  # noqa: E402
     t as _i18n_t,  # noqa: F401
 )
 from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
-from core.paths import get_blackbox_dir  # noqa: E402
+from core.paths import get_blackbox_dir, get_data_dir  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
 from core.upstream_radar import maybe_trigger_background_radar_check  # noqa: E402
 
@@ -255,6 +255,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         )
         from app.owner_wechat import confirm_on_desktop
         self.orchestrator.approve_owner_push = lambda preview: confirm_on_desktop(self, preview)
+        self.orchestrator.approve_model_selection = lambda title, preview: confirm_on_desktop(
+            self, preview, title=title)
         self._startup_mode = None
         if not self._bubbles and not _is_test_runtime():
             self._startup_mode = "starters" if self._brain_lit else "welcome"
@@ -815,6 +817,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 self._handle_ipc_command(act, reload_theme=act == "RELOAD_CONFIG" and (params or {}).get("reload_theme") is True)
                 return {"ok": True, "action": act}
 
+            def _open_blackbox(params: dict) -> dict:
+                # Authenticated IPC may show the local viewer, never select a path or read logs.
+                if params or getattr(self, "_quitting", False):
+                    return {"ok": False}
+                self._post_ui(self.open_blackbox)
+                return {"ok": True}
+
+            bus.register("hud.blackbox", _open_blackbox)
             bus.register("hud.wake", lambda _p: _on_bus_control({"action": "WAKE"}))
             bus.register("hud.snip", lambda _p: _on_bus_control({"action": "SNIP"}))
             bus.register("hud.control", _on_bus_control)
@@ -1297,14 +1307,13 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         threading.Thread(target=_bg_open, name="JarvisCockpitOpen", daemon=True).start()
 
     def open_blackbox(self) -> None:
-        bb_dir = get_blackbox_dir()
-        bb_dir.mkdir(parents=True, exist_ok=True)
-        today_file = bb_dir / f"{datetime.now().strftime('%Y-%m-%d')}.md"
-        target = today_file if today_file.exists() else bb_dir
         try:
-            os.startfile(str(target))
-        except OSError as exc:
-            self._add_bubble("error", f"黑匣子没打开：{exc}", f"{self._now_hm()} · 本地错误")
+            from app.blackbox_viewer import show_blackbox
+
+            folder = get_blackbox_dir(get_data_dir(auto_bootstrap=False))
+            show_blackbox(self.root, folder, self.THEME, self._ui_lang)
+        except (tk.TclError, OSError, ValueError):
+            self._add_bubble("error", hud_text("bb_error", self._ui_lang), self._now_hm())
 
     def _shutdown_services(self) -> None:
         if self._quitting:

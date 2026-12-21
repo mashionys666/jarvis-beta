@@ -237,9 +237,9 @@ class SpecialDatesTests(unittest.TestCase):
         relay = Mock()
         clock = datetime(2027, 6, 17, 8, 30)
         with patch("core.schedule.outbox_sync.is_skill_lit", return_value=False):
-            self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, now=clock - timedelta(minutes=1),
+            self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, now=clock - timedelta(minutes=1),
                                                                data_dir=self.base, client=relay), 0)
-            self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, now=clock,
+            self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, now=clock,
                                                                data_dir=self.base, client=relay), 1)
         payload = relay.post.call_args.args[1]
         self.assertEqual((payload["plan_id"], payload["due_key"]), ("__special_dates__", "2027-06-18"))
@@ -266,7 +266,7 @@ class SpecialDatesTests(unittest.TestCase):
         relay = Mock()
         clock = datetime(2027, 6, 17, 9)
         with patch("core.schedule.outbox_sync.is_skill_lit", return_value=False):
-            self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, now=clock,
+            self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, now=clock,
                                                                data_dir=self.base, client=relay), 1)
         payload = relay.post.call_args.args[1]
         self.manage("ack", target="测试日期", today=clock.date())

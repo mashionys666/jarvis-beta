@@ -7,6 +7,7 @@ from threading import Barrier
 from unittest import TestCase, mock
 
 from core import cloud_zoning as zoning, state_sync
+from app import plan_scheduler
 from core.identity import derive_instance_id, write_private_json
 from core.personal_vault import VaultStore
 from core.schedule import outbox_sync
@@ -58,7 +59,7 @@ class HandoffTests(TestCase):
         self.assertFalse(self.sync())
         self.client.post.assert_not_called()
         with mock.patch("core.schedule.outbox_sync.collect_due_alerts") as collect:
-            self.assertEqual(outbox_sync.prebake_upcoming_plans(None, lambda: False, client=self.client,
+            self.assertEqual(plan_scheduler.prebake_upcoming_plans(None, lambda: False, client=self.client,
                                                                data_dir=self.root, now=self.now), 0)
             collect.assert_not_called()
         veto.unlink()
@@ -312,7 +313,7 @@ class DateRouteTests(TestCase):
         ]))
 
     def tick(self, relay):
-        return outbox_sync.prebake_upcoming_plans(None, lambda: False, client=relay, data_dir=self.root,
+        return plan_scheduler.prebake_upcoming_plans(None, lambda: False, client=relay, data_dir=self.root,
                                                   now=self.now)
 
     def test_known_address_without_tenant_bridge_does_not_delegate(self):

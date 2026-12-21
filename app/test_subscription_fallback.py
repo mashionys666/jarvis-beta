@@ -101,7 +101,6 @@ class InteractiveHandoff(unittest.TestCase):
         return str(replies[0])
 
     def test_dialogue_profile_follows_the_actual_cli_even_across_channels(self):
-        from app.style.policy import resolve_turn_style_policy
         self.cli.return_value = "收到。"
         for channel, vendor in (("desktop", "openai"), ("mobile", "gemini")):
             self.select(vendor)
@@ -109,8 +108,7 @@ class InteractiveHandoff(unittest.TestCase):
             self.ask(prompt, channel=channel)
             args, options = self.cli.await_args
             self.assertEqual(options["dialogue_family"], vendor)
-            self.assertIn(prompt, args[0])
-            self.assertNotIn(resolve_turn_style_policy(prompt, data_dir=self.root).prompt_directive, args[0])
+            self.assertEqual(args[0], prompt)
 
     def test_mobile_interruption_after_progress_never_becomes_a_receipt(self):
         for outcome in ("", desktop_actions.NoAnswer()):

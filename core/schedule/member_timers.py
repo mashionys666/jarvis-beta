@@ -51,7 +51,7 @@ def _needs_sync(row, now):
 
 def tick(base, *, client=None, force=False):
     """No requests for empty or already handed-off future slots."""
-    from app.peer_bridge import PeerRelayClient
+    from core.peer_relay import PeerRelayClient
     if client is None and os.environ.get("JARVIS_TEST_MODE") == "1":
         return False
     url, bridge = get_relay_settings(base)

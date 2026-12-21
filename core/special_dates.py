@@ -181,7 +181,7 @@ def _resolved(item: dict, today: date, base: Path, lang: str) -> dict:
               "occurrence_date": occurrence.isoformat() if occurrence else None, "days_until": delta,
               "delta": delta, "builtin": builtin}
     if "note" in item:
-        from scripts.memory_index import redact_secrets
+        from core.redaction import redact_secrets
 
         result["note"] = redact_secrets(item["note"])
     if delta is not None:
@@ -364,7 +364,7 @@ def manage_special_dates(action: str, *, data_dir: Path | None = None, **kwargs)
         result = _mutate(action, data, today, base, lang, kwargs)
         if json.dumps(data, sort_keys=True) != before:
             write_json(path, data)
-            from core.schedule.outbox_sync import cancel_special_dates_outbox
+            from core.schedule.outbox_store import cancel_special_dates_outbox
 
             cancel_special_dates_outbox(base)
     return {"ok": True, **result}

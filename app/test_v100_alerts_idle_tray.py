@@ -125,7 +125,7 @@ class HudAlertTests(unittest.TestCase):
         self.enterContext(patch("app.hud_orb_mode.win32.foreground_is", return_value=False))
         self.enterContext(patch("app.hud_alerts.get_agent_display_name", return_value="Current identity"))
         self.hud = Mock(_ui_lang="zh-CN", _visible=False, _minimizing=False, _last_interact_mono=0.0,
-                        _drag_origin=None, _busy=True)
+                        _drag_origin=None, _busy=True, _reply_stream=None)
         self.hud.voice.listening = self.hud.voice.tts_enabled = self.hud._voice_ui.preview.active = False
         self.hud._peer_tooltip.return_value = "Ready"
         self.mode = HudOrbMode(self.hud)
@@ -207,6 +207,21 @@ class HudAlertTests(unittest.TestCase):
         body = send.call_args.args[1]
         self.assertLessEqual(len(body), 60)
         self.assertTrue(body.endswith("还有 2 条"))
+
+    def test_long_desktop_turn_stays_open_then_resumes_idle_after_answer(self):
+        self.hud._visible = True
+        self.hud._reply_stream = object()
+        self.mode.toggle = Mock()
+        with (patch("app.hud_orb_mode.win32.left_button_down", return_value=False),
+              patch("app.hud_orb_mode.win32.cursor_in_window", return_value=False),
+              patch("app.hud_orb_mode.win32.cockpit_foreground", return_value=False)):
+            self.mode._poll_idle(31, False)
+            self.mode._poll_idle(70, False)
+            self.hud._reply_stream = None
+            self.mode._poll_idle(99, False)
+            self.mode.toggle.assert_not_called()
+            self.mode._poll_idle(100, False)
+            self.mode.toggle.assert_called_once()
 
     def test_busy_does_not_block_idle_but_cursor_voice_and_cockpit_do(self):
         self.hud._visible = True

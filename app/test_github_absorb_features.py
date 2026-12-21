@@ -174,7 +174,13 @@ class TestSkillForgeAndTools(unittest.TestCase):
         self.assertIn("timer_remind", schema)
         self.assertIn("memory_recall", schema)
         self.assertIn("skill_forge", schema)
-        self.assertIn("--rollback", schema)
+        from app.work_manual import cli_pages
+        self.assertNotIn("--rollback", schema)
+        self.assertNotIn("skill_forge.py", schema)
+        method = cli_pages(["skill_forge"], "zh-CN")
+        self.assertIn("--propose-method", method)
+        for flag in ("--approve", "--rollback", "--patch-pitfall", "--create"):
+            self.assertNotIn(flag, method)
 
 
 class TestDreamFrictionAuditAndCloudDedup(unittest.TestCase):

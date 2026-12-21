@@ -64,6 +64,7 @@ from app.memory_tree import (  # noqa: E402
     render_ram_pointer_block,
 )
 from core.agy_janitor import sweep_jarvis_agy_brain  # noqa: E402
+from core.contracts import COLD_MEMORY_LINES, MEMORY_LINES as BUDGETS  # noqa: E402
 from core.paths import (  # noqa: E402
     get_dashboard_dir,
     get_data_dir,
@@ -72,7 +73,7 @@ from core.paths import (  # noqa: E402
     get_vault_dir,
     require_plain_path,
 )
-from scripts.blackbox_trim import trim_blackbox  # noqa: E402
+from scripts.blackbox_trim import append_blackbox, trim_blackbox  # noqa: E402
 
 _ORIG_ROOT_DIR = ROOT_DIR
 
@@ -153,14 +154,6 @@ TTL_DATE_RE = re.compile(r"ttl:(\d{4}-\d{2}-\d{2})")
 PERSONA_TAG_RE = re.compile(r"\[×(\d+)\s*\|\s*(\d{4}-\d{2}-\d{2})\]")
 DONE_TASK_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\[[xX]\]\s+")
 
-BUDGETS = {
-    "today": 100,
-    "core_l2a": 120,  # profile + rules
-    "persona": 35,
-    "vault_index": 25,
-    "vault_card": 60,
-}
-
 
 def _archive_lines(entries: list[str], source_label: str) -> None:
     if not entries:
@@ -204,8 +197,8 @@ def _sweep_file(path: Path, today: date, sweep_done: bool = False) -> int:
             kept.append(line)
 
     if archived:
-        atomic_write_text(path, "\n".join(kept).rstrip() + "\n")
         _archive_lines(archived, _rel(path))
+        atomic_write_text(path, "\n".join(kept).rstrip() + "\n")
     return len(archived)
 
 
@@ -432,13 +425,18 @@ def run_memory_guard(
         tree_engine=tree_engine,
         reference_date=today,
     )
-    bb_stats = trim_blackbox()
+    alerts: list[str] = []
+    try:
+        bb_stats = trim_blackbox()
+    except (OSError, ValueError) as exc:
+        bb_stats = {}
+        alerts.append(f"黑匣子清理未完成 ({type(exc).__name__})")
     try:
         from scripts.memory_index import sync_index
 
         sync_index(force=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        alerts.append(f"记忆索引未刷新 ({type(exc).__name__})")
 
     today_n = _line_count(_today_file())
     core_n = _line_count(_profile_file()) + _line_count(_rules_file())
@@ -462,13 +460,14 @@ def run_memory_guard(
                     pass
             pkept.append(ln)
         if pdecayed:
-            atomic_write_text(_persona_file(), "\n".join(pkept).rstrip() + "\n")
             _archive_lines(pdecayed, "memory/persona_model.md")
+            atomic_write_text(_persona_file(), "\n".join(pkept).rstrip() + "\n")
             archived_count += len(pdecayed)
             persona_n = len(pkept)
             cold_total = today_n + core_n + persona_n + index_n
 
-    alerts: list[str] = []
+    if cold_total > COLD_MEMORY_LINES:
+        alerts.append(f"冷启动记忆原文超限 ({cold_total}/{COLD_MEMORY_LINES})")
     if today_n > BUDGETS["today"]:
         alerts.append(f"TODAY.md 超限 ({today_n}/{BUDGETS['today']})")
     if core_n > BUDGETS["core_l2a"]:
@@ -503,6 +502,16 @@ def run_memory_guard(
     janitor = run_storage_janitor(data_dir=_base(), brain_dir=brain_dir)
     if error := janitor["ledger"].get("error"):
         alerts.append(f"对话账本清理失败 ({error})")
+
+    # Leave a content-free receipt in the existing viewer, not another growing log.
+    try:
+        append_blackbox(
+            "本地记忆维护完成" if not alerts else "本地记忆维护有告警",
+            f"本次归档 {archived_count} 条 · 当前索引 {index_n} 行 · 告警 {len(alerts)} 项",
+            _logs_dir() / "blackbox", once_per_day=True,
+        )
+    except (OSError, ValueError) as exc:
+        alerts.append(f"记忆维护回执未写入 ({type(exc).__name__})")
 
     return {
         "archived_entries": archived_count,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import warnings
@@ -148,6 +149,9 @@ def rollback_skill(
 
 
 def _run(args: argparse.Namespace) -> int:
+    if os.environ.get("JARVIS_MANAGED_TURN") == "1":
+        if args.scope not in (None, "runtime") or not (args.propose_method or args.record_hit):
+            raise PermissionError("管家会话仅可提交日常方法提案或记录命中，审批请使用本机管理后台。")
     if args.audit:
         report = governance.audit_skills(args.scope or "both")
         for scope, detail in report.items():
@@ -180,6 +184,12 @@ def _run(args: argparse.Namespace) -> int:
             proposal_id, "approve" if args.approve else "reject", expected_sha256=expected,
         )
         print(json.dumps(item, ensure_ascii=False, indent=2))
+    elif args.propose_method is not None:
+        from core.work_methods import propose_method
+        if args.body_file or args.force or args.scope not in (None, "runtime"):
+            raise ValueError("工作方法只接受管家域的文本提案。")
+        item = propose_method(args.propose_method, args.desc, args.body, args.reason)
+        print(json.dumps({"status": item["status"], "slug": item["slug"], "active": False}))
     elif args.propose is not None or args.create is not None:
         body = require_plain_path(Path(args.body_file)).read_text(encoding="utf-8") if args.body_file else args.body
         if args.propose is not None:
@@ -202,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     operations = parser.add_mutually_exclusive_group(required=True)
     operations.add_argument("--list", action="store_true", help="列出作用域技能")
     operations.add_argument("--create", metavar="SLUG", help="手动安装技能")
+    operations.add_argument("--propose-method", metavar="SLUG", help="提交已验证、脱敏的日常方法供用户审核")
     operations.add_argument("--propose", metavar="SLUG", help="提交待审技能提案")
     operations.add_argument("--list-proposals", action="store_true", help="查看提案内容与状态")
     operations.add_argument("--approve", metavar="ID", help="审批并挂载提案")

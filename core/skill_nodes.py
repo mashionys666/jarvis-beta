@@ -635,12 +635,7 @@ def _duplex_configured() -> bool:
 
 
 def _probe_duplex(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
-    from core import skill_registry
-
     steps: list[dict[str, Any]] = []
-    t0 = time.monotonic()
-    rl = skill_registry.is_skill_lit("cloud.relay")
-    steps.append(_step("cloud_relay_lit", rl, t0, "lit" if rl else "not lit"))
     t0 = time.monotonic()
     aes = val("WECOM_ENCODING_AES_KEY", "WECOM_AES_KEY")
     steps.append(_step("aes_key_length", len(aes) == 43, t0, f"len==43: {len(aes) == 43}"))
@@ -653,7 +648,7 @@ def _probe_duplex(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
         h, p = _relay_target()
         rok = bool(h) and _tcp(h, p, 1.0)
     steps.append(_step("relay_reachable", rok, t0, "reachable" if rok else "unreachable"))
-    ok = rl and len(aes) == 43 and tk_ok and rok
+    ok = len(aes) == 43 and tk_ok and rok
     return ok, steps, _pick(lang, "微信双工链路通畅。" if ok else "微信双工未通过探测。", "WeChat duplex is healthy." if ok else "WeChat duplex probe failed.")
 
 
@@ -666,12 +661,7 @@ def _standby_configured() -> bool:
 
 
 def _probe_standby(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
-    from core import skill_registry
-
     steps: list[dict[str, Any]] = []
-    t0 = time.monotonic()
-    rl = skill_registry.is_skill_lit("cloud.relay")
-    steps.append(_step("cloud_relay_lit", rl, t0, "lit" if rl else "not lit"))
     t0 = time.monotonic()
     rok, d = _cloud_base_reachable(3.0)
     steps.append(_step("cloud_base_reachable", rok, t0, d))
@@ -681,7 +671,7 @@ def _probe_standby(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
     if key:
         ok_api, d2 = _models_check(val("DOMESTIC_BASE_URL") or "https://api.deepseek.com", key, 4.0)
     steps.append(_step("standby_models", ok_api, t0, d2))
-    ok = rl and rok and ok_api
+    ok = rok and ok_api
     return ok, steps, _pick(lang, "云端待命脑可用。" if ok else "云端待命脑未通过探测。", "Cloud standby brain is ready." if ok else "Cloud standby probe failed.")
 
 

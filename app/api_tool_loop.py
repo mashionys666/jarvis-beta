@@ -17,6 +17,7 @@ from uuid import uuid4
 from app.desktop_actions import CURRENT, NoAnswer
 from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
 from app.tool_budget import budget_tool_output, micro_compact_messages, strip_leaked_tool_markup
+from app.work_manual import LOOKUP, resolve_lookup
 from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
 from core.failover_budget import FailoverDenied, current_budget
 from core.i18n import get_lang
@@ -304,7 +305,7 @@ def _date_readback(base, days, snapshot, lang, *, interrupted=True):
     """Project an unchanged host result onto the local desktop only. Never display notes."""
     from core.special_dates import manage_special_dates
     from app.tools import _api_tool_names
-    from scripts.memory_index import redact_secrets
+    from core.redaction import redact_secrets
 
     try:
         if "special_dates" not in _api_tool_names(base):
@@ -364,12 +365,16 @@ async def run_api_tool_loop(
     scope = extract_trusted_header(user_text) if tainted else user_text
     metered = current_budget() is not None
     if metered and allow_tools and not tools_available and get_api_tool_schemas(
-        lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=retry_round,
+        lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=retry_round, opened=set(), allow_guides=False,
     ):
         # A previous manual API rejection must not downgrade a takeover to plain chat.
         raise FailoverDenied("备用 API 暂不支持本轮所需工具，已暂停接管。")
     schemas = []
     allowed = set()
+    opened = set()
+    advertised = set()
+    refresh_catalog = True
+    lookups = 0
     responses = protocol == "openai_responses"
     is_gemini = protocol == "gemini"
     messages_field = "input" if responses else ("contents" if is_gemini else "messages")
@@ -388,14 +393,17 @@ async def run_api_tool_loop(
     for round_index in range(MAX_ROUNDS):
         if remaining is not None and remaining < 16:
             break
-        if tools_available and (round_index == 0 or (round_index == 1 and scope and not retry_round)):
+        if tools_available and refresh_catalog:
             schemas = get_api_tool_schemas(
-                lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=round_index + retry_round,
+                lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=retry_round,
+                opened=opened, allow_guides=not tainted,
             )
-            allowed = {
-                schema["name"] if responses or protocol in {"anthropic", "gemini"} else schema["function"]["name"]
-                for schema in schemas
-            }
+            definitions = {d["name"]: d for d in (schema.get("function", schema) for schema in schemas)}
+            allowed = set(definitions)
+            manual = definitions.get(LOOKUP, {})
+            params = manual.get("parameters") or manual.get("input_schema")
+            advertised = set(params["properties"]["ids"]["items"]["enum"]) if params else set()
+            refresh_catalog = False
         request = {**payload, messages_field: compact(messages)}
         if remaining is not None:
             if is_gemini and isinstance(request.get("generationConfig"), Mapping):
@@ -449,6 +457,29 @@ async def run_api_tool_loop(
         ids = [ident for ident, _, _ in details]
         if len(ids) > 16 or any(not ident for ident in ids) or len(set(ids)) != len(ids):
             break
+        if any(name == LOOKUP for _, name, _ in details):
+            # Discovery and mutation never share a batch. A model cannot use
+            # an unopened definition before the host rechecks the current set.
+            if len(details) != 1 or LOOKUP not in allowed or lookups >= 2:
+                if desktop is not None:
+                    desktop.hold("blocked")
+                return latest_confirmation or ("Use one separate manual lookup at a time. This batch was not run."
+                                               if lang == "en" else "请单独查阅工作手册。这批操作没有执行。")
+            ident, _, args = details[0]
+            lookups += 1
+            additions, result = resolve_lookup(args, advertised, data_dir, tainted=tainted)
+            opened.update(additions)
+            messages.extend(assistant_items)
+            _with_tool_results(messages, [(ident, result)], protocol, call_names={ident: LOOKUP})
+            refresh_catalog = True
+            continue
+        if len(details) > 1 and any(name in {"session_ctl", "skill_forge"} for _, name, _ in details):
+            # A selection receipt terminates the turn. Never silently skip a sibling
+            # call, or run its side effects before the selection can be checked.
+            if desktop is not None:
+                desktop.hold("blocked")
+            return ("Session settings and method proposals require separate requests. This batch was not run."
+                    if lang == "en" else "这批操作没有执行。切换会话和提交工作方法须单独请求。")
         messages.extend(assistant_items)
         results = []
         execute = (partial(desktop.invoke, execute_structured_tool, uuid4().hex)
@@ -503,7 +534,7 @@ async def run_api_tool_loop(
                     if isinstance(output, str):
                         result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
                     if result.get("status") == "confirmation_required":
-                        if name == "peer_send":
+                        if name in {"peer_send", "session_ctl", "skill_forge"}:
                             return result["message"]
                         latest_confirmation = str(result.get("message") or result.get("output") or "")
                     elif result.get("ok") and (

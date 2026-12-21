@@ -354,8 +354,8 @@ _MEM_FILES = [
     "scripts/dream_consolidate.py", "scripts/blackbox_trim.py", "core/agy_janitor.py",
 ]
 _RING0_SEAL = [
-    "core/isolation_guard.py", "core/lineage.py", "core/paths.py", "core/settings.py", "core/bootstrap.py", "core/contracts.py",
-    "core/triage_guard.py", "core/theme.py", "core/cockpit_overview.py", "core/identity.py", "core/peer_protocol.py",
+    "core/isolation_guard.py", "core/lineage.py", "core/paths.py", "core/settings.py", "core/bootstrap.py", "core/instance_seed.py", "core/contracts.py",
+    "core/triage_guard.py", "core/theme.py", "core/cockpit_overview.py", "core/identity.py", "core/peer_protocol.py", "core/peer_relay.py",
 ]
 _RING0_EVOLVE = [
     "core/self_evolve.py", "core/upstream_radar.py", "core/skill_governance.py", "worker/win_sandbox.py", "app/policy.py", "scripts/privacy_scan.py",

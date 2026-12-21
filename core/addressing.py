@@ -5,14 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 import re
 
-from core.identity import DEFAULT_AGENT_NAME, get_agent_display_name, get_owner_title
-
-
-def persona_aliases(name: str) -> tuple[str, ...]:
-    norm = (name or "").strip()
-    if norm == DEFAULT_AGENT_NAME or norm.strip(".").casefold() in {"jarvis", "j.a.r.v.i.s"} or norm == "贾维斯":
-        return tuple(dict.fromkeys((norm, norm.rstrip("."), DEFAULT_AGENT_NAME, "J.A.R.V.I.S", "Jarvis", "贾维斯")))
-    return (norm,) if norm else ()
+from core.identity import get_agent_display_name, get_owner_title, persona_aliases
 
 
 @lru_cache(maxsize=128)

@@ -122,6 +122,10 @@ def _match_known_peer_prefix(raw_target: str, *, data_dir=None) -> tuple[dict | 
     return None, ""
 
 
+class _UnknownPeer(ValueError):
+    """No directory match. Distinct from ambiguous or inaccessible identities."""
+
+
 def _require_peer(target: str, *, data_dir=None) -> dict:
     try:
         peer = resolve_peer_by_name(target, data_dir=data_dir)
@@ -129,7 +133,7 @@ def _require_peer(target: str, *, data_dir=None) -> dict:
         candidates = "、".join(f"{peer['agent_name']}（{peer['short_id']}）" for peer in exc.peers)
         raise ValueError(f"有多位管家符合此称呼，请用身份短号指定：{candidates}。") from exc
     if peer is None:
-        raise ValueError("没有找到这位管家。请在后台「身份与互联」使用六位配对码互加。")
+        raise _UnknownPeer("没有找到这位管家。请在后台「身份与互联」使用六位配对码互加。")
     return peer
 
 
@@ -695,6 +699,13 @@ async def handle_diplomatic_turn(
         peer, purpose = _match_known_peer_prefix(query, data_dir=data_dir) if kind == "DELIVER" else (None, "")
         if peer is None:
             peer = _require_peer(query, data_dir=data_dir)
+    except _UnknownPeer as exc:
+        # A suffix captured from free prose may include an entire clause. Only
+        # diagnose an unknown recipient locally for a standalone identifier.
+        # Known display names (including punctuation) resolved above still win.
+        if kind == "DELIVER" and not _TEXT_DELIVERY.fullmatch(header) and not query.isidentifier():
+            return None
+        return _mem(str(exc))
     except (OSError, ValueError) as exc:
         return _mem(str(exc))
     try:

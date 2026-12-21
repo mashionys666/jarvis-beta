@@ -117,11 +117,13 @@ def _rewrite_mode_path(data_dir: Path | None) -> Path:
 
 
 def get_rewrite_mode(data_dir: Path | None = None) -> str:
+    # A configured API key alone doesn't authorize sending another model's
+    # reply for editing. Existing explicit "auto" and "on" choices stay valid.
     try:
         mode = read_json(_rewrite_mode_path(data_dir), {}).get("rewrite_mode")
     except (OSError, ValueError, RuntimeError):
-        return "auto"
-    return mode if isinstance(mode, str) and mode in REWRITE_MODES else "auto"
+        return "off"
+    return mode if isinstance(mode, str) and mode in REWRITE_MODES else "off"
 
 
 def save_rewrite_mode(mode: str, data_dir: Path | None = None) -> None:

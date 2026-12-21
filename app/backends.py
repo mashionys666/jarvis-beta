@@ -13,8 +13,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -98,9 +96,8 @@ from app.router import (  # noqa: E402
     resolve_configured_slot_route,
     reuse_route_for_quota,
 )
-from app.semantic_router import classify_turn_intent, select_authorized_session_control  # noqa: E402
+from app.semantic_router import classify_turn_intent  # noqa: E402
 from app.tools import build_unlit_skill_hint  # noqa: E402
-from app.transcript import format_turn  # noqa: E402
 from app.style.delivery import finalize_channel_delivery  # noqa: E402
 from app.channel_selection import UnavailableSelection, channel_mode, config_revision, parse_channel_switch, probe_selection
 from app.style.policy import is_hint_opt_out, resolve_turn_style_policy, save_hint_opt_out  # noqa: E402
@@ -260,53 +257,22 @@ class SessionOrchestrator(_OrchestratorExecution):
         return resolve_cloud_sync_endpoint()
 
     def _summarize_for_working_memory_sync(self, prev_summary: str, turns: list[dict]) -> str:
-        blocks = []
-        for t in turns:
-            turn = format_turn(t.get("user_text") or "", t.get("assistant_text") or "")
-            blocks.append(f"[{t.get('channel')}/{t.get('model')}] {turn}")
-        transcript = "\n\n".join(blocks)
-        if len(transcript) > 24000:
-            transcript = transcript[-24000:]
+        # Keeping an API credential is not permission to send the ledger to it.
+        from app.context_ledger import compact_excerpts
+        return compact_excerpts(prev_summary, turns)
 
-        load_dotenv()
-        api_key = os.environ.get("DOMESTIC_API_KEY", "").strip()
-        base = os.environ.get("DOMESTIC_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-        model = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
-        if api_key:
-            from core.api_catalog import chat_options, resolve_model
-            model = resolve_model(base, model, api_key)
-            sys_p = (
-                "你是对话工作记忆压缩器。请把【已有工作记忆】和【新增完整对话】整合成一份 ≤1200 字的高密度工作记忆卡：\n"
-                "1. 保留进行中的话题与上下文脉络；2. 精确保留所有数字、日期、文件名、端口、技术决定与承诺（严禁模糊）；"
-                "3. 列出尚未解决的问题与老板当前所处场景。只输出压缩后的工作记忆正文，禁套话。"
-            )
-            user_p = f"【已有工作记忆】\n{prev_summary or '（无）'}\n\n【新增完整对话】\n{transcript}"
-            payload = {
-                "model": model,
-                "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
-                **chat_options(base, model),
-                "temperature": 0.2,
-            }
-            req = urllib.request.Request(
-                f"{base}/chat/completions",
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                method="POST",
-            )
-            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with direct.open(req, timeout=25) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            summary = str(data["choices"][0]["message"]["content"]).strip()
-            if summary:
-                return summary
-
-        # 离线确定性保底摘要（按整轮保留关键句）
-        tail = turns[-6:]
-        lines = [prev_summary.strip()] if prev_summary.strip() else []
-        for t in tail:
-            turn = format_turn(str(t.get("user_text") or "")[:140], str(t.get("assistant_text") or "")[:180], separator=" -> ")
-            lines.append(f"- {turn}")
-        return "\n".join(lines[-10:]).strip()
+    def _prepare_working_card(self, ledger, state):
+        upper = ledger.latest_seq()
+        covered, card = state.covered, state.previous
+        while covered < upper:
+            batch = [t for t in ledger.get_turns_since(covered, limit=80) if t["seq"] <= upper]
+            if not batch:
+                break
+            card = self._summarize_for_working_memory_sync(card, batch)
+            if not card.strip():
+                raise ValueError("Empty working memory")
+            covered = batch[-1]["seq"]
+        return card, covered
 
     async def _run_background_compaction(self, channel: str, family: str) -> bool:
         slot_key = f"{channel}:{family}"
@@ -318,16 +284,9 @@ class SessionOrchestrator(_OrchestratorExecution):
         try:
             ledger = self._ensure_ledger()
             state = ledger.compaction_state(channel, family)
-            new_turns = ledger.get_turns_since(state.covered, limit=80)
-            if not new_turns:
-                ledger.clear_session(channel, family)
+            summary, max_seq = await asyncio.to_thread(self._prepare_working_card, ledger, state)
+            if max_seq == state.covered:
                 return False
-            summary = await asyncio.to_thread(
-                self._summarize_for_working_memory_sync,
-                state.previous,
-                new_turns,
-            )
-            max_seq = int(new_turns[-1]["seq"])
             ch = self._channels.get(channel)
             if ch is not None and ch.pending_ledger_reset:
                 return False
@@ -791,7 +750,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         if mode not in VALID_MODES:
             return
         self._mode = mode
-        self._channels["desktop"].clear_routing_context()
+        self._channels["desktop"].clear_routing_context(keep_dialogue=True)
         self._channels["desktop"].selected_model = None
         self._channels["desktop"].sticky_mode = None if mode == "auto" else mode
         self._channels["desktop"].sticky_high_tier = False
@@ -1015,21 +974,8 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 # 2A. 纯切换模型短指令（0 Token 即刻持久锁定当前通道 sticky_mode / sticky_effort，杜绝下一条掉回 Hydrogen）
                 if standalone_target is not None:
-                    await self._apply_inner_session_ctl(ch, dict(action="set_mode", mode=standalone_target, effort=standalone_eff))
-                    ch.selected_model = choice
-                    ch.last_active = time.monotonic()
-                    if standalone_target == "auto":
-                        lbl_auto = "AUTO · 轻量锁定" if ch.sticky_effort == "low" else "AUTO 智能调度"
-                        self._emit_status(f"{ch_prefix}在线 · {lbl_auto}", channel=ch.name)
-                        on_done(format_switch_reply("auto", ch.sticky_effort))
-                        return
-                    lbl = get_mode_label(standalone_target)
-                    locked_probe = probe_selection(ch, standalone_target, decide_route)
-                    status_badge = (
-                        locked_probe.tag if is_route_matching_mode(locked_probe, standalone_target) else lbl
-                    ) or lbl
-                    self._emit_status(f"{ch_prefix}在线 · {status_badge}", channel=ch.name)
-                    on_done(format_switch_reply(standalone_target, standalone_eff, locked_probe))
+                    receipt = await self._commit_switch(ch, standalone_target, standalone_eff, choice, "direct")
+                    on_done(receipt)
                     return
 
                 # 2A-2. 纯查询当前大脑/模型状态（0 Token 由代码直接据实作答，杜绝 DeepSeek 照静态提示词虚报 Hydrogen）
@@ -1124,7 +1070,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     ("/auto", "auto"),
                 ):
                     if control_text.lower() == prefix or control_text.lower().startswith(prefix + " "):
-                        ch.clear_routing_context()
+                        ch.clear_routing_context(keep_dialogue=True)
                         if mname == "auto":
                             ch.selected_model = None
                             ch.sticky_mode = None
@@ -1158,16 +1104,15 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if intent and intent.action in ("switch_model", "restore_auto"):
                     force_once_mode = "auto" if intent.action == "restore_auto" else intent.target_mode
                     force_once_effort = intent.effort
-                    if force_once_mode == "gemini" and not tainted_turn:
+                    if force_once_mode in ("gemini", "claude", "sonnet", "gpt") and not tainted_turn:
                         _, level, choice = parse_channel_switch(switch_clauses(control_text)[0])
                         if choice:
                             force_once_effort = level
-                    ch.clear_routing_context()
+                    ch.clear_routing_context(keep_dialogue=True)
                     if force_once_mode == "auto" or intent.persistent_lock:
                         await self._apply_inner_session_ctl(ch, {
-                            "action": "set_mode", "mode": force_once_mode, "effort": force_once_effort,
+                            "action": "set_mode", "mode": force_once_mode, "effort": force_once_effort, "model": choice,
                         })
-                        ch.selected_model = choice
                         if not attachments and not has_attached_switch_task(user_utterance):
                             probe = probe_selection(ch, force_once_mode, decide_route) if choice else None
                             on_done(format_switch_reply(force_once_mode, force_once_effort, probe))
@@ -1382,15 +1327,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if actual_route.subscription_origin:
                     style_policy = replace(style_policy, may_rewrite=False)
 
-                full_reply, inline_ctl = session_ctl.extract_and_strip_session_ctl(full_reply)
-                cli_ctl = session_ctl.consume_pending_session_ctl(channel=ch.name)
-                active_ctl = select_authorized_session_control(control_text, cli_ctl, inline_ctl)
-                if active_ctl is not None:
-                    await self._apply_inner_session_ctl(ch, active_ctl)
-                    if not full_reply:
-                        full_reply = "已按您的意思调整妥当。"
-                elif not full_reply and (cli_ctl or inline_ctl):
-                    full_reply = "请说明您希望我处理的事项。"
+                model_reply = full_reply
+                full_reply, active_ctl = await self._finish_session_proposal(
+                    ch, control_text, full_reply, stop=stop,
+                    blocked=execution_options["tainted"] or bool(attachments or recordings or diplomatic),
+                )
+                control_receipt = full_reply != model_reply
+                if control_receipt:
+                    style_policy = replace(style_policy, may_rewrite=False)
 
                 if actual_route.provider in ("agy", "codex", "orchestra"):
                     touched_core = _detect_and_revert_core_changes(
@@ -1409,8 +1353,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                         "请在本机桌面用 /evolve 描述修改，审计通过后即可确认合入。"
                     )
 
-                host_completed = False
-                if actions and not touched_core:
+                host_completed = control_receipt
+                if control_receipt and isinstance(runner := ch.runners.get(actual_route.provider), CodexRunner):
+                    runner.record_host_reply(model_reply, full_reply)
+                if actions and not touched_core and not control_receipt:
                     proposal = full_reply
                     full_reply = await asyncio.to_thread(actions.cli_proposal, full_reply, actual_route.provider, execution_options["tainted"])
                     host_completed = full_reply != proposal
@@ -1517,12 +1463,13 @@ class SessionOrchestrator(_OrchestratorExecution):
                 cards_str = ", ".join(f for f, _ in vault_cards) if vault_cards else "无"
                 src_tag = "iPhone" if ch.name == "mobile" else "HUD"
                 metrics = " | ".join(getattr(actions, "cli_timings", ()))
-                append_blackbox(
-                    f"{src_tag} [{route_badge}] ({elapsed:.1f}s)",
-                    f"- Intent: {getattr(intent, 'via', 'local')}/{getattr(intent, 'slot', 'direct')} | {metrics}\n"
-                    f"- **Channel**: `{ch.name}` | **Route**: `{actual_route.reason}` | 胶囊: `{cards_str}` | Turn: `{ch.turn_count}`\n"
-                    f"- **User**: {text}\n- **Full Reply**:\n\n{logged_reply}",
-                )
+                with suppress(OSError, ValueError):
+                    append_blackbox(
+                        f"{src_tag} [{route_badge}] ({elapsed:.1f}s)",
+                        f"- Intent: {getattr(intent, 'via', 'local')}/{getattr(intent, 'slot', 'direct')} | {metrics}\n"
+                        f"- **Channel**: `{ch.name}` | **Route**: `{actual_route.reason}` | 胶囊: `{cards_str}` | Turn: `{ch.turn_count}`\n"
+                        f"- **User**: {text}\n- **Full Reply**:\n\n{logged_reply}",
+                    )
                 mode_tag = f"AUTO→{route_badge}" if effective_mode == "auto" else route_badge
                 if stop:
                     stop.route_label = mode_tag
@@ -1549,7 +1496,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                            "No unique matching model and effort. Current selection unchanged."))
             except desktop_actions.NoAnswer:
                 # Keep a partial response out of the transcript, style pass and session controls.
-                session_ctl.consume_pending_session_ctl(channel=ch.name)
                 ch.last_turn_interrupted = True
                 if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
                     return on_done(_l("已恢复受保护文件，请检查其他操作结果。", "Protected files restored. Check other actions."))

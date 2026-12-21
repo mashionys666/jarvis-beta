@@ -151,6 +151,25 @@ class TestAgyQuota(_IsolatedTest):
         buckets.append(original.copy())
         self.assertIsNone(parse(json.dumps(payload)))
 
+    def test_unstarted_provider_windows_do_not_erase_gemini_usage(self):
+        payload = _usage(self.now, gemini_5h=0.04)
+        for bucket in payload["command"]["data"]["groups"][1]["buckets"]:
+            bucket.pop("reset_time")
+        snap = self.quota.parse_agy_usage_json(payload)
+        self.assertIsNotNone(snap)
+        self.assertTrue(snap.stale)
+        self.assertEqual(snap.gemini_5h.remaining_fraction, 0.04)
+        self.assertIsNone(snap.claude_weekly)
+        self.assertFalse(self.quota.is_agy_3p_healthy(snap))
+        self.assertTrue(self.quota.evaluate_gemini_quota_shift(snapshot=snap)[0])
+        with (
+            mock.patch.object(self.quota, "_cached", (self.quota.time.monotonic(), snap)),
+            mock.patch.object(self.quota, "_start_background_refresh") as refresh,
+        ):
+            self.assertTrue(self.quota.get_cached_agy_quota().stale)
+            self.assertIsNotNone(self.quota.get_cached_agy_quota().gemini_5h)
+            refresh.assert_not_called()
+
     def test_reset_bucket_is_unknown_and_other_buckets_remain_usable(self) -> None:
         payload = _usage(self.now, gemini_5h=0.0)
         buckets = payload["command"]["data"]["groups"][0]["buckets"]

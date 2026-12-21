@@ -390,6 +390,28 @@ class VaultAndColdStartBudgetTests(unittest.TestCase):
         # Pasted code block keyword does not trigger vault card
         self.assertEqual(router.match_vault_cards("解释下这段\n```\n我的论文\n```"), [])
 
+    def test_combined_budget_applies_to_real_payload_and_preserves_local_sources(self) -> None:
+        from app.config import _assemble_cold_start
+        memory = self.base / "memory"
+        source = {}
+        for path, kind, count in ((self.dash / "TODAY.md", "todo", 100), (memory / "rules.md", "rule", 55),
+                                  (memory / "profile.md", "profile", 65), (self.vault / "INDEX.md", "idx", 25),
+                                  (memory / "persona_model.md", "trait", 35)):
+            source[path] = "\n".join(f"fixture-{kind}-{i}" for i in range(count))
+            path.write_text(source[path], encoding="utf-8")
+        for api in (False, True):
+            _, payload = _assemble_cold_start([], self.base, None, None, "", api_mode=api)
+            rows = [s for s in payload.splitlines() if s.startswith("fixture-")]
+            self.assertEqual(len(rows), 245)
+            self.assertIn("fixture-rule-54", rows)
+            self.assertIn("fixture-todo-99", rows)
+            self.assertNotIn("fixture-trait-0", rows)
+        for path, content in source.items():
+            self.assertEqual(path.read_text(encoding="utf-8"), content)
+        (memory / "profile.md").write_text("fixture-profile-0", encoding="utf-8")
+        _, payload = _assemble_cold_start([], self.base, None, None, "")
+        self.assertIn("fixture-trait-34", payload)
+
     def test_cold_start_memory_budget_under_245_lines(self) -> None:
         # Invariant #5 (multimodal-routing-regression): TODAY + profile + rules + persona_model + INDEX <= 245
         (self.dash / "TODAY.md").write_text("\n".join(f"- task {i}" for i in range(40)) + "\n", encoding="utf-8")

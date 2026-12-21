@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -276,6 +277,8 @@ def main() -> int:
     if args.list:
         print("\n".join(ln for ln in _read_lines() if ln.startswith("- [")) or "CAPABILITY_GAPS_EMPTY")
         return 0
+    if os.environ.get("JARVIS_MANAGED_TURN") == "1" and (args.run or not args.record_only):
+        parser.error("管家会话仅可查看或登记本机草稿。")
     if args.run:
         return run_research(args.run, args.task, args.gap)
     if not args.task:

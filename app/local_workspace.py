@@ -12,12 +12,16 @@ from itertools import chain, islice
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 
+if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from core.file_store import atomic_write_text
 from core.isolation_guard import RING0_PROTECTED_REL_PATHS
 from core.paths import ROOT_DIR, get_data_dir, installed_state_dir, require_plain_path
 from core.self_evolve import HARD_BLOCKED_RING0_PATHS
 from core.settings import get_setting
-from scripts.memory_index import redact_secrets
+from core.redaction import redact_secrets
 
 WORKSPACE_ACTIONS = ("list", "read", "grep", "write", "edit", "export_doc")
 _TEXT_LIMIT = 256_000

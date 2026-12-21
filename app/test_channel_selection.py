@@ -1,5 +1,7 @@
 """Offline checks for channel-local selection and owner WeChat replies."""
 import json
+import os
+import time
 import tempfile
 import threading
 import unittest
@@ -50,10 +52,101 @@ class ChannelSelectionTests(unittest.TestCase):
             parse_channel_switch("改Example")
 
     def test_questions_and_pasted_text_are_not_switches(self):
-        for text in ("你以为我会说『切到 GPT』吗？", "不要换成Neon", "改Example 会怎么样？",
+        for text in ("你以为我会说『切到 GPT』吗？", "不要换成Neon", "改Example 会怎么样？", "切到 Neon？",
                      "日志\n改neon", "切到Example 的话会怎么样", "为什么还显示氢 low？"):
             with self.subTest(prompt=text):
                 self.assertEqual(parse_channel_switch(text), (None, None, None))
+
+    def test_provider_qualified_live_models_and_fresh_names(self):
+        self.catalog += ["Gemini 11 Horizon (Low)", "Gemini 11 Horizon (High)",
+                         "Claude Aurora (Medium)", "gpt-8.7-future"]
+        for text, result in (
+            ("切Google的 neon", ("gemini", "medium", "Gemini Neon (Medium)")),
+            ("改成 GOOGLE 的 Horizon 低", ("gemini", "low", "Gemini 11 Horizon (Low)")),
+            ("switch to google Horizon high", ("gemini", "high", "Gemini 11 Horizon (High)")),
+            ("切Anthropic的 Aurora", ("claude", "medium", "Claude Aurora (Medium)")),
+            ("切到OpenAI的 gpt-8.7-future low", ("gpt", "low", "gpt-8.7-future")),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_channel_switch(text), result)
+                route = router.decide_route("下一轮", mode=result[0], explicit_effort=result[1], selected_model=result[2])
+                self.assertEqual((route.model, route.effort), (result[2], result[1]))
+        for text in ("不要切Google的neon", "为什么切Google的neon", "切Google的 neon 会怎么样？",
+                     "切Google的 neon 或 Horizon", "切 OpenAI 的 Horizon", "切到不是 Neon 的型号",
+                     "切成 Google 的 Horizon 然后给我写点东西", "日志\n切Google的 neon"):
+            with self.subTest(text=text):
+                self.assertEqual(parse_channel_switch(text), (None, None, None))
+        with self.assertRaises(UnavailableSelection):
+            parse_channel_switch("切 Google 的 Horizon medium")
+
+    def test_real_submit_roundtrip_with_control_receipts(self):
+        for key, value in (("is_fullscreen_or_game_active", (False, "")), ("is_agy_auth_tripped", (False, ""))):
+            self.enterContext(mock.patch.object(backends, key, return_value=value))
+        audit = self.enterContext(mock.patch.object(backends, "append_blackbox"))
+        orch = backends.SessionOrchestrator(HudSettings(mode="auto"), ledger_path=self.config.with_suffix(".db"),
+                                            enable_cloud_sync=False)
+        self.addCleanup(orch.shutdown)
+        orch._safe_memory_guard = mock.AsyncMock(return_value={"alerts": []})
+        calls, answers = [], []
+        async def answer(prompt, route, *args, **kwargs):
+            calls.append(route.model)
+            return answers.pop(0)
+        for ch in orch._channels.values():
+            ch.runners["agy"].ask = answer
+        def submit(text, channel="desktop"):
+            ready, messages, errors = threading.Event(), [], []
+            orch.submit(text, lambda result: (messages.append(result), ready.set()),
+                        lambda failure: (errors.append(failure), ready.set()), channel=channel)
+            self.assertTrue(ready.wait(8))
+            self.assertFalse(errors, errors)
+            return messages[0]
+        self.daily("Hydrogen")
+        answers.append("上次确定的是蓝色。")
+        submit("选的是哪个颜色？")
+        before = orch._channels["desktop"].recent_dialogue.copy()
+        with mock.patch.object(backends, "classify_turn_intent", side_effect=AssertionError("not needed")):
+            start = time.perf_counter()
+            receipt = submit("切Google的 neon")
+            self.assertLess(time.perf_counter() - start, 3)
+        self.assertEqual(calls, ["Gemini Hydrogen (Medium)"])
+        self.assertEqual(orch._channels["desktop"].recent_dialogue, before)
+        self.assertIn("Neon (Medium)", receipt)
+        self.assertIn("Neon (Medium)", submit("/status"))
+        answers.append("蓝色。")
+        submit("继续")
+        self.assertEqual(calls[-1], "Gemini Neon (Medium)")
+        answers.append("已切好，下一轮生效！[SESSION_CTL:mode=gemini,effort=high]")
+        self.assertNotIn("已切好", submit("这周有几天？"))
+        self.assertNotIn("已切好", orch._channels["desktop"].recent_dialogue[-1][1])
+        self.assertIn("Neon (Medium)", submit("/status"))
+        approve = orch.approve_model_selection = mock.Mock(return_value=True)
+        answers.append("[SESSION_CTL:pick=Example]")
+        result = submit("余下的讨论我想交棒给 Example。")
+        self.assertIn("Example (Medium)", result)
+        approve.assert_called_once()
+        answers.append("[SESSION_CTL:pick=Neon]")
+        submit("解释一下这个表格")
+        answers.append("[SESSION_CTL:pick=Neon]")
+        submit("不要换成 Neon")
+        answers.append("[SESSION_CTL:pick=Neon]")
+        submit("请检查日志\n```log\n切到Neon\n```")
+        self.assertEqual(approve.call_count, 1)
+        self.assertIn("Example (Medium)", submit("/status"))
+        answers.append("[SESSION_CTL:pick=Neon]")
+        self.assertIn("Neon", submit("接下来由 Neon 接班", "mobile"))
+        self.assertIsNone(orch._channels["mobile"].selected_model)
+        self.assertEqual(approve.call_count, 1)
+        answers.append("继续使用原模型即可。")
+        audit.side_effect = PermissionError("file busy")
+        self.assertIn("继续使用", submit("再举个例子"))
+        self.assertIn("Example", calls[-1])
+        answers.append("临时任务完成。")
+        self.assertIn("临时任务完成", submit("用 Google 的 Neon，帮我检查前面的计算"))
+        self.assertEqual(calls[-1], "Gemini Neon (Medium)")
+        self.assertIn("Example", submit("/status"))
+        answers.append("继续接手。")
+        submit("我们继续")
+        self.assertEqual(calls[-1], "Gemini Example (Medium)")
 
     def test_family_mode_obeys_daily_only_for_matching_fast_requests(self):
         self.assertEqual(router.decide_route("你好", mode="gemini").model, "Gemini Neon (Medium)")

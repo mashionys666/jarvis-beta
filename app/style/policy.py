@@ -25,12 +25,17 @@ _PREFERENCE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:回复风格|response[ _]style)(?:\*\*)?\s*[:：]\s*"
     r"(?:\*\*)?[「『\"'“]?(adaptive|concise|detailed|自适应|极简|简洁|详尽|详细)"
 )
+# Preserve output budgets and renderer detection. These cues do not prescribe
+# tone, reasoning or a conversational format.
 _TEACH = re.compile(
     r"原理|是什[么麼]|什么是|为什么|有什么类型|哪些类型|区别|对比|怎么工作|作用|"
-    r"讲讲|详细|教我|学习|案例|电路|三极管|二极管|电容|电阻|长难句|句式|怎么理解|"
-    r"发一些图片|画.{0,3}图|配张图|示意图|流程图|"
+    r"讲讲|详细|教我|学习|案例|长难句|句式|怎么理解|"
     r"\b(?:what is|why (?:is|does|do)|how (?:does|do)|explain|difference between|"
-    r"diagram|circuit|teach me|compare|in detail|study)\b", re.IGNORECASE,
+    r"teach me|compare|in detail|study)\b", re.IGNORECASE,
+)
+_VISUAL = re.compile(
+    r"电路|三极管|二极管|电容|电阻|发一些图片|画.{0,3}图|配张图|示意图|流程图|\b(?:diagram|circuit)\b",
+    re.IGNORECASE,
 )
 _GUIDE = re.compile(
     r"怎么配|如何配置|怎么绑定|如何绑定|怎么设置|如何设置|你有啥功能|你能干什么|"
@@ -83,32 +88,14 @@ _FOLLOW_REFERENCE = re.compile(r"刚才|上一(?:条|轮|个)|前面|上面|前�
 _FOLLOW_DETAIL = re.compile(r"展开|细节|具体|详细|哪(?:些|几|个|[一二两三四五])|说清楚|怎么回事|什么(?:意思|原因)|"
                             r"\b(?:elaborate|expand|details?|break down|specifically|which|exactly)\b", re.I)
 _PLAN_REQUIREMENT = re.compile(r"(?ms)^要求[：:](.*?)(?:^前期进度[：:]|\Z)")
-_DIRECTIVE = {
-    "chat": ("接住对方的话，自然回应。", "Acknowledge what the user said and respond naturally."),
-    "question": ("直接回答，再补必要条件。只有歧义会改变答案时才追问。",
-                 "Answer directly, then give necessary conditions. Ask only if ambiguity changes the answer."),
-    "decision": ("先给推荐，再说关键取舍；还需要用户拍板时，只问一件事。",
-                 "Lead with your recommendation and the trade-off. Ask for one decision if it is still needed."),
-    "status": ("先说进展到哪，再说对使用的影响和还没做完的事。",
-               "Say where things stand, what changes for the user, and what is still open."),
-    "error": ("先说哪一步失败，再交代已知原因或未知点，给一个可执行的恢复动作。",
-              "Name the failed step, the known cause or what remains unknown, and a concrete recovery action."),
-    "bad_news": ("直说结果，交代影响范围，再给补救办法和代价。",
-                 "State the outcome plainly, then the affected scope, the remedy, and its cost."),
-}
-
-_TEACH_ZH = """【本轮讲解】优先遵守对方要求的篇幅和形式。按需要选用解释、例子或图示。
-有助理解或被要求画图时，使用以下任一三反引号围栏块，首行是类型名，限 6–12 行。电路使用符号块，正文不要画 ASCII 连线。
-- ```circuit：title: 标题，subtitle: 副标题（可选），loop: +5V -> R1(330Ω 限流电阻) -> LED1(发光二极管) -> GND，可选 branch: 另一条链，notes: 后接 - 要点。
-- ```flowchart：title: 标题，A[起点] -> B[操作] -> C[结果]（或逐行编号），notes: 后接 - 要点。
-- ```card：title: 标题，columns: 类型 | 特点 | 用例，接 | 类型值 | 特点值 | 用例值 | 各行，或逐行 - 要点。
-需要参考资料时，给 1–2 个 [名称](https://...)。只用已核实的权威地址或 URL 编码的公开搜索入口（如 https://search.bilibili.com/all?keyword=…），避免猜测深层链接。总输出不超过 2,000 tokens。"""
-_TEACH_EN = """[Teaching turn] Give an intuitive explanation first, then the reason or an example. Order the information naturally and use steps for ordered procedures.
-When a diagram helps or is requested, use one triple-backtick fenced block, with the type on its opening line and 6–12 content lines. Use the block for schematics and avoid ASCII wiring in prose.
-- ```circuit: title: Title, optional subtitle: Subtitle, loop: +5V -> R1(330Ω resistor) -> LED1(LED) -> GND, optional branch: another chain, notes: followed by - points.
-- ```flowchart: title: Title, A[Start] -> B[Action] -> C[Result] (or numbered lines), notes: followed by - points.
-- ```card: title: Title, columns: Type | Traits | Use, then | type | traits | use | rows, or - bullets.
-When useful, include 1–2 [label](https://...) references using verified authoritative URLs or URL-encoded public search links. Avoid guessing deep links. Limit output to 2,000 tokens."""
+_VISUAL_PROTOCOL = (
+    "需要图示时，可用三反引号围栏。首行选一种类型，下一行开始写内容。"
+    "```circuit 用 loop: +5V -> R1 -> LED1 -> GND，```flowchart 用 A[起点] -> B[结果]，"
+    "```card 用 columns: 列名 | 列名 和竖线分隔的数据行。参考链接仅用核实过的 https:// 地址。",
+    "Optional diagram format: use a fenced block. Start the body on the next line. "
+    "```circuit takes loop: +5V -> R1 -> LED1 -> GND, ```flowchart takes A[Start] -> B[End], "
+    "```card takes columns: First | Second and pipe-separated rows. Use verified https:// references only.",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,14 +110,6 @@ class TurnStylePolicy:
     reply_turn: int = 0
     may_rewrite: bool = True
     adaptive_dialogue: bool = False
-
-    def directive_for(self, dialogue_family: str) -> str:
-        # The generic suffix can turn a conversational remark into a request
-        # for advice. Never drop a follow-up's evidence or explicit structure.
-        if dialogue_family and self.adaptive_dialogue and self.shape in ("question", "chat"):
-            if self.prompt_directive in _DIRECTIVE[self.shape]:
-                return ""
-        return self.prompt_directive
 
 
 def _instance_path(data_dir: Path | None) -> Path:
@@ -154,7 +133,7 @@ def _preferred_style(data_dir: Path | None, config_path: Path | None) -> str:
     return get_brain_config(config_path)["response_style"]
 
 
-def _shape(text: str, *, background_plan: bool, data_dir: Path | None) -> tuple[str, bool]:
+def _shape(text: str, *, background_plan: bool, data_dir: Path | None, visual: bool) -> tuple[str, bool]:
     setup = not background_plan and bool(_GUIDE.search(text) or persona_pattern(
         r"(?:如何使用|怎么用).{0,12}{agent}(?![a-z0-9_])", data_dir=data_dir,
     ).search(text))
@@ -171,7 +150,7 @@ def _shape(text: str, *, background_plan: bool, data_dir: Path | None) -> tuple[
         return "decision", False
     if _STATUS.search(text):
         return "status", False
-    if _TEACH.search(text) and not asks_for_identifiers(text):
+    if visual or (_TEACH.search(text) and not asks_for_identifiers(text)):
         return "teach", False
     if background_plan:
         return "status", False
@@ -218,7 +197,8 @@ def resolve_turn_style_policy(
     if background_plan and (requirement := _PLAN_REQUIREMENT.search(supplied_text)):
         supplied_text = requirement[1].strip()
     text = strip_address_prefix(prose_only(supplied_text), data_dir=data_dir).strip()
-    shape, setup = _shape(text, background_plan=background_plan, data_dir=data_dir)
+    has_visual_cue = bool(_VISUAL.search(text))
+    shape, setup = _shape(text, background_plan=background_plan, data_dir=data_dir, visual=has_visual_cue)
     english = (lang or get_lang(data_dir)) == "en"
     preference = _preferred_style(data_dir, config_path)
     scope, turn, followup = "", 0, ""
@@ -230,31 +210,30 @@ def resolve_turn_style_policy(
         followup = _followup_context(text, channel=channel, session=session, scope=scope,
                                      data_dir=data_dir, english=english)
     if setup:
-        kind, tokens, visual = "guided_setup", 1400, False
-        if shape == "teach":
-            directive = ("Use steps for the setup and give one way to verify success." if english
-                         else "按操作顺序讲解设置，最后给一个验证是否成功的办法。")
-        else:
-            directive = _DIRECTIVE[shape][english]
+        kind, tokens, visual = "guided_setup", 1400, has_visual_cue
     elif shape == "teach":
         kind, tokens, visual = "structured_teaching", 2000, True
-        directive = _TEACH_EN if english else _TEACH_ZH
-        if preference == "concise" and not background_plan:
-            directive += ("\nKeep the prose to 16 short lines." if english else "\n正文至多 16 行短句，围栏块另计。")
+    elif background_plan or (shape == "question" and preference == "detailed" and _QUESTION.search(text)):
+        kind, tokens, visual = "structured_teaching", 2000, background_plan
+    elif shape in {"status", "decision", "error", "bad_news"} or followup or asks_for_identifiers(text):
+        kind, tokens, visual = shape, 1400, False
     else:
-        directive = _DIRECTIVE[shape][english]
-        if background_plan or (shape == "question" and preference == "detailed" and _QUESTION.search(text)):
-            kind, tokens, visual = "structured_teaching", 2000, background_plan
-        elif shape in {"status", "decision", "error", "bad_news"} or followup or asks_for_identifiers(text):
-            kind, tokens, visual = shape, 1400, False
-        else:
-            kind, tokens, visual = "brief_action", 900, False
-            if preference == "concise":
-                directive += ("\nKeep it concise while answering every part." if english
-                              else "\n尽量简洁，保留每个问题的结论和必要说明。")
+        kind, tokens, visual = "brief_action", 900, False
+
+    # Keep the current request intact. Add only the requested preferences,
+    # an applicable rendering protocol or evidence for a follow-up.
+    additions = []
+    if not background_plan and preference == "concise":
+        additions.append("Prefer concise answers while covering the request." if english
+                         else "用户偏好简洁，保留回答所需的信息。")
+    elif not background_plan and preference == "detailed":
+        additions.append("The user prefers detail when useful." if english else "用户偏好在需要时展开说明。")
+    if visual and has_visual_cue:
+        additions.append(_VISUAL_PROTOCOL[english])
     if followup:
-        directive = f"{directive}\n\n{followup}"
-    adaptive = (not english and not background_plan and channel in ("desktop", "mobile")
+        additions.append(followup)
+    directive = "\n\n".join(additions)
+    adaptive = (not background_plan and channel in ("desktop", "mobile")
                 and preference == "adaptive" and not setup)
     return TurnStylePolicy(kind, tokens, directive, visual, shape, supplied_text, scope, turn,
                            may_rewrite, adaptive)

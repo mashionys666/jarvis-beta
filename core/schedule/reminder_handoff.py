@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 
 from core import cloud_zoning as zoning
+from core.schedule.recurrence import next_recurring
 from core.identity import canonical_json, private_json_lock, read_private_json, write_private_json
 
 PROTOCOL = 1
@@ -26,8 +27,6 @@ def _alarms(files):
 
 
 def _validate(rows):
-    from scripts.remind_ctl import _next_recurring
-
     if len(rows) > MAX_ALARMS or len({r["id"] for r in rows}) != len(rows):
         raise ValueError("Too many alarms or duplicate ID")
     for row in rows:
@@ -37,7 +36,7 @@ def _validate(rows):
         if due.tzinfo or due.isoformat(timespec="minutes") != row["fire_at"] or due.year > 2099:
             raise ValueError("Invalid alarm time")
         if row["repeat"]:
-            _next_recurring(row["repeat"], due)
+            next_recurring(row["repeat"], due)
 
 
 def receipts(state):

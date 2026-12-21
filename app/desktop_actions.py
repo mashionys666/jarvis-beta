@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +18,11 @@ from core.todo_receipts import checksum, present, safe, todo_body
 from app.tools import _call_arguments, is_read_action, get_tool_display_name
 
 CURRENT: ContextVar[DesktopTurn | None] = ContextVar("desktop_actions", default=None)
+
+ESCALATE_RE = re.compile(
+    r"^\s*\[ESCALATE\s*:\s*(research|research_deep|workload|apex|orchestrate|orchestra|balanced|writing|engineering|deep)\]\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 _LABELS = {
     "verified": ("已核实写入", "Write verified"),
@@ -321,7 +327,6 @@ class DesktopTurn:
         self.cli_pending = True
 
     def can_escalate(self, provider, reply):
-        from app.orchestrator_helpers import ESCALATE_RE
         if self.rows or ESCALATE_RE.fullmatch(reply) is None:
             return False
         if not self.cli_pending:
@@ -400,7 +405,7 @@ class DesktopTurn:
             action, fields = _call_arguments(name, args)
         except (KeyError, TypeError, ValueError):
             return self.hold("blocked")
-        if is_read_action(name, action, fields):
+        if is_read_action(name, action, fields) or name == "session_ctl":
             result = execute(name, args, **options)
             if self.supervised and (name, action) == ("special_dates", "upcoming"):
                 from app.task_actions import CalendarRead

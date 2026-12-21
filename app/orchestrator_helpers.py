@@ -16,6 +16,7 @@ from app.brain_config import CustomApiRunner
 from app.doc_extract import extract_attachment_file
 from app.policy import ButlerPolicy
 from app.router import RouteDecision
+from app.desktop_actions import ESCALATE_RE as ESCALATE_RE
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner
 from core import lineage
 from core.addressing import strip_address_prefix
@@ -26,10 +27,6 @@ from core.paths import ROOT_DIR, is_safe_project_workspace as is_safe_project_wo
 from core.triage_guard import extract_trusted_project_paths
 
 
-ESCALATE_RE = re.compile(
-    r"^\s*\[ESCALATE\s*:\s*(research|research_deep|workload|apex|orchestrate|orchestra|balanced|writing|engineering|deep)\]\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
 ESCALATE_INLINE_RE = re.compile(r"\[ESCALATE\s*:\s*[a-z_]+\]", re.IGNORECASE)
 
 
@@ -440,12 +437,13 @@ class _ChannelState:
         self.active_diplomat_preview_id = None
         self.pending_diplomat = None
 
-    def clear_routing_context(self) -> None:
+    def clear_routing_context(self, *, keep_dialogue=False) -> None:
         self.cash_receipt = None
         self.last_route = None
         self.last_slot = "fast"
         self.last_turn_had_action = False
-        self.recent_dialogue.clear()
+        if not keep_dialogue:
+            self.recent_dialogue.clear()
         self.recent_attachments.clear()
         self.recent_attachment_meta.clear()
         self.last_attachment_outcome = None
