@@ -96,12 +96,16 @@ def finalize_channel_delivery(
     out_dir = visual_cache_dir(data_dir) if visual and style_policy.allow_visual_aid else None
     if channel == "mobile":
         from core.render.wechat_fmt import render_wechat_delivery
+        from app import wechat_output
 
         delivery = render_wechat_delivery(
             raw or full_reply, policy=style_policy, disclosure=disclosure,
             provenance="" if disclosure and style_policy.kind == "brief_action" else provenance,
             out_dir=out_dir, lang=lang,
         )
+        image, missing = wechat_output.collect(full_reply, data_dir)
+        if image or missing:
+            wechat_output.attach(delivery, image, missing, get_lang(data_dir))
         return ChannelReply(delivery.plain_text, raw_markdown=raw, images=delivery.images, wechat=delivery)
 
     body, images = raw, []

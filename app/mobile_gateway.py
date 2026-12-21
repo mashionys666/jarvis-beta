@@ -41,7 +41,7 @@ from core.i18n import get_lang  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core.settings import get_cloud_host, get_cloud_port, get_setting, get_ssh_key_path, resolve_writable_env_file  # noqa: E402
 from core.peer_settings import get_relay_settings  # noqa: E402
-from core.tenant_media import encode_images  # noqa: E402
+from core.tenant_media import encode_reply_images  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -563,7 +563,7 @@ class MobileGatewayServer:
                     on_done=lambda text: _complete(text, True),
                     on_error=lambda text: _complete(text, False),
                     attachments=attachments,
-                    channel="mobile",
+                    channel="mobile", wechat_reply=source == "wechat",
                     **voice_options,
                 )
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
@@ -630,7 +630,7 @@ class MobileGatewayServer:
                 response = {"ok": bool(result["ok"]), "reply": reply_str}
                 delivery = getattr(result["reply"], "wechat", None)
                 if source == "wechat" and delivery and (len(delivery.chunks) > 1 or delivery.images):
-                    response["wechat"] = {"chunks": delivery.chunks, "images": encode_images(delivery.images)}
+                    response["wechat"] = {"chunks": delivery.chunks, "images": encode_reply_images(delivery)}
                 try:
                     self._send_json(200 if result["ok"] else 500, response)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:

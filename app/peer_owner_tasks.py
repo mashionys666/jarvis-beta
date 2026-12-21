@@ -20,7 +20,7 @@ from core.identity import (
 from core.paths import require_plain_path
 from core.peer_protocol import ATTACHMENT_LIMIT, ATTACHMENT_TYPES, valid_message_id
 from core.render.wechat_fmt import chunk_wechat_text
-from core.tenant_media import MAX_CHUNKS, MAX_MESSAGE_BYTES, encode_images
+from core.tenant_media import MAX_CHUNKS, MAX_MESSAGE_BYTES, encode_reply_images
 
 
 class OwnerTasks:
@@ -121,7 +121,7 @@ class OwnerTasks:
         delivery = getattr(text, "wechat", None)
         if delivery is None or not delivery.chunks:
             return str(text)
-        return {"chunks": delivery.chunks, "images": encode_images(delivery.images)}
+        return {"chunks": delivery.chunks, "images": encode_reply_images(delivery)}
 
     def handle(self, client, poll: dict, task: dict, *, tenant_bridge: bool) -> None:
         if not self._verify(client.url, poll, task):
@@ -203,7 +203,7 @@ class OwnerTasks:
         if renewable:
             threading.Thread(target=_renew_loop, name="JarvisLeaseRenew", daemon=True).start()
         try:
-            submit_tracked(self.orchestrator, feedback, task["text"], completed, completed, attachments=attachments, channel="mobile", **options)
+            submit_tracked(self.orchestrator, feedback, task["text"], completed, completed, attachments=attachments, channel="mobile", wechat_reply=True, **options)
         except Exception:
             finished_flag.set()
             if slow_timer is not None:

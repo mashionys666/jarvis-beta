@@ -35,6 +35,7 @@ class WeChatDelivery:
     chunks: list[str]
     images: list[Path]
     plain_text: str
+    frozen_images: list[dict[str, str]] | None = None
 
 
 def _inline(text: str) -> str:

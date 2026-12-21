@@ -33,7 +33,7 @@ def _entry(tool, en, py, *, supervised=False):
         return f"- {tool.name}: {purpose}"
     if tool.name == "notify_wechat" and supervised:
         return ('- notify_wechat: return ONLY {"jarvis_tool":"notify_wechat","arguments":{"title":"…","body":"…"}}. '
-                'Optional image/file path. Desktop confirms and sends. Do not execute or ask for chat confirmation.')
+                'Optional image (absolute PNG/JPEG path) or file. Desktop confirms and sends. Do not execute or ask for chat confirmation.')
     command = tool.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.local_workspace", "app/local_workspace.py")
     command = re.sub(r"(?<=py -3 )((?:app|scripts|core)/[a-z_]+\.py)\b",
                      lambda match: f'"{(tools._ROOT / match[1]).resolve()}"', command)

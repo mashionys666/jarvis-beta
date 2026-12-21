@@ -459,7 +459,9 @@ def send_wechat(
         if path is not None and not Path(path).is_file():
             return False, f"FILE_NOT_FOUND: {path}"
     delivery = getattr(body, "wechat", None)
-    if delivery and (delivery.images or len(delivery.chunks) > 1):
+    if delivery and isinstance(getattr(delivery, "frozen_images", None), list):
+        body = RelayedWeChatReply(str(body), delivery.chunks, decode_images(delivery.frozen_images))
+    elif delivery and (delivery.images or len(delivery.chunks) > 1):
         return send_wechat_delivery(title, delivery.chunks, delivery.images)
     if isinstance(body, RelayedWeChatReply):
         with tempfile.TemporaryDirectory(prefix="jarvis-wechat-") as directory:
