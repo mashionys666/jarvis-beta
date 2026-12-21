@@ -1296,7 +1296,7 @@ class PeerHub:
             except (ValueError, OSError, sqlite3.Error):
                 handler._send_json(503, {"ok": False, "error": "unavailable"})
             return True
-        tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline"} | _OUTBOX
+        tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline", "reminders"} | _OUTBOX
         diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
                            "primary/cloud-brain", "primary/notify", "primary/vault", "primary/context",
                            "pair/create", "pair/claim", "pair/status", "pair/remove"} | _TENANT_MANAGEMENT
@@ -1308,7 +1308,7 @@ class PeerHub:
                 raise _Rejected(405, "method_not_allowed")
             limits = {"send": _SEND_LIMIT, "primary/state-sync": 512 * 1024, "primary/notify": MAX_BODY_BYTES,
                       "reply": MAX_BODY_BYTES, "push": MAX_BODY_BYTES, "outbox/upsert": MAX_BODY_BYTES}
-            limit = limits.get(operation, 64 * 1024)
+            limit = 256 * 1024 if operation == "reminders" else limits.get(operation, 64 * 1024)
             raw = _body(handler, 4 * ((limit + 2) // 3) + 1024)
             try:
                 data = json.loads(raw.decode("utf-8") if raw else "{}", object_pairs_hook=_object)
@@ -1348,7 +1348,12 @@ class PeerHub:
                 tenant = self._binding(instance_id) if operation in _OUTBOX else self._tenant(instance_id)
                 if tenant is None or (operation == "self-offline" and tenant["pubkey_hex"] != key):
                     raise _Rejected(403, "tenant_required")
-            if operation in _OUTBOX:
+            if operation == "reminders":
+                if legacy or tenant["paused"] or tenant["pubkey_hex"] != key:
+                    raise _Rejected(403, "active_member_required")
+                from scripts.cloud_member_alarms import exchange
+                result = exchange(self.vaults.for_identity(instance_id), tenant, data)
+            elif operation in _OUTBOX:
                 self._outbox.start()
                 action = {"outbox/upsert": self._outbox.upsert, "outbox/cancel": self._outbox.cancel,
                           "outbox/receipts": self._outbox.receipts}[operation]

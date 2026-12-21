@@ -19,6 +19,7 @@ from core.identity import (
 from core.peer_crypto import seal_for_relay, tenant_credentials_aad, tenant_self_offline_aad
 from core.peer_protocol import tenant_slot_for_instance, valid_tenant_slot
 from core.peer_settings import get_relay_settings, host_handoff_enabled, normalize_relay_url, save_relay_settings, set_host_handoff
+from core.peer_settings import member_timer_grant
 from scripts.cockpit_vault_api import VAULT_ROUTE, vault_request
 
 _SLOTS_LIST = "/api/identity/slots/list"
@@ -79,13 +80,21 @@ def identity_state(data_dir, *, env_path=None) -> dict:
     relay_url, bridge = get_relay_settings(data_dir, env_path=env_path)
     fields = ("instance_id", "short_id", "pubkey_hex", "agent_name", "owner_title")
     return {**{key: identity[key] for key in fields}, "relay_url": relay_url, "tenant_bridge_enabled": bridge,
-            "peers": list_peers(data_dir)}
+            "member_timers": bridge and member_timer_grant(data_dir, relay_url), "peers": list_peers(data_dir)}
 
 
 def _save_identity(body: dict, data_dir, env_path) -> dict:
     old_url, old_bridge = get_relay_settings(data_dir, env_path=env_path)
     relay = normalize_relay_url(body.get("relay_url", old_url))
     bridge = body.get("tenant_bridge_enabled", old_bridge)
+    timers = body.get("member_timers")
+    if "member_timers" in body and type(timers) is not bool:
+        raise ValueError("Invalid timer setting")
+    if timers and (relay != old_url or not bridge):
+        raise ValueError("请先保存成员微信桥接并核验中继，再启用定时提醒托管。")
+    if timers and not member_timer_grant(data_dir, relay):
+        from core.schedule.member_timers import check_capability
+        check_capability(data_dir, PeerRelayClient(relay, data_dir=data_dir, env_path=env_path))
     if type(bridge) is not bool:
         raise ValueError("Tenant bridge setting must be a boolean")
     if "user_title" in body and "owner_title" not in body:
@@ -94,8 +103,8 @@ def _save_identity(body: dict, data_dir, env_path) -> dict:
                if key in body}
     if profile:
         update_agent_profile(**profile, data_dir=data_dir)
-    if (relay, bridge) != (old_url, old_bridge):
-        save_relay_settings(relay, bridge, data_dir=data_dir)
+    if (relay, bridge) != (old_url, old_bridge) or timers is not None:
+        save_relay_settings(relay, bridge, data_dir=data_dir, timers=timers)
     if profile and relay:
         try:
             PeerRelayClient(relay, data_dir=data_dir, env_path=env_path).register_self()

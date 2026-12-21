@@ -222,9 +222,14 @@ def tick_local_plans(
         outbox_sync.flush_plan_cancellations(data_dir=base, client=outbox_client)
         # This lane can do network I/O even when the model is busy or the user is gaming.
         try:
-            tick_primary_state_sync(data_dir=base, client=outbox_client)
+            from core.peer_settings import get_relay_settings
+            if get_relay_settings(base)[1]:
+                from core.schedule import member_timers
+                member_timers.tick(base, client=outbox_client)
+            else:
+                tick_primary_state_sync(data_dir=base, client=outbox_client)
         except Exception:
-            _LOG.warning("Primary state sync scheduler tick failed")
+            _LOG.warning("Scheduled handoff unavailable")
         try:
             from core import brief_sync
             brief_sync.tick(base, client=outbox_client)

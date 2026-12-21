@@ -149,8 +149,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="timer_remind",
-        purpose="定点、倒计时和周期提醒默认保存在本机。用户明确授权云托管时才加 --cloud，收到接管回执后才可承诺关机投递",
-        command='py -3 scripts/remind_ctl.py [--add "<内容>" --at "<+25m|21:30|2026-12-12 14:00|fri@17:30|workday@09:00>" [--cloud] | --list | --cancel "<ID或词>" | --local "<ID>"]',
+        purpose="明确要求的定点、倒计时和周期提醒。本机计算，默认沿用成员托管设置，仅本机加 --local-only，单条明确授权才加 --cloud。仅 cloud_held 表示已接管。",
+        command='py -3 scripts/remind_ctl.py [--add "<内容>" --at "<+25m|21:30|2026-12-12 14:00|fri@17:30|workday@09:00>" [--cloud|--local-only] | --list | --cancel "<ID或词>" | --local "<ID>"]',
     ),
     AtomicTool(
         name="memory_recall",
@@ -201,7 +201,7 @@ PURPOSE_EN: dict[str, str] = {
     "plan_schedule": _PLAN_PURPOSE_EN,
     "special_dates": _SPECIAL_DATES_PURPOSE_EN,
     "peer_send": "List paired butlers, stage a draft for a recipient, or confirm/cancel the active pending draft when the user approves or aborts in conversation. Keep the emitted marker verbatim on the last line.",
-    "timer_remind": "Local timers and recurring reminders. Use --cloud only with explicit consent. Offline delivery requires a takeover receipt.",
+    "timer_remind": "Explicit timers follow member preferences. --local-only keeps one local. --cloud needs consent. Only cloud_held confirms handoff.",
     "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
     "skill_forge": "Propose proven day-to-day workflows for the boss to review, record hits on mounted skills, and save pitfalls for existing skills",
     "pc_control": "Whitelisted local PC control: routine actions run directly (status / remote screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown); risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
@@ -481,11 +481,11 @@ TOOL_SPECS = {
     "timer_remind": ToolSpec(
         "scripts/remind_ctl.py",
         ("定时提醒", "Timers"),
-        ("本机定时提醒。仅在用户要求关机托管并确认时使用 cloud。", "Local timers. Request cloud hosting only with explicit consent."),
+        ("明确要求的定时提醒，默认沿用本机托管设置。仅 cloud_held 表示已接管。", "Explicit timers follow local preferences. Only cloud_held confirms handoff."),
         {"add": ("content", "at"), "list": (), "cancel": ("target",), "local": ("target",)},
         {"content": _text("Reminder text."), "at": _text("Time schedule such as +25m, 21:30, 2026-12-12 14:00 or fri@17:30.", limit=64),
          "target": _KEYWORD, "all": {"type": "boolean", "description": "Include completed timers when listing."},
-         "cloud": {"type": "boolean", "description": "Request cloud delivery for this timer. Requires confirmation."},
+         "cloud": {"type": "boolean", "description": "Omit to follow preferences. False keeps it local. True requests explicit cloud confirmation."},
          "confirmation_code": _CODE},
     ),
     "memory_drawer": ToolSpec(
@@ -951,7 +951,7 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
     if name == "timer_remind":
         _data_path(base, "memory/reminders.json")
         if action == "add":
-            flags = ["--cloud"] if args.get("cloud") is True else []
+            flags = ["--cloud"] if args.get("cloud") is True else ["--local-only"] if args.get("cloud") is False else []
             return _options(args, ("at",)) + flags + [f"--add={args['content']}"], ()
         if action == "list":
             return (["--list", "--all"] if args.get("all") else ["--list"]), ()

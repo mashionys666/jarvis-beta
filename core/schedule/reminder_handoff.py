@@ -132,21 +132,26 @@ def _reconcile(rows, reply, relay):
             row.update(fire_at=receipt["slot"], fired_at=receipt["fired_at"])
 
 
-def reconcile(base, reply, relay):
+def _subset(rows, member):
+    return [r for r in rows if r.get("member_route") == member]
+
+
+def reconcile(base, reply, relay, *, member=None):
     path = base / zoning.REMINDERS
     with private_json_lock(path):
         rows = read_private_json(path, [])
         before = _hash(rows)
-        _reconcile(rows, reply, relay)
+        _reconcile(_subset(rows, member), reply, relay)
         if _hash(rows) != before:
             write_private_json(path, rows)
 
 
-def stage(base, files, auth, relay, rev):
+def stage(base, files, auth, relay, rev, *, member=None):
     """Write the local fence before publishing. A missing response is not a rejection."""
     path = base / zoning.REMINDERS
     with private_json_lock(path):
-        rows = read_private_json(path, [])
+        all_rows = read_private_json(path, [])
+        rows = _subset(all_rows, member)
         before = _hash(rows)
         _reconcile(rows, auth, relay)
         selected = [r for r in rows if r.get("cloud") is True and r.get("status") == "pending"
@@ -165,5 +170,5 @@ def stage(base, files, auth, relay, rev):
             elif not marker:
                 row["handoff"] = {"state": "held", "rev_ms": auth["rev_ms"], "relay": _hash(relay)}
         if before != _hash(rows):
-            write_private_json(path, rows)
+            write_private_json(path, all_rows)
         return any(r.get("handoff") and (r not in selected or r["handoff"]["state"] == "pending") for r in rows)

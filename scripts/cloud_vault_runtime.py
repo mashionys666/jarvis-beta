@@ -105,17 +105,24 @@ def _rows(state, now):
 
 def tick_vault_reminders(vault, *, now=None, notify=True, require_handoff=False):
     """Claim one occurrence at a time. Never hold the vault lock over a network call."""
-    from scripts.remind_ctl import advance_reminders, finish_delivery, is_due, reserve_reminder, send_reminder
-
+    from scripts.remind_ctl import send_reminder
     if not vault:
         return []
+    def load():
+        return vault.get("mirror.json", {}) if vault.info()["enabled"] else {}
+    return deliver_due(vault, load, lambda s: vault.put("mirror.json", s), send_reminder,
+                       now=now, notify=notify, require_handoff=require_handoff)
+
+
+def deliver_due(vault, load, save, send, *, now=None, notify=True, require_handoff=True):
+    """Both storage adapters reserve under the recipient's lock and settle by token."""
+    from scripts.remind_ctl import advance_reminders, finish_delivery, is_due, reserve_reminder
+
     now = (now or datetime.now()).replace(microsecond=0)
     due = []
     while True:
         with private_json_lock(vault.meta):
-            if not vault.info()["enabled"]:
-                return due
-            state = vault.get("mirror.json", {})
+            state = load()
             if not state.get("files"):
                 return due
             if require_handoff and state.get("handoff") != PROTOCOL:
@@ -124,7 +131,7 @@ def tick_vault_reminders(vault, *, now=None, notify=True, require_handoff=False)
             if not notify:
                 due, _, changed = advance_reminders(rows, now)
                 if changed:
-                    vault.put("mirror.json", state)
+                    save(state)
                 return due
             for row in rows:
                 if is_due(row, now) and (token := reserve_reminder(row, now)):
@@ -132,18 +139,16 @@ def tick_vault_reminders(vault, *, now=None, notify=True, require_handoff=False)
             else:
                 return due
             fence(state, row)
-            vault.put("mirror.json", state)
+            save(state)
             attempt = row.copy()
         due.append(attempt)
-        result = send_reminder(attempt, now)
+        result = send(attempt, now)
         with private_json_lock(vault.meta):
-            if not vault.info()["enabled"]:
-                return due
-            state = vault.get("mirror.json", {})
+            state = load()
             if not state.get("files"):
                 return due
             for live in _rows(state, now):
                 if live.get("delivery", {}).get("token") == token:
                     finish_delivery(live, result, now)
-                    vault.put("mirror.json", state)
+                    save(state)
                     break

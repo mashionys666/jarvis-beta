@@ -1442,6 +1442,7 @@ def _start_reminder_ticker() -> None:
     """后台每 20 秒静默检查到期定点/周期提醒（本机离线时由云端 24h 接管推送）。"""
     def _loop() -> None:
         from scripts.cloud_vault_runtime import tick_vault_reminders
+        from scripts.cloud_member_alarms import tick_members
 
         while True:
             try:
@@ -1449,6 +1450,11 @@ def _start_reminder_ticker() -> None:
                 tick_vault_reminders(_primary_vault(), require_handoff=True)
             except Exception:
                 pass
+            if _CLOUD_RELAY:
+                try:
+                    tick_members(_CLOUD_RELAY)
+                except (OSError, RuntimeError, ValueError):
+                    pass
             time.sleep(20)
 
     threading.Thread(target=_loop, name="JarvisRemindTicker", daemon=True).start()
