@@ -81,37 +81,45 @@ def send_mobile_reply(title: str, body: str) -> tuple[bool, str]:
         return send_chat_reply(title, body)
 
     def push(_title, reply, *, single_recipient):
-        from app.peer_bridge import PeerRelayClient, PeerRelayError
         from core.render.wechat_fmt import chunk_wechat_text
-        from core.tenant_media import encode_images
+        from core.tenant_media import encode_reply_images
 
         if not single_recipient or not target.pin or target != _destination():
             return False, "WECOM_CONFIG_ERR"
         delivery = getattr(reply, "wechat", None)
         chunks = delivery.chunks if delivery else chunk_wechat_text(reply)
-        images = encode_images(delivery.images) if delivery and delivery.images else []
+        images = encode_reply_images(delivery) if delivery and delivery.images else []
         if not chunks:
             return False, "WECOM_CONFIG_ERR"
-        client = PeerRelayClient(target.primary_relay, data_dir=get_data_dir(auto_bootstrap=False))
-        for offset in range(0, len(chunks), 16):
-            batch = {"chunks": chunks[offset:offset + 16]}
-            if images and offset + 16 >= len(chunks):
-                batch["images"] = images
-            try:
-                if target != _destination():
-                    return False, "UNCERTAIN" if offset else "WECOM_CONFIG_ERR"
-                result = client.post("/api/diplomat/primary/notify", batch, timeout=25 if images else 6)
-            except PeerRelayError as exc:
-                if not offset and exc.status in (403, 404, 405):
-                    return False, "WECOM_CONFIG_ERR"
-                return False, "UNCERTAIN"
-            if result.get("pushed") is not True:
-                if not offset and result.get("not_submitted") is True:
-                    return False, "WECOM_PRE_SEND_UNAVAILABLE"
-                return False, "UNCERTAIN"
-        return True, "WECOM_RELAY_OK"
+        return _primary_delivery(target, chunks, images, lambda: True)
 
     return send_chat_reply(title, body, sender=push)
+
+
+def _primary_delivery(target, chunks, images, live):
+    """Share the authenticated endpoint. It accepts no caller-selected recipient."""
+    from app.peer_bridge import PeerRelayClient, PeerRelayError
+
+    if not target.primary_relay or not target.pin or not (chunks or images):
+        return False, "WECOM_CONFIG_ERR"
+    client = PeerRelayClient(target.primary_relay, data_dir=get_data_dir(auto_bootstrap=False))
+    for offset in range(0, max(1, len(chunks)), 16):
+        batch = {"chunks": chunks[offset:offset + 16]}
+        if images and offset + 16 >= len(chunks):
+            batch["images"] = images
+        try:
+            if not live() or target != _destination():
+                return False, "UNCERTAIN" if offset else "WECOM_CONFIG_ERR"
+            result = client.post("/api/diplomat/primary/notify", batch, timeout=25 if images else 6)
+        except PeerRelayError as exc:
+            if not offset and exc.status in (403, 404, 405):
+                return False, "WECOM_CONFIG_ERR"
+            return False, "UNCERTAIN"
+        if result.get("pushed") is not True:
+            if not offset and result.get("not_submitted") is True:
+                return False, "WECOM_PRE_SEND_UNAVAILABLE"
+            return False, "UNCERTAIN"
+    return True, "WECOM_RELAY_OK"
 
 
 def _primary_text(turn, target, content, live):
@@ -146,13 +154,30 @@ def _primary_text(turn, target, content, live):
     return False, "UNCERTAIN"
 
 
-def _attachments(fields, base):
+def _approved_path(key, value, base):
     from app.tools import _attachment_path
+    from core.paths import get_butler_runtime_dir, require_plain_path
+    from core.tenant_media import MAX_IMAGE_BYTES
 
+    raw = Path(value)
+    # Only the interactive approval dialog can expand the workspace to this
+    # instance's top-level generated images. Never search other directories.
+    if (key == "image" and raw.is_absolute() and not raw.as_posix().startswith("//")
+            and raw.parent == get_butler_runtime_dir(base) and not raw.name.startswith(".")
+            and ":" not in raw.name and raw.suffix.lower() in {".png", ".jpg", ".jpeg"}):
+        path = require_plain_path(raw)
+        info = path.stat()
+        if not path.is_file() or info.st_nlink != 1 or not 0 < info.st_size <= MAX_IMAGE_BYTES:
+            raise ValueError("invalid runtime image")
+        return path
+    return _attachment_path(value, base)
+
+
+def _attachments(fields, base):
     found = {}
     for key in ("image", "file"):
         if key in fields:
-            path = _attachment_path(fields[key], Path(base))
+            path = _approved_path(key, fields[key], Path(base))
             with path.open("rb") as stream:
                 found[key] = path, hashlib.file_digest(stream, "sha256").digest()
     return found
@@ -179,6 +204,7 @@ def execute(turn, fields, live):
         attachments = _attachments(fields, turn.base)
     except (OSError, ValueError):
         return blocked("无法安全读取微信附件，未发送。")
+    content = preview
     if attachments:
         preview += "\n\n" + "\n".join(f"{key} · {path}" for key, (path, _) in attachments.items())
     if (not (body or attachments) or len(preview.encode("utf-8")) > 1800 or preview.count("\n") > 15
@@ -186,16 +212,32 @@ def execute(turn, fields, live):
                    for c in preview)):
         return blocked("请缩短正文或移除不可见方向符后再发送。")
     target = _destination()
-    if target.primary_relay and (not target.pin or attachments):
-        return blocked("旧版主管通道仅支持已验证中继的文字推送。请检查中继公钥和微信配置。")
+    if target.primary_relay and not target.pin:
+        return blocked("请先核对主管中继的公钥，微信未发送。")
+    if target.primary_relay and "file" in attachments:
+        return blocked("当前主管通道支持文字和图片，无法直接发送文件。")
     note = "\n\n将经已绑定的主管中继投递。连接中断时可能延迟送达。" if target.primary_relay else ""
     if not turn.approve(preview + note):
         return blocked("未确认，微信未发送。")
-    if not allowed() or target != _destination() or attachments != _attachments(fields, turn.base):
-        return blocked("账号、权限或附件已改变，微信未发送。")
+    try:
+        if not allowed() or target != _destination() or attachments != _attachments(fields, turn.base):
+            return blocked("账号、权限或附件已改变，微信未发送。")
+    except (OSError, ValueError):
+        return blocked("无法复核微信附件或收件人，未发送。")
     paths = {key + "_path": path for key, (path, _) in attachments.items()}
-    if target.primary_relay:
-        ok, detail = _primary_text(turn, target, preview, lambda: allowed() and live())
+    if target.primary_relay and attachments:
+        import base64
+        from core.tenant_media import encode_image
+        path, digest = attachments["image"]
+        try:
+            image = encode_image(path)
+        except (OSError, ValueError):
+            return blocked("请使用不超过 2 MB 的 PNG 或 JPEG 图片，微信未发送。")
+        if hashlib.sha256(base64.b64decode(image["data_b64"])).digest() != digest:
+            return blocked("图片已变化，微信未发送。")
+        ok, detail = _primary_delivery(target, [content] if content else [], [image], allowed)
+    elif target.primary_relay:
+        ok, detail = _primary_text(turn, target, content, lambda: allowed() and live())
     else:
         ok, detail = notify_wechat.send_wechat(title, body, single_recipient=True, **paths)
     if ok is True:

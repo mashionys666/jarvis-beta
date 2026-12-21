@@ -10,14 +10,17 @@ TURN_EVENT = ContextVar("active_turn_event", default=None)
 FINAL_FRAME = object()  # Signal only. Never pass the unvalidated answer to progress consumers.
 
 
-def submit_tracked(orch, feedback: TurnFeedback, *args, **kwargs):
+def submit_tracked(orch, feedback: TurnFeedback, *args, wechat_reply=False, **kwargs):
     # run_coroutine_threadsafe captures the submitting context. No event is
     # attached to a global "latest message", including for queued submissions.
+    from app import wechat_output
+    slot = wechat_output.CURRENT.set(wechat_output.new_slot() if wechat_reply else None)
     token = CURRENT.set(feedback)
     try:
         return orch.submit(*args, **kwargs)
     finally:
         CURRENT.reset(token)
+        wechat_output.CURRENT.reset(slot)
 
 
 _ATTACHMENT_HINT_EXTS = frozenset({

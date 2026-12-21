@@ -55,6 +55,11 @@ def encode_images(paths: list[Path]) -> list[dict[str, str]]:
     return images
 
 
+def encode_reply_images(delivery) -> list[dict[str, str]]:
+    frozen = getattr(delivery, "frozen_images", None)
+    return frozen if isinstance(frozen, list) else encode_images(delivery.images)
+
+
 def decode_images(value: object, *, maximum: int = 2) -> list[tuple[str, bytes]]:
     if not isinstance(value, list) or len(value) > maximum:
         raise ValueError("invalid_images")

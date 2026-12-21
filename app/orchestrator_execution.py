@@ -983,6 +983,10 @@ class _OrchestratorExecution:
             prefix = "备援 · " if is_fallback_hop else ""
             self._emit_status(f"{ch_prefix}{prefix}{route.tag}", channel=ch.name)
             call_prompt = f"{prompt}\n\n{drawer_context}" if drawer_context else prompt
+            if ch.name == "mobile" and route.provider in ("agy", "codex") and not getattr(ch, "active_project_dirs", ()):
+                from app.wechat_output import instruction
+                if output_hint := instruction():
+                    call_prompt += "\n\n" + output_hint
             if skipped_prompt_banner:
                 call_prompt = f"{skipped_prompt_banner}{call_prompt}"
             family = ""

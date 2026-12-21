@@ -683,6 +683,14 @@ def _available_tools(data_dir: Path | str | None = None) -> set[str]:
             exposed.add("cloud_standby_ctl")
         if tenant_bridge:
             exposed.add("notify_wechat")
+        elif relay_url and isolated_env is None and "notify_wechat" not in exposed:
+            from app.desktop_actions import CURRENT
+            turn = CURRENT.get()
+            if turn and turn.supervised and turn.approve is not None:
+                from app.owner_wechat import _destination
+                target = _destination()
+                if target.primary_relay and target.pin:
+                    exposed.add("notify_wechat")
     except (AttributeError, OSError, ValueError):
         pass
     try:
@@ -696,7 +704,11 @@ def _available_tools(data_dir: Path | str | None = None) -> set[str]:
 def _api_tool_names(data_dir: Path | str | None = None, *, base_only: bool = False) -> set[str]:
     # Local shortcuts need the same disable list, without probing optional integrations.
     exposed = BASE_LOCAL_TOOLS if base_only else BASE_LOCAL_TOOLS | _available_tools(data_dir)
-    return (TOOL_SPECS.keys() & exposed) - _disabled_tools(data_dir)
+    from app.wechat_output import CURRENT as wechat_reply
+    names = (TOOL_SPECS.keys() & exposed) - _disabled_tools(data_dir)
+    if wechat_reply.get():
+        names.discard("notify_wechat")
+    return names
 
 
 def _paired_peer_aliases(data_dir: Path | str | None = None) -> tuple[str, ...]:
