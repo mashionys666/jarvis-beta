@@ -29,6 +29,22 @@ class FeedbackTests(unittest.TestCase):
         slot.observe(Phase.SEARCH)
         self.assertEqual(slot.notice_delay(), 0)
 
+    def test_only_current_operations_or_real_receipts_justify_an_early_interrupt(self):
+        now = [0.]
+        slot = TurnFeedback(lambda: now[0])
+        for phase in (Phase.WAIT, Phase.PROCESSING, Phase.COMPOSE):
+            slot.observe(phase)
+            self.assertFalse(slot.has_operation_progress())
+        for phase in (Phase.ATTACHMENT, Phase.SEARCH, Phase.COMMAND, Phase.TOOL):
+            slot.observe(phase)
+            self.assertTrue(slot.has_operation_progress())
+            now[0] += 21
+            self.assertFalse(slot.has_operation_progress())
+        slot.observe(ToolReturn.RECEIVED)
+        self.assertTrue(slot.has_operation_progress())
+        slot.observe(Phase.COMPOSE)
+        self.assertFalse(slot.has_operation_progress())
+
     def test_only_a_terminal_with_actual_text_can_quiet_a_notice(self):
         for stage, content, valid in (("commentary", "interim", False), ("final_answer", "  ", False),
                                       ("final_answer", "unverified answer", True)):

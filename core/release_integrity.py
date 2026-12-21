@@ -111,7 +111,8 @@ def normalize_release_version(version: str | None) -> str:
 
 
 def sign_release_manifest(root_dir: Path, *, version: str,
-                          private_key_bytes: bytes | None = None, root_key_dpapi_path: Path | None = None) -> dict:
+                          private_key_bytes: bytes | None = None, root_key_dpapi_path: Path | None = None,
+                          release_notes: dict[str, str] | None = None) -> dict:
     version = normalize_release_version(version)
     if private_key_bytes is None:
         key = lineage._unseal_matching_root(root_key_dpapi_path or lineage.DEFAULT_SOVEREIGN_ROOT_DPAPI)
@@ -119,6 +120,8 @@ def sign_release_manifest(root_dir: Path, *, version: str,
         key = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
     manifest = dict(version=version, signed_at=datetime.now(timezone.utc).isoformat(),
                     pubkey_fingerprint=lineage.GENESIS_ROOT_PUBKEY_HEX[:16], files=_inventory(root_dir))
+    if release_notes:
+        manifest["release_notes"] = release_notes
     raw = json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
     directory = root_dir / RELEASE_DIR
     directory.mkdir(exist_ok=True)
@@ -138,9 +141,13 @@ def _signed_metadata(manifest: Path, signature: Path, pubkey_hex: str | None) ->
         return None
     if not manifest.is_file() or not signature.is_file():
         raise ValueError("Incomplete release metadata")
-    raw = manifest.read_bytes()
+    return verify_manifest_bytes(manifest.read_bytes(), signature.read_bytes(), pubkey_hex)
+
+
+def verify_manifest_bytes(raw: bytes, signature: bytes, pubkey_hex: str | None = None) -> dict:
+    """Authenticate metadata only. Installation also verifies the full file inventory."""
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex or lineage.GENESIS_ROOT_PUBKEY_HEX))
-    pub.verify(signature.read_bytes(), raw)
+    pub.verify(signature, raw)
     metadata = json.loads(raw)
     if not isinstance(metadata["files"], dict):
         raise ValueError("invalid inventory")

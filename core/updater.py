@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
+from cryptography.exceptions import InvalidSignature
+
 from core import proc as jarvis_proc
 from core import update_recovery as recovery
 from core.paths import (
@@ -25,7 +27,8 @@ from core.paths import (
 )
 from core.release_integrity import (
     ENGINE_DIRS, ENGINE_FILES, LEGACY_ENGINE_FILES, LEGACY_RELEASE_FILES, MANIFEST_FILENAME, RELEASE_FILES,
-    compute_canonical_sha256, excluded, iter_managed_engine_files, linked, release_paths, verify_release_manifest,
+    SIG_FILENAME, compute_canonical_sha256, excluded, iter_managed_engine_files, linked, release_paths,
+    verify_manifest_bytes, verify_release_manifest,
 )
 from core.toolchain import find_git_exe
 from core.user_theme import get_data_dir_for_root, rescue_legacy_theme
@@ -78,6 +81,20 @@ def _remote_manifest(slug, sha):
         return _download(f"{base}/{RELEASE_MANIFEST}", 2 << 20)
 
 
+def _verified_update_notes(slug: str, sha: str, raw: bytes) -> dict[str, str]:
+    # Only a newer release with notes needs the small detached signature.
+    # An unavailable preview never changes the independent package verification.
+    try:
+        sig = _download(f"https://raw.githubusercontent.com/{slug}/{sha}/{SIG_FILENAME}", 64)
+        notes = verify_manifest_bytes(raw, sig).get("release_notes")
+        if isinstance(notes, dict):
+            return {lang: text.strip() for lang, text in notes.items()
+                    if lang in ("zh", "en") and isinstance(text, str) and 0 < len(text) <= 362}
+    except (InvalidSignature, OSError, ValueError, KeyError, TypeError):
+        pass
+    return {}
+
+
 def _baseline(root, installed):
     manifest = _metadata(release_paths(root)[0])
     if not manifest and installed:
@@ -85,7 +102,8 @@ def _baseline(root, installed):
     return manifest
 
 
-def check_for_updates(root_dir: Path = ROOT_DIR, *, repo_slug: str | None = None) -> dict:
+def check_for_updates(root_dir: Path = ROOT_DIR, *, repo_slug: str | None = None,
+                      include_notes: bool = True) -> dict:
     if is_private_author_repo(root_dir):
         return dict(ok=True, is_author_private_repo=True, update_available=False, message=PRIVATE_MESSAGE)
     status = dict(ok=False, update_available=False, release_integrity=verify_release_manifest(root_dir))
@@ -114,6 +132,7 @@ def check_for_updates(root_dir: Path = ROOT_DIR, *, repo_slug: str | None = None
             raise ValueError("Invalid commit")
         update_available = sha != local
         remote_version = None
+        notes = {}
         if update_available:
             try:
                 raw_manifest = _remote_manifest(slug, sha)
@@ -126,12 +145,14 @@ def check_for_updates(root_dir: Path = ROOT_DIR, *, repo_slug: str | None = None
                     update_available = False
                     if remote_version != manifest["version"]:
                         status["message"] = "当前版本较新，已跳过旧版本。"
+                if update_available and include_notes and rmeta.get("release_notes"):
+                    notes = _verified_update_notes(slug, sha, raw_manifest)
             except (OSError, ValueError, TypeError):
                 update_available = False
                 status["message"] = "暂时无法核实发布版本，已暂停更新。"
         status.update(ok=True, remote_sha=sha, remote_short_sha=sha[:8], remote_version=remote_version,
                       update_available=update_available, remote_date=remote["commit"]["committer"]["date"],
-                      remote_message=remote["commit"]["message"])
+                      remote_message=notes.get("zh", ""), remote_message_en=notes.get("en", ""))
     except (ValueError, KeyError, OSError, TypeError, RuntimeError) as exc:
         status["error"] = str(exc)
     return status
@@ -439,7 +460,7 @@ def _apply(root, build, raw, repo_slug, verify_sig, require_signed=False, *, ins
         slug = _slug(repo_slug)
         if expected_sha is not None and not re.fullmatch("[0-9a-f]{40}", expected_sha):
             raise ValueError("请重新检查更新并确认版本。")
-        offer = check_for_updates(root, repo_slug=slug)
+        offer = check_for_updates(root, repo_slug=slug, include_notes=False)
         if not offer.get("update_available"):
             raise ValueError(offer.get("error") or offer.get("message") or "暂无可安装的新版本。")
         if expected_sha is not None and expected_sha != offer["remote_sha"]:

@@ -367,6 +367,11 @@ function versionChange(remote) {
   return target && target !== local ? [current, 'v' + target].filter(Boolean).join(' → ') : current;
 }
 
+function updateDescription(data) {
+  if (!data.update_available) return '';
+  return (CUR_LANG === 'en' && data.remote_message_en) || data.remote_message || '';
+}
+
 async function showUpdate(){
   const t=tourCopy(), dialog=document.getElementById('releaseDialog');
   if (!dialog || updateApplying) return;
@@ -386,7 +391,7 @@ async function showUpdate(){
     const data=res.data, badge=data.release_integrity || tourRelease;
     if (data.update_available && data.remote_version) display(data.remote_version);
     info.textContent=[badge?.[CUR_LANG==='en'?'badge_en':'badge_zh'],data.is_author_private_repo?t.owner:(!data.remote_version && data.remote_short_sha),
-      data.remote_message,data.error,data.message,(!data.message && !data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
+      updateDescription(data),data.error,data.message,(!data.message && !data.is_author_private_repo && data.ok && !data.update_available)?t.current:'',
       (data.git_head || badge?.modified_files?.length)?t.backup:''].filter(Boolean).join('\n');
     if (data.update_available) {
       pendingUpdateInfo = data;
@@ -476,7 +481,7 @@ function renderUpdateBubble(data) {
     tourElement('span', titleWrap, t.new_ver);
     tourButton(hd, '×', () => { updateBubbleDismissed = true; box.remove(); }, 'tour-close')
       .setAttribute('aria-label', t.close);
-    const firstLine = String(data.remote_message || '').split(/\r?\n/)[0].trim();
+    const firstLine = String(updateDescription(data)).split(/\r?\n/)[0].trim();
     const summary = firstLine.length > 76 ? firstLine.slice(0, 75) + '…' : firstLine;
     message = failed ? updateLastError : summary || t.protect;
     label = failed ? t.retry_apply : t.apply;

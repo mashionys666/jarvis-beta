@@ -49,7 +49,8 @@ from app.owner_wechat import send_mobile_reply as send_wechat  # noqa: E402
 
 MOBILE_PORT = 47292
 WECHAT_SYNC_WAIT_SEC = 150.0
-WECHAT_SLOW_NOTICE_SEC = 11.0
+WECHAT_ACTIVITY_NOTICE_SEC = 30.0
+WECHAT_SLOW_NOTICE_SEC = 60.0
 MOBILE_SYNC_WAIT_SEC = 50.0  # iPhone 快捷指令同步等待上限；超时自动无感转微信交付结果，绝不丢单
 MAX_ASK_BODY_BYTES = 36 * 1024 * 1024  # 支持多附件批量 Base64 透传（兼容 25MB 原始附件膨胀后 <=36MB）
 OUTBOX_DIR = ROOT_DIR / "app" / ".outbox"
@@ -57,12 +58,24 @@ OUTBOX_MANIFEST = OUTBOX_DIR / "manifest.json"
 _OUTBOX_LOCK = threading.Lock()
 
 
-def _get_wechat_slow_notice_sec() -> float:
-    try:
-        seconds = float(os.environ.get("JARVIS_WECHAT_SLOW_NOTICE_SEC", ""))
-    except ValueError:
-        return WECHAT_SLOW_NOTICE_SEC
-    return seconds if math.isfinite(seconds) else WECHAT_SLOW_NOTICE_SEC
+def wechat_notice_schedule() -> tuple[float, float]:
+    """First check and quiet-turn deadline. Preserve explicitly chosen single timers, including off."""
+    raw = os.environ.get("JARVIS_WECHAT_SLOW_NOTICE_SEC", "")
+    if raw:
+        try:
+            seconds = float(raw)
+            if math.isfinite(seconds):
+                return seconds, seconds
+        except ValueError:
+            pass
+    return WECHAT_ACTIVITY_NOTICE_SEC, WECHAT_SLOW_NOTICE_SEC
+
+
+def wait_for_wechat_notice(finished, feedback, grace: float) -> bool:
+    """One pending notice per question. The final reply can cancel either wait."""
+    if grace > 0 and not feedback.has_operation_progress() and finished.wait(grace):
+        return False
+    return not finished.wait(feedback.notice_delay())
 
 
 def build_wechat_slow_notice(data_dir: Path | None = None, *, feedback=None) -> str:
@@ -555,10 +568,10 @@ class MobileGatewayServer:
                 )
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
                 notice_not_sent = threading.Event()
-                slow_sec = _get_wechat_slow_notice_sec() if source == "wechat" else 0.0
+                first, deadline = wechat_notice_schedule() if source == "wechat" else (0.0, 0.0)
 
                 def _push_if_pending() -> None:
-                    if done_evt.wait(feedback.notice_delay()):
+                    if not wait_for_wechat_notice(done_evt, feedback, deadline - first):
                         return
                     title = get_agent_display_name()
                     notice = build_wechat_slow_notice(feedback=feedback)
@@ -567,11 +580,11 @@ class MobileGatewayServer:
                         if not accepted and code in ("WECOM_CONFIG_ERR", "WECOM_PRE_SEND_UNAVAILABLE"):
                             notice_not_sent.set()
 
-                if 0 < slow_sec < wait_limit:
-                    done_evt.wait(timeout=slow_sec)
+                if 0 < first <= deadline < wait_limit:
+                    done_evt.wait(timeout=first)
                     if not done_evt.is_set():
                         threading.Thread(target=_push_if_pending, daemon=True).start()
-                        done_evt.wait(timeout=max(0.1, wait_limit - slow_sec))
+                        done_evt.wait(timeout=max(0.1, wait_limit - first))
                 else:
                     notice_not_sent.set()
                     done_evt.wait(timeout=wait_limit)

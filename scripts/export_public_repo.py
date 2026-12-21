@@ -130,7 +130,7 @@ def render_readme() -> str:
    - **订阅账号（推荐）**。选择 ChatGPT Plus/Pro 或 Google AI，Jarvis 会检测 Codex CLI 或 Antigravity，按需安装或引导下载，然后自动打开账号登录。
    - **API Key**。支持 DeepSeek、OpenAI、Gemini 及兼容 OpenAI/Anthropic 协议的接口。
 
-在「我的模型」可以查看各个来源的主用型号、最近一次可读目录和手动实测记录。目录可读不能保证有权限或额度。刷新目录不会调用聊天模型，实测前会单独提示费用。自备中转请单独添加渠道，更换地址或协议时重新填写对应密钥。后台左上角显示本机版本，点击即可检查更新。详见 [1.2.10 升级说明](docs/RELEASE_1_2_10.md)。
+在「我的模型」可以查看各个来源的主用型号、最近一次可读目录和手动实测记录。目录可读不能保证有权限或额度。刷新目录不会调用聊天模型，实测前会单独提示费用。自备中转请单独添加渠道，更换地址或协议时重新填写对应密钥。后台左上角显示本机版本，点击即可检查更新。详见 [1.2.11 升级说明](docs/RELEASE_1_2_11.md)。
 
 ### 🚀 最简部署方式（二选一）
 
@@ -212,6 +212,24 @@ Copyright 2026 mashionys. Licensed under [Apache-2.0](LICENSE).
 """
 
 
+def release_notes(root: Path, version: str) -> dict[str, str]:
+    """Only the two user-facing sections of the scanned public changelog."""
+    doc = root / "docs" / ("RELEASE_" + version.replace(".", "_") + ".md")
+    if not doc.is_file():
+        return {}
+    parts = {}
+    sections = {"## 本次更新": "zh", "## What's new": "en"}
+    lang = None
+    for line in doc.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            lang = sections.get(line)
+        elif lang and line:
+            parts.setdefault(lang, []).append(line)
+    return {lang: "\n".join(lines) for lang, lines in parts.items()
+            if len(lines) <= 3 and len(lines[0]) <= 72 and sum(map(len, lines)) <= 360}
+
+
 def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwrite: bool = False,
                        init_git: bool = False, strict_scan: bool = False, sign: bool = False,
                        release_version: str | None = None, profile: str = "public") -> dict[str, Any]:
@@ -262,7 +280,7 @@ def export_public_repo(target_dir: Path, *, source_dir: Path = ROOT_DIR, overwri
         scan = run_privacy_scan(stage, strict=strict_scan or sign or profile == "internal", profile=profile)
         if scan["ok"] and sign:
             from core.release_integrity import RELEASE_FILES, sign_release_manifest
-            sign_release_manifest(stage, version=release_version)
+            sign_release_manifest(stage, version=release_version, release_notes=release_notes(stage, release_version))
             copied.extend(RELEASE_FILES)
             scan = run_privacy_scan(stage, strict=True, profile=profile)
         if not scan["ok"]:
