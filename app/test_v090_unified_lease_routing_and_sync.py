@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import math
+import os
 import secrets
 import socket
 import socketserver
@@ -387,7 +388,7 @@ class DesktopRenewalTests(unittest.TestCase):
         with (
             mock.patch.object(worker, "_verify", return_value=True),
             mock.patch("app.peer_owner_tasks.LEASE_RENEW_INTERVAL_SEC", 0.01),
-            mock.patch("app.peer_owner_tasks._get_wechat_slow_notice_sec", return_value=0),
+            mock.patch.dict(os.environ, JARVIS_WECHAT_SLOW_NOTICE_SEC="0"),
             mock.patch("app.peer_owner_tasks.threading.Timer") as timer,
         ):
             worker.handle(client, {}, task, tenant_bridge=True)

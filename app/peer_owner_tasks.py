@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app.doc_extract import AUDIO_EXTS, IMAGE_EXTS, sanitize_attachment_filename
 from app.hud_attachments import get_attachment_cache_dir
-from app.mobile_gateway import _get_wechat_slow_notice_sec, build_wechat_slow_notice
+from app.mobile_gateway import build_wechat_slow_notice, wait_for_wechat_notice, wechat_notice_schedule
 from app.turn_feedback import TurnFeedback, submit_tracked
 from core.cloud_task_lease import LEASE_RENEW_INTERVAL_SEC, LEASE_TTL_SEC, MAX_LEASE_RUN_SEC
 from core.identity import (
@@ -185,7 +185,7 @@ class OwnerTasks:
             threading.Thread(target=finish, args=(text,), name="JarvisOwnerWeChatReply", daemon=True).start()
 
         def _push_slow_notice() -> None:
-            if finished_flag.wait(feedback.notice_delay()):
+            if not wait_for_wechat_notice(finished_flag, feedback, deadline - first):
                 return
             try:
                 notice = build_wechat_slow_notice(self.data_dir, feedback=feedback)
@@ -195,8 +195,9 @@ class OwnerTasks:
                 pass
 
         options = {"voice_without_transcript": True} if task.get("voice_without_transcript") else {}
-        if (slow_sec := _get_wechat_slow_notice_sec()) > 0:
-            slow_timer = threading.Timer(slow_sec, _push_slow_notice)
+        first, deadline = wechat_notice_schedule()
+        if first > 0:
+            slow_timer = threading.Timer(first, _push_slow_notice)
             slow_timer.daemon = True
             slow_timer.start()
         if renewable:

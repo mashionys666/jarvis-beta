@@ -24,7 +24,7 @@ from scripts.notify_wechat import read_desktop_wechat_reply
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SLOW_NOTICE = "Sir，我还在等这次请求的结果，有了答复就告诉您。"
+SLOW_NOTICE = "Sir，这次等得有点久，您不用重发。有结果我就告诉您。"
 FINAL_REPLY = "完整答复。"
 RELAY_URL = "https://zhende.ai"
 MODEL = "gpt-6.2-sol"
@@ -84,7 +84,7 @@ class WeChatProgressTests(unittest.TestCase):
         self.pushes.put((title, text, time.monotonic()))
         return True, "ok"
 
-    def _mobile_request(self, slow_sec: float, *, source: str = "wechat", wait_limit: float = 2) -> dict:
+    def _mobile_request(self, slow_sec: float | str, *, source: str = "wechat", wait_limit: float = 2) -> dict:
         with (
             mock.patch.dict(os.environ, {"JARVIS_WECHAT_SLOW_NOTICE_SEC": str(slow_sec)}),
             mock.patch.object(mobile_gateway, "WECHAT_SYNC_WAIT_SEC", wait_limit),
@@ -104,6 +104,37 @@ class WeChatProgressTests(unittest.TestCase):
                     return json.loads(response.read().decode("utf-8"))
             finally:
                 conn.close()
+
+    def test_turn_started_alone_stays_quiet_on_both_paths(self) -> None:
+        from core.turn_feedback import Phase
+        self.orchestrator.phase = Phase.PROCESSING
+        with mock.patch.multiple(mobile_gateway, WECHAT_ACTIVITY_NOTICE_SEC=0.06, WECHAT_SLOW_NOTICE_SEC=0.6):
+            self.orchestrator.finish_after(self, 0.20)
+            self.assertEqual(self._mobile_request(""), {"ok": True, "reply": FINAL_REPLY})
+            self.send_wechat.assert_not_called()
+            client, posts, _, _ = self._start_paired_turn("", 0.20)
+            self.assertEqual(posts.get(timeout=2)[0], "/api/tenant/reply")
+            client.post.assert_called_once()
+
+    def test_quiet_turn_uses_the_later_deadline_once(self) -> None:
+        with mock.patch.multiple(mobile_gateway, WECHAT_ACTIVITY_NOTICE_SEC=0.04, WECHAT_SLOW_NOTICE_SEC=0.16):
+            self.orchestrator.finish_after(self, 0.45)
+            self.assertEqual(self._mobile_request(""), {"ok": True, "reply": FINAL_REPLY})
+            self.assertGreaterEqual(self.pushes.get(timeout=2)[2] - self.started_at, 0.15)
+            self.send_wechat.assert_called_once()
+
+    def test_active_search_can_report_at_first_check_without_a_second_notice(self) -> None:
+        from core.turn_feedback import Phase
+        self.orchestrator.phase = Phase.SEARCH
+        with mock.patch.multiple(mobile_gateway, WECHAT_ACTIVITY_NOTICE_SEC=0.05, WECHAT_SLOW_NOTICE_SEC=0.5):
+            self.orchestrator.finish_after(self, 0.25)
+            self.assertEqual(self._mobile_request(""), {"ok": True, "reply": FINAL_REPLY})
+            self.assertEqual(self.pushes.get(timeout=2)[:2], ("Jarvis", "Sir，" + Phase.SEARCH.text()))
+            self.send_wechat.assert_called_once()
+            client, posts, _, _ = self._start_paired_turn("", 0.7)
+            self.assertEqual(posts.get(timeout=2)[0], "/api/tenant/push")
+            self.assertEqual(posts.get(timeout=2)[0], "/api/tenant/reply")
+            self.assertEqual(client.post.call_count, 2)
 
     def test_fast_owner_turn_returns_only_the_final_reply(self) -> None:
         self.orchestrator.finish_after(self, 0.05)
@@ -184,15 +215,16 @@ class WeChatProgressTests(unittest.TestCase):
         data_dir = Path("test-instance")
         self.assertEqual(
             mobile_gateway.build_wechat_slow_notice(data_dir),
-            "Boss, I'm still waiting for the result. I'll let you know when it's ready.",
+            "Boss, I'm still waiting for the result. No need to resend.",
         )
         self.owner_title.assert_called_once_with(data_dir)
         self.lang.assert_called_once_with(data_dir)
-        for raw, expected in (("", 11.0), ("bad", 11.0), ("NaN", 11.0), ("-1", -1.0), ("0.12", 0.12)):
+        for raw, expected in (("", (30, 60)), ("bad", (30, 60)), ("NaN", (30, 60)),
+                              ("-1", (-1, -1)), ("0.12", (0.12, 0.12)), ("95", (95, 95))):
             with self.subTest(raw=raw), mock.patch.dict(os.environ, {"JARVIS_WECHAT_SLOW_NOTICE_SEC": raw}):
-                self.assertEqual(mobile_gateway._get_wechat_slow_notice_sec(), expected)
+                self.assertEqual(mobile_gateway.wechat_notice_schedule(), expected)
 
-    def _start_paired_turn(self, slow_sec: float, delay: float) -> tuple[mock.Mock, queue.Queue, mock.Mock, Path]:
+    def _start_paired_turn(self, slow_sec: float | str, delay: float) -> tuple[mock.Mock, queue.Queue, mock.Mock, Path]:
         data_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.owner_title.return_value = "姐姐"
         posts = queue.Queue()

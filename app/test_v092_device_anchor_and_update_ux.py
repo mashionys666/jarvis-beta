@@ -304,7 +304,8 @@ function setup(failedPolls = 1) {
     apiCall: (path, method) => {
       if (path === '/api/update/check') {
         checks++;
-        return { ok: true, data: { update_available: true, remote_version: 'v0.9.2' } };
+        return { ok: true, data: { update_available: true, remote_version: 'v0.9.2',
+          remote_message: '查看更新说明', remote_message_en: 'See what changed.\nKeep your settings.' } };
       }
       assert.equal(path, '/api/update/apply');
       assert.equal(method, 'POST');
@@ -348,6 +349,10 @@ async function main() {
   await ui.run('document.hidden = false; autoCheckCockpitUpdate()');
   assert.equal(ui.byClass('update-bubble-ver').textContent, 'v0.9.1 → v0.9.2');
   assert.equal(ui.getElementById('installedVersion').textContent, 'v0.9.1');
+  assert.equal(ui.byClass('update-bubble-msg').textContent, 'See what changed.');
+  ui.run("CUR_LANG='zh'; renderUpdateBubble(pendingUpdateInfo)");
+  assert.equal(ui.byClass('update-bubble-msg').textContent, '查看更新说明');
+  ui.run("CUR_LANG='en'; renderUpdateBubble(pendingUpdateInfo)");
   assert.equal(ui.run('versionChange("0.9.1")'), 'v0.9.1');
   await ui.run('autoCheckCockpitUpdate()');
   assert.equal(ui.checks, 1);
@@ -359,6 +364,7 @@ async function main() {
   await ui.run('showUpdate()');
   assert.ok(ui.dialog.open);
   assert.equal(ui.byClass('release-version').textContent.trim(), 'v0.9.1 → v0.9.2');
+  assert.ok(ui.dialog.find(el => String(el.textContent).includes('Keep your settings.')));
   const applyButton = ui.button('Apply update');
   const applied = applyButton.onclick();
   assert.ok(!ui.dialog.open);

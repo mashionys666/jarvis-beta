@@ -7,13 +7,13 @@ from time import monotonic
 
 
 class Phase(Enum):
-    WAIT = ("我还在等这次请求的结果，有了答复就告诉您。", "I'm still waiting for the result. I'll let you know when it's ready.")
+    WAIT = ("这次等得有点久，您不用重发。有结果我就告诉您。", "I'm still waiting for the result. No need to resend.")
     ATTACHMENT = ("我在看您发来的附件。", "I'm looking through your attachment.")
     TOOL = ("我正在调用工具处理这件事，结果还没回来。", "I'm waiting for a tool to return its result.")
     SEARCH = ("我在查资料，等结果回来再和您说。", "I'm looking this up. I'll get back to you with what I find.")
     COMMAND = ("操作已经开始，我在等它返回结果。", "The operation has started. I'm waiting for its result.")
     COMPOSE = ("我在整理答复，稍等片刻。", "I'm putting the answer together.")
-    PROCESSING = ("我还在处理这件事，结果会直接回到这里。", "I'm still working on this. I'll reply here.")
+    PROCESSING = ("这次需要多一点时间，您不用重发。", "I'll need a little longer. No need to resend.")
 
     def text(self, english=False):
         return self.value[int(bool(english))]
@@ -79,6 +79,14 @@ class TurnFeedback:
 
     def _current(self, now):
         return self._phase if now - self._at <= 20 else Phase.WAIT
+
+    def has_operation_progress(self) -> bool:
+        """A started turn alone tells us nothing about the work being done."""
+        with self._lock:
+            phase = self._current(self._clock())
+            return phase is not Phase.COMPOSE and (
+                self._returned > 0 or phase in (Phase.ATTACHMENT, Phase.SEARCH, Phase.COMMAND, Phase.TOOL)
+            )
 
     def _summary(self, phase, english):
         parts = []
