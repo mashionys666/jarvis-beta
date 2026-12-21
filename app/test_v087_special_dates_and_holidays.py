@@ -162,8 +162,7 @@ class SpecialDatesTests(unittest.TestCase):
         with (
             patch.object(heartbeat, "datetime", wraps=datetime) as clock,
             patch.object(heartbeat, "scan_smart_deadlines", return_value=[]),
-            patch.object(heartbeat, "_extract_recent_todos", return_value=[]),
-            patch.object(heartbeat, "get_pending_followups_for_brief", return_value=[]),
+            patch.object(heartbeat, "_agenda_paths", return_value=()),
             patch.object(heartbeat, "get_memory_dir", return_value=self.base / "memory"),
             patch.object(heartbeat, "append_blackbox") as log,
             patch("app.plan_scheduler.is_fullscreen_or_game_active", return_value=(False, "")),
@@ -173,16 +172,17 @@ class SpecialDatesTests(unittest.TestCase):
         ):
             clock.now.return_value = now
             preview = heartbeat.build_morning_brief(now.date())
-            self.assertIn("🗓️ 重要日子与节日关怀", preview)
+            self.assertNotIn("重要日子", preview)
             self.assertNotIn("🎂", preview)
             state_path = self.base / "memory/.special_dates_state.json"
             self.assertFalse(state_path.exists())
-            self.assertIn("测试纪念", heartbeat.build_morning_brief(now.date(), record_special_dates=True))
+            self.assertNotIn("测试纪念", preview)
+            self.assertTrue(heartbeat.run_heartbeat(urgent_only=True)[0])
             self.assertEqual(heartbeat.run_heartbeat(urgent_only=True), (False, []))
             plan_scheduler.tick_local_plans(orchestrator, lambda: False, now=now, data_dir=self.base)
             push.assert_not_called()
             hud.assert_not_called()
-            log.assert_not_called()
+            self.assertNotIn("测试纪念", str(log.call_args))
             self.assertEqual(len(read_json(state_path, {})["delivered"]), 1)
 
             self.add("测试生日二", kind="birthday")

@@ -99,6 +99,16 @@ def agenda(root, message):
         available = tools._api_tool_names(root)
         if "todo_manage" not in available:
             return "To-dos are disabled." if en else "待办功能已关闭。"
+        if command in {"/agenda brief on", "/agenda brief off"}:
+            from core import brief_sync
+            enabled = command.endswith(" on")
+            if not brief_sync.configure(root, enabled):
+                return ("Sync off. No cloud clearance receipt." if en else
+                        "已停止同步，未确认云端清空。已存摘要最多有效 30 小时。")
+            if enabled:
+                return ("Brief sharing enabled for dates and short titles only. Pending sync." if en else
+                        "已允许同步今天及未来 15 天的日期和短标题，等待云端接收。")
+            return "Brief cleared." if en else "已停止晨报同步并清空云端摘要。"
         if explicit and command != "/agenda":
             args = command.split()
             if len(args) != 3 or args[0] != "/agenda":
@@ -111,12 +121,9 @@ def agenda(root, message):
         else:
             items = [e for e in local.recent(root, now) if not e.due or e.due <= now]
         lines = []
-        from core.todo_receipts import safe
-        path = safe(Path(root)/"dashboard"/"TODAY.md")
-        if path.is_file():
-            rows = local.entries(path.read_text(encoding="utf-8"), now)
-            lines.extend(e.body + (" · TODAY" if explicit else "") for e in rows
-                         if e.active and (explicit or not e.due or e.due <= now))
+        rows = local.read_file(local.sources(root)[1], now)
+        lines.extend(e.body + (" · TODAY" if explicit else "") for e in rows
+                     if e.active and (explicit or not e.due or e.due <= now))
         for item in items:
             label = f" · {item.code} ({item.scope})" if explicit and item.key else ""
             lines.append(item.body + label)

@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from core.identity import canonical_json, private_json_lock, read_private_json, validate_instance_id, write_private_json
 from core.paths import ROOT_DIR, require_plain_path
 
-_RECORD = re.compile(r"(?:mirror\.json|turns\.json|tasks/(?:offline_turns\.json|(?:inbox|outbox)/[0-9a-f]{64}\.json|staging/[0-9a-f]{32}\.(?:json|bin)))")
+_RECORD = re.compile(r"(?:mirror\.json|turns\.json|tasks/(?:daily_brief\.json|offline_turns\.json|(?:inbox|outbox)/[0-9a-f]{64}\.json|staging/[0-9a-f]{32}\.(?:json|bin)))")
 _MAGIC = b"JVLT\x01"
 RETENTION_DAYS = 30
 
@@ -116,6 +116,9 @@ class VaultStore:
                 history = vault.record("tasks/offline_turns.json")
                 if history.exists() and history.stat().st_mtime <= now - self.days * 86400:
                     history.unlink()
+                brief = vault.record("tasks/daily_brief.json")
+                if brief.exists() and brief.stat().st_mtime <= now - 2 * 86400:
+                    brief.unlink()
 
 
 class Vault:
@@ -253,7 +256,7 @@ class Vault:
     def _clear(self, info):
         info.update(enabled=False, synced_at=None, enabled_at=None)
         write_private_json(self.meta, info)
-        for name in ("mirror.json", "turns.json"):
+        for name in ("mirror.json", "turns.json", "tasks/daily_brief.json"):
             self.record(name).unlink(missing_ok=True)
 
     def policy(self, action):
@@ -274,6 +277,9 @@ class Vault:
                     data["enabled_at"] = time.time()
             else:
                 raise ValueError("Invalid vault transition")
+            if action in {"freeze", "disable"}:
+                data["synced_at"] = None
+                self.record("tasks/daily_brief.json").unlink(missing_ok=True)
             write_private_json(self.meta, data)
 
     def inventory(self):

@@ -44,7 +44,7 @@ def marked(body: str, token: str) -> str:
     return body + f" <!--jv-todo:{token}-->"
 
 
-_VIEW = re.compile(r" <!--jv-view:[0-9a-f]{64}:(?:cloud|context|both)-->")
+_VIEW = re.compile(r" <!--jv-view:[0-9a-f]{64}:(?:cloud|context|both|private)-->")
 _FLAGS = re.compile(r"(?: \[(?:ack|mute|snooze:\d{4}-\d{2}-\d{2})\])+$", re.I)
 
 

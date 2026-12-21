@@ -11,6 +11,29 @@ from core.schedule.reminder_handoff import PROTOCOL, fence
 from core.personal_vault import VaultStore, external_root
 
 
+def primary_agenda(env, today, *, urgent=False):
+    """Read the same primary binding as the signed relay, without creating a hub."""
+    import sqlite3
+    from contextlib import closing
+    from core import brief_sync
+    from scripts.cloud_peer_hub import list_tenants
+
+    if not env.get("JARVIS_CLOUD_DATA_DIR"):
+        return None
+    relay = external_root(env["JARVIS_CLOUD_DATA_DIR"])
+    ledger = relay / "memory" / "cloud_peer.sqlite3"
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT id FROM primary_binding WHERE singleton=1").fetchone()
+    if not row or env.get("JARVIS_PRIMARY_INSTANCE_ID", "").strip() not in ("", row[0]):
+        return None
+    if any(member["instance_id"] == row[0] for member in list_tenants(relay)):
+        return None
+    vault = VaultStore.configured(relay, env).for_identity(row[0])
+    if not vault.meta.is_file():
+        return None
+    return brief_sync.current(vault, today, mirror_only=urgent)
+
+
 def primary_owner(env):
     from scripts.cloud_peer_hub import _single_owner
 

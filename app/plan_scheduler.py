@@ -225,6 +225,11 @@ def tick_local_plans(
             tick_primary_state_sync(data_dir=base, client=outbox_client)
         except Exception:
             _LOG.warning("Primary state sync scheduler tick failed")
+        try:
+            from core import brief_sync
+            brief_sync.tick(base, client=outbox_client)
+        except Exception:
+            _LOG.warning("Brief sync unavailable")
 
     for due in collect_due_plans(now, base):
         if should_stop():

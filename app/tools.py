@@ -85,8 +85,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="todo_manage",
-        purpose="待办与重要邮件跟进全生命周期（新增/知道了停催/永久静默/暂缓/顺延/消掉已确认邮件），自动同步云端并推微信高亮回执",
-        command='py -3 scripts/heartbeat.py [--add-todo "<内容>" [--due YYYY-MM-DD] [--tier soft|hard] | --ack "<词>" | --mute "<词>" | --snooze "<词>" YYYY-MM-DD | --defer "<词>" YYYY-MM-DD | --ack-mail "<词或all>"] --sync-change',
+        purpose="本机待办与重要邮件跟进。操作需唯一命中，未找到或有歧义时请澄清。",
+        command='py -3 scripts/heartbeat.py --local-todos [--list-todos | --add-todo "<内容>" [--due YYYY-MM-DD] [--tier soft|hard] | --ack "<词>" | --mute "<词>" | --snooze "<词>" YYYY-MM-DD | --defer "<词>" YYYY-MM-DD | --ack-mail "<词>"]',
     ),
     AtomicTool(
         name="memory_sync",
@@ -190,7 +190,7 @@ PURPOSE_EN: dict[str, str] = {
     "persona_customize": "View, update, or reset conversational style at the user’s request. For set, pass only the traits that should change.",
     "peer_ping": "Check a paired peer’s presence and optionally verify it with an encrypted handshake.",
     "theme_customize": "Set a preset or hex color and optional accent for the active HUD and Cockpit theme. Use default to reset.",
-    "todo_manage": "Full to-do and important-mail follow-up lifecycle (add / acknowledge / mute / snooze / defer / clear confirmed mail), synced to the cloud with a highlighted push receipt",
+    "todo_manage": "Manage local to-dos and important-mail follow-ups. Clarify missing or ambiguous matches.",
     "memory_sync": "Archive or clear nightly Dream review items (inbox.md), or record a local change and request an authorized notification",
     "notify_wechat": "Send the boss highlighted text, HD images or files of any format over WeChat (python-docx/openpyxl/python-pptx/fpdf2/Pillow are installed locally, and the built-in image-generator subagent can render HD images for free)",
     "feishu_doc": "Create Feishu cloud docs (auto-share and Markdown formatting), read the full text or append edits",
@@ -928,6 +928,8 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
             _data_path(base, "memory/vault", check_children=True)
             return ["--local-todos", f"--ack-mail={args['keyword']}"], ()
         _data_path(base, "dashboard/todos.md")
+        if action != "add":
+            _data_path(base, "dashboard/TODAY.md")
         if action == "list":
             return ["--local-todos", "--list-todos"], ()
         if action == "add":
@@ -1110,6 +1112,9 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
     from scripts.memory_index import redact_secrets
 
     source = process.stdout or process.stderr or ""
+    if name == "todo_manage" and process.returncode == 3 and source.strip() in {"NO_MATCH", "AMBIGUOUS"}:
+        reason = "找到多条匹配待办" if source.strip() == "AMBIGUOUS" else "没有找到可修改的待办"
+        return _tool_result("blocked", reason + "，请补充标题或日期。本次没有修改。")
     output = redact_secrets(source.strip())
     if len(output) > _OUTPUT_MAX_CHARS:
         output = output[:_OUTPUT_MAX_CHARS] + "\n[输出已截断]"

@@ -810,6 +810,9 @@ class PeerHub:
         if set(data) == {"check"} and data["check"] is True:
             from core.state_sync import primary_sync_status
             return primary_sync_status(vault)
+        if operation == "primary/state-sync" and set(data) == {"daily_brief"}:
+            from core.brief_sync import receive
+            return receive(vault, data["daily_brief"])
         if not vault.info()["enabled"]:
             raise _Rejected(409, "standby_disabled")
         return apply_primary_state_bundle(vault, data, network=True)

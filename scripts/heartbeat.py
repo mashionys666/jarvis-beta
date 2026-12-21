@@ -5,7 +5,7 @@ Jarvis OS — 智能阶梯临期心跳巡检、每日待办晨报与动态调停
 用法：
   py -3 scripts/heartbeat.py                          # 本地静默巡检（按阶梯节奏触发）
   py -3 scripts/heartbeat.py --urgent-only --notify   # 仅 D-0/D-1 未确认硬死线触发加密提醒，其余静默
-  py -3 scripts/heartbeat.py --brief --notify         # 每天 08:30 晨报（最近待办 + 今日命中临期策略项）
+  py -3 scripts/heartbeat.py --brief --notify         # 每天 08:30 晨报（今天和未来 15 天）
   py -3 scripts/heartbeat.py --ack "关键词"            # 标记「知道了」，停推该条
   py -3 scripts/heartbeat.py --mute "关键词"           # 标记「不用盯了」（兼容待办与邮箱盯盘词）
   py -3 scripts/heartbeat.py --snooze "关键词" 2026-12-10  # 暂缓提醒至指定日期
@@ -26,6 +26,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core import agenda, daily_brief
 from core.identity import get_agent_display_name, get_owner_title
 from core.todo_receipts import marked, safe as safe_todo_path, todo_body, todo_lock, visible  # noqa: E402
 from app.config import load_dotenv  # noqa: E402
@@ -34,7 +35,7 @@ from core.schedule.outbox_sync import claim_special_dates_alerts  # noqa: E402
 from core.schedule.special_dates_delivery import format_special_dates_alerts  # noqa: E402
 from core.special_dates import collect_due_alerts, manage_special_dates  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
-from scripts.mail_watch import get_pending_followups_for_brief, resolve_pending_followups  # noqa: E402
+from scripts.mail_watch import resolve_pending_followups  # noqa: E402
 from scripts.memory_guard import atomic_write_text, run_memory_guard  # noqa: E402
 from scripts.memory_index import sync_index  # noqa: E402
 from scripts.notify_wechat import send_wechat  # noqa: E402
@@ -255,7 +256,7 @@ def scan_smart_deadlines(today: date | None = None, urgent_only: bool = False) -
             m = EXPLICIT_DUE_RE.search(line)
             if not m:
                 clean_for_date = HISTORICAL_DATE_CLAUSE_RE.sub("", SNOOZE_RE.sub("", META_TTL_RE.sub("", line)))
-                if path != today_file and not VAULT_OBLIGATION_RE.search(clean_for_date):
+                if path not in (today_file, _local_todo_file()) and not VAULT_OBLIGATION_RE.search(clean_for_date):
                     continue
                 m = DATE_RE.search(clean_for_date)
             if not m:
@@ -299,98 +300,26 @@ def scan_smart_deadlines(today: date | None = None, urgent_only: bool = False) -
     return alerts
 
 
+def _agenda_paths():
+    return _local_todo_file(), _today_file()
+
+
 def _extract_recent_todos(today: date, *, paths: tuple[Path, ...] | None = None) -> list[str]:
-    """提取 TODAY.md 中当前未完成且未静默/未暂缓的待办条目。"""
-    todos: list[str] = []
-    for tf in paths if paths is not None else (_today_file(), _local_todo_file()):
-        if not tf.exists():
-            continue
-        for raw in tf.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = raw.strip()
-            if "[ ]" not in s or MAIL_RULE_RE.search(s):
-                continue
-            if _is_muted_or_snoozed(s, today):
-                continue
-            if text := _clean_summary(s):
-                todos.append(text)
-    return todos[:8]
+    return [t.title for t in daily_brief.local(paths if paths is not None else _agenda_paths(), today)]
 
 
-def build_morning_brief(today: date | None = None, mark_mail_reminded: bool = False, *,
-                        record_special_dates: bool = False, included_mail: list | None = None) -> str:
+def build_morning_brief(today: date | None = None) -> str:
     today = today or date.today()
-    todos = _extract_recent_todos(today)
-    due_hits = scan_smart_deadlines(today=today, urgent_only=False)
-
-    lines = [f"早上好，{get_owner_title()}。今日（**{today.strftime('%Y-%m-%d')}**）为您整理了近期待办："]
-
-    if todos:
-        lines.append("\n📝 近期待办")
-        lines.extend(f"• **{t}**" for t in todos)
-    else:
-        lines.append(f"\n📝 近期待办\n• 目前清单清零，节奏宽松，{get_owner_title()}。")
-
-    if due_hits:
-        lines.append("\n⏰ 智能临期提醒")
-        for a in due_hits:
-            if a.tier == "hard" and a.delta <= 1:
-                badge = f"!![{a.cadence_tag}]!!"
-            elif a.tier == "hard":
-                badge = f"==[{a.cadence_tag}]=="
-            else:
-                badge = f"**[{a.cadence_tag}]**"
-            lines.append(f"• {badge} {a.summary}")
-            if a.butler_note:
-                lines.append(f"↳ {a.butler_note}")
-
-    base = _dd()
-    alerts = collect_due_alerts(today, data_dir=base)
-    if record_special_dates:
-        now = datetime.combine(today, datetime.now().time())
-        alerts = claim_special_dates_alerts(alerts, now, data_dir=base)
-    if alerts:
-        lines.append("\n" + format_special_dates_alerts(alerts, data_dir=base))
-
-    pending_mails = get_pending_followups_for_brief(mark_reminded=mark_mail_reminded)
-    if pending_mails:
-        if included_mail is not None:
-            included_mail.extend(item["id"] for item in pending_mails[:3])
-        lines.append("\n📧 邮件进展待确认")
-        for pm in pending_mails[:3]:
-            subj = pm.get("subject") or pm.get("rule_label") or "重要来信"
-            summ = pm.get("summary") or ""
-            hint = f" — {summ[:60]}{'…' if len(summ) > 60 else ''}" if summ else ""
-            lines.append(f"• **「{subj}」**{hint}")
-        lines.append("↳ 这封重要邮件进展如何？回我一句结果我帮您同步面板，若无需处理说「邮件没事」即可消掉。")
-
-    # 若夜间 Dream 提炼出了待审长期记忆，顺手在晨报末行浮出（彻底解决 inbox 只进不出无人知晓的问题）
-    inbox_file = get_memory_dir() / "inbox.md"
-    if inbox_file.exists():
-        dream_items = [
-            ln.strip()[2:]
-            for ln in inbox_file.read_text(encoding="utf-8", errors="replace").splitlines()
-            if ln.strip().startswith("- [Dream待审→")
-        ]
-        if dream_items:
-            lines.append(f"\n📌 待归档记忆（共 {len(dream_items)} 条）")
-            for item in dream_items[:3]:
-                lines.append(f"• {item[:76]}")
-            lines.append("↳ 对我说「收下待审记忆」或「清空待审记忆」即可一键归档。")
-
-    lines.append("\n（随时对我说「新增待办 / 某条知道了 / 不用盯了 / 延到某日」，我会直接落盘并同步）")
-    return "\n".join(lines)
+    return daily_brief.render(daily_brief.local(_agenda_paths(), today), today)
 
 
 def _add_todo_item(text: str, due: str | None = None, tier: str | None = None, *, path: Path | None = None, receipt_id: str = "") -> str:
     """Write to the selected agenda. Local tool calls never append to TODAY.md."""
-    tf = path if path is not None else _today_file()
+    tf = path if path is not None else _local_todo_file()
     body = todo_body(text, due, tier)
     line_body = marked(body, receipt_id) if receipt_id else body
-    if path is not None:
-        with todo_lock(tf):
-            _insert_todo(safe_todo_path(tf), line_body)
-    else:
-        _insert_todo(tf, line_body)
+    with todo_lock(tf):
+        _insert_todo(safe_todo_path(tf), line_body)
     append_blackbox("新增近期待办", f"- item: {body}")
     return body
 
@@ -441,82 +370,16 @@ def sync_memory_and_notify(action: str, detail: str, notify: bool = True, skip_g
 
 
 def _update_item_tag(keyword: str, mode: str, target_date: str | None = None, *, local_only: bool = False) -> list[str]:
-    """灵活调控接口：对包含关键词的条目打标 [ack]/[mute]/[snooze:日期] 或顺延日期。"""
-    kw = keyword.strip().lower()
-    if not kw:
-        return []
-    if target_date:
-        datetime.strptime(target_date, "%Y-%m-%d")  # 校验日期格式
-
-    with todo_lock(_local_todo_file()):
-        touched = _edit_todos(kw, mode, target_date, local_only)
-
+    touched = agenda.change(_agenda_paths(), keyword, mode, target_date)
     if touched:
-        append_blackbox(f"提醒策略调整 ({mode})", "\n".join(f"- {t}" for t in touched))
-    if mode == "ack" and not local_only:
+        append_blackbox(f"提醒策略调整 ({mode})", "- updated=1")
+    elif keyword.strip() and mode == "ack" and not local_only:
         try:
             result = manage_special_dates("ack", data_dir=_dd(), target=keyword, due_only=True)
         except ValueError:
             pass
         else:
             touched.append(result["title"])
-    return touched
-
-
-def _edit_todos(kw: str, mode: str, target_date: str | None, local_only: bool) -> list[str]:
-    touched: list[str] = []
-    for _label, path in (("死线", _local_todo_file()),) if local_only else _tracked_files():
-        if not path.exists():
-            continue
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        changed = False
-        new_lines: list[str] = []
-        for line in lines:
-            s = line.strip()
-            is_item = s.startswith("-") or bool(re.match(r"^\d+\.\s", s))
-            if is_item and kw in visible(s).lower() and "[x]" not in s.lower():
-                updated = line
-                if mode == "ack":
-                    if not re.search(r"\[ack\]", updated, re.IGNORECASE):
-                        updated = f"{updated.rstrip()} [ack]"
-                elif mode == "mute":
-                    if not re.search(r"\[mute\]", updated, re.IGNORECASE):
-                        updated = f"{updated.rstrip()} [mute]"
-                elif mode == "snooze" and target_date:
-                    updated = SNOOZE_RE.sub("", updated).rstrip()
-                    updated = re.sub(r"\s*\[ack\]", "", updated, flags=re.IGNORECASE).rstrip()
-                    updated = f"{updated} [snooze:{target_date}]"
-                elif mode == "defer" and target_date:
-                    # 仅替换非 ttl、非 snooze 的目标期限日期；若原行无日期则附加
-                    updated = SNOOZE_RE.sub("", updated).rstrip()
-                    updated = re.sub(r"\s*\[(?:ack|mute)\]", "", updated, flags=re.IGNORECASE).rstrip()
-                    # 保护 [YYYY-MM-DD | ttl:...] 元数据标签
-                    placeholders: list[str] = []
-
-                    def _hold(m: re.Match) -> str:
-                        placeholders.append(m.group(0))
-                        return f"__META_TTL_{len(placeholders) - 1}__"
-
-                    masked = META_TTL_RE.sub(_hold, updated)
-                    if DATE_RE.search(masked):
-                        masked = DATE_RE.sub(target_date, masked, count=1)
-                    else:
-                        masked = f"{masked} ({target_date})"
-                    for i, orig in enumerate(placeholders):
-                        masked = masked.replace(f"__META_TTL_{i}__", orig)
-                    updated = masked
-
-                if updated != line:
-                    changed = True
-                    # A material edit must not transfer an earlier disclosure grant.
-                    updated = re.sub(r" <!--jv-view:[a-f0-9]{64}:(?:context|cloud|both)-->", "", updated)
-                    touched.append(f"{path.name}: {_clean_summary(updated)}")
-                new_lines.append(updated)
-            else:
-                new_lines.append(line)
-
-        if changed:
-            atomic_write_text(path, "\n".join(new_lines) + "\n")
     return touched
 
 
@@ -552,9 +415,45 @@ def run_heartbeat(stateless: bool = False, urgent_only: bool = False) -> tuple[b
     return bool(findings), findings
 
 
+def _cloud_dispatch(today, *, urgent, notify):
+    from scripts import cloud_vault_runtime as runtime, notify_wechat
+    from sqlite3 import Error as DatabaseError
+    try:
+        load_dotenv()
+        items = runtime.primary_agenda(os.environ, today, urgent=urgent)
+        if items is None:
+            print("AGENDA_UNAVAILABLE")
+            return 0
+        if urgent:
+            # The brief-only grant never authorizes additional pushes.
+            items = daily_brief.select((item for item in items
+                if evaluate_cadence((item.due-today).days, _infer_tier(item.body, "死线"))[1]), today)
+        if not items:
+            print("HEARTBEAT_OK")
+            return 0
+        message = daily_brief.render(items, today)
+        if not notify:
+            print(message)
+            return 0
+        owner = runtime.primary_owner(os.environ)
+        if not all(os.environ.get(k, "").strip() for k in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET")):
+            raise ValueError("Missing primary app")
+        title = "临期提醒" if urgent else "每日晨报"
+        notify_wechat.bind_cloud_owner(owner)
+        try:
+            ok, _ = send_wechat(f"{get_agent_display_name()} {title}", message, single_recipient=True)
+        finally:
+            notify_wechat.bind_cloud_owner(None)
+        print(f"wechat_push: ok={ok}")
+        return 0 if ok else 1
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, DatabaseError):
+        print("AGENDA_UNAVAILABLE")
+        return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Jarvis 智能阶梯临期心跳、每日晨报与动态调停器")
-    parser.add_argument("--brief", action="store_true", help="生成并可选推送每日晨报（最近待办 + 临期阶梯项）")
+    parser.add_argument("--brief", action="store_true", help="仅报告今天和未来 15 天的待办")
     parser.add_argument("--urgent-only", action="store_true", help="仅触发 D-0/D-1 硬死线加密提醒（平时彻底静默）")
     parser.add_argument("--notify", action="store_true", help="有提醒或晨报时推送个人微信")
     parser.add_argument("--stateless", action="store_true", help="云端无状态运行（不写黑匣子与本地缓存）")
@@ -577,14 +476,13 @@ def main() -> int:
     if args.local_todos and (args.sync_change or args.brief or args.notify):
         parser.error("--local-todos 只支持本地待办操作")
     if args.list_todos:
-        paths = (_local_todo_file(),) if args.local_todos else None
-        print("\n".join(_extract_recent_todos(date.today(), paths=paths)) or "TODOS_EMPTY")
+        print(agenda.tool_view(_agenda_paths(), date.today()))
         return 0
 
     if args.add_todo:
         added = _add_todo_item(
             args.add_todo, due=args.due, tier=args.tier,
-            path=_local_todo_file() if args.local_todos else None,
+            path=_local_todo_file(),
             receipt_id=os.environ.get("JARVIS_LOCAL_TODO_RECEIPT", "") if args.local_todos else "",
         )
         print(f"todo_added={added}")
@@ -637,44 +535,41 @@ def main() -> int:
             sync_memory_and_notify("邮件跟进已闭环", args.detail or f"已消掉「{args.ack_mail}」邮件追问", notify=True, skip_git=args.skip_git)
         return 0
 
-    if args.ack:
-        res = _update_item_tag(args.ack, "ack", local_only=args.local_todos)
-        print(f"ack_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
-        if res and args.sync_change:
-            sync_memory_and_notify("已确认停盯", args.detail or "; ".join(res), notify=True, skip_git=args.skip_git)
-        return 0
-    if args.mute:
-        res = _update_item_tag(args.mute, "mute", local_only=args.local_todos)
-        print(f"mute_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
-        if res and args.sync_change:
-            sync_memory_and_notify("已取消盯盘", args.detail or "; ".join(res), notify=True, skip_git=args.skip_git)
-        return 0
-    if args.snooze:
-        res = _update_item_tag(args.snooze[0], "snooze", args.snooze[1], local_only=args.local_todos)
-        print(f"snooze_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
-        if res and args.sync_change:
-            sync_memory_and_notify("已暂缓提醒", args.detail or f"{args.snooze[0]} 暂缓至 {args.snooze[1]}", notify=True, skip_git=args.skip_git)
-        return 0
-    if args.defer:
-        res = _update_item_tag(args.defer[0], "defer", args.defer[1], local_only=args.local_todos)
-        print(f"defer_updated={len(res)} " + ("; ".join(res) if res else "NO_MATCH"))
-        if res and args.sync_change:
-            sync_memory_and_notify("已顺延期限", args.detail or f"{args.defer[0]} 顺延至 {args.defer[1]}", notify=True, skip_git=args.skip_git)
+    for action in ("ack", "mute", "snooze", "defer"):
+        value = getattr(args, action)
+        if not value:
+            continue
+        keyword, target = value if isinstance(value, list) else (value, None)
+        try:
+            res = _update_item_tag(keyword, action, target, local_only=True)
+        except agenda.AmbiguousTodo:
+            print("AMBIGUOUS")
+            return 3
+        if not res:
+            print("NO_MATCH")
+            return 3
+        print(f"{action}_updated={len(res)}")
+        if args.sync_change:
+            sync_memory_and_notify("调整提醒", args.detail or "; ".join(res), notify=True, skip_git=args.skip_git)
         return 0
 
     if args.local_todos:
         parser.error("--local-todos 需要指定待办动作")
 
+    if (args.brief or args.urgent_only) and (args.stateless or os.environ.get("JARVIS_CLOUD_DATA_DIR")):
+        return _cloud_dispatch(date.today(), urgent=args.urgent_only, notify=args.notify)
+
     if args.brief:
-        included_mail = []
-        body = build_morning_brief(included_mail=included_mail,
-                                   record_special_dates=bool(args.notify and not args.stateless))
+        today = date.today()
+        tasks = daily_brief.local(_agenda_paths(), today)
+        body = daily_brief.render(tasks, today)
         if not args.notify:
             print(body)
             return 0
+        if not tasks:
+            print("HEARTBEAT_OK")
+            return 0
         ok, _ = send_wechat(f"{get_agent_display_name()} 每日晨报", body, single_recipient=True)
-        if ok and included_mail and not args.stateless:
-            get_pending_followups_for_brief(mark_reminded=True, included_ids=set(included_mail))
         print(f"wechat_push: ok={ok}")
         return 0 if ok else 1
 
