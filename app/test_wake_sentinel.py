@@ -132,6 +132,8 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
         self.assertIn("DeepSeek", reply)
 
     def test_execute_wake_full_orders_proxy_client_before_hud(self) -> None:
+        self.enterContext(mock.patch("core.proxy_status.wininet_proxy", return_value=""))
+        self.enterContext(mock.patch("core.proxy_status.get_proxy_url", return_value="http://127.0.0.1:19651"))
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             proxy_client_exe = tmp / "proxy-client.exe"
@@ -148,7 +150,7 @@ class TestWakeSentinelHubAndAutoWake(unittest.TestCase):
             def _fake_popen(cmd: list[str], cwd: Path | None = None) -> None:
                 launched.append(cmd)
                 if cmd[0] == str(proxy_client_exe):
-                    open_ports.add(wake_sentinel.DEFAULT_PROXY_PORT)
+                    open_ports.add(19651)
                 elif "jarvis_hud.py" in " ".join(cmd):
                     open_ports.add(wake_sentinel.DEFAULT_HUD_IPC_PORT)
                     open_ports.add(wake_sentinel.DEFAULT_GATEWAY_PORT)

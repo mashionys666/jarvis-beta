@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wt
+import http.client
 import json
 import os
 import re
@@ -21,12 +22,13 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -34,12 +36,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from core import proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
-from app.config import ATTACH_DIR, load_dotenv  # noqa: E402
+from app.config import ATTACH_DIR  # noqa: E402
 from core.paths import get_memory_dir  # noqa: E402
+from core.proxy_status import local_client, local_program_environment, observe_proxy  # noqa: E402
 from core.settings import (  # noqa: E402
     LEGACY_PROXY_NAME,
     PROXY_CLIENT_EXE_KEY,
     get_proxy_client_exe,
+    get_setting,
     get_thesis_dir,
     get_uu_exe,
 )
@@ -144,6 +148,7 @@ APP_WHITELIST: dict[str, dict[str, Any]] = _build_app_whitelist()
 def _run_hidden(cmd: list[str], *, input_text: str | None = None, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
     kwargs: dict[str, Any] = {
         "capture_output": True,
+        "env": local_program_environment(),
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
@@ -238,86 +243,110 @@ def take_screenshot(*, send_to_wechat: bool = False) -> dict[str, Any]:
     return res
 
 
+def _matching_clients(exe: Path) -> list[psutil.Process] | None:
+    """An unreadable candidate means we don't know whether the client is running."""
+    try:
+        matches = []
+        for proc in psutil.process_iter(["name"]):
+            if (proc.info.get("name") or "").casefold() != exe.name.casefold():
+                continue
+            try:
+                if Path(proc.exe()) == exe:
+                    matches.append(proc)
+            except psutil.NoSuchProcess:
+                continue
+        return matches
+    except (OSError, RuntimeError, psutil.Error):
+        return None
+
+
+def _proxy_status(exe: Path | None) -> dict[str, Any]:
+    observed = observe_proxy(_is_port_open)
+    valid = local_client(exe)
+    clients = _matching_clients(exe) if valid else ([] if exe is None else None)
+    return {
+        **observed.evidence(),
+        "configured": exe is not None,  # legacy: a client path was provided
+        "client_path_valid": valid,
+        _PROXY_CLIENT_RUNNING_KEY: None if clients is None else bool(clients),
+    }
+
+
+def _set_proxy_mode(mode: str, client: Path | None) -> dict[str, Any]:
+    clean = (mode or "rule").strip().lower()
+    if clean not in ("rule", "direct", "global"):
+        raise ValueError("不支持的代理模式（仅允许 rule/direct/global）")
+    # A detected data port is never a control endpoint. Pin the peer of the
+    # connected socket before sending credentials, including across port reuse.
+    port = get_setting("JARVIS_PROXY_API_PORT", ("network", "proxy_api_port"))
+    path = get_setting("JARVIS_PROXY_API_EXE", ("tools", "proxy_api_exe"))
+    controller = Path(path) if path else client
+    if not (port.isdecimal() and len(port) <= 5 and 0 < int(port) < 65536 and local_client(controller)):
+        return {"ok": False, "error": "请核对 JARVIS_PROXY_API_PORT 和本机控制程序路径 JARVIS_PROXY_API_EXE。"}
+    try:
+        with closing(http.client.HTTPConnection("127.0.0.1", int(port), timeout=3.0)) as conn:
+            conn.connect()
+            conn.auto_open = False
+            remote, local = conn.sock.getpeername(), conn.sock.getsockname()
+            owners = {row.pid for row in psutil.net_connections(kind="tcp4")
+                      if row.laddr == remote and row.raddr == local and row.status == psutil.CONN_ESTABLISHED}
+            pid = next(iter(owners)) if len(owners) == 1 else None
+            if not pid or Path(psutil.Process(pid).exe()) != controller:
+                return {"ok": False, "error": "无法核对本机代理控制程序，未发送密钥和指令。"}
+            secret = get_setting(("JARVIS_PROXY_API_SECRET", f"JARVIS_{LEGACY_PROXY_NAME.upper()}_API_SECRET", "TAG_API_SECRET"))
+            headers = {"Content-Type": "application/json"}
+            if secret:
+                headers["Authorization"] = f"Bearer {secret}"
+            conn.request("PATCH", "/configs", body=json.dumps({"mode": clean}), headers=headers)
+            status = conn.getresponse().status
+        if status == 401:
+            return {"ok": False, "error": "请核对 JARVIS_PROXY_API_SECRET。"}
+        if status in (200, 204):
+            return {"ok": True, "mode": clean}
+        return {"ok": False, "error": f"HTTP {status}"}
+    except (http.client.HTTPException, OSError, RuntimeError, psutil.Error, ValueError) as exc:
+        return {"ok": False, "error": type(exc).__name__}
+
+
 def proxy_control(action: str, mode: str = "rule") -> dict[str, Any]:
     act = (action or "status").strip().lower()
-    client_exe = get_proxy_client_exe()
-    client_name = client_exe.name if client_exe else ""
-    if client_exe is None:
-        if act == "status":
-            return {
-                "configured": False,
-                "port_7890": _is_port_open("127.0.0.1", 7890),
-                "port_9090": _is_port_open("127.0.0.1", 9090),
-                _PROXY_CLIENT_RUNNING_KEY: False,
-                "mihomo_running": False,
-            }
-        if act == "on":
-            return {"ok": False, "error": f"请在 .env 中设置 {PROXY_CLIENT_EXE_KEY}，指定本机代理客户端的程序路径。"}
-    if act == "status":
-        return {
-            "configured": True,
-            "port_7890": _is_port_open("127.0.0.1", 7890),
-            "port_9090": _is_port_open("127.0.0.1", 9090),
-            _PROXY_CLIENT_RUNNING_KEY: _is_proc_running(client_name),
-            "mihomo_running": _is_proc_running("mihomo.exe"),
-        }
-    if act == "on":
-        if not client_exe.exists():
-            return {"ok": False, "error": f"未找到本机代理客户端 {client_exe}"}
-        if not _is_proc_running(client_name):
-            flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
-            jarvis_proc.popen(
-                [str(client_exe)],
-                cwd=str(client_exe.parent),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-            )
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if _is_port_open("127.0.0.1", 7890, timeout=0.2):
-                break
-            time.sleep(0.25)
-        st = proxy_control("status")
-        return {"ok": st["port_7890"] or st[_PROXY_CLIENT_RUNNING_KEY], **st}
-    if act == "off":
-        if client_name and _is_proc_running(client_name):
-            _run_hidden(["taskkill", "/IM", client_name], timeout=5.0)
-            time.sleep(0.4)
-        st = proxy_control("status")
-        note = "如果 7890 端口仍在监听，请在本机代理客户端检查当前模式。" if st["port_7890"] else "本机代理已关闭。"
-        return {"ok": True, "note": note, **st}
+    exe = get_proxy_client_exe()
     if act == "mode":
-        clean_mode = (mode or "rule").strip().lower()
-        if clean_mode not in ("rule", "direct", "global"):
-            raise ValueError(f"不支持的代理模式：{mode}（仅允许 rule/direct/global）")
-        load_dotenv()
-        secret = (
-            os.environ.get("JARVIS_PROXY_API_SECRET")
-            or os.environ.get(f"JARVIS_{LEGACY_PROXY_NAME.upper()}_API_SECRET")
-            or os.environ.get("TAG_API_SECRET", "")
-        ).strip()
-        headers = {"Content-Type": "application/json"}
-        if secret:
-            headers["Authorization"] = f"Bearer {secret}"
-        req = urllib.request.Request(
-            "http://127.0.0.1:9090/configs",
-            data=json.dumps({"mode": clean_mode}).encode("utf-8"),
-            headers=headers,
-            method="PATCH",
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(req, timeout=3.0) as resp:
-                return {"ok": resp.status in (200, 204), "mode": clean_mode}
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                return {"ok": False, "error": "本机代理控制接口 :9090 需要鉴权。请在 .env 中设置 JARVIS_PROXY_API_SECRET。"}
-            return {"ok": False, "error": f"HTTP {exc.code}"}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-    raise ValueError(f"未知的代理控制操作 {action}")
+        return _set_proxy_mode(mode, exe)
+    if act == "status":
+        return _proxy_status(exe)
+    if act not in {"on", "off"}:
+        raise ValueError(f"未知的代理控制操作 {action}")
+    if not local_client(exe):
+        return {"ok": False, "error": f"未操作。请在网络通道核对本机代理客户端路径（{PROXY_CLIENT_EXE_KEY}）。"}
+    clients = _matching_clients(exe)
+    if clients is None:
+        return {"ok": False, "error": "无法核对客户端进程，未执行操作。"}
+    if act == "on":
+        if not clients:
+            if observe_proxy(_is_port_open).listeners:
+                return {"ok": False, **_proxy_status(exe), "note": "已有本机代理端口监听，未额外启动另一个客户端。"}
+            jarvis_proc.popen(
+                [str(exe)], cwd=str(exe.parent), env=local_program_environment(),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+            )
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not observe_proxy(_is_port_open).listeners:
+                time.sleep(0.25)
+        st = _proxy_status(exe)
+        return {"ok": bool(st["local_listening_ports"]), **st}
+    if exe.name.lower() in PROTECTED_PROCS or len(clients) > 1:
+        return {"ok": False, "error": "受保护或存在多个同路径进程，未关闭。"}
+    if not clients:
+        return {"ok": False, **_proxy_status(exe), "note": "未找到指定客户端，未操作其他进程。"}
+    proc = clients[0]
+    if not proc.is_running():
+        return {"ok": False, "error": "客户端进程已变化，未操作。"}
+    result = _run_hidden(["taskkill", "/PID", str(proc.pid)], timeout=5.0)
+    time.sleep(0.4)
+    st = _proxy_status(exe)
+    stopped = result.returncode == 0 and st[_PROXY_CLIENT_RUNNING_KEY] is False
+    return {"ok": stopped and not st["local_listening_ports"], "client_stopped": stopped, **st}
 
 
 globals()[f"{LEGACY_PROXY_NAME}_control"] = proxy_control
@@ -343,6 +372,8 @@ def uu_control(action: str) -> dict[str, Any]:
 
 def app_open(alias: str) -> dict[str, Any]:
     key = (alias or "").strip().lower()
+    if key in {"proxy", LEGACY_PROXY_NAME}:
+        return proxy_control("on")
     entry = _build_app_whitelist().get(key)
     if not entry:
         allowed = ", ".join(sorted(APP_WHITELIST.keys() - {LEGACY_PROXY_NAME}))
@@ -353,9 +384,9 @@ def app_open(alias: str) -> dict[str, Any]:
     if entry["kind"] == "dir":
         os.startfile(str(target))
         return {"ok": True, "alias": key, "opened": str(target)}
-    flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if sys.platform == "win32" else 0
     jarvis_proc.popen(
         [str(target)],
+        env=local_program_environment(),
         cwd=str(target.parent) if target.exists() else str(ROOT_DIR),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -368,6 +399,8 @@ def app_open(alias: str) -> dict[str, Any]:
 
 def app_close(alias: str) -> dict[str, Any]:
     key = (alias or "").strip().lower()
+    if key in {"proxy", LEGACY_PROXY_NAME}:
+        return proxy_control("off")
     entry = _build_app_whitelist().get(key)
     if not entry:
         raise ValueError(f"未知或未入白名单的应用别名：{alias}")

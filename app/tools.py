@@ -677,7 +677,7 @@ _SYSTEM_ENV = frozenset({
 _SETTINGS_ENV = {"JARVIS_ENV_FILE", "JARVIS_CONFIG_TOML"}
 _NETWORK_ENV = {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"}
 _TOOL_ENV = {
-    "pc_control": _SETTINGS_ENV | {"JARVIS_PROXY_CLIENT_EXE", "JARVIS_PROXY_API_SECRET", "JARVIS_UU_EXE", "JARVIS_THESIS_DIR"},
+    "pc_control": _SETTINGS_ENV | {"JARVIS_UU_EXE", "JARVIS_THESIS_DIR"},
     "notify_wechat": _SETTINGS_ENV | _NETWORK_ENV | {
         "WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USER", "WECOM_PROXY_URL", "PUSHPLUS_TOKEN",
         "JARVIS_MOBILE_TOKEN", "JARVIS_CLOUD_HOST", "JARVIS_CLOUD_PORT", "JARVIS_CLOUD_BASE_URL", "JARVIS_CLOUD_SCHEME",
@@ -1243,6 +1243,9 @@ def execute_structured_tool(
                 key: value for key, value in os.environ.items() if key.upper() in allowed_env
             }
             env.update(JARVIS_DATA_DIR=str(base), JARVIS_AUTO_BOOTSTRAP="0", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+            if name == "pc_control" and action in {"status", "proxy"}:
+                from core.proxy_status import pc_proxy_environment
+                env.update(pc_proxy_environment())
             if todo_token and (name, action) == ("todo_manage", "add"):
                 env["JARVIS_LOCAL_TODO_RECEIPT"] = todo_token
             if (name, action) == ("memory_drawer", "record"):

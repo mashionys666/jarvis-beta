@@ -682,14 +682,11 @@ class ReplyPresentationTests(unittest.TestCase):
         for block in (code, table, items, reply):
             self.assertEqual(clamp_boss_view(block), block)
             self.assertEqual(format_wechat_body(block), block)
-        limited = format_wechat_body(reply + "\n\n```\n" + "x" * 3000 + "\n```")
-        self.assertLessEqual(len(limited), 2800)
-        self.assertIn(code, limited)
-        self.assertIn(table, limited)
-        self.assertNotIn("```", limited)
+        long_block = reply + "\n\n```\n" + "x" * 3000 + "\n```"
+        self.assertEqual(format_wechat_body(long_block), long_block)
         prose = "\n".join(f"Progress line {i + 1}" for i in range(7))
         self.assertEqual(len(clamp_boss_view(prose).splitlines()), 5)
-        self.assertEqual(len(format_wechat_body(prose).splitlines()), 5)
+        self.assertEqual(format_wechat_body(prose), prose)
 
     def test_preview_stops_before_code_or_table(self):
         intro = "\n".join(f"Details {i}" for i in range(7))

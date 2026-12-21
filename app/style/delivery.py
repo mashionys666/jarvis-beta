@@ -9,10 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from app.config import clamp_boss_view
 from app.style.clarity_check import asks_for_identifiers, check_clarity, prose_only
 from app.style.clarity_rewrite import maybe_rewrite
-from app.style.policy import TurnStylePolicy, _preferred_style, resolve_turn_style_policy
+from app.style.policy import TurnStylePolicy, resolve_turn_style_policy
 from app.tool_budget import strip_leaked_tool_markup
 from core.i18n import get_lang
 from core.paths import get_data_dir, require_plain_path
@@ -90,8 +89,6 @@ def finalize_channel_delivery(
         return _prepare_scheduled(full_reply, scheduled_prompt, data_dir)
     if style_policy is None:
         raise TypeError("A turn style policy is required for interactive delivery")
-    if style_policy.max_lines is not None and _preferred_style(data_dir, None) != "concise":
-        style_policy = replace(style_policy, max_lines=None)
     lang = get_lang(data_dir) if style_policy.allow_visual_aid else "zh-CN"
     raw = strip_leaked_tool_markup(full_reply)
     raw = _prepare_answer(raw, style_policy, channel, data_dir, already_streamed=already_streamed)
@@ -116,12 +113,7 @@ def finalize_channel_delivery(
             for kind, content in blocks[:2]:
                 if image := render_visual_block(kind, content, out_dir=out_dir, lang=lang):
                     images.append(image)
-    if style_policy.max_lines is not None:
-        body = clamp_boss_view(body or ("" if visual else full_reply),
-                              style_policy.max_lines - bool(disclosure))
     if disclosure:
         body = f"{body.rstrip()}\n{disclosure}".lstrip()
         raw = f"{raw.rstrip()}\n\n{disclosure}".lstrip()
-    if images or style_policy.max_lines is None:
-        return ChannelReply(body, raw_markdown=raw, images=images)
-    return body
+    return ChannelReply(body, raw_markdown=raw, images=images)

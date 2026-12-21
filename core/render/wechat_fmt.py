@@ -145,7 +145,7 @@ def render_wechat_delivery(
     raw_text: str, *, policy: TurnStylePolicy, provenance: str = "", disclosure: str = "",
     out_dir: Path | None = None, lang: str = "zh-CN",
 ) -> WeChatDelivery:
-    from app.config import _unescape_prose_html_entities, format_wechat_body
+    from app.config import _unescape_prose_html_entities
     from app.tool_budget import strip_leaked_tool_markup
 
     images: list[Path] = []
@@ -162,8 +162,6 @@ def render_wechat_delivery(
                 if image := render_visual_block(kind, content, out_dir=out_dir, lang=lang):
                     images.append(image)
     structured = policy.kind != "brief_action"
-    if not structured:
-        clean = format_wechat_body(clean, max_lines=policy.max_lines or 4)
     clean = _clean_markdown(clean, structured=structured)
     tail = "\n".join(_plain_wechat(value.strip()) for value in (disclosure, provenance) if value.strip())
     fallback = ("See the diagram." if lang == "en" else "请看配图。") if images else (

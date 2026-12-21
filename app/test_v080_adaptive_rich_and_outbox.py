@@ -173,18 +173,18 @@ class StyleTests(LocalCase):
         persona.write_text("- **回复风格**：极简\n", encoding="utf-8")
         self.assertEqual(resolve_turn_style_policy("还剩多少？", data_dir=self.base).kind, "brief_action")
         explicit = resolve_turn_style_policy("详细讲讲三极管原理", data_dir=self.base)
-        self.assertEqual((explicit.kind, explicit.max_lines, explicit.max_output_tokens), ("structured_teaching", None, 2000))
+        self.assertEqual((explicit.kind, explicit.max_output_tokens), ("structured_teaching", 2000))
         self.assertIn("16", explicit.prompt_directive)
 
     def test_brief_structured_and_guided_delivery(self) -> None:
         short = resolve_turn_style_policy("明早提醒我学习二极管", data_dir=self.base)
-        self.assertEqual((short.max_lines, short.max_output_tokens), (5, 900))
+        self.assertEqual((short.kind, short.max_output_tokens), ("brief_action", 900))
         self.assertEqual(short.shape, "question")
         prose = "\n".join(f"这是第{i}行" for i in range(12))
         self.assertEqual(finalize_channel_delivery(prose, style_policy=short, data_dir=self.base), prose)
         brain_config.save_brain_config({"response_style": "concise"}, config_path=self.base / "brain_config.json")
         guidance = finalize_channel_delivery(prose + "\n→ 下一步：验收", style_policy=short, data_dir=self.base)
-        self.assertLessEqual(len(guidance.splitlines()), 5)
+        self.assertEqual(guidance, prose + "\n→ 下一步：验收")
         self.assertTrue(guidance.endswith("→ 下一步：验收"))
         teaching = resolve_turn_style_policy("二极管的原理是什么？", data_dir=self.base)
         self.assertTrue(teaching.allow_visual_aid)
@@ -192,7 +192,7 @@ class StyleTests(LocalCase):
         for keyword in ("circuit", "flowchart", "card", "https://"):
             self.assertIn(keyword, teaching.prompt_directive)
         guide = resolve_turn_style_policy("企业微信为什么没收到推送？", data_dir=self.base)
-        self.assertEqual((guide.kind, guide.max_lines, guide.max_output_tokens), ("guided_setup", None, 1400))
+        self.assertEqual((guide.kind, guide.max_output_tokens), ("guided_setup", 1400))
         with mock.patch("app.config.build_time_context", return_value="fixed time"):
             from app.config import build_cold_start_prompt
             first, _ = build_cold_start_prompt("普通回执", split_layout=True, api_mode=True)

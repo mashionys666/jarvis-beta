@@ -1007,7 +1007,8 @@ class PeerHub:
         if "chunks" in data:
             chunks = validate_chunks(data["chunks"])
         elif isinstance(text, str) and text.strip() and len(text) <= TEXT_LIMIT:
-            chunks = [trim_message(text)]
+            from core.render.wechat_fmt import chunk_wechat_text
+            chunks = chunk_wechat_text(text)
         else:
             raise _Rejected(400, "invalid_reply")
         images = decode_images(data.get("images", []))
@@ -1052,7 +1053,10 @@ class PeerHub:
             chunks = validate_chunks(data["chunks"], maximum=16 if late_id else MAX_CHUNKS,
                                      allow_empty=bool(images or files))
         elif body.strip():
-            chunks = [trim_message(f"【{title.strip()}】\n{body.strip()}" if title.strip() else body.strip())]
+            from core.render.wechat_fmt import chunk_wechat_text
+            chunks = chunk_wechat_text(f"【{title.strip()}】\n{body.strip()}" if title.strip() else body.strip())
+            if len(chunks) > (16 if late_id else MAX_CHUNKS):
+                raise _Rejected(413, "body_too_large")
         elif images or files:
             chunks = []
         else:
@@ -1291,14 +1295,15 @@ class PeerHub:
             return True
         tenant_routes = {"poll", "reply", "push", "presence", "lease_renew", "self-offline"} | _OUTBOX
         diplomat_routes = {"inbox", "ack", "send", "register-self", "presence", "admin/slots", "primary/state-sync",
-                           "primary/cloud-brain", "primary/vault", "primary/context", "pair/create", "pair/claim", "pair/status", "pair/remove"} | _TENANT_MANAGEMENT
+                           "primary/cloud-brain", "primary/notify", "primary/vault", "primary/context",
+                           "pair/create", "pair/claim", "pair/status", "pair/remove"} | _TENANT_MANAGEMENT
         if route not in ({_TENANT + op for op in tenant_routes} | {_DIPLOMAT + op for op in diplomat_routes}):
             return False
         operation = route.removeprefix(_DIPLOMAT).removeprefix(_TENANT)
         try:
             if method != "POST" and not (method == "GET" and operation == "pair/status"):
                 raise _Rejected(405, "method_not_allowed")
-            limits = {"send": _SEND_LIMIT, "primary/state-sync": 512 * 1024,
+            limits = {"send": _SEND_LIMIT, "primary/state-sync": 512 * 1024, "primary/notify": MAX_BODY_BYTES,
                       "reply": MAX_BODY_BYTES, "push": MAX_BODY_BYTES, "outbox/upsert": MAX_BODY_BYTES}
             limit = limits.get(operation, 64 * 1024)
             raw = _body(handler, 4 * ((limit + 2) // 3) + 1024)
@@ -1359,6 +1364,10 @@ class PeerHub:
                 result = self._admin_slots(instance_id, data)
             elif operation == "primary/cloud-brain":
                 result = self._cloud_brain(instance_id, data)
+            elif operation == "primary/notify":
+                from scripts.cloud_primary_notify import notify_primary
+
+                result = notify_primary(self, instance_id, key, data)
             elif operation.startswith("primary/"):
                 result = self._private_state(operation, instance_id, data)
             elif operation == "push":

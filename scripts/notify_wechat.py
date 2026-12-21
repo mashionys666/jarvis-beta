@@ -35,6 +35,7 @@ if str(ROOT_DIR) not in sys.path:
 from core.addressing import persona_aliases
 from core.identity import canonical_json, get_agent_display_name
 from core.peer_settings import get_relay_settings
+from core.render.wechat_fmt import chunk_wechat_text
 from core.tenant_media import MAX_BODY_BYTES, MAX_CHUNKS, decode_images, encode_file, encode_image, validate_chunks
 from core.wecom_recipient import recipient_error
 
@@ -273,10 +274,11 @@ def send_wecom_app(
             "touser": to_user,
             "msgtype": "text",
             "agentid": int(agent_id),
-            "text": {"content": content[:2000]},
             "safe": 0,
         }
-        all_chunks = chunks if chunks is not None else ([content[:2000]] if content.strip() or not attachments else [])
+        all_chunks = chunks if chunks is not None else chunk_wechat_text(content)
+        if not all_chunks and not attachments:
+            return False, "WECOM_CONFIG_ERR: empty message"
         for chunk in all_chunks:
             msg_payload["text"] = {"content": chunk}
             send_resp = _http_json(f"{api_base}/cgi-bin/message/send?access_token={token}", payload=msg_payload, extra_headers=p_hdrs)
@@ -355,8 +357,14 @@ def _send_tenant_push(
         timeout = 12
         extra = None
         client = PeerRelayClient(relay_url)
+        if chunks is None and body.strip():
+            formatted = f"【{title.strip()}】\n{body.strip()}" if title.strip() else body.strip()
+            parts = chunk_wechat_text(formatted)
+            if len(parts) > 1:
+                payload = {"title": "", "body": ""}
+                chunks = parts
         if chunks is not None:
-            payload["chunks"] = chunks
+            payload["chunks"] = chunks[:MAX_CHUNKS]
         if image_path is not None:
             image_path = Path(image_path)
             if image_path.suffix.lower() in {".png", ".jpg", ".jpeg"}:
@@ -373,9 +381,16 @@ def _send_tenant_push(
             else:
                 payload = combined
             timeout = 45
-        result = client.post("/api/tenant/push", payload, timeout=timeout)
-        if result.get("pushed") is False and result.get("not_submitted") is True:
-            return False, "WECOM_PRE_SEND_UNAVAILABLE"
+        parts = chunks or []
+        for offset in range(0, max(1, len(parts)), MAX_CHUNKS):
+            batch = parts[offset:offset + MAX_CHUNKS]
+            last = offset + MAX_CHUNKS >= len(parts)
+            message = payload if chunks is None else ({**payload, "chunks": batch} if last else {"chunks": batch})
+            result = client.post("/api/tenant/push", message, timeout=timeout)
+            if result.get("pushed") is not True:
+                if offset == 0 and result.get("pushed") is False and result.get("not_submitted") is True:
+                    return False, "WECOM_PRE_SEND_UNAVAILABLE"
+                return False, "UNCERTAIN: 未取得全部分段的投递回执"
         if result.get("pushed") is True and extra is not None:
             result = client.post("/api/tenant/push", extra, timeout=45)
         if result.get("pushed") is True:
@@ -504,7 +519,7 @@ def send_wechat(
     return False, " | ".join(errors)
 
 
-def send_chat_reply(title: str, body: str) -> tuple[bool, str]:
+def send_chat_reply(title: str, body: str, *, sender=None) -> tuple[bool, str]:
     """Return to the owner's conversation. Never replay a possibly accepted POST."""
     import time
     from scripts.blackbox_trim import append_blackbox
@@ -515,11 +530,13 @@ def send_chat_reply(title: str, body: str) -> tuple[bool, str]:
     status = "unconfirmed"
     for attempt in (1, 2):
         try:
-            ok, detail = send_wechat(title, body, single_recipient=True)
+            ok, detail = (sender or send_wechat)(title, body, single_recipient=True)
         except Exception:
             ok, detail = False, "unconfirmed"
         if ok:
             status = "accepted"
+        elif detail.startswith("WECOM_CONFIG_ERR"):
+            status = "not_sent"
         elif detail == "WECOM_PRE_SEND_UNAVAILABLE" and not multi:
             if attempt == 1:
                 time.sleep(0.5)
@@ -542,25 +559,24 @@ def send_wechat_delivery(title: str, chunks: list[str], images: list[Path]) -> t
 
     load_dotenv()
     primary = all(os.environ.get(key, "").strip() for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET"))
+    owner = _cloud_owner is not None or not recipient_error(
+        os.environ.get("WECOM_TO_USER", ""), os.environ.get("WECOM_ALLOW_USER", ""))
     proxy = os.environ.get("WECOM_PROXY_URL", WECOM_ORIGIN).strip() or WECOM_ORIGIN
     try:
         direct = urllib.parse.urlsplit(proxy).hostname == urllib.parse.urlsplit(WECOM_ORIGIN).hostname
     except ValueError:
         direct = False
-    if primary and (direct or os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
+    if primary and owner and (direct or os.environ.get("JARVIS_MOBILE_TOKEN", "").strip()):
         return send_wecom_app("", "", chunks=chunks, images=images)
     relay_url, tenant_enabled = get_relay_settings()
     if relay_url and tenant_enabled:
-        parts = [chunks[start:start + MAX_CHUNKS] for start in range(0, len(chunks), MAX_CHUNKS)] or [[]]
-        for index, batch in enumerate(parts):
-            image = images[0] if images and index == len(parts) - 1 else None
-            result = _send_tenant_push("", "", chunks=batch, image_path=image)
-            if not result[0]:
-                return result
+        result = _send_tenant_push("", "", chunks=chunks, image_path=images[0] if images else None)
+        if not result[0]:
+            return result
         for image in images[1:]:
             result = _send_tenant_push("", "", chunks=[], image_path=image)
             if not result[0]:
-                return result
+                return False, "UNCERTAIN: 部分内容已投递"
         return result
     for chunk in chunks:
         result = send_pushplus("", chunk)

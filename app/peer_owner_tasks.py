@@ -83,10 +83,11 @@ class OwnerTasks:
         if type(epoch) is int and epoch > 0:
             body["lease_epoch"] = epoch
         extra, images = [], []
+        if isinstance(reply, str) and len(reply.encode("utf-8")) > MAX_MESSAGE_BYTES:
+            reply = {"chunks": chunk_wechat_text(reply), "images": []}
         if isinstance(reply, str):
-            body["text"] = reply[:8000]
-            late = ({"body": body["text"]} if len(body["text"].encode("utf-8")) <= MAX_MESSAGE_BYTES
-                    else {"chunks": chunk_wechat_text(body["text"])})
+            body["text"] = reply
+            late = {"body": reply}
         else:
             chunks, images = reply["chunks"], reply["images"]
             extra = chunks[MAX_CHUNKS:]
@@ -98,10 +99,16 @@ class OwnerTasks:
         except Exception as exc:
             if getattr(exc, "status", None) != 409 or str(exc) != "lease_expired":
                 raise
-            client.post("/api/tenant/push", {**late, "late_task_id": task_id}, timeout=timeout)
-            return
-        if not extra or not result.get("wecom_delivered"):
-            return
+            pieces = late.get("chunks", [])
+            extra = pieces[16:]
+            if extra:
+                late = {"chunks": pieces[:16]}
+            result = client.post("/api/tenant/push", {**late, "late_task_id": task_id}, timeout=timeout)
+            if not extra or result.get("pushed") is not True:
+                return
+        else:
+            if not extra or not result.get("wecom_delivered"):
+                return
         for index in range(0, len(extra), MAX_CHUNKS):
             if not client.post("/api/tenant/push", {"chunks": extra[index:index + MAX_CHUNKS]}, timeout=20).get("pushed"):
                 return

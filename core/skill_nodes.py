@@ -490,42 +490,25 @@ def _net_configured() -> bool:
     return bool(get_proxy_url()) or bool(get_proxy_client_exe())
 
 
-def _wininet_proxy() -> str:
-    if sys.platform != "win32":
-        return ""
-    try:
-        import winreg
-
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
-            if int(winreg.QueryValueEx(k, "ProxyEnable")[0] or 0):
-                return str(winreg.QueryValueEx(k, "ProxyServer")[0] or "")
-    except (OSError, ValueError, ImportError):
-        pass
-    return ""
-
-
 def _probe_net(lang: str) -> tuple[bool, list[dict[str, Any]], str]:
-    steps: list[dict[str, Any]] = []
-    found = False
-    t0 = time.monotonic()
-    px = get_proxy_url()
-    steps.append(_step("configured_proxy", bool(px), t0, "set" if px else "none"))
-    found = found or bool(px)
-    t0 = time.monotonic()
-    wi = _wininet_proxy()
-    steps.append(_step("wininet_proxy", bool(wi), t0, "enabled" if wi else "none"))
-    found = found or bool(wi)
-    for port in (7890, 7897, 10808):
-        t1 = time.monotonic()
-        up = _tcp("127.0.0.1", port, 0.4)
-        steps.append(_step(f"tcp_{port}", up, t1, "listening" if up else "closed"))
-        found = found or up
-    t0 = time.monotonic()
+    from core.proxy_status import local_client, observe_proxy
+
+    started = time.monotonic()
+    observed = observe_proxy(lambda host, port: _tcp(host, port, 0.25))
+    ports = sorted({port for _, port in observed.listeners})
+    steps = [_step("local_proxy_listener", bool(ports), started, ", ".join(map(str, ports)) or "not detected")]
     exe = get_proxy_client_exe()
-    has = bool(exe and exe.is_file())
-    steps.append(_step("proxy_client_exe", has, t0, "found" if has else "none"))
-    found = found or has
-    return found, steps, _pick(lang, "已发现可用代理/加速通道。" if found else "未发现代理通道。", "A proxy channel was found." if found else "No proxy channel found.")
+    valid = local_client(exe)
+    if exe:
+        started = time.monotonic()
+        steps.append(_step("proxy_client_exe", valid, started, "found" if valid else "missing"))
+    if ports:
+        hint = _pick(lang, "已检测到本机代理端口在监听，未测试外网。", "Local proxy listener detected. Internet access untested.")
+    else:
+        hint = _pick(lang, "未确认本机代理监听，请核对系统代理或代理地址。", "No local listener verified. Check your system proxy or proxy URL.")
+    if exe and not valid:
+        hint += _pick(lang, " 已保存的客户端路径无效。", " Saved client path is invalid.")
+    return bool(ports), steps, hint
 
 
 def _orchestra_configured() -> bool:

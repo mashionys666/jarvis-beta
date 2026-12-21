@@ -202,10 +202,14 @@ class TenantWeCom:
         return self._send(endpoint, payload, tenant.get("slot", "_primary"))
 
     def push(self, tenant: dict, text: str, attachment: Path | None = None) -> bool:
-        clean = text.encode("utf-8")[:2000].decode("utf-8", errors="ignore")
-        if clean and not self._send_message(tenant, "text", {"content": clean}):
-            return False
-        return self.push_image_only(tenant, attachment) if attachment is not None else bool(clean)
+        from core.render.wechat_fmt import chunk_wechat_text
+        from core.tenant_media import MAX_MESSAGE_BYTES
+
+        chunks = chunk_wechat_text(text, limit=MAX_MESSAGE_BYTES)
+        for chunk in chunks:
+            if not self._send_message(tenant, "text", {"content": chunk}):
+                return False
+        return self.push_image_only(tenant, attachment) if attachment is not None else bool(chunks)
 
     def push_attachment(self, tenant: dict, attachment: Path) -> bool:
         token = self._token(tenant)

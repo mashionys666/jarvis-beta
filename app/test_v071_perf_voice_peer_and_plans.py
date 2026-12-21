@@ -243,11 +243,16 @@ class TenantPushTests(LocalFixture):
             for _ in range(11):
                 self.assertEqual(dispatch(signed())[0], 200)
             self.assertEqual(dispatch(signed()), (429, {"ok": False, "error": "tenant_push_rate_limited"}))
-        self.assertEqual(wecom.push.call_count, 12)
-        args = wecom.push.call_args.args
-        self.assertEqual(args[0]["instance_id"], identity["instance_id"])
-        self.assertTrue(args[1].startswith("【今日计划】"))
-        self.assertLessEqual(len(args[1].encode("utf-8")), 2000)
+        # Rate limits count requests. Each accepted push must deliver both UTF-8 parts.
+        self.assertEqual(wecom.push.call_count, 24)
+        for i in range(0, 24, 2):
+            pair = wecom.push.call_args_list[i:i + 2]
+            for index, call in enumerate(pair, 1):
+                self.assertEqual(call.args[0]["instance_id"], identity["instance_id"])
+                self.assertTrue(call.args[1].startswith(f"({index}/2)\n"))
+                self.assertLessEqual(len(call.args[1].encode("utf-8")), 2000)
+            self.assertEqual("".join(c.args[1].split("\n", 1)[1] for c in pair),
+                             "【今日计划】\n" + "内容" * 500)
         offline.assert_not_called()
 
 

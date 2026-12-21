@@ -27,7 +27,6 @@ if __package__ in (None, ""):
 
 from core import proc as jarvis_proc
 from core.paths import JARVIS_CTL, ROOT_DIR, installed_state_dir
-DEFAULT_PROXY_PORT = 7890
 DEFAULT_HUD_IPC_PORT = 47291
 DEFAULT_GATEWAY_PORT = 47292
 
@@ -124,11 +123,12 @@ def _is_proc_running(image_name: str) -> bool:
         return False
 
 
-def _detached_popen(cmd: list[str], cwd: Path | None = None) -> None:
+def _detached_popen(cmd: list[str], cwd: Path | None = None, *, env=None) -> None:
     flags = CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     jarvis_proc.popen(
         cmd,
         cwd=str(cwd) if cwd else None,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -162,10 +162,11 @@ def execute_wake_full(
     hud_timeout: float = 22.0,
     port_check_fn=_is_port_open,
     proc_check_fn=_is_proc_running,
-    popen_fn=_detached_popen,
+    popen_fn=None,
     **legacy_options,
 ) -> dict:
-    """Start the local proxy client (:7890) before Jarvis HUD (--hidden, :47291 & :47292)."""
+    """Try the configured proxy before HUD, without making a stale path fatal."""
+    from core.proxy_status import local_client, local_program_environment, observe_proxy
     from core.settings import LEGACY_PROXY_NAME, get_proxy_client_exe
 
     proxy_client_exe = legacy_options.pop(f"{LEGACY_PROXY_NAME}_exe", proxy_client_exe)
@@ -183,30 +184,32 @@ def execute_wake_full(
     proxy_step = LEGACY_PROXY_NAME
     if client_bin is None:
         steps[proxy_step] = "skipped_unconfigured"
-    elif port_check_fn("127.0.0.1", DEFAULT_PROXY_PORT):
-        steps[proxy_step] = "already_online"
+    elif observe_proxy(port_check_fn).listeners:
+        steps[proxy_step] = "listener_ready"
+    elif not local_client(client_bin):
+        steps[proxy_step] = "skipped_invalid_client"
     else:
-        if not client_bin.exists():
-            return {
-                "ok": False,
-                "error": f"Local proxy client executable is missing at {client_bin}",
-                "steps": {**steps, proxy_step: "missing_binary"},
-            }
-        if not proc_check_fn(client_bin.name):
-            popen_fn([str(client_bin)], cwd=client_bin.parent)
-            steps[proxy_step] = "launched"
-        else:
-            steps[proxy_step] = "process_running_waiting_port"
-
-        if not _wait_for_ports([DEFAULT_PROXY_PORT], proxy_timeout, check_fn=port_check_fn):
-            return {
-                "ok": False,
-                "error": f"Local proxy 127.0.0.1:{DEFAULT_PROXY_PORT} did not open within {proxy_timeout}s",
-                "steps": {**steps, proxy_step: f"{steps[proxy_step]}_timeout"},
-            }
-        steps[proxy_step] = f"{steps[proxy_step]}_port_ready"
+        try:
+            step = "process_running"
+            if not proc_check_fn(client_bin.name):
+                if popen_fn:
+                    popen_fn([str(client_bin)], cwd=client_bin.parent)
+                else:
+                    _detached_popen([str(client_bin)], cwd=client_bin.parent, env=local_program_environment())
+                step = "launched"
+            deadline = time.monotonic() + proxy_timeout
+            # Some clients only publish their system endpoint after launch.
+            while True:
+                observed = observe_proxy(port_check_fn)
+                if observed.listeners or not observed.endpoints or time.monotonic() >= deadline:
+                    steps[proxy_step] = f"{step}_port_ready" if observed.listeners else f"{step}_unverified"
+                    break
+                time.sleep(0.35)
+        except OSError:
+            steps[proxy_step] = "launch_failed"
 
     # 2. Start Jarvis HUD (--hidden) via unified jarvis_ctl.py (or explicit hud_script in tests) and wait for :47291 & :47292
+    popen_fn = popen_fn or _detached_popen
     if port_check_fn("127.0.0.1", DEFAULT_HUD_IPC_PORT) and port_check_fn("127.0.0.1", DEFAULT_GATEWAY_PORT):
         steps["hud"] = "already_online"
     else:
