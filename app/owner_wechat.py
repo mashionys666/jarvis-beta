@@ -65,6 +65,55 @@ def _destination():
     return _Destination(config, identity, pin, relay if legacy else "")
 
 
+def send_mobile_reply(title: str, body: str) -> tuple[bool, str]:
+    """Return a progress notice or a late answer to the authenticated owner's chat.
+
+    Only the old primary configuration needs a different transport. Do not enqueue
+    transient notices, change user settings or guess a recipient from the network.
+    """
+    from scripts.notify_wechat import send_chat_reply
+
+    try:
+        target = _destination()
+    except (ValueError, OSError):
+        return False, "WECOM_CONFIG_ERR"
+    if not target.primary_relay:
+        return send_chat_reply(title, body)
+
+    def push(_title, reply, *, single_recipient):
+        from app.peer_bridge import PeerRelayClient, PeerRelayError
+        from core.render.wechat_fmt import chunk_wechat_text
+        from core.tenant_media import encode_images
+
+        if not single_recipient or not target.pin or target != _destination():
+            return False, "WECOM_CONFIG_ERR"
+        delivery = getattr(reply, "wechat", None)
+        chunks = delivery.chunks if delivery else chunk_wechat_text(reply)
+        images = encode_images(delivery.images) if delivery and delivery.images else []
+        if not chunks:
+            return False, "WECOM_CONFIG_ERR"
+        client = PeerRelayClient(target.primary_relay, data_dir=get_data_dir(auto_bootstrap=False))
+        for offset in range(0, len(chunks), 16):
+            batch = {"chunks": chunks[offset:offset + 16]}
+            if images and offset + 16 >= len(chunks):
+                batch["images"] = images
+            try:
+                if target != _destination():
+                    return False, "UNCERTAIN" if offset else "WECOM_CONFIG_ERR"
+                result = client.post("/api/diplomat/primary/notify", batch, timeout=25 if images else 6)
+            except PeerRelayError as exc:
+                if not offset and exc.status in (403, 404, 405):
+                    return False, "WECOM_CONFIG_ERR"
+                return False, "UNCERTAIN"
+            if result.get("pushed") is not True:
+                if not offset and result.get("not_submitted") is True:
+                    return False, "WECOM_PRE_SEND_UNAVAILABLE"
+                return False, "UNCERTAIN"
+        return True, "WECOM_RELAY_OK"
+
+    return send_chat_reply(title, body, sender=push)
+
+
 def _primary_text(turn, target, content, live):
     """Use the 1.2 host's existing signed delivery service. No schedule or local draft."""
     from app.peer_bridge import PeerRelayClient, PeerRelayError

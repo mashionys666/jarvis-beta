@@ -484,7 +484,7 @@ class StickyModeAndTruthfulDisclosureTests(unittest.TestCase):
                 r_downgraded = _call_sync("【来源：远程移动入口】\n继续看下第二段", channel="mobile")
                 self.assertEqual(routes_seen[-1][0], "domestic")
                 lines = r_downgraded.splitlines()
-                self.assertLessEqual(len(lines), 5)
+                self.assertEqual(lines[:-1], ["第一行结论", "第二行细节", "第三行补充", "第四行建议", "第五行收尾"])
                 self.assertIn("（实况说明：您指定了 Claude Opus，因全屏游戏零打扰模式启用", lines[-1])
                 self.assertIn("DeepSeek·静音 代答。）", lines[-1])
 

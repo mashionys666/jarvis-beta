@@ -388,7 +388,7 @@ def answer_cloud_standby(
             reply = f"收到，{owner_title}，请发具体文件或补充要求，我直接为您处理。"
     if requested_label:
         reply = f"（注：电脑未启动，云端无法调用 {requested_label}，以下由云端 {result.display_name} 先行应急处理：）\n{reply}"
-    return f"{format_wechat_body(reply, max_lines=4)}\n——{result.footer_tag}", result
+    return f"{format_wechat_body(reply)}\n——{result.footer_tag}", result
 
 
 def manage_cloud_brain_remote(action: str, *, data_dir=None, target: str = "") -> dict:

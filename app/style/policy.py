@@ -114,7 +114,6 @@ When useful, include 1–2 [label](https://...) references using verified author
 @dataclass(frozen=True, slots=True)
 class TurnStylePolicy:
     kind: str
-    max_lines: int | None
     max_output_tokens: int
     prompt_directive: str
     allow_visual_aid: bool
@@ -214,7 +213,7 @@ def resolve_turn_style_policy(
     session=None, may_rewrite: bool = True, lang: str | None = None,
 ) -> TurnStylePolicy:
     if channel not in _BUTLER_CHANNELS:
-        return TurnStylePolicy("brief_action", None, 900, "", False)
+        return TurnStylePolicy("brief_action", 900, "", False)
     supplied_text = user_text.strip()[:4096]
     if background_plan and (requirement := _PLAN_REQUIREMENT.search(supplied_text)):
         supplied_text = requirement[1].strip()
@@ -231,30 +230,33 @@ def resolve_turn_style_policy(
         followup = _followup_context(text, channel=channel, session=session, scope=scope,
                                      data_dir=data_dir, english=english)
     if setup:
-        kind, lines, tokens, visual = "guided_setup", None, 1400, False
+        kind, tokens, visual = "guided_setup", 1400, False
         if shape == "teach":
             directive = ("Use steps for the setup and give one way to verify success." if english
                          else "按操作顺序讲解设置，最后给一个验证是否成功的办法。")
         else:
             directive = _DIRECTIVE[shape][english]
     elif shape == "teach":
-        kind, lines, tokens, visual = "structured_teaching", None, 2000, True
+        kind, tokens, visual = "structured_teaching", 2000, True
         directive = _TEACH_EN if english else _TEACH_ZH
         if preference == "concise" and not background_plan:
             directive += ("\nKeep the prose to 16 short lines." if english else "\n正文至多 16 行短句，围栏块另计。")
     else:
         directive = _DIRECTIVE[shape][english]
         if background_plan or (shape == "question" and preference == "detailed" and _QUESTION.search(text)):
-            kind, lines, tokens, visual = "structured_teaching", None, 2000, background_plan
+            kind, tokens, visual = "structured_teaching", 2000, background_plan
         elif shape in {"status", "decision", "error", "bad_news"} or followup or asks_for_identifiers(text):
-            kind, lines, tokens, visual = shape, None, 1400, False
+            kind, tokens, visual = shape, 1400, False
         else:
-            kind, lines, tokens, visual = "brief_action", (4 if channel == "mobile" else 5), 900, False
+            kind, tokens, visual = "brief_action", 900, False
+            if preference == "concise":
+                directive += ("\nKeep it concise while answering every part." if english
+                              else "\n尽量简洁，保留每个问题的结论和必要说明。")
     if followup:
         directive = f"{directive}\n\n{followup}"
     adaptive = (not english and not background_plan and channel in ("desktop", "mobile")
                 and preference == "adaptive" and not setup)
-    return TurnStylePolicy(kind, lines, tokens, directive, visual, shape, supplied_text, scope, turn,
+    return TurnStylePolicy(kind, tokens, directive, visual, shape, supplied_text, scope, turn,
                            may_rewrite, adaptive)
 
 

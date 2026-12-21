@@ -372,7 +372,7 @@ def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]
         body, separator, tag = ans.rpartition("\n——")
         if not tag or "\n" in tag:
             body, separator, tag = ans, "", ""
-        ans = f"{format_wechat_body(body or ans, max_lines=3)}\n{note}{separator}{tag}"
+        ans = f"{format_wechat_body(body or ans)}\n{note}{separator}{tag}"
     return ans
 
 

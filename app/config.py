@@ -472,41 +472,12 @@ def clamp_boss_view(text: str, max_lines: int = 5) -> str:
     return "\n".join(kept)
 
 
-def format_wechat_body(text: str, max_lines: int = 5, max_chars: int = 2800) -> str:
-    """Preserve complete Markdown blocks within the WeChat body budget."""
-    if max_chars <= 0:
-        return ""
+def format_wechat_body(text: str) -> str:
+    """Clean a complete reply. The sender splits by bytes only after adding its footer."""
     clean = strip_leaked_tool_markup(text)
     body = (text or "").strip("\r\n") if clean == (text or "").strip() else clean
-    lines = _unescape_prose_html_entities(body).splitlines()
-    blocks = list(reply_blocks(lines))
-    if any(kind in _DELIVERABLE_BLOCKS for kind, _ in blocks):
-        parts: list[str] = []
-        size = 0
-        for _, block in blocks:
-            part = "\n".join(block)
-            size += len(part) + bool(parts)
-            if size > max_chars:
-                prefix = "\n".join(parts).rstrip("\n")
-                if not prefix:
-                    return "…"
-                return prefix + "\n…" if len(prefix) + 2 <= max_chars else prefix
-            parts.append(part)
-        return "\n".join(parts)
-
-    prose = _HUD_CLAMP_TAIL.sub("", "\n".join(lines))
-    cleaned = [ln.rstrip() for ln in prose.strip().splitlines() if ln.strip()]
-    if not cleaned:
-        return "未收到完整答复，执行结果尚未确认。"[:max_chars]
-    max_lines = max(1, max_lines)
-    if len(cleaned) > max_lines:
-        cleaned = cleaned[:max_lines]
-        if not cleaned[-1].endswith(("…", "...", "。", "！", "!", "？", "?")):
-            cleaned[-1] = cleaned[-1] + "…"
-    out = "\n".join(cleaned)
-    if len(out) > max_chars:
-        out = out[: max_chars - 1].rstrip() + "…"
-    return out
+    body = _HUD_CLAMP_TAIL.sub("", _unescape_prose_html_entities(body))
+    return body if body.strip() else "未收到完整答复，执行结果尚未确认。"
 
 
 def format_model_signature(model: str | None, fallback_tag: str = "") -> str:

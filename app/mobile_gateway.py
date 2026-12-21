@@ -45,7 +45,7 @@ from core.tenant_media import encode_images  # noqa: E402
 from app.config import ATTACH_DIR, ENV_FILE, load_dotenv  # noqa: E402
 from app.doc_extract import sanitize_attachment_filename, sniff_extension_from_bytes  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
-from scripts.notify_wechat import send_chat_reply as send_wechat  # noqa: E402
+from app.owner_wechat import send_mobile_reply as send_wechat  # noqa: E402
 
 MOBILE_PORT = 47292
 WECHAT_SYNC_WAIT_SEC = 150.0
@@ -554,7 +554,7 @@ class MobileGatewayServer:
                     **voice_options,
                 )
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
-                slow_notice_sent = False
+                notice_not_sent = threading.Event()
                 slow_sec = _get_wechat_slow_notice_sec() if source == "wechat" else 0.0
 
                 def _push_if_pending() -> None:
@@ -563,15 +563,17 @@ class MobileGatewayServer:
                     title = get_agent_display_name()
                     notice = build_wechat_slow_notice(feedback=feedback)
                     if not done_evt.is_set():
-                        send_wechat(title, notice)
+                        accepted, code = send_wechat(title, notice)
+                        if not accepted and code in ("WECOM_CONFIG_ERR", "WECOM_PRE_SEND_UNAVAILABLE"):
+                            notice_not_sent.set()
 
                 if 0 < slow_sec < wait_limit:
                     done_evt.wait(timeout=slow_sec)
                     if not done_evt.is_set():
-                        slow_notice_sent = True
                         threading.Thread(target=_push_if_pending, daemon=True).start()
                         done_evt.wait(timeout=max(0.1, wait_limit - slow_sec))
                 else:
+                    notice_not_sent.set()
                     done_evt.wait(timeout=wait_limit)
                 if not done_evt.is_set():
                     with handoff_lock:
@@ -579,7 +581,7 @@ class MobileGatewayServer:
                             handed_off = True
                     if handed_off:
                         reply = ""
-                        if not slow_notice_sent:
+                        if notice_not_sent.is_set():
                             if source != "wechat":
                                 reply = f"收到，{get_owner_title()}，正在后台深算，算完直接发到您微信。"
                             elif get_lang() == "en":
