@@ -87,6 +87,7 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
         saved = read_private_json(path, {})
         if saved.get(RELAY_URL) != relay_url:
             saved.pop("host_handoff", None)
+            saved.pop("daily_brief", None)
         saved.update({RELAY_URL: relay_url, TENANT_BRIDGE: tenant_bridge_enabled})
         write_private_json(path, saved)
 
@@ -97,6 +98,29 @@ def host_handoff_enabled(data_dir, relay_url: str) -> bool:
     saved = read_private_json(_settings_path(data_dir), {})
     pin = saved.get(_BOX_PINS, {}).get(relay_url)
     return bool(pin and saved.get("host_handoff") == [relay_url, pin])
+
+
+def brief_enabled(data_dir, relay_url):
+    saved = read_private_json(_settings_path(data_dir), {})
+    pin = saved.get(_BOX_PINS, {}).get(relay_url)
+    return bool(pin and saved.get("daily_brief") == [relay_url, pin])
+
+
+def set_brief(data_dir, relay_url, enabled):
+    """Separate consent, bound to the current primary relay and its verified key."""
+    path = _settings_path(data_dir)
+    with private_json_lock(path):
+        saved = read_private_json(path, {})
+        if type(enabled) is not bool or get_relay_settings(data_dir)[0] != relay_url:
+            raise ValueError("Relay changed")
+        if enabled:
+            pin = saved.get(_BOX_PINS, {}).get(relay_url)
+            if not pin:
+                raise ValueError("Unpinned relay")
+            saved["daily_brief"] = [relay_url, pin]
+        else:
+            saved.pop("daily_brief", None)
+        write_private_json(path, saved)
 
 
 def set_host_handoff(data_dir, relay_url: str, enabled: bool, *, env_path=None) -> None:
@@ -149,6 +173,8 @@ def reset_relay_box_pin(relay_url: str, *, data_dir=None) -> bool:
         if relay_url not in pins:
             return False
         del pins[relay_url]
+        if saved.get("daily_brief") and saved["daily_brief"][0] == relay_url:
+            saved.pop("daily_brief")
         if saved.get("host_handoff") and saved["host_handoff"][0] == relay_url:
             saved.pop("host_handoff", None)
         write_private_json(path, saved)
