@@ -47,6 +47,35 @@ class DailyBrief(TestCase):
         self.assertEqual(view, "今天\n· item0\n未来 15 天（另有 12 项）\n· 12/22 item1\n· 12/23 item2\n· 12/24 item3")
         self.assertIn("今天\n· item1\n", heartbeat.build_morning_brief(today+timedelta(days=1)))
 
+    def test_long_notes_end_at_the_heading_instead_of_mid_sentence(self):
+        today = date(2026, 12, 22)
+        self.new.write_text(
+            "- [ ] 元旦海边两日游（往返车次、住宿、景点和就餐计划；另有长备注） 2027-01-01 [tier:soft]\n"
+            "- [ ] 复查（空腹） 2026-12-22\n"
+            "- [ ] 交样品 (batch A)，" + "补充说明" * 10 + " 2026-12-23\n", encoding="utf-8")
+        self.assertEqual(heartbeat.build_morning_brief(today),
+                         "今天\n· 复查（空腹）\n未来 15 天\n· 12/23 交样品 (batch A)\n· 1/1 元旦海边两日游")
+
+    def test_never_guess_a_cut_point_or_merge_distinct_headings(self):
+        today = date(2026, 12, 22)
+        exact = "齐" * daily_brief.TITLE_LIMIT
+        rows = [exact, exact + "尾", "送样（" + "甲" * 40 + "）", "送样（" + "乙" * 40 + "）"]
+        self.new.write_text("".join(f"- [ ] {s} {today}\n" for s in rows), encoding="utf-8")
+        self.old.write_text(f"- [ ] {rows[-1]} {today}\n", encoding="utf-8")
+        tasks = daily_brief.local((self.new, self.old), today)
+        self.assertCountEqual([t.title for t in tasks], [exact, "长待办（详情见本机）", "送样（2 项）"])
+        self.assertTrue(all(len(t.title) <= daily_brief.TITLE_LIMIT for t in tasks))
+
+    def test_keep_short_qualifiers_and_numeric_punctuation(self):
+        today = date(2026, 12, 22)
+        for label in ("复诊（空腹，带报告）", "09:30 核对 1,500 份样本", "签收（样本（冷藏））",
+                      "题" * daily_brief.TITLE_LIMIT):
+            for notes in ("", "（" + "详情" * 24 + "）"):
+                with self.subTest(label=label, long=bool(notes)):
+                    row = agenda.entries(f"- [ ] {label}{notes} {today}", today)[0]
+                    self.assertEqual(daily_brief.short_title(row), label)
+                    self.assertEqual(daily_brief.select([row], today), [daily_brief.Task(today, label)])
+
     def run_cli(self, *args):
         argv = ["heartbeat.py", "--local-todos", *args]
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as out:
@@ -109,6 +138,28 @@ class StandbyBrief(TestCase):
 
     def read(self):
         return cloud_vault_runtime.primary_agenda(self.env, self.today)
+
+    def test_short_heading_before_sync_and_legacy_snapshot_at_dispatch(self):
+        peer_settings.set_brief(self.root, self.founder.url, True)
+        heading = "周末出行"
+        original = heading + "（去程和返程（两地时间）、住宿、景点、集合地点、订票凭据；详细说明）"
+        old = original[:31] + "…"
+        self.assertEqual(len(old), 32)
+        brief_sync.receive(self.vault, {"parent": None, "rows": [[str(self.today), old]]})
+        self.path.write_text(f"- [ ] {original} {self.today}\n", encoding="utf-8")
+        for phase in ("legacy", "fresh"):
+            if phase == "fresh":
+                self.assertTrue(self.tick())
+                self.assertEqual(self.read(), [daily_brief.Task(self.today, heading)])
+                self.assertNotIn("集合地点", str(self.founder.calls))
+                self.assertIn(original, self.path.read_text(encoding="utf-8"))
+            with (self.subTest(phase=phase), mock.patch.dict(os.environ, self.env),
+                  mock.patch.object(heartbeat, "load_dotenv"),
+                  mock.patch.object(heartbeat, "send_wechat", return_value=(True, "")) as send):
+                self.assertEqual(heartbeat._cloud_dispatch(self.today, urgent=False, notify=True), 0)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[1], "今天\n· " + heading)
+                self.assertTrue(send.call_args.kwargs["single_recipient"])
 
     def test_opt_in_minimum_restart_and_clear(self):
         flag = self.root / state_sync._LOCAL_ONLY

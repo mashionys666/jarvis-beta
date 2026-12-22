@@ -2,7 +2,7 @@
   "files": {
     "AGENTS.md": "f206008e51425b253b201256c22f22472158253ac405ca6e5db117a43f094d38",
     "LICENSE": "a6e10db1940f20aa3367e4aff5c9b3a8a2afb51c0de37ca1003ce462b26afd18",
-    "README.md": "deecae8351cc5c69d4c86be649cee12446eaebcd25ac62b804e10231abd58e7d",
+    "README.md": "98cc7e37a3a96178664724eef2a0fe5e0d11b07553b5435a75af7336750d2e3e",
     "app/__init__.py": "e2553487d8953287de9febbcc71c0e0b94b9e056da50763d2e28205bb84831d2",
     "app/agy_warm_pool.py": "ac9ec3128d8f45fea083f72ba4d36ef4de39ddb0629a25691116f9f22f353c5c",
     "app/api_evolve_editor.py": "82e9b7307e91a28c4f98e551bfbabf856cb76b1945c1f347ce83e2e4ff3c499f",
@@ -108,7 +108,7 @@
     "app/test_cockpit_relay_pin.py": "12597b44c67cf6c0baa7855d245b3ec179eca3f9102138ca0409499837a6ad78",
     "app/test_cockpit_ui.py": "2de2a6bebb1d2c964f58d5bb4478d1ddac84694ccafbb66dd76c8514a3954987",
     "app/test_context_ledger.py": "70963f02580a44868b12b1a604d81af36726a3d61416c0048b043e0004acad24",
-    "app/test_daily_brief.py": "12b0e40b5b65a73639c81b22ff05e1b04b2b6697b5cf0b3b0ad26f4521aed266",
+    "app/test_daily_brief.py": "5ef65562a6e3c3ffa7c0636bcbec8fa53f915113014df8f5f5f9692d5cd76ac5",
     "app/test_delivery_transition.py": "44547f56533771660af978b921343d45dea24be02eb572cde56b2783402d2d51",
     "app/test_desktop_actions.py": "13e924df5c61a1dc00cdb01c526e4389c6051d3880bbce75f0a81180614371c4",
     "app/test_desktop_experience.py": "e233e49c3136091eef559e784d979a3366a0eff3420237376412b217ca56a517",
@@ -247,7 +247,7 @@
     "core/contracts.py": "393b6bffd066a8eb518b8cd6e6a0a67509da2ac398f184c6050a0f0f4dfb3147",
     "core/cron_plans.py": "996e6be4820611c5b1d3f762f683b9a2b07b97507d0be8ad8dc72cfab1f0d529",
     "core/daemons.py": "a2a9b15bdd1ee6da61d8898379c72d0d018675ec18f45ec4e3118d50dcd4f55e",
-    "core/daily_brief.py": "873143c1f7c981dba9f1d6d1894a30f866f0797245e4f2bad94437abc0bf9fb9",
+    "core/daily_brief.py": "789cd3a02e4858f4f969655edd1617a993984650cda6b6ae08782aab545aad05",
     "core/device_anchor.py": "6b5c66803e1dd2cb84a3f4f1ce060a5f9ee273021686e962cf8fc836a67086e8",
     "core/experience.py": "9fa8405c69ea9bb232760b029e62d0575ded1533f611530940a16e9a89f8d62b",
     "core/failover_budget.py": "ff24913d38399ff8de04ccc62dc2d725b16317f0afd94805d650874feaa659f6",
@@ -325,6 +325,7 @@
     "docs/RELEASE_1_2_10.md": "219999dd28db53b22115670a3ca0d871077c112c647396e6755f69f3e48a29d0",
     "docs/RELEASE_1_2_11.md": "71056597c4190de2e17d5624419782e6918ade63701c4f81ecf77f622f9b12f0",
     "docs/RELEASE_1_2_12.md": "8f43bdb013efcce9c0b3cf21c047bbad968dfbd2184f4eb3d26f4ea0ee29e0c4",
+    "docs/RELEASE_1_2_13.md": "a36839a2ad67dd5c6305f71d7384f699ac9394e6b0429d9849209efc4eaf4f56",
     "docs/RELEASE_1_2_2.md": "2a3a00430ad0065706859179d8f78e1a3ae414e01749df09451ce8a5cac7dec1",
     "docs/RELEASE_1_2_3.md": "98fbbe54eb07853aca4f10fa750a723c0cdac0ab297797a8213f6881125f6932",
     "docs/RELEASE_1_2_4.md": "6f9c4fe2d6c1f50c6a636073351d671ea988b1f02346e54407bb2b4311ac4376",
@@ -360,7 +361,7 @@
     "scripts/build_cockpit.py": "de732d37cc8e44fd7b913aabd0be064f01e499af2a93a4b7c80137927cb5a761",
     "scripts/build_native_core.py": "ae590ee868da0843c32501d63aea4f76cc4fe3107af82838e5e2226c39896a79",
     "scripts/build_quick_upgrade.py": "dbce3313e4f594f450ec8029e27b41077478878dab187333e26e8e8d85d6d4ec",
-    "scripts/build_windows_app.py": "2dbac0f5e58baf88dc63d0fc62b79234269796e55c73535e269e84d58f995f84",
+    "scripts/build_windows_app.py": "d452bcc48874f277d47f1b9611b5222735c09ee93e951025e0c180af1d53d64b",
     "scripts/capability_scout.py": "42b583ca2f5d4c60e239a7778830fc4f544f13cd2d46e659869591e82a7b6b50",
     "scripts/cloud_member_alarms.py": "3e62055071f5fec9a7ea2e6aa200614280bfd8c3e875ada77ff7e5b7c3f38198",
     "scripts/cloud_node.py": "16365054eb0028a8b2c4b9296a123a08f0a91a05ac47ea690e50e6eae02851dd",
@@ -397,7 +398,7 @@
     "scripts/cockpit_vault_api.py": "80560368188df19b8399b4f785102a8d3f8401518b023b8fad53607313b9fcf3",
     "scripts/desk_audit.py": "0c9a3b0edeaf4c217d36961c2054fa94de65eb33f20ce9540169fb73b204f675",
     "scripts/dream_consolidate.py": "aa0b36d9ef2a9ae9377607aa27d8c35cfb2248b9701c4d7056d33e7b258c03c0",
-    "scripts/export_public_repo.py": "d314cd6e1e8ae06908333807cca51748d98925d1eb93a7c76480c97a06e40ed1",
+    "scripts/export_public_repo.py": "31aabd633975c5ed8fa272df827d25e06ec5b08c8299cd8cc596071b27a716a3",
     "scripts/feishu_hub.py": "b77469487a6d297a77f537b4fae601f10d9b2c8e558404c925255449692ac385",
     "scripts/heartbeat.py": "ede11733da7eec4a461e500b59922f51c014141c173dad5b4f2ab1fe967af5d5",
     "scripts/hud_orb_perf_bench.py": "b50b98ddd2be139a48889d74857fcb1252c908ba4d5165983d71efed30419772",
@@ -459,9 +460,9 @@
   },
   "pubkey_fingerprint": "146a1683b1df2572",
   "release_notes": {
-    "en": "Receive generated images with your WeChat replies.\nSupported images appear alongside the answer. If an image cannot be attached, the reply says so. Sending an image from the desktop still requires confirmation.\nIncludes quieter WeChat progress and clearer update previews. You can upgrade directly from 1.2.10.",
-    "zh": "微信里生成的图片可以随答案一起发来。\n修复本地图片链接只显示标题的问题。无法附图时会明确提示。桌面主动发图仍需确认，只发给绑定的本人。\n包含 1.2.11 的微信免打扰和更新摘要，可从 1.2.10 直接升级。"
+    "en": "WeChat morning briefs keep task headings intact.\nShort qualifiers stay visible. If a long entry has no clear heading, the brief points you to the original on your computer.\nDesktop and standby use the same rules for today and the next 15 days.",
+    "zh": "微信晨报优先显示完整事项名，长备注留在本机。\n保留简短的括号说明，同一天的不同待办缩短后重名时显示数量。无法提取完整短标题时，会提示在本机查看。\n本机与云端共用同一套晨报规则，仍只汇报今天和未来 15 天的待办。"
   },
-  "signed_at": "2026-12-21T10:18:15.237079+00:00",
-  "version": "1.2.12"
+  "signed_at": "2026-12-22T01:56:41.963665+00:00",
+  "version": "1.2.13"
 }
