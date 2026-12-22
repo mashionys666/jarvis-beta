@@ -260,6 +260,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_progress=lambda hint: self._post_ui(self._on_progress, hint),
         )
         from app.owner_wechat import confirm_on_desktop
+        self.orchestrator.approve_native = lambda preview: confirm_on_desktop(
+            self, preview, title="Gemini · Allow once" if self._ui_lang == "en" else "Gemini · 单次操作授权")
         self.orchestrator.approve_owner_push = lambda preview: confirm_on_desktop(self, preview)
         self.orchestrator.approve_model_selection = lambda title, preview: confirm_on_desktop(
             self, preview, title=title)
@@ -1245,8 +1247,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._conversation.activity()
             if stopped:
                 self._orb_mode.discard_request(event_id)
-                message = ("Stopped waiting. A sent request may still run on the server."
-                           if self._ui_lang == "en" else "已停止等待。已发出的请求可能仍在服务端运行。")
+                from app.turn_updates import stopped_message
+                message = stopped_message(self._ui_lang)
                 self._add_bubble("jarvis", message, self._now_hm(), before=before)
                 return
             if not error and self._visible:

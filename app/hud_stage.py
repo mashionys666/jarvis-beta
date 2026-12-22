@@ -133,7 +133,7 @@ class ConversationPanel:
         self.new.configure(text="＋ " + hud_text("act_new", h._ui_lang))
         self.fold.configure(text=hud_text("fold_chat", h._ui_lang))
         self.add_input.configure(text="＋ Add · Alt ↵" if h._ui_lang == "en" else "＋ 补充 · Alt ↵")
-        self.stop.configure(text="■  Stop" if h._ui_lang == "en" else "■  停止等待")
+        self.stop.configure(text="■  Stop" if h._ui_lang == "en" else "■  停止")
         self._title()
         self.switch.configure(text=("● " if self.unread else "") + hud_text("conversation", h._ui_lang))
         if not self.opened and h._bubbles:
@@ -203,7 +203,7 @@ class ConversationPanel:
         target = stream if stream and stream.cancellable else None
         width = self.box[2] - 42 if self.box else 0
         updates = getattr(stream, "updates", None)
-        adding = stream if updates and updates.accepting else None
+        adding = stream if updates and updates.accepting and phase not in ("stopping", "closing") else None
         status = bool(stream), bool(stream and stream.preview), elapsed, phase, pending, target, width, adding
         if self._status == status:
             return
@@ -241,7 +241,7 @@ class ConversationPanel:
             label = writing if stream.preview else waiting
             if phase == "queued":
                 label = "Queued" if en else "排队中"
-            elif phase == "stopping":
+            elif phase in ("stopping", "closing"):
                 label = "Stopping" if en else "正在停止"
             if pending > 0:
                 suffix = f"  ·  +{pending}"

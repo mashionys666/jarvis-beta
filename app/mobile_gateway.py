@@ -315,6 +315,7 @@ class MobileGatewayServer:
                     response = {"ok": True, "service": "jarvis-mobile"}
                     chat = self.headers.get("X-Jarvis-Chat")
                     if chat and self._check_auth():
+                        response["control_target"] = gateway._wechat_turns.control_target(chat)
                         response["active_input"] = gateway._wechat_turns.target(chat)
                     self._send_json(200, response)
                     return
@@ -432,6 +433,8 @@ class MobileGatewayServer:
                 from app.turn_updates import Addition, wechat_chat
                 chat = wechat_chat(body, source, text)
                 turns = gateway._wechat_turns
+                # Pin before decoding media or starting speech recognition.
+                pinned = body.get("control_for", body.get("append_to", turns.control_target(chat)))
                 target = body.get("append_to") or (turns.target(chat) if chat else "")
                 attachments: list[Path] = []
 
@@ -539,8 +542,34 @@ class MobileGatewayServer:
                     return
 
                 display_q = str(body.get("display_label") or text or "[移动多媒体]").strip()
+                from core.turn_feedback import is_turn_stop
+                owner_text = str(body.get("owner_text", text))
+                if chat and pinned and body.get("voice_without_transcript") is True and len(attachments) == 1:
+                    # Decode on this HTTP worker, not behind the running model's lock.
+                    import asyncio
+                    from app.doc_extract import AUDIO_EXTS
+                    from app.voice_stt import transcribe_turn_audio
+                    if attachments[0].suffix.lower() in AUDIO_EXTS:
+                        try:
+                            spoken, = asyncio.run(transcribe_turn_audio(attachments))
+                        except Exception:
+                            spoken = ""
+                        if not spoken.strip():
+                            self._send_json(200, {"ok": False, "reply": "没听清这条语音。如需停止，请发文字「停止」。"})
+                            return
+                        if pinned != turns.control_target(chat):
+                            self._send_json(200, {"ok": False, "reply": "原任务已经结束，未将语音用于其他任务。"})
+                            return
+                        text = owner_text = spoken.strip()
+                        attachments = []
+                        display_q = "🎙 " + owner_text
+                        body = {}
+                if chat and not attachments and is_turn_stop(owner_text):
+                    notice = turns.stop(chat, pinned)
+                    self._send_json(200, {"ok": True, "async_handoff": not notice, "reply": notice})
+                    return
                 if target:
-                    item = Addition("" if body.get("material_only") is True else str(body.get("owner_text", text)),
+                    item = Addition("" if body.get("material_only") is True else owner_text,
                                     tuple(attachments), display_q, body.get("voice_without_transcript") is True)
                     if chat and turns.offer(chat, target, item):
                         # The original request retains the only timer and the only response path.
@@ -596,6 +625,9 @@ class MobileGatewayServer:
                 from app.turn_feedback import TurnFeedback, submit_tracked
                 feedback = TurnFeedback()
                 try:
+                    if updates is not None:
+                        from app.turn_updates import stopped_message
+                        voice_options["on_stopped"] = lambda: _complete(stopped_message(get_lang()), True)
                     submit_tracked(gateway._orch, feedback,
                         safe_prompt,
                         on_done=lambda text: _complete(text, True),

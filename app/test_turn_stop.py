@@ -200,7 +200,7 @@ class DesktopTurnStop(TestCase):
         self.assertTrue(done.wait(5))
         self.assertEqual(events[-1][0], "done")
 
-    def test_cli_dispatch_cannot_be_stopped_or_retried_and_remains_recoverable(self):
+    def test_cli_dispatch_stops_without_replay_and_retains_recovery_marker(self):
         async def sent(*args, **kwargs):
             desktop_actions.CURRENT.get().arm_cli()
             await asyncio.to_thread(self.wait)
@@ -213,10 +213,11 @@ class DesktopTurnStop(TestCase):
              mock.patch.object(runners.CodexRunner, "ask", side_effect=sent) as ask:
             handle, events, done = self.submit()
             self.assertTrue(self.entered.wait(5))
+            self.assertTrue(handle.cancel())
+            self.assertTrue(done.wait(5))
+            self.assertEqual(events, [("stopped", "")])
             self.assertFalse(handle.cancel())
             self.release.set()
-            self.assertTrue(done.wait(5))
-            self.assertIn("No final reply", events[-1][1])
             ask.assert_awaited_once()
         self.ctx.send.assert_not_called()
 
@@ -232,6 +233,23 @@ class DesktopTurnStop(TestCase):
         self.assertEqual(events, [("stopped", "")])
         self.assertIn("No final reply", self.ctx.submit("继续"))
         self.ctx.send.assert_called_once()
+
+    def test_provider_permission_failure_is_never_counted_as_an_answer(self):
+        from app import task_path
+        self.orch._task_paths = task_path.TaskPaths()
+        route = backends.RouteDecision("agy", "fixture", "high", "CLI", "fixture")
+        self.orch._build_execution_chain = lambda primary, **kw: (primary, primary)
+        async def denied(*args, **kwargs):
+            desktop_actions.CURRENT.get().arm_cli()
+            raise desktop_actions.PermissionBlocked
+        with mock.patch.object(backends, "decide_route", return_value=route), \
+             mock.patch.object(runners.AgyRunner, "ask", side_effect=denied) as ask:
+            _, events, done = self.submit()
+            self.assertTrue(done.wait(4))
+            self.assertRegex(events[-1][1], "approval|授权")
+            ask.assert_awaited_once()
+        trace = self.orch._task_paths.snapshot()["turns"][0]
+        self.assertEqual(trace["state"], "failed")
 
     def test_stopping_http_fallback_does_not_trigger_another_retry(self):
         def send(*args, **kwargs):

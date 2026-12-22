@@ -6,6 +6,13 @@ from threading import Lock
 from time import monotonic
 
 
+def is_turn_stop(text: str) -> bool:
+    """Explicit standalone voice/button command. Never search inside content."""
+    import unicodedata
+    command = unicodedata.normalize("NFKC", text).casefold().strip().rstrip("。.!").strip()
+    return command in {"停止", "停止当前任务", "stop", "/stop"}
+
+
 class Phase(Enum):
     WAIT = ("这次等得有点久，您不用重发。有结果我就告诉您。", "I'm still waiting for the result. No need to resend.")
     ATTACHMENT = ("我在看您发来的附件。", "I'm looking through your attachment.")

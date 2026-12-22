@@ -567,6 +567,12 @@ class AgyRunner:
             return await self._ask_one_off(
                 exe, route, key, child_env, conv_id, payload, new_cards, epoch,
             )
+        except (asyncio.CancelledError, desktop_actions.NoAnswer):
+            # An interrupted turn must never reappear through native resume.
+            if self._conversation_key == key:
+                self._conversation_id = self._conversation_scope = self._conversation_key = None
+                self._loaded_cards.clear()
+            raise
         finally:
             if active_guard is not None:
                 active_guard.exit_subprocess_guard()

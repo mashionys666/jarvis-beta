@@ -15,6 +15,11 @@ from app.doc_extract import AUDIO_EXTS
 CURRENT: ContextVar[TurnUpdates | None] = ContextVar("active_owner_input", default=None)
 
 
+def stopped_message(lang="zh-CN"):
+    return ("Stopped waiting for this turn. Completed actions haven't been undone. Remote work may still finish."
+            if lang == "en" else "已停止当前任务。已执行的操作不会撤销，已发到外部的请求仍可能完成。")
+
+
 class UpdateFailed(desktop_actions.NoAnswer):
     """Accepted input must never disappear into a stale answer or a provider retry."""
 
@@ -40,6 +45,7 @@ class TurnUpdates:
         self._lock = Lock()
         self._loop = None
         self._pending = []
+        self.handle = None
         self.admission = Event()
         self.media = False
         self._count = self._size = 0
@@ -200,6 +206,8 @@ class TurnUpdates:
             if self.media:
                 wechat_output.MEDIA_INPUT.set(True)
             return reply
+        except (desktop_actions.PermissionBlocked, asyncio.CancelledError):
+            raise
         except Exception as exc:
             self.close()
             if self.received:
@@ -216,9 +224,30 @@ class WeChatTurns:
         self._lock = Lock()
         self._active = {}
 
+    def control_target(self, chat):
+        with self._lock:
+            queue = self._active.get(chat)
+            return queue[0][0] if queue else ""
+
+    def stop(self, chat, target):
+        with self._lock:
+            queue = self._active.get(chat)
+            if not queue or not target or queue[0][0] != target:
+                return "刚才的任务已经结束，没有停止其他任务。"
+            updates = queue[0][1]
+            handle = updates.handle
+            if not handle or not handle.cancel():
+                if handle and handle.stopped:
+                    return ""
+                return "当前步骤不能安全中断，请先等操作回执。"
+            updates.close()
+            # The original HTTP handler owns the only final response.
+            return ""
+
     def target(self, chat):
         with self._lock:
-            item = self._active.get(chat)
+            queue = self._active.get(chat)
+            item = queue[0] if queue else None
         if not item:
             return ""
         # If two HTTP workers arrive together, let the first finish routing.
@@ -230,22 +259,24 @@ class WeChatTurns:
         from uuid import uuid4
         updates = TurnUpdates()
         with self._lock:
-            self._active[chat] = (uuid4().hex, updates)
+            self._active.setdefault(chat, []).append((uuid4().hex, updates))
         return updates
 
     def offer(self, chat, target, item):
         with self._lock:
-            active = self._active.get(chat)
-            return bool(active and target == active[0] and active[1].offer(item))
+            queue = self._active.get(chat)
+            return bool(queue and target == queue[0][0] and queue[0][1].offer(item))
 
     def finish(self, chat, updates):
         if updates is None:
             return
         updates.close()
         with self._lock:
-            active = self._active.get(chat)
-            if active and active[1] is updates:
-                del self._active[chat]
+            queue = self._active.get(chat)
+            if queue:
+                queue[:] = [entry for entry in queue if entry[1] is not updates]
+                if not queue:
+                    del self._active[chat]
 
 
 def wechat_chat(body, source, text):
@@ -254,6 +285,7 @@ def wechat_chat(body, source, text):
     key = body.get("interactive_chat")
     if (source != "wechat" or not isinstance(key, str) or len(key) != 32
             or not key.isascii() or not key.isalnum()
-            or text.lstrip().startswith("/") or parse_new_topic_intent(text)[0]):
+            or (text.lstrip().startswith("/") and text.strip().casefold() != "/stop")
+            or parse_new_topic_intent(text)[0]):
         return ""
     return key

@@ -546,23 +546,41 @@ def _chat_scope(user_key, token):
 
 
 def _media_target(user_key, token):
+    return _turn_targets(user_key, token)[0]
+
+
+def _turn_targets(user_key, token):
     # A single local tunnel probe on arrival, never a heartbeat or an upload.
     chat = _chat_scope(user_key, token)
     if not chat:
-        return ""
+        return "", ""
     conn = http.client.HTTPConnection("127.0.0.1", 47292, timeout=0.7)
     try:
         conn.request("GET", "/health", headers={"Authorization": f"Bearer {token}", "X-Jarvis-Chat": chat})
         response = conn.getresponse()
         if response.status == 200:
-            target = json.loads(response.read(1024)).get("active_input")
-            if isinstance(target, str) and len(target) == 32:
-                return target
+            state = json.loads(response.read(1024))
+            def value(key):
+                item = state.get(key)
+                return item if isinstance(item, str) and len(item) == 32 else ""
+            return value("active_input"), value("control_target")
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         pass
     finally:
         conn.close()
-    return ""
+    return "", ""
+
+
+def _stop_turn(user_key, token):
+    # No wake, API fallback, automatic retry or attachment consumption on control messages.
+    _, target = _turn_targets(user_key, token)
+    if not target:
+        return "没找到可停止的微信任务。请确认桌面在线并已支持停止。"
+    body = dict(text="停止", source="wechat", interactive_chat=_chat_scope(user_key, token), control_for=target)
+    reply = _try_forward_to_desktop(json.dumps(body).encode(), token, timeout_sec=30, is_wechat=True)
+    if reply and (reply.get("async_handoff") or reply.get("reply")):
+        return read_desktop_wechat_reply(reply)
+    return "没能确认当前任务是否已停止，请核对桌面状态。"
 
 
 def _answer_payload_unified(payload: dict, fallback_text: str, secret_token: str, require_desktop: bool = False,
@@ -633,13 +651,15 @@ def _answer_with_staged_attachments(
     targets = {item["target"] for item in staged_items if item.get("target")}
     if len(targets) > 1:
         return "附件分属不同任务，请单独发送需要一起处理的资料。"
+    if len(audio_items) == 1 and "control_for" in audio_items[0]:
+        full_payload["control_for"] = audio_items[0]["control_for"]
     if targets:
         full_payload["append_to"] = next(iter(targets))
         if not clean_q and not audio_items:
             full_payload["display_label"] = f"[微信补充附件×{len(staged_items)}]"
     raw = json.dumps(full_payload, ensure_ascii=False).encode("utf-8")
     desk = _try_forward_to_desktop(raw, secret_token, timeout_sec=255, is_wechat=True)
-    if targets:
+    if targets or full_payload.get("control_for"):
         if desk and (desk.get("async_handoff") or desk.get("reply")):
             return read_desktop_wechat_reply(desk)
         return "无法确认本机是否收到补充资料，请先核对任务结果。"
@@ -816,6 +836,12 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -
         _receive_media(info, user_key, reservation or _reserve_media(info), secret_token)
         return
 
+    from core.turn_feedback import is_turn_stop
+    if is_turn_stop(info.get("Content" if msg_type == "text" else "Recognition") or ""):
+        if ans := _stop_turn(user_key, secret_token):
+            send_wechat(get_agent_display_name(), ans)
+        return
+
     if msg_type == "text":
         user_q = (info.get("Content") or "").strip()
         if not user_q:
@@ -874,18 +900,22 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -
         if not user_q and not media_id:
             send_wechat(get_agent_display_name(), wecom_voice.UNREADABLE)
             return
-        staged, claimed_basket, generation = _take_staged_attachments(user_key)
+        target, control = _turn_targets(user_key, secret_token) if not user_q else ("", "")
+        if control:
+            # A spoken control is separate from any staged file collection.
+            staged, claimed_basket, generation = [], None, 0
+        else:
+            staged, claimed_basket, generation = _take_staged_attachments(user_key)
         if staged is None:
             send_wechat(get_agent_display_name(), _MEDIA_RETRY)
             return
         if media_id and not user_q:
             try:
-                target = _media_target(user_key, secret_token)
                 raw_audio = _wecom_fetch_media(media_id)
                 if not raw_audio:
                     raise ValueError("empty voice media")
                 audio, ext = wecom_voice.desktop_audio(raw_audio)
-                staged.append({"name": f"voice_{int(time.time())}{ext}", "ext": ext, "raw_bytes": audio, "kind": "audio", "target": target})
+                staged.append({"name": f"voice_{int(time.time())}{ext}", "ext": ext, "raw_bytes": audio, "kind": "audio", "target": target, "control_for": control})
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
                 if not user_q:
                     with _STAGE_LOCK:

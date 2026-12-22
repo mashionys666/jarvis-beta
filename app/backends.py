@@ -1227,6 +1227,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     actions.submitted_at = t_submit  # type: ignore[attr-defined]
                     actions.lang = get_lang(actions.base)
                     actions.approve = getattr(self, "approve_owner_push", None)
+                    actions.stop = stop
+                    if not (tainted_turn or diplomatic or checkpoint or voice_without_transcript):
+                        actions.approve_native = getattr(self, "approve_native", None)
                     action_token = desktop_actions.CURRENT.set(actions)
                 execution_options = {
                     "interactive_task": (actions.key if actions else uuid4().hex) if ch.name in ("desktop", "mobile") else "",
@@ -1242,7 +1245,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 }
                 if recordings is not None:
                     execution_options.update(recordings=recordings, checkpoint_allowed=False)
-                if stop and not (diplomatic or checkpoint or voice_without_transcript):
+                if stop and not (diplomatic or checkpoint):
                     execution_options["stop"] = stop
                 if on_partial and not (diplomatic or checkpoint or voice_without_transcript):
                     execution_options["on_partial"] = on_partial
@@ -1516,11 +1519,21 @@ class SessionOrchestrator(_OrchestratorExecution):
                 on_done(_l("模型目录中无法唯一确定这个型号和档位，已保留原设置。请在后台查看可选型号。",
                            "No unique matching model and effort. Current selection unchanged."))
             except desktop_actions.NoAnswer as exc:
-                task_path.fault("unknown")
+                blocked = isinstance(exc, desktop_actions.PermissionBlocked)
+                task_path.fault("blocked" if blocked else "unknown")
+                if (trace := task_path.CURRENT.get()) is not None:
+                    trace.finish("failed" if blocked else "unknown")
+                with suppress(OSError, ValueError):
+                    append_blackbox(f"本轮中断 [{ch.name}]", f"- {type(exc).__name__}")
                 # Keep a partial response out of the transcript, style pass and session controls.
                 ch.last_turn_interrupted = True
                 if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
                     return on_done(_l("已恢复受保护文件，请检查其他操作结果。", "Protected files restored. Check other actions."))
+                if blocked:
+                    if actions:
+                        await asyncio.to_thread(actions.interrupted)
+                    return on_done(_l("这一步需要在桌面单次授权，未获授权，任务已停下。此前已执行的操作不会撤销。",
+                                      "This step needed desktop approval. The task stopped. Prior actions were not undone."))
                 if isinstance(exc, turn_updates.UpdateFailed):
                     if actions:
                         await asyncio.to_thread(actions.interrupted)

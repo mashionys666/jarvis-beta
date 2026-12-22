@@ -510,9 +510,15 @@ class _OrchestratorExecution:
             turn = self._run_scheduled_turn(user_text, deliver, on_error, channel)
         else:
             callback = on_done
-            if channel == "desktop" and on_stopped is not None:
+            from app.turn_updates import CURRENT as ACTIVE_INPUT
+            inputs = ACTIVE_INPUT.get()
+            if on_stopped is not None and (channel == "desktop" or (channel == "mobile" and inputs is not None)):
                 stop = TurnHandle()
-                callback = _timed_reply(stop, on_done)
+                stop.mobile = channel == "mobile"
+                if inputs is not None:
+                    inputs.handle = stop
+                if not stop.mobile:
+                    callback = _timed_reply(stop, on_done)
             submitted_at = time.monotonic()
             turn = self._handle_submit(
                 user_text, callback, on_error, attachments or [], channel=channel, stop=stop,
@@ -1161,7 +1167,8 @@ class _OrchestratorExecution:
                     stop_token = HTTP_STOP.set(stop if direct_api and not retry_round else None)
                     final = ""
                     try:
-                        with takeover.meter(self.policy, runner) if via_api else nullcontext():
+                        with (takeover.meter(self.policy, runner) if via_api else nullcontext(),
+                              stop.cli_wait() if stop and cli_attempt and interactive_task else nullcontext()):
                             task_path.model(route)
                             updates = turn_updates.CURRENT.get()
                             runner_kwargs.update(attachments=call_attachments, recent_handoff=route_handoff)

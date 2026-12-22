@@ -39,6 +39,10 @@ class NoAnswer(RuntimeError):
     """A submitted desktop request has no usable terminal answer."""
 
 
+class PermissionBlocked(NoAnswer):
+    """The provider needed an approval which this turn could not supply."""
+
+
 def _missing(lang):
     return ("No final reply. Check the outcome before resubmitting." if lang == "en" else
             "未收到完整答复。请先核对执行结果，避免重复提交。")
