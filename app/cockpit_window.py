@@ -23,7 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from core import proc as jarvis_proc
 from core.identity import get_agent_display_name  # noqa: E402
-from core.paths import find_pythonw  # noqa: E402
+from core.paths import find_python_cli  # noqa: E402
 
 DEFAULT_COCKPIT_HOST = "127.0.0.1"
 DEFAULT_COCKPIT_PORT = 47295
@@ -123,7 +123,7 @@ def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 8.
     if is_server_ready(port):
         return True
 
-    runner = find_pythonw()
+    runner = find_python_cli()
     from core.settings import environment_for_jarvis_child
 
     server_script = ROOT_DIR / "scripts" / "cockpit_server.py"
@@ -209,7 +209,7 @@ def open_cockpit(
                 "server_ready": True,
                 "icon": str(ICON_PATH) if ICON_PATH.is_file() else "",
             }
-        runner = find_pythonw()
+        runner = find_python_cli()
         cmd = [
             runner,
             "-m",

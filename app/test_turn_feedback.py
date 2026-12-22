@@ -29,7 +29,7 @@ class FeedbackTests(unittest.TestCase):
         slot.observe(Phase.SEARCH)
         self.assertEqual(slot.notice_delay(), 0)
 
-    def test_only_current_operations_or_real_receipts_justify_an_early_interrupt(self):
+    def test_only_current_operations_justify_an_early_interrupt(self):
         now = [0.]
         slot = TurnFeedback(lambda: now[0])
         for phase in (Phase.WAIT, Phase.PROCESSING, Phase.COMPOSE):
@@ -41,7 +41,8 @@ class FeedbackTests(unittest.TestCase):
             now[0] += 21
             self.assertFalse(slot.has_operation_progress())
         slot.observe(ToolReturn.RECEIVED)
-        self.assertTrue(slot.has_operation_progress())
+        self.assertFalse(slot.has_operation_progress())
+        self.assertEqual(slot.mobile(), Phase.WAIT.text())
         slot.observe(Phase.COMPOSE)
         self.assertFalse(slot.has_operation_progress())
 
@@ -151,7 +152,7 @@ class FeedbackTests(unittest.TestCase):
                 result.feed((json.dumps(dict(type="item.completed",item=item))+"\n").encode())
             now[0] = 10
             self.assertEqual(slot.desktop(), "收到 2 次操作反馈 · 2 次未成功 · 等待结果 · 10 秒")
-            self.assertIn("2 failed", slot.mobile(english=True))
+            self.assertEqual(slot.mobile(english=True), Phase.WAIT.text(True))
             self.assertEqual(result.finish(), "")
             result.feed(b'{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"ok"}}\n')
             self.assertEqual(result.finish(), "ok")

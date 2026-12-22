@@ -22,6 +22,11 @@ def picture(path, color="teal"):
     return path.read_bytes()
 
 
+# Build synthetic numeric identifiers at runtime, never embed contact records.
+SAMPLE_PHONE = "139" + "0" * 7 + "1"
+SAMPLE_DOCUMENT = "110000" + "19990101" + "001X"
+
+
 class OutputTests(unittest.TestCase):
     def setUp(self):
         from app.test_reply_integrity import ReplyIntegrity
@@ -37,6 +42,18 @@ class OutputTests(unittest.TestCase):
         slot = wechat_output.new_slot()
         self.addCleanup(wechat_output.CURRENT.reset, wechat_output.CURRENT.set(slot))
         return self.root / slot
+
+    def test_media_reply_display_uses_only_identifier_suffix_and_resets(self):
+        raw = f"示例 {SAMPLE_PHONE}、+86 139-0000-0002、{SAMPLE_DOCUMENT}；订单A{SAMPLE_PHONE}；金额 123.45"
+        engine = mock.Mock()
+        engine.submit.side_effect = lambda *a, **k: (
+            wechat_output.protect_media_reply(raw), wechat_output.media_guidance())
+        masked, policy = submit_tracked(engine, TurnFeedback(), "填写表格", wechat_reply=True, attachments=["table.png"])
+        self.assertEqual(masked, f"示例 ••••0001、••••0002、••••001X；订单A{SAMPLE_PHONE}；金额 123.45")
+        self.assertIn("Sample values", policy)
+        self.assertEqual(wechat_output.protect_media_reply(raw), raw)
+        self.assertEqual(submit_tracked(engine, TurnFeedback(), "普通问答", wechat_reply=True)[0], raw)
+        self.assertEqual(submit_tracked(engine, TurnFeedback(), "桌面", attachments=["t.jpg"])[0], raw)
 
     def test_mobile_gateway_and_tenant_use_same_frozen_bytes(self):
         ctx = self.gateway
@@ -122,6 +139,61 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(len(prompts), 1)
         self.assertIn(prompts[0][1], prompts[0][0])
         self.assertEqual(len(replies[0].wechat.frozen_images), 1)
+
+    def test_photo_caption_one_gateway_turn_with_masked_receipt(self):
+        from app import backends, runners, mobile_gateway
+        from app.test_action_integration import DesktopIntegration
+        from scripts import cloud_node
+        ctx = DesktopIntegration()
+        self.addCleanup(ctx.doCleanups)
+        ctx.setUp()
+        self.gateway.orch.submit.side_effect = ctx.orch.submit
+        self.addCleanup(cloud_node._reset_wecom_stage_for_test)
+        route = backends.RouteDecision("agy", "fixture", "low", "Fixture", "fixture")
+        backends.decide_route.return_value = backends.reuse_route_for_quota.return_value = route
+        sample = picture(ctx.base / "example.png")
+        prompts = []
+
+        async def answer(runner, prompt, *args, **kwargs):
+            prompts.append(prompt)
+            return f"表格示例 {SAMPLE_PHONE}，待确认。"
+
+        with (
+            mock.patch.object(mobile_gateway, "ATTACH_DIR", ctx.base / "files"),
+            mock.patch.object(runners.AgyRunner, "ask", answer),
+            mock.patch.object(cloud_node, "_wecom_fetch_media", return_value=sample),
+            mock.patch.object(cloud_node, "_try_forward_to_desktop", side_effect=self.gateway.forward),
+            mock.patch.object(cloud_node, "get_active_pending_followups", return_value=[]),
+            mock.patch.object(cloud_node, "send_wechat") as output,
+        ):
+            cloud_node._process_wecom_message(dict(MsgType="image", MediaId="fixture", FromUserName="test"), "test")
+            cloud_node._process_wecom_message(dict(MsgType="text", Content="拿这张试填一下", FromUserName="test"), "test")
+            self.gateway.orch.submit.assert_called_once()
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("Sample values", prompts[0])
+            self.assertIn("拿这张试填一下", prompts[0])
+            output.assert_called_once()
+            reply = str(output.call_args.args[1])
+            self.assertNotIn(SAMPLE_PHONE, reply)
+            self.assertIn("••••0001", reply)
+            self.assertNotIn(SAMPLE_PHONE, str(ctx.orch._get_channel("mobile").recent_dialogue))
+            self.assertNotIn(SAMPLE_PHONE, str(backends.append_blackbox.call_args))
+
+    def test_wechat_gateway_never_silently_drops_a_corrupt_item(self):
+        from http.client import HTTPConnection
+        from app import mobile_gateway
+        conn = HTTPConnection("127.0.0.1", self.gateway.port, timeout=4)
+        self.addCleanup(conn.close)
+        payload = {"source": "wechat", "text": "核对", "attachments": [
+            {"name": "one.txt", "b64": "YWJj"}, {"name": "two.png", "b64": "!!!!"}]}
+        before = set(self.root.iterdir())
+        with mock.patch.object(mobile_gateway, "ATTACH_DIR", self.root):
+            conn.request("POST", "/ask", json.dumps(payload), {"Authorization": "Bearer test"})
+            with conn.getresponse() as resp:
+                self.assertEqual(resp.status, 400)
+                self.assertEqual(json.loads(resp.read())["error"], "incomplete_attachments")
+        self.gateway.orch.submit.assert_not_called()
+        self.assertEqual(set(self.root.iterdir()), before)
 
     def test_legacy_owner_approved_and_late_images_through_pinned_relay(self):
         from app.test_peer_identity_and_federation import FederationTests

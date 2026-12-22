@@ -81,21 +81,14 @@ vm.createContext(ctx);
 vm.runInContext(code, ctx);
 const cnt = (s, re) => (s.match(re) || []).length;
 const out = {};
-vm.runInContext('archGraphCur = DATA.archGraph; renderArch();', ctx);
-out.cards = cnt(store.archCardsGroup.innerHTML, /class="arch-card"/g);
-out.children = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
-out.solid = cnt(store.archEdgesGroup.innerHTML, /arch-edge solid/g);
-out.dashed = cnt(store.archEdgesGroup.innerHTML, /arch-edge dashed/g);
-out.layers = cnt(store.archLayersGroup.innerHTML, /rx="16"/g);
-vm.runInContext('archExpandAll()', ctx);
-out.childrenAll = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
-vm.runInContext('archCollapseAll()', ctx);
-out.childrenNone = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
-vm.runInContext("toggleArchCard('shell_desktop')", ctx);
-out.childrenToggle = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
-vm.runInContext('archFitView()', ctx);
-vm.runInContext("CUR_LANG = 'en'; adoptLangBundle(); applyLang(); archGraphCur = DATA.archGraph; renderArch();", ctx);
-out.statsEn = store.archStats.textContent;
+vm.runInContext("CUR_LANG = 'en'; adoptLangBundle(); applyLang(); archGraphCur = DATA.archGraph;", ctx);
+out.layers = vm.runInContext('archGraphCur.layers.length', ctx);
+out.cards = vm.runInContext('archAllCards(archGraphCur).length', ctx);
+out.developer = vm.runInContext('blueprintDeveloper()', ctx);
+vm.runInContext("deploymentMap.render()", ctx);
+out.branches = cnt(mk('dmPlot').innerHTML, /class="dm-point /g);
+out.root = cnt(mk('dmPlot').innerHTML, /class="dm-sun"/g);
+out.details = mk('dmPlot').innerHTML;
 out.skillsNode = store.nodeKitMetric.textContent;
 out.litSkills = vm.runInContext("DATA.skillMatrix.filter(skill => skill.state === 'LIT').length", ctx);
 out.langEn = ctx.document.documentElement.lang;
@@ -294,8 +287,8 @@ class TestGeneratedHtml(_OfflineBase):
             for term in BANNED:
                 self.assertNotIn(term, doc, f"{term!r} in {label}")
             for marker in (
-                'id="archSvg"', 'id="archMask"', 'id="archInspectorBar"', 'id="archViewport"', "archExpandAll", "archCollapseAll",
-                "archFitView", "reloadArchGraph", "toggleArchCard", "archArrowSolid", "archArrowDashed", "passive: false",
+                'class="dm-sky"', 'id="archMask"', 'id="archInspectorBar"', 'id="archViewport"', "deploymentMap",
+                "reloadArchGraph", 'id="bpShutdown"', 'id="bpBackTree"', 'id="bpTechLink"',
                 'id="skillsDrawerBody"', 'id="ignitionBanner"', 'id="archLaunchBtn"', 'id="langToggleBtn"', "toggleCockpitLang",
                 'onclick="openArchModal()"', "openDrawer('kit'", "/api/skills/probe", "/api/skills/save", "/api/architecture",
             ):
@@ -352,14 +345,14 @@ class TestGeneratedHtml(_OfflineBase):
                 out = json.loads(run.stdout.strip().splitlines()[-1])
                 self.assertEqual(out["layers"], 6)
                 self.assertEqual(out["cards"], 13)
-                self.assertGreater(out["solid"], 0)
-                self.assertGreater(out["dashed"], 0)
-                self.assertEqual(out["childrenNone"], 0)
-                self.assertGreater(out["childrenAll"], out["children"])
-                self.assertGreater(out["childrenToggle"], 0)
+                self.assertEqual(out["branches"], 6 if out["developer"] else 0)
+                self.assertEqual(out["root"], int(out["developer"]))
+                if out["developer"]:
+                    self.assertIn("Jarvis Core", out["details"])
+                else:
+                    self.assertFalse(out["details"])
                 self.assertEqual(out["skillCards"], 12)
                 self.assertEqual(out["langEn"], "en")
-                self.assertIn("layers", out["statsEn"])
                 self.assertEqual(out["skillsNode"], f"{out['litSkills']}/12 on")
 
 

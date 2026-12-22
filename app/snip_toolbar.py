@@ -7,25 +7,7 @@ from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
-# The two output actions never submit a chat message.
-LABELS = {
-    "rect": ("矩形", "Box", "R"),
-    "arrow": ("箭头", "Arrow", "A"),
-    "pen": ("画笔", "Pen", "P"),
-    "undo": ("撤销", "Undo", "Ctrl+Z"),
-    "save": ("另存为", "Save as", "Ctrl+S"),
-    "cancel": ("取消", "Cancel", "Esc"),
-    "attach": ("附到对话", "Attach", "Ctrl+Enter"),
-    "copy": ("复制", "Copy", "Ctrl+C"),
-}
-
-FEEDBACK = {
-    "attach": ("放入输入框，不会自动发送", "Add to chat without sending"),
-    "copy": ("只复制到剪贴板", "Copy to clipboard only"),
-    "copy_error": ("复制失败，请重试或另存为。", "Copy failed. Retry or save as a file."),
-    "save_error": ("保存失败，选区已保留。", "Save failed. Your selection is still here."),
-    "attach_error": ("添加附件失败，请重试或另存为。", "Could not attach. Retry or save as a file."),
-}
+from app.composer_actions import FEEDBACK, LABELS
 
 
 def _glyph(key, size, color, master):

@@ -88,6 +88,78 @@ class WeChatMultiFileStagingTests(unittest.TestCase):
         cloud_node.STAGE_ACK_DEBOUNCE_SEC = self._orig_ack_sec
         cloud_node.IMAGE_BURST_DEBOUNCE_SEC = self._orig_burst_sec
 
+    def test_instruction_during_download_claims_only_its_own_media(self):
+        for kind in ("text", "voice"):
+            with self.subTest(kind=kind):
+                self._slow_image_case(kind)
+
+    def _slow_image_case(self, kind, fail=False):
+        c = cloud_node
+        c._reset_wecom_stage_for_test()
+        picture = dict(MsgType="image", MediaId="a", FromUserName="alpha")
+        caption = dict(MsgType=kind, Content="请核对", Recognition="请核对", FromUserName="alpha")
+        # Simulate a worker that starts only after the caption has claimed the basket.
+        reserved = c._reserve_media(picture)
+        arrived = threading.Event()
+        wait = reserved[1]["ready"].wait
+
+        def waiting(timeout):
+            arrived.set()
+            return wait(timeout)
+
+        with (
+            mock.patch.object(reserved[1]["ready"], "wait", side_effect=waiting),
+            mock.patch.object(c, "_wecom_fetch_media", return_value=b"jpeg", side_effect=OSError if fail else None),
+            mock.patch.object(c, "_answer_with_staged_attachments", return_value="done") as answer,
+            mock.patch.object(c, "_answer_payload_unified", return_value="other") as plain,
+            mock.patch.object(c, "_attach_pending_mail_hint", side_effect=lambda text: {"text": text}),
+            mock.patch.object(c, "send_wechat") as send,
+        ):
+            job = threading.Thread(target=c._process_wecom_message, args=(caption, "stub"), daemon=True)
+            job.start()
+            self.assertTrue(arrived.wait(2))
+            c._process_wecom_message(dict(caption, MsgType="text", FromUserName="beta"), "stub")
+            plain.assert_called_once()
+            c._process_wecom_message(picture, "stub", reservation=reserved)
+            job.join(2)
+            self.assertFalse(job.is_alive())
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(plain.call_count, 1)
+            if fail:
+                answer.assert_not_called()
+                self.assertEqual(send.call_args.args[-1], c._MEDIA_RETRY)
+            else:
+                answer.assert_called_once()
+                self.assertEqual(answer.call_args.args[0], "请核对")
+                self.assertEqual(answer.call_args.args[1][0]["raw_bytes"], b"jpeg")
+            self.assertIsNone(c._WECOM_STAGE["alpha"].burst_timer)
+
+    def test_download_error_after_caption_never_sends_a_bare_instruction(self):
+        self._slow_image_case("text", fail=True)
+
+    def test_album_order_and_cancel_survive_late_downloads(self):
+        c = cloud_node
+        image = dict(MsgType="image", MediaId="a", FromUserName="alpha")
+        control = dict(MsgType="text", Content="清空", FromUserName="alpha")
+        with (
+            mock.patch.object(c, "_wecom_fetch_media", side_effect=lambda mid: mid.encode()),
+            mock.patch.object(c, "_answer_with_staged_attachments", return_value="ok") as answer,
+            mock.patch.object(c, "send_wechat"), mock.patch.object(threading, "Timer") as timer,
+        ):
+            first = c._reserve_media(image)
+            c._process_wecom_message(control, "stub")
+            c._process_wecom_message(image, "stub", reservation=first)
+            timer.assert_not_called()
+            first = c._reserve_media(image)
+            c._process_wecom_message(dict(image, MediaId="b"), "stub")
+            timer.assert_not_called()
+            c._process_wecom_message(image, "stub", reservation=first)
+            stale = timer.call_args.args[1]
+            c._process_wecom_message(dict(control, Content="排版"), "stub")
+            stale()
+            answer.assert_called_once()
+            self.assertEqual([x["raw_bytes"] for x in answer.call_args.args[1]], [b"a", b"b"])
+
     def test_multi_file_plus_text_bundles_into_single_payload_with_real_names(self) -> None:
         docx_bytes = _make_docx_bytes(["摘要初稿内容"])
         bib_bytes = b"@article{smith2024, title={Deep Systems}}"

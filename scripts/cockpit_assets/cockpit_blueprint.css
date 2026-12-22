@@ -347,8 +347,7 @@
 .bp-capacity.over-limit { color: var(--warn); }
 .bp-capacity.over-limit progress { accent-color: var(--warn); }
 .bp-topology { width: 100%; display: flex; flex-direction: column; min-height: 0; }
-.bp-topology-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 13px; }
-.bp-topology-toolbar .arch-stats { margin-inline-end: auto; }
+.bp-topology-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 @media (max-width: 1030px) {
   .bp-pipeline { grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); }

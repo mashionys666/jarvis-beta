@@ -830,6 +830,8 @@ class _OrchestratorExecution:
     ) -> tuple[str, RouteDecision]:
         import app.backends as _b
 
+        from app import turn_updates
+
         ch.last_fallback_reason = ""
         if not game_checked:
             if not game_active:
@@ -854,7 +856,9 @@ class _OrchestratorExecution:
         session_nonce = getattr(ch, "session_nonce", "")
         if recordings is not None:
             prepared = recordings
-        elif attachments or any(r.provider == "agy" for r in chain):
+        elif attachments or any(r.provider == "agy" for r in chain) or (
+            primary.provider == "codex" and turn_updates.CURRENT.get() is not None
+        ):
             prepared = prepare_turn_attachments(
                 self._journal_data_dir(),
                 ch.name,
@@ -998,10 +1002,13 @@ class _OrchestratorExecution:
             prefix = "备援 · " if is_fallback_hop else ""
             self._emit_status(f"{ch_prefix}{prefix}{route.tag}", channel=ch.name)
             call_prompt = f"{prompt}\n\n{drawer_context}" if drawer_context else prompt
-            if ch.name == "mobile" and route.provider in ("agy", "codex") and not getattr(ch, "active_project_dirs", ()):
-                from app.wechat_output import instruction
-                if output_hint := instruction():
-                    call_prompt += "\n\n" + output_hint
+            if ch.name == "mobile":
+                from app.wechat_output import instruction, media_guidance
+                if guidance := media_guidance():
+                    call_prompt += "\n\n" + guidance
+                if route.provider in ("agy", "codex") and not getattr(ch, "active_project_dirs", ()):
+                    if output_hint := instruction():
+                        call_prompt += "\n\n" + output_hint
             if skipped_prompt_banner:
                 call_prompt = f"{skipped_prompt_banner}{call_prompt}"
             family = ""
@@ -1156,10 +1163,17 @@ class _OrchestratorExecution:
                     try:
                         with takeover.meter(self.policy, runner) if via_api else nullcontext():
                             task_path.model(route)
-                            reply = await runner.ask(
-                                call_prompt, route, vault_cards, guard_alerts,
-                                attachments=call_attachments, recent_handoff=route_handoff, **runner_kwargs,
-                            )
+                            updates = turn_updates.CURRENT.get()
+                            runner_kwargs.update(attachments=call_attachments, recent_handoff=route_handoff)
+                            if (updates is not None and cli_attempt and not (owner_scope or tainted or via_api)
+                                    and interactive_task and not prepared.rejected and not recordings
+                                    and ch.name in ("desktop", "mobile") and not updates.received and not is_fallback_hop):
+                                reply = await updates.run(
+                                    ch, self._journal_data_dir(), prepared, prepare_turn_attachments, runner,
+                                    call_prompt, route, vault_cards, guard_alerts, **runner_kwargs,
+                                )
+                            else:
+                                reply = await runner.ask(call_prompt, route, vault_cards, guard_alerts, **runner_kwargs)
                         effective_route = getattr(runner, "last_effective_route", None)
                         if isinstance(effective_route, RouteDecision) and effective_route.provider == route.provider:
                             route = effective_route
@@ -1215,6 +1229,11 @@ class _OrchestratorExecution:
             except asyncio.CancelledError:
                 if not (stop and stop.stopped):
                     interrupted()
+                raise
+            except turn_updates.UpdateFailed:
+                task_path.fault("unknown")
+                if takeover:
+                    takeover.health.finish(takeover.lease)
                 raise
             except desktop_actions.NoAnswer:
                 task_path.fault("unknown")

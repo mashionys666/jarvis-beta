@@ -106,6 +106,10 @@ class ConversationPanel:
         self.fold.pack(side="right")
         self.new = tk.Button(self.heading, command=hud.trigger_reset, **opts)
         self.new.pack(side="right", padx=8)
+        self.add_input = tk.Button(self.heading, command=self._add_input, **opts)
+        self._pressed_input = self._input_target = None
+        self.add_input.bind("<ButtonPress-1>", self._arm_input)
+        self.add_input.bind("<ButtonRelease-1>", self._release_input)
         self.stop = tk.Button(self.heading, command=self.stop_reply, **opts)
         self._stop_target = self._pressed_target = None
         self.stop.bind("<ButtonPress-1>", self._arm_stop)
@@ -128,6 +132,7 @@ class ConversationPanel:
         self._status = None
         self.new.configure(text="＋ " + hud_text("act_new", h._ui_lang))
         self.fold.configure(text=hud_text("fold_chat", h._ui_lang))
+        self.add_input.configure(text="＋ Add · Alt ↵" if h._ui_lang == "en" else "＋ 补充 · Alt ↵")
         self.stop.configure(text="■  Stop" if h._ui_lang == "en" else "■  停止等待")
         self._title()
         self.switch.configure(text=("● " if self.unread else "") + hud_text("conversation", h._ui_lang))
@@ -154,13 +159,24 @@ class ConversationPanel:
                            outline=t["mid"], tags="cap")
         self.reopen.tag_lower("cap")
         self.label.configure(bg=bg, fg=t["FG"])
-        for button in (self.switch, self.fold, self.new, self.stop):
+        for button in (self.switch, self.fold, self.new, self.stop, self.add_input):
             base = t["pill_active"] if button is self.switch else bg
             ink = t["primary"] if button is not self.fold else t["FG_SOFT"]
             button.configure(bg=base, fg=ink, activebackground=t["pill_active"], activeforeground=t["bright"])
             _bind_hover(button, base, t["pill_active"], ink, t["bright"])
         self.box = None
         self.layout()
+
+    def _arm_input(self, _event):
+        self._pressed_input = self._input_target
+
+    def _release_input(self, _event):
+        self.add_input.after_idle(lambda: setattr(self, "_pressed_input", None))
+
+    def _add_input(self):
+        target = self._pressed_input or self._input_target
+        if target:
+            self.hud._submit_from_input(supplement=target)
 
     def _arm_stop(self, _event):
         # A quick completion between press and release must never stop the next turn.
@@ -186,7 +202,9 @@ class ConversationPanel:
         phase = stream.phase if stream else ""
         target = stream if stream and stream.cancellable else None
         width = self.box[2] - 42 if self.box else 0
-        status = bool(stream), bool(stream and stream.preview), elapsed, phase, pending, target, width
+        updates = getattr(stream, "updates", None)
+        adding = stream if updates and updates.accepting else None
+        status = bool(stream), bool(stream and stream.preview), elapsed, phase, pending, target, width, adding
         if self._status == status:
             return
         self._status = status
@@ -196,6 +214,13 @@ class ConversationPanel:
         # Keep buttons stationary as the reply starts and ends. On narrow docks
         # New topic is also available from the main toolbar and Ctrl+N.
         available = width - self.fold.winfo_reqwidth() - self.stop.winfo_reqwidth() - 37
+        self._input_target = adding
+        if adding:
+            available -= self.add_input.winfo_reqwidth() + 8
+            if not self.add_input.winfo_manager():
+                self.add_input.pack(side="right", before=self.label, padx=4)
+        else:
+            self.add_input.pack_forget()
         new_width = self.new.winfo_reqwidth() + 16
         if available < new_width + 164:
             self.new.pack_forget()
@@ -368,7 +393,7 @@ class ConversationPanel:
         if opened:
             self.activity()
         # Do not tab into clipped buttons or a text selection behind the folded surface.
-        for widget in (self.fold, self.new, self.stop):
+        for widget in (self.fold, self.new, self.stop, self.add_input):
             widget.configure(takefocus=opened)
         for widget in self.hud._bubble_widgets:
             widget.configure(takefocus=opened)

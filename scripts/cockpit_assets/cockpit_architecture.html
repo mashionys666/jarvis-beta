@@ -45,36 +45,20 @@
           <section class="bp-view" id="bpPanelMemory" role="tabpanel" aria-labelledby="bpTabMemory" tabindex="0" hidden></section>
           <section class="bp-paths" id="bpPanelPaths" role="tabpanel" aria-labelledby="bpTabPaths" tabindex="0" hidden></section>
           <section class="bp-topology" id="bpPanelTopology" role="tabpanel" aria-labelledby="bpTabTopology" tabindex="0" hidden>
-            <div id="bpTree" hidden></div>
             <div class="bp-topology-toolbar" id="bpTechTools">
-              <button type="button" id="bpBackTree" class="arch-btn" data-bp-action="tree" hidden></button>
-              <span class="arch-stats mono" id="archStats"></span>
-              <button type="button" class="arch-btn" data-ui="arch.expand_all" onclick="archExpandAll()">展开全部</button>
-              <button type="button" class="arch-btn" data-ui="arch.collapse_all" onclick="archCollapseAll()">收起全部</button>
-              <button type="button" class="arch-btn" data-ui="arch.fit_view" onclick="archFitView()">适应窗口</button>
+              <div class="dm-tabs">
+                <button type="button" id="bpTechLink" data-bp-action="technical"></button>
+                <button type="button" id="bpBackTree" data-bp-action="tree"></button>
+              </div>
+              <button type="button" id="bpShutdown" role="switch" aria-checked="false" data-bp-action="shutdown"></button>
+              <button type="button" id="bpMotion" data-bp-action="motion"></button>
+              <button type="button" id="bpImmersive" data-bp-action="immerse"></button>
             </div>
-            <div class="arch-viewport" id="archViewport">
-              <svg id="archSvg" xmlns="http://www.w3.org/2000/svg" tabindex="0">
-                <defs>
-                  <marker id="archArrowSolid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-                    <path d="M0,0 L10,5 L0,10 z" fill="var(--pri)"/>
-                  </marker>
-                  <marker id="archArrowDashed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-                    <path d="M0,0 L10,5 L0,10 z" fill="var(--warn)"/>
-                  </marker>
-                  <filter id="archGlow" x="-30%" y="-30%" width="160%" height="160%">
-                    <feGaussianBlur stdDeviation="2.4" result="b"/>
-                    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-                  </filter>
-                </defs>
-                <g id="archScene" transform="translate(20,20) scale(0.6)">
-                  <g id="archLayersGroup"></g>
-                  <g id="archEdgesGroup"></g>
-                  <g id="archCardsGroup"></g>
-                </g>
-              </svg>
+            <div id="bpTree" hidden></div>
+            <div id="archViewport" hidden>
+              <div id="dmPlot"></div>
+              <aside id="archInspectorBar" aria-live="polite" aria-atomic="true"></aside>
             </div>
-            <div class="arch-inspector" id="archInspectorBar"></div>
           </section>
         </div>
         <aside class="bp-drawer" id="bpDrawer" aria-labelledby="bpDrawerTitle" hidden>

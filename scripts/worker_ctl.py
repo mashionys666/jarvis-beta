@@ -40,7 +40,6 @@ from worker.config import CTL_HOST, CTL_PORT, get_worker_home  # noqa: E402
 from worker.dlp import build_dlp_hash_payload_from_env_file, save_dlp_hash_payload  # noqa: E402
 
 BUTLER_ENV_FILE = ROOT_DIR / ".env"
-SYS_PYTHONW = Path(find_pythonw_gui())
 DAEMON_SCRIPT = ROOT_DIR / "worker" / "daemon.py"
 CREATE_NO_WINDOW = 0x08000000
 
@@ -266,13 +265,16 @@ def start_worker_daemon(
     if cur.get("ok") and cur.get("state") == "paused":
         return call_worker_ctl("resume", {}, host=host, port=eff_port, token=token, timeout_sec=5.0)
 
-    pyw = SYS_PYTHONW if SYS_PYTHONW.is_file() else Path(sys.executable)
     port_arg = f" --port {eff_port}" if eff_port != CTL_PORT else ""
-    cmd_line = f'"{pyw}" "{DAEMON_SCRIPT}"{port_arg}'.replace("'", "''")
+    cmd_line = f'"{find_pythonw_gui()}" "{DAEMON_SCRIPT}"{port_arg}'.replace("'", "''")
     cwd_str = str(ROOT_DIR).replace("'", "''")
+    # WMI does not inherit PowerShell's startup flags and rejects CREATE_NO_WINDOW
+    # on some hosts. Keep the GUI interpreter and explicitly hide the WMI launch.
     ps_cmd = (
+        "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
+        "-Property @{ShowWindow=[uint16]0} -ErrorAction Stop; "
         "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-        f"-Arguments @{{ CommandLine = '{cmd_line}'; CurrentDirectory = '{cwd_str}' }}; "
+        f"-Arguments @{{ CommandLine = '{cmd_line}'; CurrentDirectory = '{cwd_str}'; ProcessStartupInformation = $si }}; "
         "if ($null -eq $r -or $r.ReturnValue -ne 0) { exit 1 }"
     )
     proc = jarvis_proc.run(

@@ -44,7 +44,7 @@ const pathView = (() => {
   const firstSkill = turn => turn.steps.find(s => s.tool) ||
     turn.steps.find(s => !['queue','prepare','route','context','reply','check'].includes(s.phase));
   const valid = () => !document.hidden && blueprintDeveloper() && archMaskEl?.classList.contains('open') &&
-    (blueprintState.tab === 'paths' || (blueprintState.tab === 'topology' && !bpTechnical));
+    (blueprintState.tab === 'paths' || (blueprintState.tab === 'topology' && !bpDeployment));
   function highlight(turn) {
     const nodes = bpElement('bpTree')?.querySelectorAll('[data-tool]') || [];
     const last = turn?.steps.at(-1);

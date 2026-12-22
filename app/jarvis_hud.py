@@ -24,6 +24,7 @@ from app.hud_tray_log import ensure_console_streams, tray_logger  # noqa: E402
 ensure_console_streams()
 
 from app.backends import IMAGE_EXTS, SessionOrchestrator  # noqa: E402
+from app.composer_actions import COMPOSER_ACTIONS  # noqa: E402
 from app.config import (  # noqa: E402
     ATTACH_DIR, IPC_HOST as IPC_HOST, IPC_PORT as IPC_PORT, VALID_MODES, HudSettings,
 )
@@ -202,11 +203,14 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self.voice = VoiceController()
 
         self.root = tk.Tk()
+        # Tk can map the root during a child's update_idletasks (even on --hidden).
+        # Don't expose an unfinished panel while the orb and services initialize.
+        self.root.withdraw()
         self._load_peer_profile()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-transparentcolor", CHROMA_KEY)
-        self.root.attributes("-alpha", 0.96)
+        self.root.attributes("-alpha", 0.0)
         self.root.configure(bg=CHROMA_KEY)
         self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
 
@@ -233,10 +237,12 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             for _mode in ("idle", "busy", "voice"):
                 self._orb_glow_photos[_mode] = _build_orb_glow_photo(self._orb_size, _mode, self.THEME, master=self.root)
 
+        self._pending_full_activation = None
         self._orb_mode = HudOrbMode(self)
         self._toggle_anim = HudAnimation(self.root)
         self._toggle_hover_amount = 0.0
         self._build_ui()
+        self.orb_canvas.bind("<Map>", self._on_orb_anchor_mapped, add="+")
         self._apply_theme_widgets()
         self._drop_target = Win32DropTarget(self.root, self._on_file_drop)
         self.root.update_idletasks()
@@ -331,12 +337,10 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         maybe_trigger_background_radar_check()
 
         if self._orb_mode.pinned:
-            self.root.attributes("-alpha", 0.0)
             self.root.after(0, self._restore_pinned_orb, start_hidden)
             if not start_hidden and self._brain_lit:
                 self.orchestrator.prewarm_desktop()
         elif start_hidden:
-            self.root.withdraw()
             self._set_taskbar_minimized(True, hide=True)
             self.root.after(220, _trim_working_set)
         else:
@@ -462,8 +466,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self._orb_mode.refresh_controls()
         for attr, key in (
             ("btn_send", "send"),
-            ("btn_snap", "snip_label"),
-            ("btn_attach", "file_label"),
+            *((f"btn_{action.control}", action.label) for action in COMPOSER_ACTIONS),
             ("btn_new", "act_new"),
             ("btn_deck", "act_deck"),
             ("btn_bb", "act_bb"),
@@ -484,8 +487,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             ("_tip_quit", "tip_quit"),
             ("_tip_send", "tip_send"),
             ("_tip_toggle", "tip_toggle"),
-            ("_tip_snap", "tip_snapshot"),
-            ("_tip_attach", "tip_attachments"),
+            *((f"_tip_{action.control}", action.tooltip) for action in COMPOSER_ACTIONS),
         ):
             tip = getattr(self, attr, None)
             if tip is not None:
@@ -571,7 +573,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 raise RuntimeError("Cannot attach taskbar window procedure")
             self._attach_hud_syscmd(self._get_hwnd())
             _USER32.ShowWindow(self._taskbar_hwnd, 0)
-            _USER32.ShowWindow(self._taskbar_hwnd, SW_SHOWNOACTIVATE)
+            if self._visible and not self._orb_mode.pinned:
+                _USER32.ShowWindow(self._taskbar_hwnd, SW_SHOWNOACTIVATE)
         except Exception:
             if self._syscmd_hook is not None:
                 self._syscmd_hook.detach()
@@ -1060,7 +1063,9 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._last_shown_mono = time.monotonic()
         self._mark_interact()
         self._cancel_withdraw()
-        self.root.attributes("-alpha", alpha)
+        # Map a withdrawn panel transparently and reveal only after layout.
+        first_frame = self.root.state() == "withdrawn"
+        self.root.attributes("-alpha", 0.0 if first_frame else alpha)
         try:
             if _USER32.GetForegroundWindow() != self._taskbar_hwnd:
                 self._prior_window_ctx = capture_foreground_context(exclude_hwnd=self._get_hwnd())
@@ -1073,7 +1078,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._floating_position is not None:
             x, y = self._floating_position
             self.root.geometry(f"+{x}+{y}")
-        if activate:
+        if activate or first_frame:
             self.root.deiconify()
         else:
             _USER32.ShowWindow(self._get_hwnd(), SW_SHOWNOACTIVATE)
@@ -1087,7 +1092,26 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         if self._bubbles and not self._conversation.dismissed:
             self._conversation.incoming("restore", animate=activate)
 
+    def _on_orb_anchor_mapped(self, _event) -> None:
+        if self._pending_full_activation is not None:
+            self.root.after_idle(self._reveal_mapped_window)
+
+    def _reveal_mapped_window(self) -> None:
+        activate, self._pending_full_activation = self._pending_full_activation, None
+        if activate is not None and self._visible and not (
+            self._quitting or self._minimizing or self._orb_mode.compact or self._orb_mode.suspended
+        ):
+            self._finish_full_window(activate=activate)
+
     def _finish_full_window(self, *, activate: bool) -> None:
+        # A withdrawn Tk child reports screen origin (0, 0) before its first Map.
+        # Wait for the real anchor instead of guessing a delay or pumping Tk recursively.
+        if self._orb_overlay is not None and not self.orb_canvas.winfo_ismapped():
+            self._orb_overlay.prepare_buffers()
+            self._pending_full_activation = activate
+            return
+        self._pending_full_activation = None
+        self.root.attributes("-alpha", FULL_ALPHA)
         if self._orb_overlay is not None:
             ox = self.orb_canvas.winfo_rootx()
             oy = self.orb_canvas.winfo_rooty()
@@ -1098,6 +1122,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._start_anim()
 
     def hide_window(self) -> None:
+        self._pending_full_activation = None
         self._last_hidden_mono = time.monotonic()
         self._visible = False
         self._drag_origin = None
@@ -1125,7 +1150,11 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._stop_anim()
         if self._orb_overlay is not None:
             self._orb_overlay.hide_and_release()
-        self._orb_mode.fade_out(self._finish_withdraw)
+        if self._pending_full_activation is not None:
+            self._pending_full_activation = None
+            self._finish_withdraw()
+        else:
+            self._orb_mode.fade_out(self._finish_withdraw)
 
     def _finish_withdraw(self) -> None:
         if not self._minimizing:
@@ -1154,15 +1183,19 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         else:
             self.show_window()
 
-    def _submit_from_input(self) -> None:
+    def _submit_from_input(self, *, supplement=None) -> None:
         self._mark_interact()
         if self._voice_ui.preview.active:
             return
         prompt = "" if self._placeholder_active else self.input_text.get("1.0", "end-1c").strip()
         attachments = list(self._attachments)
         if not prompt and not attachments:
+            if supplement is not None:
+                self.input_text.focus_set()
             return
         draft = hud_composer.Draft.capture(self, prompt, attachments)
+        if supplement is not None and not hud_composer.offer_input(self, supplement, draft):
+            return
         if not self._placeholder_active:
             self.input_text.delete("1.0", "end")
             self.input_text.edit_reset()
@@ -1170,7 +1203,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._attachments.clear()
         self._render_attachments()
         self._sync_input_height()
-        self._submit_text(prompt, attachments, project_dirs=project_dirs, draft=draft)
+        if supplement is None:
+            self._submit_text(prompt, attachments, project_dirs=project_dirs, draft=draft)
 
     def _submit_text(self, prompt: str, attachments: list[Path], *, project_dirs: tuple[Path, ...] = (),
                      draft: hud_composer.Draft | None = None) -> None:
@@ -1225,7 +1259,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         stream.handle = submit_tracked(self.orchestrator, stream.feedback,
             full_prompt,
             on_stopped=lambda: self._post_ui(finish, None, False, True),
-            on_partial=stream.publish,
+            on_partial=stream.publish, updates=stream.updates,
             on_done=lambda txt: self._post_ui(finish, txt),
             on_error=lambda err: self._post_ui(finish, err, True),
             attachments=attachments,

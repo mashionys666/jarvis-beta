@@ -84,9 +84,8 @@ class TurnFeedback:
         """A started turn alone tells us nothing about the work being done."""
         with self._lock:
             phase = self._current(self._clock())
-            return phase is not Phase.COMPOSE and (
-                self._returned > 0 or phase in (Phase.ATTACHMENT, Phase.SEARCH, Phase.COMMAND, Phase.TOOL)
-            )
+            # Past receipts are not evidence that an operation is still running.
+            return phase in (Phase.ATTACHMENT, Phase.SEARCH, Phase.COMMAND, Phase.TOOL)
 
     def _summary(self, phase, english):
         parts = []
@@ -99,12 +98,7 @@ class TurnFeedback:
 
     def mobile(self, *, english=False):
         with self._lock:
-            now = self._clock()
-            phase = self._current(now)
-            if not self._returned:
-                return phase.text(english)
-            status = self._summary(phase, english)
-            return f"{status} ({int(now-self._start)}s)" if english else f"{status}（{int(now-self._start)} 秒）"
+            return self._current(self._clock()).text(english)
 
     def desktop(self, *, english=False):
         with self._lock:

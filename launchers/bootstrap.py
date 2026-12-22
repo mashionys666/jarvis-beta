@@ -147,9 +147,7 @@ def _launch(python: Path, mode: str, *, first_run: bool = False) -> None:
     commands = _COMMANDS["all" if first_run and mode in {"all", "hud", "wake", "cockpit"} else mode]
     for args in commands:
         if mode in {"sentinel", "worker", "upgrade"}:
-            from core.paths import find_pythonw
-
-            jarvis_proc.popen([find_pythonw(), str(ROOT_DIR / JARVIS_CTL), *args], cwd=ROOT_DIR,
+            jarvis_proc.popen([str(python), str(ROOT_DIR / JARVIS_CTL), *args], cwd=ROOT_DIR,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             _checked(python, str(ROOT_DIR / JARVIS_CTL), *args, timeout=30)

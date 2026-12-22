@@ -21,7 +21,10 @@ from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_sess
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.isolation_guard import WinJobProcessGuard
 
-AgySessionKey = tuple[str, tuple[str, ...], str, str] | tuple[str, tuple[str, ...], str, str, str]
+# model, directories, cwd, skill/persona revision, optional topic and effort.
+# A different effort selects a different session without invalidating other models.
+AgySessionKey = (tuple[str, tuple[str, ...], str, str] | tuple[str, tuple[str, ...], str, str, str]
+                 | tuple[str, tuple[str, ...], str, str, str, str])
 PayloadBuilder = Callable[[str | None, Mapping[str, str]], tuple[str, Mapping[str, str]]]
 _LIVE_IDS: set[str] = set()
 _PARKED_IDS: set[str] = set()
@@ -70,6 +73,8 @@ class AgyWarmSession:
         self.idle_timer: asyncio.TimerHandle | None = None
         self._discard = discard
         self._proc: asyncio.subprocess.Process | None = None
+        self._acp = None
+        self.prefer_interactive = False
         self._job: WinJobProcessGuard | None = None
         self._assigned = False
         self._closed = False
@@ -249,15 +254,32 @@ class AgyWarmSession:
 
     async def _start(self, exe: str, env: dict[str, str], *, enforce_guards: bool, idle_timeout: float,
                      resume_conversation_id: str | None = None) -> None:
+        from app.turn_updates import CURRENT
+        updates = CURRENT.get()
+        if enforce_guards and (self.prefer_interactive or (updates and updates.accepting)):
+            try:
+                await self._launch(exe, env, enforce_guards, idle_timeout, resume_conversation_id, live=True)
+                return
+            except (ValueError, KeyError, TypeError, AttributeError, EOFError, OSError, TimeoutError, _TransportError):
+                # No user prompt has crossed the process boundary. Older versions,
+                # missing session options or auth mismatches retain the print transport.
+                if self._acp and self._acp.session and not resume_conversation_id:
+                    retire_jarvis_agy_session(self._acp.session)
+                await self.aclose(grace_seconds=0.4, retire=False)
+                self._proc = self._acp = self.stderr_task = self.exit_task = None
+                self._closed = self._auth_seen = self._quota_exhausted = self._invalid_model = False
+        await self._launch(exe, env, enforce_guards, idle_timeout, resume_conversation_id, live=False)
+
+    async def _launch(self, exe, env, enforce_guards, idle_timeout, resume_conversation_id, *, live):
         model, extra_dirs, cwd, *_ = self.key
-        cmd = [
+        cmd = [exe, "acp", "--stdio", "--disable-telemetry"] if live else [
             exe, "--input-format", "stream-json", "--output-format", "stream-json",
             "--dangerously-skip-permissions", "--disable-slash-commands", "--print-timeout", "0",
             "--model", model,
         ]
         for directory in extra_dirs:
             cmd.extend(["--add-dir", directory])
-        if resume_conversation_id:
+        if resume_conversation_id and not live:
             cmd.extend(["--conversation", resume_conversation_id])
 
         self._enforce_guards = enforce_guards
@@ -287,6 +309,17 @@ class AgyWarmSession:
         if enforce_guards and sys.platform == "win32" and not self._assigned:
             raise _TransportError("无法将 Antigravity 流式会话绑定到 Windows Job Object。")
         assert proc.stderr is not None
+        if live:
+            from app.agy_live import Session
+            self.stderr_task = asyncio.create_task(self._drain_stdout(proc.stderr))
+            self._acp = Session(proc)
+            effort = self.key[5] if len(self.key) == 6 else ""
+            handshake = self._acp.setup(cwd, model, resume_conversation_id, requested_effort=effort)
+            conv_id = await asyncio.wait_for(handshake, min(8, idle_timeout))
+            self.exit_task = asyncio.create_task(self._watch_exit(proc))
+            self._register_session(conv_id, t_spawn_start, t_spawn_end)
+            return
+        self._acp = None
         self.stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
         self.exit_task = asyncio.create_task(self._watch_exit(proc))
         while True:
@@ -296,13 +329,7 @@ class AgyWarmSession:
                 if isinstance(conv_id, str) and conv_id.strip():
                     if resume_conversation_id and conv_id != resume_conversation_id:
                         raise _TransportError("Antigravity 未恢复已停放的会话。")
-                    t_init_end = time.monotonic()
-                    self._last_spawn_s = max(0.0, t_spawn_end - t_spawn_start)
-                    self._last_init_s = max(0.0, t_init_end - t_spawn_end)
-                    self.conversation_id = conv_id
-                    with _LIVE_IDS_LOCK:
-                        _LIVE_IDS.add(conv_id.lower())
-                    register_jarvis_agy_session(conv_id, active=True)
+                    self._register_session(conv_id, t_spawn_start, t_spawn_end)
                     return
                 raise _TransportError("Antigravity 初始化帧缺少会话 ID。")
             if kind == "result":
@@ -310,10 +337,27 @@ class AgyWarmSession:
                 await self._observe_result_error(frame)
                 raise _TransportError("Antigravity 尚未完成流式会话初始化。")
 
+    def _register_session(self, conv_id, t_spawn_start, t_spawn_end):
+        self._last_spawn_s = max(0.0, t_spawn_end - t_spawn_start)
+        self._last_init_s = max(0.0, time.monotonic() - t_spawn_end)
+        self.conversation_id = conv_id
+        with _LIVE_IDS_LOCK:
+            _LIVE_IDS.add(conv_id.lower())
+        register_jarvis_agy_session(conv_id, active=True)
+
     async def _send(
         self, payload: str, idle_timeout: float, on_progress: Callable[[str], None] | None = None,
     ) -> str:
         assert self._proc is not None and self._proc.stdin is not None
+        if self._acp is not None:
+            from app.desktop_actions import NoAnswer
+            try:
+                answer = await self._acp.prompt(payload, idle_timeout)
+            except (OSError, TimeoutError, EOFError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise NoAnswer from exc
+            self._routing_only = self._acp.routing_only
+            self._last_send_timing = self._acp.timing
+            return answer
         chunk = json.dumps(
             {"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": payload}]}},
             ensure_ascii=False,
@@ -569,7 +613,7 @@ class AgyWarmPool:
             prime.session.close(retire=not prime.resume_id)
 
     async def prewarm(self, key: AgySessionKey, *, exe: str, env: dict[str, str],
-                      enforce_guards: bool, lifetime: float = 90.0,
+                      enforce_guards: bool, lifetime: float = 90.0, interactive: bool = False,
                       resume_conversation_id: str | None = None) -> None:
         """Prepare only init. A matching first turn can take ownership even mid-handshake."""
         if self._prime or self._lock.locked() or self._sessions:
@@ -578,6 +622,7 @@ class AgyWarmPool:
             return
         self._generation += 1
         session = AgyWarmSession(key, self._generation, self._discard)
+        session.prefer_interactive = interactive
         released = asyncio.Event()
 
         async def initialize() -> bool:
@@ -641,7 +686,7 @@ class AgyWarmPool:
 
     @staticmethod
     def _topic_key(key: AgySessionKey, topic_key: str) -> AgySessionKey:
-        return (*key[:4], topic_key) if topic_key != "default" else key
+        return (*key[:4], topic_key, *key[5:]) if topic_key != "default" else key
 
     def conversation_id(self, key: AgySessionKey, *, topic_key: str = "default") -> str | None:
         session = self._sessions.get(self._topic_key(key, topic_key))

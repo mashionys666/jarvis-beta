@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import tkinter as tk
 
+from app.composer_actions import COMPOSER_ACTIONS
+
 
 def _symbol(master, name, color, size):
     from PIL import Image, ImageDraw, ImageTk
@@ -38,9 +40,9 @@ def style_tools(hud):
     theme = hud.THEME
     wide = hud._dock_width >= 500
     size = max(16, min(23, round(hud.root.winfo_fpixels("1i") * .16)))
-    for button, name in ((hud.btn_snap, "snip"), (hud.btn_attach, "file"), (hud.btn_voice, "voice"),
-                         (hud._conversation.fold, "fold")):
-        show = wide or name == "fold"
+    inputs = [(getattr(hud, f"btn_{action.control}"), action.icon) for action in COMPOSER_ACTIONS]
+    for button, name in (*inputs, (hud.btn_voice, "voice"), (hud._conversation.fold, "fold")):
+        show = bool(name) and (wide or name == "fold")
         icon = _symbol(button, name, theme["primary"], size) if show else ""
         button.configure(image=icon, compound="left", padx=7 if show else 4)
         button._tool_icon = icon

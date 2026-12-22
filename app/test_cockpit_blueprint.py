@@ -100,6 +100,76 @@ class BlueprintFixture(_OfflineBase):
 
 
 class TestArchitectureProjection(BlueprintFixture):
+    def test_deployment_reuses_local_snapshot_and_separates_last_probe_from_configuration(self):
+        skills = list_skills_safe("en", **self.options)
+        for row in skills:
+            if row["id"] == "cloud.relay":
+                row.update(state="LIT", last_probe={"ok": True, "detail": "never-export-me"})
+            if row["id"] == "mail.sentinel":
+                row.update(state="LIT", last_probe=None)
+            if row["id"] == "feishu.hub":
+                row.update(state="DEGRADED", last_probe={"ok": False})
+        options = dict(self.options, developer_mode=True, skills=skills,
+                       local_listeners={"desktop": True, "mobile": False, "worker": False})
+        with mock.patch("core.arch_blueprint._check_listener", side_effect=AssertionError("extra probe")):
+            for live in (False, True):
+                graph = build_architecture_graph("en", live_server=live, **options)
+                snapshot = graph["blueprint"]["tree"]["deployment"]
+                self.assertIs(snapshot["desktop"], True if live else None)
+                self.assertIs(snapshot["mobile"], False if live else None)
+                self.assertEqual(snapshot["services"]["cloud.relay"], "verified")
+                self.assertEqual(snapshot["services"]["mail.sentinel"], "configured")
+                self.assertEqual(snapshot["services"]["feishu.hub"], "degraded")
+                self.assertNotIn("never-export-me", as_json(snapshot))
+
+    def test_additions_and_rewiring_flow_from_executable_catalogs(self):
+        from dataclasses import replace
+        from app import composer_actions, tools
+        from core import skill_nodes, tool_catalog
+
+        # No page fixtures or blueprint changes. Extend only the input, tool and service registries.
+        service = replace(skill_nodes.SKILL_NODES[0], id="lab.example", area="entry",
+                          title=("样例服务", "Example service"), depends_on=("cloud.relay",),
+                          exposed_tools=("lab_echo",))
+        control = replace(composer_actions.COMPOSER_ACTIONS[0], control="example", name=("样例输入", "Example input"),
+                          actions={"shape": ("图形", "Shape", "S")})
+        spec = replace(tools.TOOL_SPECS["notify_wechat"], label=("回声", "Echo"))
+        registry = (*skill_nodes.SKILL_NODES, service)
+
+        def project():
+            return build_architecture_graph("en", developer_mode=True, **self.options)["blueprint"]["tree"]
+
+        with (
+            mock.patch.object(skill_nodes, "SKILL_NODES", registry),
+            mock.patch.object(composer_actions, "COMPOSER_ACTIONS", (*composer_actions.COMPOSER_ACTIONS, control)),
+            mock.patch.object(tool_catalog, "CATALOG", {
+                **tool_catalog.CATALOG, "lab_echo": tool_catalog.Binding("lab", "service"),
+            }),
+            mock.patch.dict(tools.TOOL_SPECS, lab_echo=spec),
+        ):
+            tree = project()
+            self.assertEqual(tree["groups"]["lab"][0]["label"], "Echo")
+            self.assertEqual(tree["controls"][-1]["actions"][0]["label"], "Shape")
+            self.assertEqual(tree["services"][-1]["depends_on"], ["cloud.relay"])
+            self.assertEqual(tree["services"][-1]["exposed_tools"], ["lab_echo"])
+            self.assertEqual(tree["services"][-1]["area"], "entry")
+            self.assertNotIn("trigger_snip", as_json(tree))
+            with mock.patch.object(skill_nodes, "SKILL_NODES", (*registry[:-1],
+                                   replace(service, depends_on=("core.brain",), area="brain"))):
+                moved = project()["services"][-1]
+                self.assertEqual((moved["area"], moved["depends_on"]), ("brain", ["core.brain"]))
+        restored = project()
+        self.assertNotIn("lab_echo", as_json(restored))
+        self.assertNotIn("Example input", as_json(restored))
+
+    def test_inventory_does_not_disappear_or_claim_permission_when_policy_is_unavailable(self):
+        from app.tools import TOOL_SPECS
+        with mock.patch("core.arch_blueprint._tool_states", side_effect=OSError("offline")):
+            view = build_architecture_graph("en", developer_mode=True, **self.options)["blueprint"]["tree"]
+        entries = [entry for branch in view["groups"].values() for entry in branch]
+        self.assertCountEqual([item["id"] for item in entries], list(TOOL_SPECS))
+        self.assertTrue(all(item["state"] == "unknown" for item in entries))
+
     def test_business_tree_is_derived_from_the_same_local_tool_policy(self):
         from app.tools import TOOL_SPECS
         from core.tool_catalog import CATALOG
@@ -438,6 +508,85 @@ const ready = () => call('blueprintWrites');
   ctx.fetch = oldFetch;
   delete ctx.AbortController;
   call("showBlueprintTab('topology')");
+  assert.equal(store.archViewport.hidden, false);
+  assert.equal(store.bpTree.hidden, true);
+  assert.match(store.dmPlot.innerHTML, /Jarvis Core/);
+  assert.doesNotMatch(store.dmPlot.innerHTML, /[.]py|arch-card/);
+  const beforeSimulation = call('JSON.stringify(bpData())');
+  const initialMarkup = store.dmPlot.innerHTML;
+  assert.equal((initialMarkup.match(/<canvas /g)||[]).length,1);
+  assert.match(initialMarkup, /<svg class="dm-links"/);
+  // This VM has no browser layout. Exercise the production geometry instead
+  // of counting hidden button labels as visible branches.
+  call(`const originalRefresh=neuralScene.refresh;
+        let geometry;
+        neuralScene.refresh=(state,...rest)=>{
+          if(state)geometry=neuralScene.layout(state.index,state.open,false);
+          return originalRefresh(state,...rest);
+        };
+        deploymentMap.render();`);
+  const visible=key=>call(`geometry.has(${JSON.stringify(key)})`);
+  const point=key=>call(`JSON.stringify(geometry.get(${JSON.stringify(key)}))`);
+  assert.ok(visible('@core') && visible('@skills') && !visible('input-snap'));
+  const memoryPosition=point('@memory');
+  click('node', '@entry');
+  assert.ok(visible('input-snap') && !visible('input-snap-attach'));
+  click('node', 'input-snap');
+  assert.ok(visible('input-snap-attach') && visible('input-snap') && visible('@entry') && visible('@core'));
+  assert.equal(point('@memory'),memoryPosition);
+  assert.equal(initialMarkup,store.dmPlot.innerHTML);
+  click('node','@skills');
+  assert.ok(visible('input-snap-attach') && visible('domain-channels_push'));
+  click('node','@skills');
+  assert.ok(visible('input-snap-attach') && !visible('domain-channels_push'));
+  click('node','input-snap');
+  assert.ok(visible('input-snap') && !visible('input-snap-attach'));
+  click('node','input-snap');
+  click('node','input-snap-attach');
+  assert.match(store.archInspectorBar.innerHTML, /without sending/);
+  click('node','@cloud');
+  assert.match(store.archInspectorBar.innerHTML, /Accepted reminders/);
+  click('shutdown', '');
+  assert.match(store.archInspectorBar.innerHTML, /Requires cloud grant/);
+  assert.equal(call('JSON.stringify(bpData())'), beforeSimulation);
+  click('shutdown', '');
+  click('node','home');
+  click('node','@skills');
+  click('node','tool-notify_wechat');
+  assert.match(store.archInspectorBar.innerHTML, /svc-wechat.duplex/);
+  click('node','svc-wechat.duplex');
+  assert.match(store.archInspectorBar.innerHTML, /svc-cloud.relay/);
+  assert.match(store.archInspectorBar.innerHTML, /tool-notify_wechat/);
+  // A new service and tool, a changed dependency and a native action all arrive in the next snapshot.
+  call(`bpData().tree.services.push({id:'new.fixture',area:'entry',label:'New fixture',description:'Test capability',depends_on:['cloud.relay'],exposed_tools:['new_tool']});
+        bpData().tree.groups.future=[{id:'new_tool',label:'New tool',purpose:'Test operation',actions:2,state:'restricted'}];
+        bpData().tree.controls.find(c=>c.id==='snap').actions.push({id:'shape',label:'New shape',shortcut:'S',hint:'New overlay'});
+        bpData().parts.push({id:'newPart',area:'Observatory',title:'New part',description:'Changed component',depends_on:['worker']});
+        renderBlueprint()`);
+  click('node','@entry');
+  assert.ok(visible('svc-new.fixture'));
+  assert.match(store.dmPlot.innerHTML, /New fixture/);
+  click('node','svc-new.fixture');
+  assert.match(store.archInspectorBar.innerHTML, /svc-cloud.relay/);
+  click('node','tool-new_tool');
+  assert.match(store.archInspectorBar.innerHTML, /Restricted/);
+  assert.match(store.archInspectorBar.innerHTML, /New fixture/);
+  click('node','input-snap-shape');
+  assert.ok(visible('input-snap-shape'));
+  assert.match(store.dmPlot.innerHTML, /New shape/);
+  click('node','home');
+  assert.match(store.dmPlot.innerHTML,/Observatory/);
+  click('node','@Observatory');
+  assert.match(store.dmPlot.innerHTML,/New part/);
+  click('node','newPart');
+  assert.match(store.archInspectorBar.innerHTML, /data-bp-id="worker"/);
+  call(`bpData().parts.at(-1).depends_on=['planner']; renderBlueprint()`);
+  assert.doesNotMatch(store.archInspectorBar.innerHTML, /data-bp-id="worker"/);
+  assert.match(store.archInspectorBar.innerHTML, /data-bp-id="planner"/);
+  call(`bpData().parts.pop();bpData().tree.services.pop();delete bpData().tree.groups.future;
+        bpData().tree.controls.find(c=>c.id==='snap').actions.pop();renderBlueprint()`);
+  assert.equal(call('JSON.stringify(bpData())'), beforeSimulation);
+  click('tree', '');
   assert.match(store.bpTree.innerHTML, /Business map/);
   assert.equal(store.archViewport.hidden, true);
   click('skill', 'bpSkill0');
@@ -451,18 +600,19 @@ const ready = () => call('blueprintWrites');
   assert.match(store.bpDrawerContent.innerHTML, /Current \d+ lines · Limit 1650 lines/);
   call("inspectBlueprintItem('memory', 'l1')");
   assert.match(store.bpDrawerContent.innerHTML, /dashboard\/TODAY\.md/);
-  const ref = call("bpData().memory.layers.find(layer => layer.id === 'l1').arch_card_ref");
-  click('topology', ref);
+  assert.match(store.bpDrawerContent.innerHTML, /data-bp-action="topology" data-bp-id="l1"/);
+  click('topology', 'l1');
   assert.equal(call('blueprintState.tab'), 'topology');
-  assert.equal(call('archFocusedCard'), ref);
-  assert.equal(call(`archExpandedCards.has(${JSON.stringify(ref)})`), true);
-  assert.match(store.archCardsGroup.innerHTML, /arch-card-target/);
+  assert.match(store.archInspectorBar.innerHTML, /Memory/);
+  assert.match(store.dmPlot.innerHTML, /data-bp-id="l1"/);
 
   graph = fixtures.public;
   call("applyTheme('standard')");
   assert.equal(store.bpTabTopology.hidden, true);
   assert.equal(store.bpDevBadge.hidden, true);
   assert.equal(store.bpTree.innerHTML, '');
+  assert.equal(store.dmPlot.innerHTML, '');
+  assert.equal(store.archInspectorBar.innerHTML, '');
   assert.equal(store.bpPanelPaths.innerHTML, '');
   assert.doesNotMatch(store.bpDrawerContent.textContent, /isolation_guard/);
   await call('reloadArchGraph()');
@@ -510,6 +660,8 @@ class TestBlueprintFrontend(BlueprintFixture):
             "core/arch_blueprint.py", "core/arch_graph.py", "scripts/build_cockpit.py", "scripts/cockpit_inbox_api.py",
             "locales/en/ui.toml", "locales/zh-CN/ui.toml",
             "scripts/cockpit_assets/cockpit_blueprint.css", "scripts/cockpit_assets/cockpit_blueprint.js",
+            "scripts/cockpit_assets/cockpit_neural.js",
+            "scripts/cockpit_assets/cockpit_deployment.js", "scripts/cockpit_assets/cockpit_deployment.css",
             "scripts/cockpit_assets/cockpit_architecture.html", "scripts/cockpit_assets/cockpit_architecture.css",
             "scripts/cockpit_assets/cockpit_architecture.js", "scripts/cockpit_assets/cockpit_stage.js",
         ]

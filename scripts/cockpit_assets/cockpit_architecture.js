@@ -331,286 +331,11 @@ async function probeSkill(id) {
   });
 }
 
-/* ---------------- 实时架构蓝图（纯矢量 SVG） ---------------- */
-const ARCH = { W: 560, PAD: 18, HEAD: 58, CH: 52, ROWH: 25, CGAP: 12, COLGAP: 170, ROWGAP: 70 };
-ARCH.CARDW = ARCH.W - ARCH.PAD * 2;
+/* The legacy card catalog is only used by the engineering module index. */
 let archGraphCur = null;
-let archExpandedCards = null;
-const archCollapsedGroups = new Map();
-let archFocusedCard = null;
 let archRequest = 0;
-let archView = { x: 20, y: 20, k: 0.6 };
-let archLayoutCache = null;
-let archSelChild = null;
-let archDragMoved = false;
 const archMaskEl = document.getElementById('archMask');
-const archVp = document.getElementById('archViewport');
-const archSceneEl = document.getElementById('archScene');
-const archInspector = document.getElementById('archInspectorBar');
-
-function archClip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
-function archAllCards(g) { const out = []; ((g && g.layers) || []).forEach(l => (l.cards || []).forEach(c => out.push(c))); return out; }
-function archEnsureExpanded(g) {
-  if (archExpandedCards === null) archExpandedCards = new Set(archAllCards(g).filter(c => c.default_expanded).map(c => c.id));
-}
-function archCardRows(c) {
-  if (!archExpandedCards.has(c.id)) return [];
-  const kids = c.children || [];
-  if (kids.length < 6) return kids.map(child => ({ child }));
-  const groups = new Map();
-  kids.forEach(child => {
-    const key = child.group || 'overview';
-    if (!groups.has(key)) groups.set(key, { key, label: child.group_label || uiT('arch.group_overview'), children: [] });
-    groups.get(key).children.push(child);
-  });
-  const collapsed = archCollapsedGroups.get(c.id);
-  return [...groups.values()].flatMap(group => {
-    const expanded = !collapsed?.has(group.key);
-    return [{ group, expanded }, ...(expanded ? group.children.map(child => ({ child, nested: true })) : [])];
-  });
-}
-function archCardH(c) {
-  const rows = archCardRows(c).length;
-  return ARCH.CH + (rows ? rows * ARCH.ROWH + 12 : 0);
-}
-function archStatusColor(st) {
-  return ({ ok: 'var(--ok)', warn: 'var(--warn)', info: 'var(--pri)' })[st] || 'var(--mut)';
-}
-
-function archComputeLayout(g) {
-  const layers = [...g.layers].sort((a, b) => a.order - b.order);
-  const heights = layers.map(l => ARCH.HEAD + l.cards.reduce((s, c) => s + archCardH(c) + ARCH.CGAP, 0) + ARCH.PAD - ARCH.CGAP);
-  const rows = Math.ceil(layers.length / 2);
-  const rowTop = [], rowH = [];
-  let y = 0;
-  for (let r = 0; r < rows; r++) {
-    const h = Math.max(heights[r * 2] || 0, heights[r * 2 + 1] || 0);
-    rowTop.push(y); rowH.push(h); y += h + ARCH.ROWGAP;
-  }
-  const P = { layers: {}, cards: {}, width: 2 * ARCH.W + ARCH.COLGAP, height: Math.max(1, y - ARCH.ROWGAP) };
-  layers.forEach((l, i) => {
-    const col = i % 2, row = Math.floor(i / 2);
-    const lx = col * (ARCH.W + ARCH.COLGAP);
-    P.layers[l.id] = { x: lx, y: rowTop[row], w: ARCH.W, h: rowH[row], col, row, layer: l };
-    let cy = rowTop[row] + ARCH.HEAD;
-    l.cards.forEach(c => {
-      const h = archCardH(c);
-      P.cards[c.id] = { x: lx + ARCH.PAD, y: cy, w: ARCH.CARDW, h, col, card: c, layer: l };
-      cy += h + ARCH.CGAP;
-    });
-  });
-  return P;
-}
-
-function archComputeEdges(g, P) {
-  const ports = {};
-  const prep = [];
-  (g.edges || []).forEach(e => {
-    const a = P.cards[e.from], b = P.cards[e.to];
-    if (!a || !b) return;
-    let sa, sb, loop = false;
-    if (a.col === b.col) { sa = sb = (a.col === 0 ? 'R' : 'L'); loop = true; }
-    else { sa = a.col < b.col ? 'R' : 'L'; sb = sa === 'R' ? 'L' : 'R'; }
-    const ka = e.from + ':' + sa, kb = e.to + ':' + sb;
-    (ports[ka] = ports[ka] || []).push(e.id);
-    (ports[kb] = ports[kb] || []).push(e.id);
-    prep.push({ e, a, b, sa, sb, loop, ka, kb });
-  });
-  const portY = (card, key, id) => {
-    const arr = ports[key];
-    return card.y + ARCH.CH / 2 + (arr.indexOf(id) - (arr.length - 1) / 2) * 9;
-  };
-  const loopCount = [0, 0];
-  return prep.map(p => {
-    const x1 = p.sa === 'R' ? p.a.x + p.a.w : p.a.x;
-    const x2 = p.sb === 'R' ? p.b.x + p.b.w : p.b.x;
-    const y1 = portY(p.a, p.ka, p.e.id), y2 = portY(p.b, p.kb, p.e.id);
-    let c1x, c2x;
-    if (p.loop) {
-      const out = p.sa === 'R' ? 1 : -1;
-      const bulge = 48 + 20 * (loopCount[p.a.col]++);
-      c1x = x1 + out * bulge; c2x = x2 + out * bulge;
-    } else {
-      const dir = x2 >= x1 ? 1 : -1;
-      const k = Math.max(70, Math.abs(x2 - x1) * 0.45);
-      c1x = x1 + dir * k; c2x = x2 - dir * k;
-    }
-    return {
-      id: p.e.id, style: p.e.style, label: p.e.label || '',
-      d: `M${x1.toFixed(1)},${y1.toFixed(1)} C${c1x.toFixed(1)},${y1.toFixed(1)} ${c2x.toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`,
-      mx: (x1 + 3 * c1x + 3 * c2x + x2) / 8, my: (y1 + 3 * y1 + 3 * y2 + y2) / 8
-    };
-  });
-}
-
-function renderArch() {
-  const g = archGraphCur;
-  const layersG = document.getElementById('archLayersGroup');
-  const edgesG = document.getElementById('archEdgesGroup');
-  const cardsG = document.getElementById('archCardsGroup');
-  const stats = document.getElementById('archStats');
-  if (!layersG || !edgesG || !cardsG || !archInspector) return;
-  if (!g || !(g.layers || []).length) {
-    layersG.innerHTML = ''; edgesG.innerHTML = ''; cardsG.innerHTML = '';
-    archLayoutCache = null;
-    if (stats) stats.textContent = '';
-    archInspector.textContent = g && g.error ? tx('arch_failed', { error: g.error }) : tx('arch_empty');
-    return;
-  }
-  archEnsureExpanded(g);
-  const P = archComputeLayout(g);
-  archLayoutCache = P;
-
-  let lh = '';
-  Object.values(P.layers).forEach(L => {
-    const acc = L.layer.accent || 'var(--acc)';
-    lh += `<rect x="${L.x}" y="${L.y}" width="${L.w}" height="${L.h}" rx="16" fill="${esc(acc)}" fill-opacity="0.06" stroke="${esc(acc)}" stroke-opacity="0.42" stroke-width="1.2"/>`;
-    lh += `<text class="arch-t-layer" x="${L.x + 20}" y="${L.y + 27}" fill="${esc(acc)}">${esc(L.layer.title)}</text>`;
-    lh += `<text class="arch-t-sub" x="${L.x + 20}" y="${L.y + 45}">${esc(archClip(L.layer.subtitle, 70))}</text>`;
-    lh += `<text class="arch-t-badge" x="${L.x + L.w - 20}" y="${L.y + 27}" fill="${esc(acc)}">${esc(L.layer.badge)}</text>`;
-  });
-  layersG.innerHTML = lh;
-
-  const edges = archComputeEdges(g, P);
-  let eh = '';
-  edges.forEach(e => {
-    const dashed = e.style === 'dashed';
-    const col = dashed ? 'var(--warn)' : 'var(--pri)';
-    eh += `<path class="arch-edge ${dashed ? 'dashed' : 'solid'}" d="${e.d}" stroke="${col}" marker-end="url(#${dashed ? 'archArrowDashed' : 'archArrowSolid'})"/>`;
-    if (e.label) {
-      const w = Math.max(34, e.label.length * 6.6 + 16);
-      eh += `<rect x="${(e.mx - w / 2).toFixed(1)}" y="${(e.my - 9).toFixed(1)}" width="${w.toFixed(1)}" height="18" rx="9" fill="var(--bg-deep)" stroke="${col}" stroke-opacity="0.5"/>`;
-      eh += `<text class="arch-edge-label" x="${e.mx.toFixed(1)}" y="${(e.my + 3.6).toFixed(1)}">${esc(e.label)}</text>`;
-    }
-  });
-  edgesG.innerHTML = eh;
-
-  let ch = '';
-  Object.values(P.cards).forEach(Cd => {
-    const c = Cd.card;
-    const open = archExpandedCards.has(c.id);
-    const kids = c.children || [];
-    ch += `<g class="arch-card" data-card-id="${esc(c.id)}">`;
-    ch += `<rect class="arch-card-rect${archFocusedCard === c.id ? ' arch-card-target' : ''}" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${Cd.h}" rx="12"/>`;
-    ch += `<circle cx="${Cd.x + 18}" cy="${Cd.y + 25}" r="5" fill="${archStatusColor(c.status)}" filter="url(#archGlow)"/>`;
-    ch += `<text class="arch-t-title" x="${Cd.x + 34}" y="${Cd.y + 22}">${esc(archClip(c.title, 34))}</text>`;
-    ch += `<text class="arch-t-sub" x="${Cd.x + 34}" y="${Cd.y + 40}">${esc(archClip(c.subtitle, 62))}</text>`;
-    ch += `<text class="arch-t-badge" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 22}">${esc(archClip(c.badge, 20))}</text>`;
-    if (kids.length) {
-      ch += `<text class="arch-t-badge" style="fill:var(--mut);font-weight:400" x="${Cd.x + Cd.w - 54}" y="${Cd.y + 40}">${esc(tx('arch_items', { n: kids.length }))}</text>`;
-      ch += `<rect class="arch-hit" data-card-toggle="${esc(c.id)}" x="${Cd.x}" y="${Cd.y}" width="${Cd.w}" height="${ARCH.CH}" rx="12"/>`;
-      ch += `<g class="arch-toggle" data-card-toggle="${esc(c.id)}"><rect x="${Cd.x + Cd.w - 40}" y="${Cd.y + 13}" width="26" height="24" rx="7"/><text x="${Cd.x + Cd.w - 27}" y="${Cd.y + 30}">${open ? '−' : '+'}</text></g>`;
-    }
-    if (open) {
-      archCardRows(c).forEach((row, i) => {
-        const ry = Cd.y + ARCH.CH + 6 + i * ARCH.ROWH;
-        if (row.group) {
-          const { key, label, children } = row.group;
-          ch += `<g class="arch-subdomain" role="button" tabindex="0" aria-expanded="${row.expanded}" data-group-card="${esc(c.id)}" data-group-key="${esc(key)}">`;
-          ch += `<rect x="${Cd.x + 8}" y="${ry}" width="${Cd.w - 16}" height="${ARCH.ROWH - 3}" rx="6"/>`;
-          ch += `<text x="${Cd.x + 18}" y="${ry + 15}">${row.expanded ? '▾' : '▸'} ${esc(archClip(label, 44))} (${children.length})</text></g>`;
-          return;
-        }
-        const k = row.child;
-        const indent = row.nested ? 12 : 0;
-        const sel = archSelChild === k.id;
-        ch += `<rect class="arch-child-hit ${sel ? 'sel' : ''}" data-child="${esc(k.id)}" x="${Cd.x + 8}" y="${ry}" width="${Cd.w - 16}" height="${ARCH.ROWH - 3}" rx="6"/>`;
-        ch += `<g class="arch-child"><circle cx="${Cd.x + 22 + indent}" cy="${ry + 11}" r="3.4" fill="${archStatusColor(k.status)}" pointer-events="none"/>`;
-        ch += `<text class="arch-t-child" x="${Cd.x + 34 + indent}" y="${ry + 15}">${esc(archClip(k.label, 46))}</text>`;
-        ch += `<text class="arch-t-badge" style="font-weight:400" x="${Cd.x + Cd.w - 18}" y="${ry + 15}">${esc(archClip(k.badge, 22))}</text></g>`;
-      });
-    }
-    ch += `</g>`;
-  });
-  cardsG.innerHTML = ch;
-
-  const st = g.stats || {};
-  if (stats) stats.textContent = tx('arch_stats', { l: g.layers.length, c: st.components ?? 0, sl: st.skills_lit ?? 0, st: st.skills_total ?? 0 });
-  renderArchInspector();
-}
-
-function archFindChild(id) {
-  for (const c of archAllCards(archGraphCur)) {
-    for (const k of (c.children || [])) if (k.id === id) return { card: c, child: k };
-  }
-  return null;
-}
-
-function renderArchInspector() {
-  if (!archInspector) return;
-  const hit = archSelChild ? archFindChild(archSelChild) : null;
-  if (!hit) { archInspector.textContent = uiT('arch.inspector_hint'); return; }
-  const k = hit.child;
-  archInspector.innerHTML =
-    `<b>${esc(k.label)}</b> · ${esc(tx('arch_kind'))} <span class="mono">${esc(k.kind)}</span> · ${esc(tx('arch_status'))} <span class="mono">${esc(k.status)}</span> · <span class="mono">${esc(k.badge)}</span><br/>` +
-    `${esc(tx('arch_path'))}: <span class="mono">${esc(k.path || hit.card.title)}</span> — ${esc(k.detail || '')}`;
-}
-
-function applyArchView() {
-  archSceneEl?.setAttribute('transform', `translate(${archView.x.toFixed(1)},${archView.y.toFixed(1)}) scale(${archView.k.toFixed(4)})`);
-}
-
-function archFitView() {
-  const P = archLayoutCache;
-  if (!P || !archVp) return;
-  const vw = archVp.clientWidth, vh = archVp.clientHeight;
-  if (!vw || !vh) return;
-  const pad = 36;
-  const k = Math.max(0.12, Math.min((vw - pad * 2) / P.width, (vh - pad * 2) / P.height, 1.1));
-  archView = { k, x: (vw - P.width * k) / 2, y: Math.max(pad / 2, (vh - P.height * k) / 2) };
-  applyArchView();
-}
-
-function centerArchCard(id) {
-  if (!archAllCards(archGraphCur).some(card => card.id === id)) return;
-  archEnsureExpanded(archGraphCur);
-  if (!archExpandedCards.has(id)) archCollapsedGroups.delete(id);
-  archExpandedCards.add(id);
-  archFocusedCard = id;
-  renderArch();
-  const card = archLayoutCache?.cards[id];
-  if (!card || !archVp?.clientWidth || !archVp.clientHeight) return;
-  const vw = archVp.clientWidth, vh = archVp.clientHeight;
-  const k = Math.max(0.12, Math.min(1.2, (vw - 64) / card.w, (vh - 52) / card.h));
-  archView = { k, x: vw / 2 - (card.x + card.w / 2) * k, y: vh / 2 - (card.y + card.h / 2) * k };
-  applyArchView();
-}
-
-function toggleArchCard(id) {
-  archEnsureExpanded(archGraphCur);
-  if (archExpandedCards.has(id)) {
-    archExpandedCards.delete(id);
-    if (archFocusedCard === id) archFocusedCard = null;
-  } else {
-    archCollapsedGroups.delete(id);
-    archExpandedCards.add(id);
-  }
-  renderArch();
-}
-function toggleArchGroup(cardId, groupKey) {
-  const card = archAllCards(archGraphCur).find(item => item.id === cardId);
-  if (!card || !archExpandedCards.has(cardId) || !archCardRows(card).some(row => row.group?.key === groupKey)) return;
-  if (!archCollapsedGroups.has(cardId)) archCollapsedGroups.set(cardId, new Set());
-  const groups = archCollapsedGroups.get(cardId);
-  if (groups.has(groupKey)) groups.delete(groupKey);
-  else {
-    groups.add(groupKey);
-    const selection = card.children.find(child => child.id === archSelChild);
-    if (selection && (selection.group || 'overview') === groupKey) archSelChild = null;
-  }
-  renderArch();
-}
-function archExpandAll() {
-  archCollapsedGroups.clear();
-  archExpandedCards = new Set(archAllCards(archGraphCur).map(c => c.id));
-  renderArch();
-}
-function archCollapseAll() {
-  archCollapsedGroups.clear();
-  archExpandedCards = new Set();
-  archFocusedCard = null;
-  renderArch();
-}
+function archAllCards(g) { return (g?.layers || []).flatMap(layer => layer.cards || []); }
 
 async function fetchArchGraph() {
   if (!isLive()) return false;
@@ -638,7 +363,6 @@ async function reloadArchGraph() {
     renderBlueprint();
     return false;
   }
-  const previousTab = blueprintState.tab;
   blueprintReadState = 'scanning';
   renderBlueprintReadState();
   const refreshed = await fetchArchGraph();
@@ -646,7 +370,6 @@ async function reloadArchGraph() {
   blueprintReadState = refreshed ? 'updated' : 'stale';
   if (archMaskEl?.classList.contains('open')) {
     renderBlueprint();
-    if (previousTab !== 'topology' && blueprintState.tab === 'topology') archFitView();
   }
   return refreshed;
 }
@@ -659,14 +382,14 @@ async function openArchModal() {
   syncBlueprintGraph(DATA.archGraph);
   renderBlueprint();
   document.getElementById('bpTab' + BLUEPRINT_TABS[blueprintState.tab])?.focus();
-  if (blueprintState.tab === 'topology' && !archFocusedCard) archFitView();
   if (isLive()) await reloadArchGraph();
 }
 
 function closeArchModal(restoreFocus = true) {
   pathView.stop();
   clearTimeout(bpTreeTimer);
-  bpTechnical = false;
+  bpDeployment = true;
+  deploymentMap.reset();
   bpSelection = '';
   if (!archMaskEl) return;
   archMaskEl.classList.remove('open');
@@ -674,65 +397,8 @@ function closeArchModal(restoreFocus = true) {
   if (restoreFocus) document.getElementById('archLaunchBtn')?.focus();
 }
 
-document.getElementById('archSvg')?.addEventListener('click', (ev) => {
-  if (archDragMoved) return;
-  const group = ev.target.closest('[data-group-key]');
-  if (group) { toggleArchGroup(group.dataset.groupCard, group.dataset.groupKey); return; }
-  const tgl = ev.target.closest('[data-card-toggle]');
-  if (tgl) { toggleArchCard(tgl.getAttribute('data-card-toggle')); return; }
-  const kid = ev.target.closest('[data-child]');
-  if (kid) { archSelChild = kid.getAttribute('data-child'); renderArch(); }
-});
-
-document.getElementById('archSvg')?.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Enter' && ev.key !== ' ') return;
-  const group = ev.target.closest('[data-group-key]');
-  if (!group) return;
-  ev.preventDefault();
-  const { groupCard, groupKey } = group.dataset;
-  toggleArchGroup(groupCard, groupKey);
-  [...ev.currentTarget.querySelectorAll('[data-group-key]')].find(node =>
-    node.dataset.groupCard === groupCard && node.dataset.groupKey === groupKey)?.focus();
-});
-
-archVp?.addEventListener('wheel', (ev) => {
-  ev.preventDefault();
-  const r = archVp.getBoundingClientRect();
-  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
-  const nk = Math.min(2.6, Math.max(0.12, archView.k * Math.exp(-ev.deltaY * 0.0012)));
-  archView.x = mx - (mx - archView.x) * (nk / archView.k);
-  archView.y = my - (my - archView.y) * (nk / archView.k);
-  archView.k = nk;
-  applyArchView();
-}, { passive: false });
-
-(function bindArchPan() {
-  let drag = null;
-  archVp?.addEventListener('mousedown', (ev) => {
-    if (ev.button !== 0) return;
-    drag = { sx: ev.clientX, sy: ev.clientY, ox: archView.x, oy: archView.y };
-    archDragMoved = false;
-  });
-  window.addEventListener('mousemove', (ev) => {
-    if (!drag) return;
-    const dx = ev.clientX - drag.sx, dy = ev.clientY - drag.sy;
-    if (Math.abs(dx) + Math.abs(dy) > 4) { archDragMoved = true; archVp.classList.add('drag'); }
-    if (archDragMoved) { archView.x = drag.ox + dx; archView.y = drag.oy + dy; applyArchView(); }
-  });
-  window.addEventListener('mouseup', () => {
-    if (!drag) return;
-    drag = null;
-    archVp.classList.remove('drag');
-    setTimeout(() => { archDragMoved = false; }, 0);
-  });
-})();
-
-window.addEventListener('resize', () => {
-  if (!archMaskEl?.classList.contains('open') || blueprintState.tab !== 'topology') return;
-  if (archFocusedCard) centerArchCard(archFocusedCard); else archFitView();
-});
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && archMaskEl?.classList.contains('open') && !dismissBlueprintDrawer()) closeArchModal();
+  if (e.key === 'Escape' && archMaskEl?.classList.contains('open') && !dismissBlueprintDrawer() && !deploymentMap.dismiss()) closeArchModal();
 });
 
 adoptLangBundle();

@@ -843,17 +843,37 @@ def build_architecture_graph(
         live_server=live_server, local_listeners=local_listeners,
     )
     if eff_dev:
+        from app.composer_actions import COMPOSER_ACTIONS
+        from core.skill_nodes import SKILL_NODES
         from app.tools import TOOL_SPECS
         from core.tool_catalog import CATALOG
 
         tree = blueprint["tree"]
+        # Project runtime declarations only. Never serialize callbacks, fields,
+        # provider URLs, credentials, file locations or probe response bodies.
+        loc = int(eff_lang == "en")
+        tree["controls"] = [
+            {"id": item.control, "label": item.name[loc], "description": item.description[loc],
+             "actions": [{"id": key, "label": labels[loc], "shortcut": labels[2],
+                          "hint": (item.hints or {}).get(key, labels)[loc]}
+                         for key, labels in (item.actions or {}).items()]}
+            for item in COMPOSER_ACTIONS
+        ]
+        tree["services"] = [
+            {"id": node.id, "label": node.title[loc], "description": node.summary[loc],
+             "area": node.area, "depends_on": list(node.depends_on), "exposed_tools": list(node.exposed_tools)}
+            for node in SKILL_NODES
+        ]
         groups = {}
-        for name, state in tree.pop("tools").items():
+        policy = tree.pop("tools")
+        for name, binding in CATALOG.items():
             tool = TOOL_SPECS[name]
-            groups.setdefault(CATALOG[name].domain, []).append({
-                "id": name, "label": tool.label[int(eff_lang == "en")], "state": state,
-                "purpose": tool.description[int(eff_lang == "en")],
+            groups.setdefault(binding.domain, []).append({
+                "id": name, "label": tool.label[loc], "state": policy.get(name, "unknown"),
+                "purpose": tool.description[loc],
                 "actions": len(tool.actions),
+                "effects": {kind: sum(a.effect == kind for a in tool.actions.values())
+                            for kind in ("read", "write", "confirm")},
             })
         tree["groups"] = groups
     # Explicit source roots preserve the discovery contract for local tooling.
