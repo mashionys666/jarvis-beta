@@ -71,6 +71,32 @@ def report(engine, period, *, details=False):
         return _aggregate(engine._conn, period, details)
 
 
+def tool_report(base, period: str, *, currency: str | None = None, breakdown: bool = False) -> str:
+    """Only the default projection excludes all merchant, tag and category text."""
+    bounds(period)
+    with book(base) as engine:
+        rows = report(engine, period)["currencies"]
+    if currency is not None:
+        rows = [row for row in rows if row["currency"] == currency]
+    if breakdown:
+        detailed = dict(period=period, currencies=rows, count=sum(r["count"] for r in rows))
+        return json.dumps(dict(detailed, unit="integer cents", formatted=describe(detailed)), ensure_ascii=False)
+    totals = []
+    for row in rows:
+        code = row["currency"]
+        if code not in {"CNY", "USD", "GBP"}:
+            raise ValueError("Unsupported currency")
+        item = {"currency": code, "count": int(row["count"])}
+        for key in ("income", "expense", "net"):
+            cents = row[key]
+            if type(cents) is not int:
+                raise ValueError("Invalid ledger amount")
+            whole, fraction = divmod(abs(cents), 100)
+            item[key] = f"{'-' if cents < 0 else ''}{whole}.{fraction:02d}"
+        totals.append(item)
+    return json.dumps({"period": period, "currencies": totals}, separators=(",", ":"))
+
+
 def _aggregate(conn, period, details=False):
     previous, start, end = bounds(period)
     currencies, prior = {}, {}

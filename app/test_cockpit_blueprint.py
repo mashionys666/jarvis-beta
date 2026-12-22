@@ -87,6 +87,7 @@ class BlueprintFixture(_OfflineBase):
     def assert_public(self, graph: dict) -> None:
         blueprint = graph["blueprint"]
         self.assertFalse(blueprint["developer_mode"])
+        self.assertNotIn("tree", blueprint)
         self.assertEqual(set(indexed(blueprint["parts"])), PART_IDS)
         self.assertEqual([row["id"] for row in blueprint["memory"]["layers"]], STRATA)
         self.assertTrue(blueprint["parts"][0]["fixed"])
@@ -99,6 +100,24 @@ class BlueprintFixture(_OfflineBase):
 
 
 class TestArchitectureProjection(BlueprintFixture):
+    def test_business_tree_is_derived_from_the_same_local_tool_policy(self):
+        from app.tools import TOOL_SPECS
+        from core.tool_catalog import CATALOG
+        with mock.patch("core.skill_registry.disabled_tool_names", return_value={"memory_drawer"}):
+            for lang in ("zh-CN", "en"):
+                graph = build_architecture_graph(lang, developer_mode=True, **self.options)
+                tree = graph["blueprint"]["tree"]
+                tools = [entry for branch in tree["groups"].values() for entry in branch]
+                self.assertCountEqual([entry["label"] for entry in tools],
+                                      [spec.label[int(lang == "en")] for spec in TOOL_SPECS.values()])
+                self.assertEqual(set(tree["groups"]), {info.domain for info in CATALOG.values()})
+                self.assertEqual(sum(entry["actions"] for entry in tools),
+                                 sum(len(spec.actions) for spec in TOOL_SPECS.values()))
+                self.assertEqual([t["label"] for t in tools if t["state"] == "restricted"],
+                                 [TOOL_SPECS["memory_drawer"].label[int(lang == "en")]])
+                self.assertNotIn(".py", as_json(tree))
+                self.assertNotIn(str(self.data), as_json(tree))
+
     def test_bilingual_overview_parts_memory_and_static_navigation(self) -> None:
         update_process_arch_prefs({"tab": "memory", "scenario": "voice", "selected_id": "l2b", "unplugged": ["brain"]})
         for language, expected in (
@@ -284,6 +303,18 @@ class TestPrefsHTTP(BlueprintFixture):
         self.assertEqual(request(patch={"tab": "parts"}, secured=False)[0], 403)
         self.assertEqual(request(headers={"Origin": "https://outside.invalid"})[0], 403)
         self.assertEqual(request(headers={"Host": "outside.invalid"})[0], 403)
+        tasks = "/api/architecture/tasks?since=sample"
+        with mock.patch("scripts.cockpit_paths.read_paths", return_value={"turns": []}) as read, \
+                mock.patch.object(cockpit_server, "resolve_theme", return_value="standard") as role:
+            self.assertEqual(request(tasks)[0], 403)
+            role.return_value = "sovereign"
+            self.assertEqual(request(tasks, secured=False)[0], 403)
+            self.assertEqual(request(tasks, headers={"Origin": "https://outside.invalid"})[0], 403)
+            read.assert_not_called()
+            self.assertEqual(request(tasks), (200, {"ok": True, "snapshot": {"turns": []}}))
+            read.assert_called_once_with(server.effective_data_dir, "sample")
+            role.side_effect = ["sovereign", "standard"]
+            self.assertEqual(request(tasks), (403, {"ok": False}))
         status, original = request()
         self.assertEqual(status, 200)
         self.assertEqual(original["prefs"], EMPTY_PREFS)
@@ -344,6 +375,7 @@ const ready = () => call('blueprintWrites');
   await call('openArchModal()');
   assert.match(store.bpPanelOverview.innerHTML, /Hand off a to-do/);
   assert.equal(store.bpTabTopology.hidden, true);
+  assert.equal(store.bpTabPaths.hidden, true);
   assert.equal(store.bpDevBadge.hidden, true);
   click('scenario', 'voice');
   assert.match(store.bpPanelOverview.innerHTML, /bp-scenario-detail/);
@@ -379,6 +411,41 @@ const ready = () => call('blueprintWrites');
   await call('reloadArchGraph()');
   assert.equal(store.bpTabTopology.hidden, false);
   assert.equal(store.bpDevBadge.hidden, false);
+  assert.equal(store.bpTabPaths.hidden, false);
+  const oldFetch = ctx.fetch;
+  let reads = 0;
+  ctx.AbortController = AbortController;
+  ctx.fetch = async (url, opts) => {
+    if (!url.startsWith('/api/architecture/tasks?')) return oldFetch(url,opts);
+    assert.equal(opts.headers['X-Cockpit-Req'], '1');
+    ++reads;
+    const snapshot = {boot:'dev',rev:'dev-1',turns:[{id:1,at:'10:55:00',ms:1280,channel:'desktop',
+      state:'replied',dropped:0,steps:[{phase:'model',provider:'codex',ms:1200,start:0,state:'returned'},
+        {phase:'tool',tool:'local_workspace',ms:80,start:1200,state:'blocked'}]}]};
+    return {ok:true,status:200,json:async()=>({ok:true,snapshot})};
+  };
+  call("showBlueprintTab('paths')");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads,1);
+  assert.match(store.bpPanelPaths.innerHTML,/Codex CLI/);
+  assert.match(store.bpPanelPaths.innerHTML,/Blocked/);
+  assert.match(store.bpPanelPaths.innerHTML,/1.28 s/);
+  ctx.document.hidden = true;
+  call("pathView.sync()");
+  assert.equal(store.bpPanelPaths.innerHTML,'');
+  assert.equal(reads,1);
+  ctx.document.hidden = false;
+  ctx.fetch = oldFetch;
+  delete ctx.AbortController;
+  call("showBlueprintTab('topology')");
+  assert.match(store.bpTree.innerHTML, /Business map/);
+  assert.equal(store.archViewport.hidden, true);
+  click('skill', 'bpSkill0');
+  assert.match(store.bpTree.innerHTML, /aria-pressed="true"/);
+  click('technical', '');
+  assert.equal(store.archViewport.hidden, false);
+  click('tree', '');
+  assert.equal(store.bpTree.hidden, false);
   call("inspectBlueprintItem('parts', 'protection')");
   assert.match(store.bpDrawerContent.innerHTML, /Engineering Contracts/);
   assert.match(store.bpDrawerContent.innerHTML, /Current \d+ lines · Limit 1650 lines/);
@@ -395,6 +462,8 @@ const ready = () => call('blueprintWrites');
   call("applyTheme('standard')");
   assert.equal(store.bpTabTopology.hidden, true);
   assert.equal(store.bpDevBadge.hidden, true);
+  assert.equal(store.bpTree.innerHTML, '');
+  assert.equal(store.bpPanelPaths.innerHTML, '');
   assert.doesNotMatch(store.bpDrawerContent.textContent, /isolation_guard/);
   await call('reloadArchGraph()');
 

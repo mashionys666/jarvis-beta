@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 import tempfile
 import tomllib
@@ -120,7 +121,8 @@ class PathsTests(EnvIsolatedCase):
 
     def test_clean_checkout_auto_initializes_instance(self) -> None:
         fake_root = self.tmp / "root"
-        fake_root.mkdir()
+        # A clean checkout includes the shipped templates, never the user's instance.
+        shutil.copytree(ROOT_DIR / "templates" / "zh-CN", fake_root / "templates" / "zh-CN")
         with mock.patch.object(paths, "ROOT_DIR", fake_root):
             inst = paths.get_data_dir(auto_bootstrap=False)
             self.assertEqual(inst, fake_root / "instance")
@@ -131,6 +133,8 @@ class PathsTests(EnvIsolatedCase):
             for rel in ("memory/profile.md", "memory/rules.md", "memory/vault/INDEX.md",
                         "dashboard/TODAY.md", "dashboard/HEARTBEAT.md", "config.toml"):
                 self.assertTrue((inst / rel).is_file(), rel)
+            self.assertEqual((inst / "memory/profile.md").read_text(encoding="utf-8"),
+                             (fake_root / "templates/zh-CN/profile.md").read_text(encoding="utf-8"))
             self.assertEqual(paths.get_data_dir(), inst)
 
     def test_dir_helpers_follow_data_dir(self) -> None:

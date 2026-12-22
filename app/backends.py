@@ -71,7 +71,7 @@ from app.policy import (  # noqa: E402
     format_butler_convergence_fallback,
     format_orchestra_blackbox_detail,
 )
-from app import desktop_actions, memory_tree, session_ctl  # noqa: E402
+from app import desktop_actions, memory_tree, session_ctl, task_path  # noqa: E402
 from app.api_tool_loop import TurnHandle  # noqa: E402
 from app.brain_config import CustomApiRunner, _find_codex_cmd, get_brain_config  # noqa: E402,F401
 from app.router import (  # noqa: E402
@@ -804,6 +804,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         async with ch.lock:
             if stop:
                 stop.admitted()
+            task_path.mark("prepare")
             ch.busy = True
             self._emit_busy(True)
             actions = action_token = None
@@ -835,6 +836,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                                project_dirs, attachments, tainted_turn, has_audio_early)
                 if local is not None:
                     return on_done(local)
+                task_path.mark("route")
                 if is_hint_opt_out(control_text) and control_text.strip() == original_user_text.strip():
                     if not save_hint_opt_out(self._journal_data_dir()):
                         return on_done(_l("当前版本没有自动小提示，旧版偏好未能保存。",
@@ -974,6 +976,7 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 # 2A. 纯切换模型短指令（0 Token 即刻持久锁定当前通道 sticky_mode / sticky_effort，杜绝下一条掉回 Hydrogen）
                 if standalone_target is not None:
+                    task_path.mark("control")
                     receipt = await self._commit_switch(ch, standalone_target, standalone_eff, choice, "direct")
                     on_done(receipt)
                     return
@@ -981,6 +984,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 # 2A-2. 纯查询当前大脑/模型状态（0 Token 由代码直接据实作答，杜绝 DeepSeek 照静态提示词虚报 Hydrogen）
                 status_requested = intent.action == "query_status" if intent else is_model_status_query(control_text)
                 if status_requested:
+                    task_path.mark("control")
                     game_active_now, game_reason_now = is_fullscreen_or_game_active()
                     eff_now = channel_mode(ch, self._mode)
                     probe = probe_selection(ch, eff_now, decide_route)
@@ -1492,9 +1496,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                         await asyncio.to_thread(actions.returned)
 
             except UnavailableSelection:
+                task_path.fault("blocked")
                 on_done(_l("模型目录中无法唯一确定这个型号和档位，已保留原设置。请在后台查看可选型号。",
                            "No unique matching model and effort. Current selection unchanged."))
             except desktop_actions.NoAnswer:
+                task_path.fault("unknown")
                 # Keep a partial response out of the transcript, style pass and session controls.
                 ch.last_turn_interrupted = True
                 if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
@@ -1504,6 +1510,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     "还没有完整答复。请先核对执行结果，避免重复操作。",
                     "No final reply. Check the outcome before resubmitting."))
             except BrainNotReadyError as exc:
+                task_path.fault()
                 append_blackbox(f"大脑未点火引导 [{ch.name}]", "- core.brain 未点亮：已引导用户前往驾驶舱完成「管家激活」")
                 self._emit_status("待机 · 大脑未点火", channel=ch.name)
                 on_done(str(exc) or brain_not_ready_message())

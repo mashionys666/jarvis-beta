@@ -664,6 +664,10 @@ async function openArchModal() {
 }
 
 function closeArchModal(restoreFocus = true) {
+  pathView.stop();
+  clearTimeout(bpTreeTimer);
+  bpTechnical = false;
+  bpSelection = '';
   if (!archMaskEl) return;
   archMaskEl.classList.remove('open');
   archMaskEl.setAttribute('aria-hidden', 'true');

@@ -81,6 +81,8 @@ class _HudTheme:
 
     def _select_theme(self, theme: str) -> None:
         self._theme_name = theme
+        if theme != "sovereign" and (paths := getattr(getattr(self, "orchestrator", None), "_task_paths", None)):
+            paths.clear()
         self.THEME = dict(HUD_THEMES[theme])
         custom = get_custom_hud_overrides(theme_name=theme)
         if custom:

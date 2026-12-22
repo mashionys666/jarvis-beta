@@ -22,15 +22,12 @@ from core import skill_nodes as _nodes
 from core.i18n import get_lang, normalize_lang
 from core.paths import ROOT_DIR, get_data_dir
 from core.peer_settings import get_relay_settings
-from core.settings import LEGACY_PROXY_NAME, environment_for_jarvis_child
+from core.settings import LEGACY_PROXY_NAME, environment_for_jarvis_child, get_setting, load_config_toml
 from core.skill_nodes import SKILL_NODES, SkillField, SkillNode
+from core.tool_catalog import BASE_LOCAL_TOOLS
 from core.wecom_recipient import push_hint, validate_update
 
 VALID_SKILL_STATES = ("LIT", "CONFIGURED", "DORMANT", "BLOCKED", "DEGRADED")
-BASE_LOCAL_TOOLS = frozenset(
-    {"todo_manage", "timer_remind", "memory_recall", "memory_drawer", "session_ctl", "pc_control", "skill_forge", "capability_scout", "theme_customize", "persona_customize",
-     "local_workspace", "media_craft", "special_dates"}
-)
 PROBE_TIMEOUT_SEC = 8.0
 _MASK = "****"
 _ENV_KEY_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=.*)$")
@@ -397,6 +394,20 @@ def probe_skill(skill_id: str, lang: str | None = None) -> dict[str, Any]:
         "message": message,
         "skill": detail,
     }
+
+
+def disabled_tool_names(data_dir: Path | str | None = None, *, env_file: Path | None = None) -> set[str]:
+    """Apply the same per-instance deny list to inventory, discovery and execution."""
+    active = get_data_dir(auto_bootstrap=False)
+    instance = Path(data_dir).resolve() if data_dir is not None else active
+    isolated = instance != active
+    raw = get_setting("JARVIS_DISABLED_TOOLS", env_file=env_file or (instance / ".env" if isolated else None))
+    if not raw:
+        settings = load_config_toml(instance / "config.toml" if isolated else None)
+        security = settings.get("security")
+        raw = security.get("disabled_tools", []) if isinstance(security, dict) else []
+    values = raw.split(",") if isinstance(raw, str) else raw
+    return {item.strip().casefold() for item in values if isinstance(item, str)} if isinstance(values, list) else set()
 
 
 def get_exposed_tool_names() -> set[str]:

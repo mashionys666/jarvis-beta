@@ -1,5 +1,5 @@
 /* Live blueprint views and process-scoped navigation. */
-const BLUEPRINT_TABS = { overview: 'Overview', parts: 'Parts', memory: 'Memory', topology: 'Topology' };
+const BLUEPRINT_TABS = { overview: 'Overview', parts: 'Parts', memory: 'Memory', topology: 'Topology', paths: 'Paths' };
 const BLUEPRINT_DEFAULTS = { tab: 'overview', scenario: '', selected_id: '', unplugged: [] };
 const BLUEPRINT_BOOT_KEY = 'jarvis.architecture.boot';
 const BLUEPRINT_ICONS = { receive: '↳', route: '◇', recall: '▤', execute: '⚙', reply: '↗' };
@@ -10,6 +10,9 @@ let blueprintEdited = false;
 let blueprintWrites = Promise.resolve();
 let blueprintReadState = '';
 let blueprintDrawerOrigin = '';
+let bpTechnical = false;
+let bpTreeTimer;
+let bpSelection = '';
 
 function bpElement(id) { return document.getElementById(id); }
 function bpText(key, vars) { return uiT('blueprint.' + key, vars); }
@@ -25,7 +28,7 @@ function blueprintModuleCatalog() {
     .map(item => ({ name: item.path, desc: item.detail }));
 }
 function blueprintTabs() {
-  return Object.keys(BLUEPRINT_TABS).filter(tab => tab !== 'topology' || blueprintDeveloper());
+  return Object.keys(BLUEPRINT_TABS).filter(tab => !['topology','paths'].includes(tab) || blueprintDeveloper());
 }
 
 function readBlueprintBoot() {
@@ -36,6 +39,12 @@ function storeBlueprintBoot(boot) {
 }
 
 function clearBlueprintEngineering() {
+  pathView.stop();
+  bpTechnical = false;
+  bpSelection = '';
+  clearTimeout(bpTreeTimer);
+  const tree = bpElement('bpTree');
+  if (tree) { tree.hidden = true; tree.innerHTML = ''; }
   for (const bundle of [...Object.values(BUNDLES), DATA, DATA.altBundle]) {
     if (bundle?.archGraph?.blueprint?.developer_mode) bundle.archGraph = null;
   }
@@ -299,6 +308,7 @@ function renderBlueprintReadState() {
 }
 
 function renderBlueprint() {
+  clearTimeout(bpTreeTimer);
   const b = bpData();
   const tab = blueprintState.tab;
   const developer = blueprintDeveloper();
@@ -308,7 +318,7 @@ function renderBlueprint() {
     const button = bpElement('bpTab' + name);
     const panel = bpElement('bpPanel' + name);
     if (!button || !panel) continue;
-    const visible = key !== 'topology' || developer;
+    const visible = !['topology','paths'].includes(key) || developer;
     button.hidden = !visible;
     button.setAttribute('aria-selected', String(key === tab));
     button.tabIndex = key === tab ? 0 : -1;
@@ -325,11 +335,31 @@ function renderBlueprint() {
   else if (tab === 'overview') panel.innerHTML = renderBlueprintOverview(b.overview);
   else if (tab === 'parts') panel.innerHTML = renderBlueprintParts(b.parts, effects);
   else if (tab === 'memory') panel.innerHTML = renderBlueprintMemory(b.memory, developer);
+  else if (tab === 'paths' && developer) { /* Dedicated view below, separate from the service snapshot. */ }
   else if (developer) {
-    if (archFocusedCard) centerArchCard(archFocusedCard);
-    else renderArch();
+    const showTree = !bpTechnical && b.tree && bpElement('bpTree');
+    for (const id of ['bpTechTools', 'archViewport', 'archInspectorBar']) {
+      const target = bpElement(id);
+      if (target) target.hidden = Boolean(showTree);
+    }
+    const back = bpElement('bpBackTree');
+    if (back) {
+      back.hidden = !b.tree;
+      back.textContent = CUR_LANG === 'en' ? 'Business view' : '返回业务树';
+    }
+    if (showTree) {
+      showTree.hidden = false;
+      const markup = bpTreeView(b.tree);
+      if (showTree.innerHTML !== markup) showTree.innerHTML = markup;
+      scheduleTreeRefresh();
+    } else {
+      if (bpElement('bpTree')) bpElement('bpTree').hidden = true;
+      if (archFocusedCard) centerArchCard(archFocusedCard);
+      else renderArch();
+    }
   }
   renderBlueprintDrawer(b, effects);
+  pathView.sync();
   if (active?.id?.startsWith('bp')) {
     const replacement = bpElement(active.id);
     if (replacement && replacement !== active) replacement.focus({ preventScroll: true });
@@ -380,6 +410,20 @@ function onBlueprintClick(event) {
   if (!target) return;
   const id = target.dataset.bpId;
   switch (target.dataset.bpAction) {
+    case 'skill':
+      if (!blueprintDeveloper()) return;
+      bpSelection = bpSelection === id ? '' : id;
+      renderBlueprint();
+      break;
+    case 'technical':
+    case 'tree':
+      if (!blueprintDeveloper()) return;
+      bpTechnical = target.dataset.bpAction === 'technical';
+      archFocusedCard = null;
+      renderBlueprint();
+      if (bpTechnical) archFitView();
+      bpElement(bpTechnical ? 'bpBackTree' : 'bpTechLink')?.focus({preventScroll:true});
+      break;
     case 'scenario':
       changeBlueprintPreferences({ scenario: id === blueprintState.scenario ? '' : id });
       break;
@@ -394,6 +438,7 @@ function onBlueprintClick(event) {
     case 'open': blueprintQuickAction(id); break;
     case 'topology':
       if (blueprintDeveloper()) {
+        bpTechnical = true;
         showBlueprintTab('topology');
         centerArchCard(id);
         bpElement('archSvg')?.focus({ preventScroll: true });
@@ -411,3 +456,68 @@ bpElement('bpTabs')?.addEventListener('keydown', event => {
   event.preventDefault();
   showBlueprintTab(tabs[jumps[event.key]], true);
 });
+
+// State comes from the same local snapshot as Parts. Never imply a successful send.
+function scheduleTreeRefresh() {
+  clearTimeout(bpTreeTimer);
+  if (!isLive() || document.hidden || !blueprintDeveloper() || bpTechnical ||
+      blueprintState.tab !== 'topology' || !archMaskEl?.classList.contains('open')) return;
+  bpTreeTimer = setTimeout(() => {
+    if (!document.hidden && !bpTechnical && blueprintDeveloper() &&
+        blueprintState.tab === 'topology' && archMaskEl?.classList.contains('open')) void reloadArchGraph();
+  }, 30000);
+}
+document.addEventListener?.('visibilitychange', scheduleTreeRefresh);
+
+function bpTreeView(tree) {
+  const t = (zh, en) => CUR_LANG === 'en' ? en : zh;
+  const stateName = {
+    enabled: t('已启用','Enabled'), inactive: t('未启用','Inactive'), restricted: t('受限','Restricted')
+  };
+  const branches = [
+    [t('通信与协作','Communication'), ['channels_push','peer_diplomat'], 'M4 4h16v12H9l-5 4z M8 9h8 M8 12h5'],
+    [t('日程与提醒','Scheduling'), ['desk_schedule'], 'M4 6h16v14H4z M8 3v5 M16 3v5 M4 11h16 M8 15h3'],
+    [t('记忆与学习','Memory & learning'), ['memory_vault','evolve_scout'], 'M5 3h14v18H5z M9 3v18 M12 8h4 M12 12h3'],
+    [t('文档与媒体','Files & media'), ['workspace_media'], 'M4 6h6l2 2h8v12H4z M8 12h8 M8 16h5'],
+    [t('设备与管家','Device & assistant'), ['system_worker'], 'M3 5h18v12H3z M8 21h8 M12 17v4 M8 11h2l2-3 2 6 2-3h2']
+  ];
+  const seen = new Set(branches.flatMap(row => row[1]));
+  const extra = Object.keys(tree.groups).filter(key => !seen.has(key));
+  if (extra.length) branches.push([t('其他能力','Other tools'), extra, 'M4 12h16 M12 4v16']);
+  const all = Object.values(tree.groups).flat();
+  const selected = all.find((row, index) => 'bpSkill' + index === bpSelection);
+  const enabled = rows => rows.filter(row => row.state === 'enabled').length;
+  const pin = s => `<i class="jt-pin" data-state="${esc(s)}" aria-hidden="true"></i>`;
+  const connection = row => `<span>${pin(row.state)}${esc(row.label)} <small>${esc(row.detail)}</small></span>`;
+  const column = ([label, keys, icon]) => {
+    const rows = keys.flatMap(k => tree.groups[k] || []);
+    return `<section class="jt-domain">
+      <h4><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icon}"/></svg>${label}<small>${enabled(rows)}/${rows.length}</small></h4>
+      ${rows.map(row => {
+        const key = 'bpSkill' + all.indexOf(row);
+        return `<button type="button" class="jt-row" data-tool="${esc(row.id)}" data-state="${esc(row.state)}" id="${key}"
+          aria-pressed="${row === selected}" data-bp-action="skill" data-bp-id="${key}">
+          ${pin(row.state)}<span>${esc(row.label)}</span>
+          <small>${esc(stateName[row.state] || t('未知','Unknown'))}</small></button>`;
+      }).join('')}
+    </section>`;
+  };
+  return `<div class="jt-page">
+    <header><div><strong>${t('业务全景','Business map')}</strong> <span>${all.length ? t(`已启用 ${enabled(all)} / ${all.length} 项工具`,`${enabled(all)} / ${all.length} tools enabled`) : t('暂无工具状态','Status unavailable')}</span></div>
+      <button type="button" class="arch-btn" id="bpLiveLink" onclick="showBlueprintTab('paths',true)">${t('任务实况','Task activity')} ↗</button>
+      <button type="button" class="arch-btn" id="bpTechLink" data-bp-action="technical">${t('工程细节','Technical map')} ↗</button></header>
+    <div class="jt-input">${tree.channels.map(connection).join('')}</div>
+    <div class="jt-root" id="bpLiveRoot">
+      <div>${t('语言模型','Language model')}<small>${t('理解 · 规划 · 提议','Interpret · Plan · Propose')}</small></div>
+      <b><i></i>Jarvis Core<small>${t('上下文 · 任务 · 调度','Context · Tasks · Routing')}</small></b>
+      <div>${t('用户与环境','Owner & events')}<small>${t('文字 · 语音 · 附件 · 到期','Text · Voice · Files · Timers')}</small></div>
+    </div>
+    <div class="jt-canopy">${t('按需查阅技能树','Skills on demand')}</div>
+    <div class="jt-branches" style="--jt-n:${branches.length}">${branches.map(column).join('')}</div>
+    <div class="jt-return">${t('权限与确认','Authorization')} <b>→</b> ${t('本机或云端执行','Local or cloud execution')} <b>→</b> ${t('核对回执','Verify receipt')} <b>→</b> ${t('回到原会话或指定通道','Return to chat or chosen channel')}</div>
+    <button type="button" class="jt-watch" id="bpWatch" onclick="showBlueprintTab('paths',true)" hidden></button>
+    <footer aria-live="polite">${selected
+      ? `<strong>${esc(selected.label)} · ${Number(selected.actions)} ${t('项操作','actions')}</strong> ${esc(selected.purpose)}`
+      : t('点选工具查看用途。启用状态取自本机配置，执行时仍需核对身份与授权。','Select a tool for details. Enabled tools still require permission at execution.')}</footer>
+  </div>`;
+}

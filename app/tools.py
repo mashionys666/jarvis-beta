@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -30,8 +31,9 @@ from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.paths import find_python_cli, get_data_dir, require_plain_path  # noqa: E402
 from core.persona import PERSONA_CHOICES, customize_persona
 from core.peer_settings import get_relay_settings  # noqa: E402
-from core.settings import get_setting, load_config_toml  # noqa: E402
+from core.skill_registry import disabled_tool_names as _disabled_tools
 from core.skill_registry import BASE_LOCAL_TOOLS, get_exposed_tool_names, is_skill_lit  # noqa: E402
+from core.tool_catalog import API_STARTERS, PERIPHERAL_TOOLS, available_tools
 from core.tool_tree import prefetch_for_turn  # noqa: E402
 from core.special_dates import CALENDARS, COUPLE_MODES, KINDS, RELATIONS, STORE_PATH, manage_special_dates
 from core.file_store import sha256_file  # noqa: E402
@@ -46,9 +48,9 @@ class AtomicTool:
     tier: str = ""
 
 
-_PLAN_PURPOSE = "长期周期计划与每日动态生成调度（如：每天8点循序渐进讲一个硬件案例、元旦起每天9点提醒背单词、每天13:30生成六级长难句训练，支持设起始日期 start_date、记录阶段进度 progress，以及用户没学会/忙碌时 defer 顺延一天）。凡遇用户制定每日/每周定时提醒或动态生成学习/工作计划，必须调用本工具落盘！"
+_PLAN_PURPOSE = "管理长期计划、分阶段任务、进度和顺延。只需按时提醒时用 timer_remind，不重复设计划。"
 _PLAN_PURPOSE += " 需要查新时用 fresh_digest，source 选匹配的公开源，prompt 为本地筛选词（| 表示或，* 表示全部）。set-source 可按用户要求转换旧计划。仅本机上线后查最近24小时的标题与原文链接。agent_prompt 不能联网查新。"
-_PLAN_PURPOSE_EN = "Schedule recurring reminders and lessons, with progress and deferral. Use fresh_digest for dated headlines and links on the desktop only, with source and prompt (keywords separated by | or * for all). Use set-source to convert an existing plan on request. agent_prompt has no web access."
+_PLAN_PURPOSE_EN = "Schedule recurring work with progress and deferral. Use timer_remind alone for simple alerts. Use fresh_digest for dated headlines and links on the desktop only, with source and prompt (keywords separated by | or * for all). Use set-source to convert an existing plan on request. agent_prompt has no web access."
 
 
 _SPECIAL_DATES_PURPOSE = "记录和管理公历或农历生日、纪念日、忌日与节日。确认某个日期后，本次停催，下一年恢复。"
@@ -74,7 +76,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="persona_customize",
-        purpose="按用户明确要求查询、调整或恢复对话性格，支持预设、主动性、直率度、温度、称呼频率和自定义备注",
+        purpose="查询、调整或恢复对话偏好。空值随模型，没有固定档位。仅设明确变更项。",
         command='py -3 core/persona.py [status | reset | set --preset sharp_peer|executive_brief|deep_partner|classic_butler --proactivity low|balanced|high --directness gentle|candid|blunt --warmth crisp|natural|warm --honorific-freq never|occasional|frequent --custom-notes "<偏好>"]',
     ),
     AtomicTool(
@@ -95,8 +97,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="notify_wechat",
-        purpose="向老板微信发送高亮文本、高清图片或任意格式文件（本机已装 python-docx/openpyxl/python-pptx/fpdf2/Pillow，且内置 image-generator 子智能体可直接免费出高清图）",
-        command='py -3 scripts/notify_wechat.py --title "<标题>" --body "<正文>" [--image "<图片路径>"] [--file "<文件路径>"]',
+        purpose="按要求向已绑定的本人微信投递文字或已有附件。主管中继仅支持文字和图片。以通道回执为准。",
+        command='py -3 scripts/notify_wechat.py --single-recipient --title "<标题>" --body "<正文>" [--image "<图片路径>"] [--file "<文件路径>"]',
     ),
     AtomicTool(
         name="feishu_doc",
@@ -105,7 +107,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="feishu_send_or_drive",
-        purpose="向老板飞书独立机器人聊天窗原生直发高清原图/任意文件/消息，或上传归档至飞书云盘",
+        purpose="按授权向飞书发送文字、图片或受支持的文件，或上传到飞书云盘。上传和发给收件人分别核验。",
         command='py -3 scripts/feishu_hub.py [send-image --path "<图>" --caption "<说明>" | send-file --path "<文件>" --caption "<说明>" | send-text --text "<消息>" | drive-upload --path "<文件>" --send-file]',
     ),
     AtomicTool(
@@ -115,7 +117,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="worker_ctl",
-        purpose="对独立工作分身 Jarvis-Worker 行使单向绝对生杀控制权（查纯数值状态/独立拉起与重启/优雅停止与强杀处决/暂停恢复/清空队列/配额调拨与归零断粮/派发自定义流水线任务/批驳工单/推账本，响应严格过反注入数值白名单）",
+        purpose="查询分身状态。管理命令仅适用于获授权的 CLI，涉及派工、配额和队列时先核实影响。",
         command='py -3 scripts/worker_ctl.py [status | start | stop | restart | kill | pause | resume | clear-queue | dispatch --kind <your_skill> [--file "<输入文件>" | --url "<链接>"] | set-quota --codex <N> --neon <M> | approve <ID> | reject <ID> --reason "<原因>" | push-ledger | sync-dlp-hashes]',
     ),
     AtomicTool(
@@ -154,7 +156,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="memory_recall",
-        purpose="跨会话历史回溯：老板追问过往讨论、排错细节、月度归档或近 14 天黑匣子记录时按需毫秒级 FTS5 检索",
+        purpose="按需检索历史讨论、月度归档或近 14 天的黑匣子记录。",
         command='py -3 scripts/memory_index.py --recall "<关键词>" [--limit 4]',
     ),
     AtomicTool(
@@ -164,12 +166,12 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="pc_control",
-        purpose="本机白名单电脑操控：常规项直接办（status/远程截屏回传微信/本机代理开关/UU远程开关/常用软件开合/音量媒体/锁屏/剪贴板/撤销关机）；高危项（shutdown/reboot/sleep/kill-proc）强制先 prepare 生成确认码请老板二次确认，获批后再 confirm 执行",
-        command='py -3 scripts/pc_ctl.py [status | screen --send-wechat | proxy status|on|off | uu status|on|off | app-open <别名> | app-close <别名> | media mute|vol-up|vol-down|play-pause | lock | cancel-shutdown | clipboard-get | clipboard-set "<文>" | top-procs | prepare shutdown|reboot|sleep|kill-proc [--delay 60] [--target <进程>] | confirm <确认码>]',
+        purpose="本机白名单电脑操控：常规项直接办（status/本机截屏/本机代理开关/UU远程开关/常用软件开合/音量媒体/锁屏/剪贴板/撤销关机）。仅在用户明确要求并授权时附加微信投递。高危项（shutdown/reboot/sleep/kill-proc）强制先 prepare 生成确认码请老板二次确认，获批后再 confirm 执行",
+        command='py -3 scripts/pc_ctl.py [status | screen [--send-wechat] | proxy status|on|off | uu status|on|off | app-open <别名> | app-close <别名> | media mute|vol-up|vol-down|play-pause | lock | cancel-shutdown | clipboard-get | clipboard-set "<文>" | top-procs | prepare shutdown|reboot|sleep|kill-proc [--delay 60] [--target <进程>] | confirm <确认码>]',
     ),
     AtomicTool(
         name="memory_drawer",
-        purpose="动态抽屉记忆（记账/开销/随手备忘/灵感想法）：凡遇老板说“记笔账/记个开销/记个随手备忘”或问“前天我的账/本月开销/上次备忘”，优先调用本工具按自然日期落盘或循迹检索，零占用聊天上下文",
+        purpose="记录单笔实际收支、备忘或灵感，按日期和关键词查找，汇总月账或年账。分摊或退款不明确时先核实。",
         command='py -3 -m app.memory_tree [record -d <ledger|notes|ideas|自定义抽屉> "<含日期与金额的自然原话>" [--direction expense|income|note] [--amount <单笔实际金额> --currency CNY|USD|GBP --item <主体原词> --concept <品牌无关的英文品类> --purpose <明确用途> --suggested-category <建议分类> | --category <用户指定分类>] | report <YYYY-MM|YYYY> | query "<如：前天我的账 / 本月开销 / 关键词>" [-d <抽屉>]]',
     ),
     AtomicTool(
@@ -180,32 +182,29 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
 )
 
 
-# 外设工具（仅在对应技能点亮时才暴露给大模型；基础本地工具恒常在列）
-PERIPHERAL_TOOLS = frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive", "worker_ctl", "memory_sync"})
-
 # 英文用途说明（zh-CN 使用 AtomicTool.purpose 原文，en 使用本表）
 PURPOSE_EN: dict[str, str] = {
     "local_workspace": "List, read, search, write or edit text in Jarvis workspaces. Export TXT, Markdown, DOCX, PDF or XLSX.",
     "media_craft": "Create an animated GIF, spoken WAV, or tone WAV in workspace/media. Use the returned path to attach it.",
-    "persona_customize": "View, update, or reset conversational style at the user’s request. For set, pass only the traits that should change.",
+    "persona_customize": "View, update or reset conversation preferences. Empty traits follow the model and have no fixed level. Set only requested traits.",
     "peer_ping": "Check a paired peer’s presence and optionally verify it with an encrypted handshake.",
     "theme_customize": "Set a preset or hex color and optional accent for the active HUD and Cockpit theme. Use default to reset.",
     "todo_manage": "Manage local to-dos and important-mail follow-ups. Clarify missing or ambiguous matches.",
     "memory_sync": "Archive or clear nightly Dream review items (inbox.md), or record a local change and request an authorized notification",
-    "notify_wechat": "Send the boss highlighted text, HD images or files of any format over WeChat (python-docx/openpyxl/python-pptx/fpdf2/Pillow are installed locally, and the built-in image-generator subagent can render HD images for free)",
+    "notify_wechat": "Send the boss text or existing attachments on the bound WeChat account on request. The primary relay takes only text and images. Check the receipt.",
     "feishu_doc": "Create Feishu cloud docs (auto-share and Markdown formatting), read the full text or append edits",
-    "feishu_send_or_drive": "Send HD images, files or messages natively to the boss's dedicated Feishu bot chat, or archive uploads to Feishu Drive",
+    "feishu_send_or_drive": "Send authorized text, images or supported files to Feishu, or upload to Drive. Verify upload and delivery separately.",
     "capability_scout": "List existing findings. Record a sanitized local draft only on explicit request for a new capability.",
-    "worker_ctl": "One-way absolute control over the isolated Jarvis-Worker twin (numeric status, start/restart, graceful stop or kill, pause/resume, clear queue, quota allocation, dispatch configured pipeline jobs, approve/reject tickets, push ledger; responses pass a strict anti-injection numeric whitelist)",
+    "worker_ctl": "Check worker status. Management commands require an authorized CLI. Verify the impact on jobs, quota and queues.",
     "cloud_standby_ctl": "Inspect or switch the cloud offline standby primary model (GLM with automatic DeepSeek failover; available only to the primary host butler).",
     "plan_schedule": _PLAN_PURPOSE_EN,
     "special_dates": _SPECIAL_DATES_PURPOSE_EN,
     "peer_send": "List paired butlers, stage a draft for a recipient, or confirm/cancel the active pending draft when the user approves or aborts in conversation. Keep the emitted marker verbatim on the last line.",
     "timer_remind": "Explicit timers follow member preferences. --local-only keeps one local. --cloud needs consent. Only cloud_held confirms handoff.",
-    "memory_recall": "Cross-session history recall: when the boss asks about past discussions, debugging details, monthly archives or the last 14 days of blackbox logs, run millisecond FTS5 search on demand",
+    "memory_recall": "Search past discussions, monthly archives or the last 14 days of blackbox logs on demand.",
     "skill_forge": "Propose a verified, reusable method for review. Include scope, prerequisites, steps, verification and failure handling. Omit private data.",
-    "pc_control": "Whitelisted local PC control: routine actions run directly (status / remote screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown); risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
-    "memory_drawer": "Dynamic drawer memory (ledger / expenses / quick notes / ideas): when the boss says to log an expense or memo, or asks about the ledger, this month's spending or the last note, call this tool first to store or query by natural date, using zero chat context",
+    "pc_control": "Whitelisted local PC control: only send a screenshot with explicit authorization. Routine actions include status / local screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown. Risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
+    "memory_drawer": "Record a ledger entry, note or idea. Search by date or keyword and summarize monthly or annual spending. Clarify ambiguous splits or refunds.",
     "session_ctl": "For an explicit session change return only [SESSION_CTL:pick=exact model words from user] or one [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic]. Host verifies and applies. Do not inspect source, run commands or report success.",
 }
 
@@ -249,6 +248,10 @@ def build_unlit_skill_hint(prompt: str, lang: str | None = None) -> str:
             continue
         if any(is_skill_lit(sid) for sid in skill_ids):
             continue
+        if key == "wechat":
+            from app.wechat_output import CURRENT as wechat_reply
+            if wechat_reply.get() or _relay_routes(None, check_owner=True)[1]:
+                continue
         name = _HINT_NAMES[key][1 if en else 0]
         if en:
             return f"[Skill not unlocked: {name}] Setup in Cockpit > Skill Matrix > credentials > Probe. Unavailable until enabled."
@@ -262,18 +265,32 @@ def render_tool_schema(
     """生成紧凑的原子工具表，供冷启动注入；外设工具仅在对应技能点亮时才出现，基础本地工具恒常在列。"""
     eff = _eff_lang(lang)
     en = eff == "en"
+    from app.work_manual import cli_index, host_boundary
     if api_mode or mode == "api":
         lead = (
             "[Only functions attached to this request are available. With none, you can only reply in text. Report pending confirmations with their code.]"
             if en else "【本轮能力以实际附带的函数为准。未附带函数时只能回复文字。操作待确认时请展示确认码。】"
         )
         # The transport prunes schemas per request and may drop all tools on fallback.
-        lines = [lead]
+        lines = [lead, host_boundary(en)]
         if hint := build_unlit_skill_hint(user_text, eff):
             lines.append(hint)
         return "\n".join(lines)
-    from app.work_manual import cli_index
     return cli_index(eff, project=project_mode)
+
+
+@dataclass(frozen=True)
+class Action:
+    """One API operation. The effect selects the generic gate, never bypasses host checks."""
+    effect: str
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.effect not in {"read", "write", "confirm"}:
+            raise ValueError("Missing tool action policy")
+        if "confirmation_code" in self.required or (self.effect == "confirm") != ("confirmation_code" in self.optional):
+            raise ValueError("Confirmation policy and arguments disagree")
 
 
 @dataclass(frozen=True)
@@ -281,7 +298,7 @@ class ToolSpec:
     file: str
     label: tuple[str, str]
     description: tuple[str, str]
-    actions: dict[str, tuple[str, ...]]
+    actions: dict[str, Action]
     fields: dict[str, dict]
     tier: str = ""
 
@@ -312,10 +329,16 @@ _PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
 
 TOOL_SPECS = {
     "local_workspace": ToolSpec(
-        "app/local_workspace.py", ("本地工作区", "Local workspace"),
+        "app/local_workspace.py", ("工作区与文档导出", "Workspace and document export"),
         ("在工作区读写文本，或导出文档。导出的路径可作为微信附件。", PURPOSE_EN["local_workspace"]),
-        {"list": (), "read": ("path",), "grep": ("query",), "write": ("path", "content"),
-         "edit": ("path", "target", "replacement"), "export_doc": ("path", "content")},
+        {
+            "list": Action("read", optional=("path",)),
+            "read": Action("read", ("path",), ("start_line", "max_lines")),
+            "grep": Action("read", ("query",), ("path",)),
+            "write": Action("write", ("path", "content")),
+            "edit": Action("write", ("path", "target", "replacement")),
+            "export_doc": Action("write", ("path", "content"), ("title",)),
+        },
         {"path": _text("Workspace-relative path or an absolute path in an approved workspace.", limit=500),
          "query": _text("Text to find (case-insensitive).", limit=500),
          "start_line": _int("First line, counting from 1.", 1, 1_000_000),
@@ -326,9 +349,13 @@ TOOL_SPECS = {
          "title": _text("Optional document title.", limit=200)},
     ),
     "media_craft": ToolSpec(
-        "scripts/media_craft.py", ("媒体制作", "Media creation"),
+        "scripts/media_craft.py", ("动图、朗读与铃声", "GIF, speech and tones"),
         ("生成可作为微信附件的 GIF 动图、朗读或铃声。", PURPOSE_EN["media_craft"]),
-        {"gif": ("title",), "speech": ("text",), "tone": ()},
+        {
+            "gif": Action("write", ("title",), ("subtitle", "style", "frames", "filename")),
+            "speech": Action("write", ("text",), ("rate", "filename")),
+            "tone": Action("write", optional=("pattern", "duration_ms", "filename")),
+        },
         {"title": _text("Card title.", limit=240), "subtitle": _text("Card subtitle.", limit=300),
          "style": _enum("Animation style.", "pulse", "wave", "progress", "cards"),
          "frames": _int("Number of frames.", 4, 36),
@@ -340,23 +367,27 @@ TOOL_SPECS = {
     "skill_forge": ToolSpec(
         "scripts/skill_forge.py", ("工作方法提案", "Propose a method"),
         ("仅提议已验证、可复用的工作方法。去除私人内容，须用户审核后生效。", PURPOSE_EN["skill_forge"]),
-        {"propose": ("slug", "description", "body", "reason")},
+        {"propose": Action("write", ("slug", "description", "body", "reason"))},
         {"slug": _text("Short lowercase identifier.", limit=40, pattern=r"^[a-z0-9][a-z0-9-]{2,39}$"),
          "description": _text("Applicability and exclusions.", limit=180),
-         "body": _text("Prerequisites, steps, verification and failure handling. No metadata.", limit=4000),
+         "body": _text("Prerequisites, steps, verification and failure handling. Optional first line @tools followed by up to three space-separated tool IDs.", limit=4000),
          "reason": _text("What was verified.", limit=300)},
     ),
     "persona_customize": ToolSpec(
         "core/persona.py", ("对话性格", "Conversation persona"),
-        ("查询、设置或恢复对话性格。设置时仅传入需要变更的特征。", PURPOSE_EN["persona_customize"]),
-        {"status": (), "set": (), "reset": ()},
+        ("查询、调整或恢复对话偏好。空值随模型，没有固定档位。仅设明确变更项。", PURPOSE_EN["persona_customize"]),
+        {
+            "status": Action("read"),
+            "set": Action("write", optional=(*PERSONA_CHOICES, "custom_notes")),
+            "reset": Action("write"),
+        },
         {**{key: _enum(f"Persona {key}.", *values) for key, values in PERSONA_CHOICES.items()},
          "custom_notes": {**_text("Optional style preferences, or empty to clear.", limit=600), "minLength": 0}},
     ),
     "peer_ping": ToolSpec(
         "app/peer_bridge.py", ("管家在线状态", "Peer presence"),
         ("检查已配对管家在线状态，默认进行加密握手。", PURPOSE_EN["peer_ping"]),
-        {"probe": ()},
+        {"probe": Action("read", optional=("peer", "handshake"))},
         {"peer": {**_text("Peer name, ID, or alias.", limit=100), "minLength": 0},
          "handshake": {"type": "boolean", "description": "Verify with an encrypted PING/PONG. Defaults to true."}},
         tier="L2",
@@ -365,7 +396,7 @@ TOOL_SPECS = {
     "cloud_standby_ctl": ToolSpec(
         "core/cloud_standby_brain.py", ("云端顶班模型", "Cloud standby model"),
         ("查询或切换云端关机顶班主模型（GLM / DeepSeek），仅主节点管家可用。", PURPOSE_EN["cloud_standby_ctl"]),
-        {"status": (), "switch": ("target",)},
+        {"status": Action("read"), "switch": Action("write", ("target",))},
         {"target": _enum("Target cloud standby model.", "glm", "glm-5.3", "glm-5.3-flash", "deepseek", "deepseek-flash", "deepseek-chat")},
         tier="L2",
     ),
@@ -374,7 +405,7 @@ TOOL_SPECS = {
         ("自定义主题", "Customize theme"),
         ("设置桌面 HUD 和总览舱的当前主题。主色用 preset 或 color 二选一，混色时可加 accent。reset 仅恢复当前主题。",
          "Set the active HUD and Cockpit theme. Give a preset or color, optionally with an accent. Reset affects only the active theme."),
-        {"set": (), "reset": ()},
+        {"set": Action("write", optional=("preset", "color", "accent")), "reset": Action("write")},
         {"preset": _enum("Named theme preset.", "pink", "sakura", "rose", "light_pink", "soft_pink",
                          "purple", "violet", "green", "emerald", "mint", "orange", "amber", "blue", "gold", "red", "crimson", "default"),
          "color": _text("Custom #RRGGBB color.", limit=7, pattern=r"^#[0-9A-Fa-f]{6}$"),
@@ -385,16 +416,31 @@ TOOL_SPECS = {
         ("本地待办", "Local to-dos"),
         ("新增、查询或调整本地待办及提醒规则，或确认指定邮件的本地跟进。",
          "Manage local to-dos and reminder rules, or acknowledge a specific local mail follow-up."),
-        {"list": (), "add": ("content",), "ack": ("keyword",), "mute": ("keyword",),
-         "snooze": ("keyword", "date"), "defer": ("keyword", "date"), "ack-mail": ("keyword",)},
+        {
+            "list": Action("read"),
+            "add": Action("write", ("content",), ("date", "tier")),
+            "ack": Action("write", ("keyword",)),
+            "mute": Action("write", ("keyword",)),
+            "snooze": Action("write", ("keyword", "date")),
+            "defer": Action("write", ("keyword", "date")),
+            "ack-mail": Action("write", ("keyword",)),
+        },
         {"content": _text("Single-line task description."), "date": _DATE, "keyword": _KEYWORD,
          "tier": _enum("Deadline urgency.", "soft", "hard")},
     ),
     "special_dates": ToolSpec(
         "core/special_dates.py", ("重要日子与节日", "Special dates and holidays"),
         (_SPECIAL_DATES_PURPOSE, _SPECIAL_DATES_PURPOSE_EN),
-        {"add": ("title", "month", "day"), "list": (), "upcoming": (), "ack": ("target",),
-         "remove": ("target",), "mute_holiday": ("holiday",), "set_prefs": ()},
+        {
+            "add": Action("write", ("title", "month", "day"),
+                          ("calendar", "kind", "relation", "year", "leap_month", "lead_days", "note")),
+            "list": Action("read"),
+            "upcoming": Action("read", optional=("days",)),
+            "ack": Action("write", ("target",)),
+            "remove": Action("write", ("target",)),
+            "mute_holiday": Action("write", ("holiday",), ("muted",)),
+            "set_prefs": Action("write", optional=("builtins_enabled", "couple_holidays")),
+        },
         {"title": _text("Single-line title.", limit=200), "month": _int("Month.", 1, 12),
          "day": _int("Day of month.", 1, 31), "calendar": _enum("Calendar, defaults to solar.", *CALENDARS),
          "kind": _enum("Type of special date.", *KINDS), "relation": _enum("Relationship.", *RELATIONS),
@@ -414,9 +460,16 @@ TOOL_SPECS = {
         "scripts/plan_ctl.py",
         ("长期周期计划", "Recurring plans"),
         (_PLAN_PURPOSE, _PLAN_PURPOSE_EN),
-        {"add": ("title", "schedule", "mode", "prompt"), "list": (), "defer": ("target",),
-         "pause": ("target",), "resume": ("target",), "remove": ("target",),
-         "update-progress": ("target", "progress"), "set-source": ("target", "source", "prompt")},
+        {
+            "add": Action("write", ("title", "schedule", "mode", "prompt"), ("start_date", "progress", "source")),
+            "list": Action("read"),
+            "defer": Action("write", ("target",), ("days",)),
+            "pause": Action("write", ("target",)),
+            "resume": Action("write", ("target",)),
+            "remove": Action("write", ("target",)),
+            "update-progress": Action("write", ("target", "progress")),
+            "set-source": Action("write", ("target", "source", "prompt")),
+        },
         {"title": _text("Plan title.", limit=200), "schedule": _text("Local cadence, such as daily@08:00.", pattern=SCHEDULE_PATTERN),
          "mode": _enum("Scheduled lesson, fixed text, or dated public headlines.", *PLAN_MODES),
          "source": _enum("Public feed required for fresh_digest. " + ", ".join(k+"="+v[0] for k,v in FEEDS.items()), *FEEDS),
@@ -429,7 +482,12 @@ TOOL_SPECS = {
         "scripts/peer_cli.py",
         ("管家互联", "Paired butlers"),
         ("查询已配对管家、准备待发消息草稿，或在已有待发草稿时按用户对话意图确认发送（confirm）或取消（cancel）。", PURPOSE_EN["peer_send"]),
-        {"list": (), "stage": ("target", "text"), "confirm": (), "cancel": ()},
+        {
+            "list": Action("read"),
+            "stage": Action("write", ("target", "text")),
+            "confirm": Action("write"),
+            "cancel": Action("write"),
+        },
         {"target": _KEYWORD, "text": _text("Message body to preview before sending.", limit=6000)},
         tier="L2",
     ),
@@ -437,7 +495,12 @@ TOOL_SPECS = {
         "scripts/remind_ctl.py",
         ("定时提醒", "Timers"),
         ("明确要求的定时提醒，默认沿用本机托管设置。仅 cloud_held 表示已接管。", "Explicit timers follow local preferences. Only cloud_held confirms handoff."),
-        {"add": ("content", "at"), "list": (), "cancel": ("target",), "local": ("target",)},
+        {
+            "add": Action("confirm", ("content", "at"), ("cloud", "confirmation_code")),
+            "list": Action("read", optional=("all",)),
+            "cancel": Action("write", ("target",)),
+            "local": Action("write", ("target",)),
+        },
         {"content": _text("Reminder text."), "at": _text("Time schedule such as +25m, 21:30, 2026-12-12 14:00 or fri@17:30.", limit=64),
          "target": _KEYWORD, "all": {"type": "boolean", "description": "Include completed timers when listing."},
          "cloud": {"type": "boolean", "description": "Omit to follow preferences. False keeps it local. True requests explicit cloud confirmation."},
@@ -445,9 +508,15 @@ TOOL_SPECS = {
     ),
     "memory_drawer": ToolSpec(
         "app/memory_tree.py",
-        ("记忆抽屉", "Memory drawers"),
+        ("记账与备忘", "Ledger and notes"),
         ("记录单笔实际收支、备忘或灵感。分摊或退款不明确时先核实。支持月度、年度汇总及检索。", "Record ledger entries, notes or ideas, or query by date and keyword."),
-        {"record": ("text",), "query": ("query",), "list": (), "report": ("period",)},
+        {
+            "record": Action("write", ("text",), ("drawer", "direction", "date", "amount", "category",
+                                                  "currency", "item", "concept", "purpose", "suggested_category")),
+            "query": Action("read", ("query",), ("drawer", "start", "end", "limit")),
+            "list": Action("read"),
+            "report": Action("read", ("period",), ("currency", "breakdown")),
+        },
         {"text": _text("One entry. For ledger use the settled personal share. Clarify unresolved splits, transfers and refunds before recording."),
          "amount": _text("Confirmed positive amount for ONE entry as a decimal string.", limit=13,
                          pattern=r"^[0-9]{1,10}(?:[.][0-9]{1,2})?$"),
@@ -457,6 +526,7 @@ TOOL_SPECS = {
          "concept": _text("Reusable product/service type in English snake_case, independent of brand and language.", limit=32),
          "purpose": _text("Distinct stated use in English snake_case, e.g. client_meeting. Omit when unknown.", limit=32),
          "currency": _enum("Currency of this entry.", "CNY", "USD", "GBP"),
+         "breakdown": {"type": "boolean", "description": "Report only. Default: numeric totals in major currency units. Set true for category and month detail (read-only for this turn)."},
          "period": _text("Aggregate ledger locally for YYYY or YYYY-MM.", limit=7,
                          pattern=r"^20[0-9]{2}(?:-(?:0[1-9]|1[0-2]))?$"),
          "query": _text("Natural-language lookup, for example this month's expenses."),
@@ -467,14 +537,14 @@ TOOL_SPECS = {
         "scripts/memory_index.py",
         ("历史回溯", "Memory recall"),
         ("按用户指定的关键词检索既往记录。", "Find past records using the user's search terms."),
-        {"query": ("query",)},
+        {"query": Action("read", ("query",), ("limit",))},
         {"query": _text("Keywords for a specific past record.", limit=500), "limit": _int("Maximum number of matches.", 1, 12)},
     ),
     "capability_scout": ToolSpec(
         "scripts/capability_scout.py",
         ("能力缺口", "Capability gaps"),
         ("查看能力记录。仅当用户明确要求新增能力时，登记脱敏的本地草稿。", PURPOSE_EN["capability_scout"]),
-        {"record": ("task", "gap"), "list": ()},
+        {"record": Action("write", ("task", "gap")), "list": Action("read")},
         {"task": _text("Sanitized one-line task summary."), "gap": _text("The concrete missing capability in one line.", limit=500)},
     ),
     "pc_control": ToolSpec(
@@ -483,11 +553,25 @@ TOOL_SPECS = {
         ("查询状态、执行白名单本机操作。关机、重启、睡眠和强杀先生成确认码，然后按用户本轮亲自提供的确认码执行。",
          "Inspect PC status and perform allowlisted local operations. Power and force-stop actions prepare a code and require it in the current user message."),
         {
-            "status": (), "top-procs": (), "clipboard-get": (), "clipboard-set": ("value",),
-            "screen": (), "proxy": ("value",), "uu": ("value",), "app-open": ("alias",), "app-close": ("alias",),
-            "media": ("value",), "lock": (), "cancel-shutdown": (), "cancel-pending": (),
-            "prepare": ("operation",), "shutdown": (), "reboot": (), "sleep": (), "kill-proc": ("target",),
-            "confirm": ("code",),
+            "status": Action("read"),
+            "top-procs": Action("read", optional=("limit",)),
+            "clipboard-get": Action("read"),
+            "clipboard-set": Action("write", ("value",)),
+            "screen": Action("write"),
+            "proxy": Action("write", ("value",)),
+            "uu": Action("write", ("value",)),
+            "app-open": Action("write", ("alias",)),
+            "app-close": Action("write", ("alias",)),
+            "media": Action("write", ("value",)),
+            "lock": Action("write"),
+            "cancel-shutdown": Action("write"),
+            "cancel-pending": Action("write"),
+            "prepare": Action("write", ("operation",), ("delay", "target")),
+            "shutdown": Action("write", optional=("delay",)),
+            "reboot": Action("write", optional=("delay",)),
+            "sleep": Action("write"),
+            "kill-proc": Action("write", ("target",)),
+            "confirm": Action("write", ("code",)),
         },
         {
             "value": _text("Text for clipboard_set, status/on/off for the two switches, or a media key such as mute, vol-down or play-pause."),
@@ -504,7 +588,7 @@ TOOL_SPECS = {
         ("会话控制", "Session controls"),
         ("仅提议切换会话模型或新话题。具体型号用 pick 原样引用，宿主核验并回执。",
          "Propose a session change only. Quote an exact name in pick. The host decides and reports the result."),
-        {"set-mode": ("mode",), "reset-topic": ()},
+        {"set-mode": Action("write", ("mode",), ("effort", "pick")), "reset-topic": Action("write")},
         {"mode": _enum("Target model family or automatic routing.", "auto", "sonnet", "claude", "gpt", "gemini", "domestic", "orchestra"),
          "effort": _enum("Reasoning effort.", "low", "medium", "high", "xhigh"),
          "pick": _text("Exact model words from this user message.", limit=64)},
@@ -513,7 +597,7 @@ TOOL_SPECS = {
         "scripts/notify_wechat.py",
         ("微信通知", "WeChat notification"),
         ("按用户要求向其个人微信发送文本、图片或附件。", "Send text, an image or a file to the owner’s WeChat at their request."),
-        {"send": ("title", "body")},
+        {"send": Action("write", ("title", "body"), ("image", "file"))},
         {"title": {**_text("Message title. Empty for verbatim text.", limit=200), "minLength": 0},
          "body": {**_text("Message body, which may be empty for attachments.", limit=4000), "minLength": 0},
          "image": _ATTACHMENT, "file": _ATTACHMENT},
@@ -522,7 +606,11 @@ TOOL_SPECS = {
         "scripts/feishu_hub.py",
         ("飞书文档", "Feishu documents"),
         ("读取飞书文档。创建或追加内容需要用户确认。", "Read a Feishu document. Creating or appending content requires user confirmation."),
-        {"doc-read": ("doc",), "doc-create": ("title",), "doc-append": ("doc", "content")},
+        {
+            "doc-read": Action("read", ("doc",)),
+            "doc-create": Action("confirm", ("title",), ("content", "confirmation_code")),
+            "doc-append": Action("confirm", ("doc", "content"), ("confirmation_code",)),
+        },
         {"doc": _text("Feishu document ID or HTTPS document link.", limit=500), "title": _text("Document title.", limit=200),
          "content": _text("Markdown document content.", limit=6000), "confirmation_code": _CODE},
     ),
@@ -530,7 +618,12 @@ TOOL_SPECS = {
         "scripts/feishu_hub.py",
         ("飞书消息与云盘", "Feishu messages and Drive"),
         ("向已配置的飞书发送消息或上传文件，须先取得用户确认。", "Send to configured Feishu or upload a file after user confirmation."),
-        {"send-text": ("text",), "send-image": ("path",), "send-file": ("path",), "drive-upload": ("path",)},
+        {
+            "send-text": Action("confirm", ("text",), ("confirmation_code",)),
+            "send-image": Action("confirm", ("path",), ("caption", "confirmation_code")),
+            "send-file": Action("confirm", ("path",), ("caption", "confirmation_code")),
+            "drive-upload": Action("confirm", ("path",), ("confirmation_code",)),
+        },
         {"text": _text("Message text.", limit=4000), "path": _ATTACHMENT, "caption": _text("Caption.", limit=500),
          "confirmation_code": _CODE},
     ),
@@ -538,68 +631,21 @@ TOOL_SPECS = {
         "scripts/dream_consolidate.py",
         ("待审记忆", "Pending memories"),
         ("采纳或经确认清空本地待审记忆。", "Approve pending local memories or clear them after confirmation."),
-        {"approve-inbox": (), "clear-inbox": ()},
+        {
+            "approve-inbox": Action("write"),
+            "clear-inbox": Action("confirm", optional=("confirmation_code",)),
+        },
         {"confirmation_code": _CODE},
     ),
     "worker_ctl": ToolSpec(
         "scripts/worker_ctl.py",
-        ("分身控制", "Worker controls"),
+        ("工作分身", "Worker"),
         ("查询分身的状态和计数。", "Read isolated Worker status and counters."),
-        {"status": ()},
+        {"status": Action("read")},
         {},
     ),
 }
 
-_OPTIONAL_FIELDS = {
-    ("local_workspace", "list"): ("path",),
-    ("local_workspace", "read"): ("start_line", "max_lines"),
-    ("local_workspace", "grep"): ("path",),
-    ("local_workspace", "export_doc"): ("title",),
-    ("media_craft", "gif"): ("subtitle", "style", "frames", "filename"),
-    ("media_craft", "speech"): ("rate", "filename"),
-    ("media_craft", "tone"): ("pattern", "duration_ms", "filename"),
-    ("persona_customize", "set"): (*PERSONA_CHOICES, "custom_notes"),
-    ("peer_ping", "probe"): ("peer", "handshake"),
-    ("theme_customize", "set"): ("preset", "color", "accent"),
-    ("todo_manage", "add"): ("date", "tier"),
-    ("timer_remind", "list"): ("all",),
-    ("timer_remind", "add"): ("cloud", "confirmation_code"),
-    ("special_dates", "add"): ("calendar", "kind", "relation", "year", "leap_month", "lead_days", "note"),
-    ("special_dates", "upcoming"): ("days",),
-    ("special_dates", "mute_holiday"): ("muted",),
-    ("special_dates", "set_prefs"): ("builtins_enabled", "couple_holidays"),
-    ("plan_schedule", "add"): ("start_date", "progress", "source"),
-    ("plan_schedule", "defer"): ("days",),
-    ("memory_drawer", "record"): ("drawer", "direction", "date", "amount", "category", "currency",
-                                  "item", "concept", "purpose", "suggested_category"),
-    ("memory_drawer", "query"): ("drawer", "start", "end", "limit"),
-    ("memory_recall", "query"): ("limit",),
-    ("pc_control", "top-procs"): ("limit",),
-    ("pc_control", "prepare"): ("delay", "target"),
-    ("pc_control", "shutdown"): ("delay",),
-    ("pc_control", "reboot"): ("delay",),
-    ("session_ctl", "set-mode"): ("effort", "pick"),
-    ("session_ctl", "reset-topic"): (),
-    ("notify_wechat", "send"): ("image", "file"),
-    ("feishu_doc", "doc-create"): ("content", "confirmation_code"),
-    ("feishu_doc", "doc-append"): ("confirmation_code",),
-    ("feishu_send_or_drive", "send-text"): ("confirmation_code",),
-    ("feishu_send_or_drive", "send-image"): ("caption", "confirmation_code"),
-    ("feishu_send_or_drive", "send-file"): ("caption", "confirmation_code"),
-    ("feishu_send_or_drive", "drive-upload"): ("confirmation_code",),
-    ("memory_sync", "clear-inbox"): ("confirmation_code",),
-}
-
-_READ_ACTIONS = {
-    ("local_workspace", "list"), ("local_workspace", "read"), ("local_workspace", "grep"),
-    ("todo_manage", "list"), ("timer_remind", "list"), ("memory_drawer", "query"), ("memory_drawer", "list"), ("memory_drawer", "report"),
-    ("memory_recall", "query"), ("capability_scout", "list"), ("pc_control", "status"), ("pc_control", "top-procs"),
-    ("pc_control", "clipboard-get"), ("feishu_doc", "doc-read"), ("worker_ctl", "status"),
-    ("special_dates", "list"), ("special_dates", "upcoming"), ("cloud_standby_ctl", "status"),
-    ("plan_schedule", "list"), ("peer_send", "list"), ("peer_ping", "probe"), ("persona_customize", "status"),
-}
-
-_CONFIRM_ACTIONS = {pair for pair, fields in _OPTIONAL_FIELDS.items() if "confirmation_code" in fields}
 _TRUSTED_READ_ACTIONS = {("worker_ctl", "status"), ("local_workspace", "list"),
                          ("special_dates", "list"), ("special_dates", "upcoming")}
 _DEFAULT_ACTIONS = {"peer_ping": "probe", "memory_recall": "query", "notify_wechat": "send",
@@ -655,50 +701,35 @@ def get_tool_display_name(name: str, lang: str | None = None) -> str:
     return tool.label[int(en)] if tool else ("Tool" if en else "工具")
 
 
-def _disabled_tools(data_dir: Path | str | None = None) -> set[str]:
-    active = get_data_dir(auto_bootstrap=False)
-    instance = Path(data_dir).resolve() if data_dir is not None else active
-    isolated = instance != active
-    env_value = get_setting("JARVIS_DISABLED_TOOLS", env_file=instance / ".env" if isolated else None)
-    if env_value:
-        values = env_value.split(",")
-    else:
-        config = load_config_toml(instance / "config.toml" if isolated else None)
-        security = config.get("security")
-        values = security.get("disabled_tools", []) if isinstance(security, dict) else []
-        if isinstance(values, str):
-            values = values.split(",")
-    return {item.strip().casefold() for item in values if isinstance(item, str)} if isinstance(values, list) else set()
-
-
-def _available_tools(data_dir: Path | str | None = None) -> set[str]:
-    exposed = set(get_exposed_tool_names()) | {"persona_customize"}
-    if is_skill_lit("core.brain"):
-        exposed.add("plan_schedule")
+def _relay_routes(data_dir: Path | str | None, *, check_owner: bool) -> tuple[bool, bool]:
+    """Local route facts shared by discovery and setup hints. Never send a probe."""
+    primary = owner_route = False
     try:
         active = get_data_dir(auto_bootstrap=False).resolve()
         isolated_env = (Path(data_dir).resolve() / ".env") if data_dir is not None and Path(data_dir).resolve() != active else None
         relay_url, tenant_bridge = get_relay_settings(data_dir, env_path=isolated_env)
-        if relay_url and not tenant_bridge:
-            exposed.add("cloud_standby_ctl")
-        if tenant_bridge:
-            exposed.add("notify_wechat")
-        elif relay_url and isolated_env is None and "notify_wechat" not in exposed:
+        primary = bool(relay_url and not tenant_bridge)
+        owner_route = bool(relay_url and tenant_bridge)
+        if primary and isolated_env is None and check_owner:
             from app.desktop_actions import CURRENT
             turn = CURRENT.get()
             if turn and turn.supervised and turn.approve is not None:
-                from app.owner_wechat import _destination
-                target = _destination()
-                if target.primary_relay and target.pin:
-                    exposed.add("notify_wechat")
+                from app.owner_wechat import primary_route_available
+                owner_route = primary_route_available(relay_url)
     except (AttributeError, OSError, ValueError):
         pass
+    return primary, owner_route
+
+
+def _available_tools(data_dir: Path | str | None = None) -> set[str]:
+    exposed = set(get_exposed_tool_names())
+    primary, owner_route = _relay_routes(data_dir, check_owner="notify_wechat" not in exposed)
     try:
-        if list_peers(data_dir):
-            exposed.update({"peer_send", "peer_ping"})
+        paired = bool(list_peers(data_dir))
     except (AttributeError, OSError, ValueError):
-        pass
-    return exposed
+        paired = False
+    return available_tools(exposed, brain=is_skill_lit("core.brain"), paired=paired,
+                           primary=primary, owner_route=owner_route)
 
 
 def _api_tool_names(data_dir: Path | str | None = None, *, base_only: bool = False) -> set[str]:
@@ -757,8 +788,7 @@ def get_api_tool_schemas(
     if inspect_all:
         exposed = set(available)
     elif hints is None:
-        exposed = (set(available) if len(available) <= 4 else
-                   available & {"session_ctl", "todo_manage", "timer_remind", "memory_drawer"})
+        exposed = set(available) if len(available) <= 4 else available & API_STARTERS
     else:
         exposed = available & hints
     from app.desktop_actions import CURRENT
@@ -775,16 +805,25 @@ def get_api_tool_schemas(
             schemas.append(_api_schema(lookup_schema(available - exposed, _eff_lang(lang), methods=methods), format))
     for name in sorted(exposed):
         tool = TOOL_SPECS[name]
-        actions = {action.replace("-", "_") if name == "pc_control" else action: fields for action, fields in tool.actions.items()}
-        required_by_action = ", ".join(f"{action} ({', '.join(fields)})" for action, fields in actions.items() if fields)
+        actions = {action.replace("-", "_") if name == "pc_control" else action: op
+                   for action, op in tool.actions.items()}
         action_desc = "Tool operation." if en else "工具动作。"
-        if required_by_action:
-            action_desc += (" Required fields by action: " if en else "各动作必填字段：") + required_by_action
+        if len(actions) > 1 and tool.fields:
+            # Describe the actual accepted shapes once. Avoid suggesting every
+            # field in the shared schema is valid for every operation.
+            signatures = []
+            for action, op in actions.items():
+                fields = [*op.required, *(key + "?" for key in op.optional)]
+                if fields:
+                    signatures.append(f"{action}({','.join(fields)})")
+            action_desc = ("Fields (? optional) " if en else "参数（? 可选）") + " ".join(signatures)
         params = {
             "type": "object",
             "properties": {"action": _enum(action_desc, *actions), **deepcopy(tool.fields)},
             "required": [] if name in _DEFAULT_ACTIONS else ["action"],
         }
+        if len(actions) == 1:
+            params["required"].extend(next(iter(actions.values())).required)
         definition = {"name": name, "description": tool.description[int(en)], "parameters": params}
         schemas.append(_api_schema(definition, format))
     return schemas
@@ -812,8 +851,9 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
         if alias in args and field not in args:
             args[field] = args.pop(alias)
 
-    required = set(tool.actions[action])
-    if required - args.keys() or args.keys() - (required | set(_OPTIONAL_FIELDS.get((name, action), ()))):
+    op = tool.actions[action]
+    required = set(op.required)
+    if required - args.keys() or args.keys() - (required | set(op.optional)):
         raise ValueError("参数与所选动作不匹配。")
     for key, value in args.items():
         schema = tool.fields[key]
@@ -945,15 +985,15 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
             return (["--list", "--all"] if args.get("all") else ["--list"]), ()
         if action == "local":
             return [f"--local={args['target']}"], ()
-        return [f"--cancel={args['target']}"], ()
+        if action == "cancel":
+            return [f"--cancel={args['target']}"], ()
+        raise ValueError("未注册的提醒操作。")
     if name == "memory_drawer":
         _data_path(base, "memory/drawers", check_children=action == "record")
         for leaf in ("memory_tree.db", "memory_tree.db-wal", "memory_tree.db-shm"):
             _data_path(base, "memory/" + leaf)
         if action == "list":
             return ["drawers", "--json"], ()
-        if action == "report":
-            return ["report", args["period"], "--json"], ()
         if action == "record":
             if "amount" in args or "currency" in args:
                 from app.memory_tree import normalize_drawer_name
@@ -995,6 +1035,8 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
     if name == "feishu_doc":
         fields = {**args, **({"doc": _doc_id(args["doc"])} if "doc" in args else {})}
         return [action, *_options(fields, ("doc", "title", "content"))], ()
+    if name != "feishu_send_or_drive":
+        raise ValueError("工具未注册执行入口。")
     if action == "send-text":
         return [action, *_options(args, ("text",))], ()
     file = _attachment_path(args["path"], base)
@@ -1124,10 +1166,9 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
         )
     if name == "peer_send" and action in {"stage", "confirm", "cancel"}:
         marker = source.strip()
-        if (
-            (marker.startswith("[PEER_SEND:") and marker.endswith("]"))
-            or marker in {"[PEER_CONFIRM]", "[PEER_CANCEL]"}
-        ) and "\n" not in marker:
+        if ((action == "stage" and marker.startswith("[PEER_SEND:") and marker.endswith("]"))
+                or (action == "confirm" and marker == "[PEER_CONFIRM]")
+                or (action == "cancel" and marker == "[PEER_CANCEL]")) and len(marker.splitlines()) == 1:
             return _tool_result("confirmation_required", marker)
         return _tool_result("error", "未能处理待发件指令。", output=output)
     return _tool_result(
@@ -1137,7 +1178,9 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
 
 
 def is_read_action(name: str, action: str, args: dict) -> bool:
-    return (name, action) in _READ_ACTIONS or (
+    spec = TOOL_SPECS.get(name)
+    op = spec.actions.get(action) if spec else None
+    return bool(op and op.effect == "read") or (
         name == "pc_control" and action in {"proxy", "uu"} and args.get("value") == "status"
     )
 
@@ -1177,6 +1220,12 @@ def execute_structured_tool(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
+            if (name, action) == ("memory_drawer", "report"):
+                from app.personal_ledger import tool_report
+                started = time.monotonic()
+                output = tool_report(base, **args)
+                record_tool_call(base, tool=name, tier="read", duration_ms=round((time.monotonic() - started) * 1000), ok=True)
+                return _tool_result("success", "工具已执行。", output=output, returncode=0, tainted=args.get("breakdown", False))
             if name == "skill_forge":
                 from core.work_methods import propose_method
                 started = time.monotonic()
@@ -1252,8 +1301,8 @@ def execute_structured_tool(
                 from app.ledger_chat import bind_observation
                 bind_observation(args, user_text, env)
             argv, files = _tool_argv(name, action, args, base, env)
-            needs_confirmation = (name, action) in _CONFIRM_ACTIONS and (
-                name != "timer_remind" or args.get("cloud") is True
+            needs_confirmation = TOOL_SPECS[name].actions[action].effect == "confirm" and (
+                (name, action) != ("timer_remind", "add") or args.get("cloud") is True
             )
             if needs_confirmation:
                 gate = _approval(name, action, args, base, env, argv, files, user_text)
@@ -1270,7 +1319,7 @@ def execute_structured_tool(
             )
         except subprocess.TimeoutExpired:
             result = _tool_result("error", "工具执行超时，请先核对操作状态。")
-        except (OSError, RuntimeError, ValueError, ImportError):
+        except (OSError, RuntimeError, ValueError, ImportError, sqlite3.Error):
             result = _tool_result("error", "工具无法执行，请核对参数和运行环境。")
         else:
             result = _process_output(name, action, process, read_only)

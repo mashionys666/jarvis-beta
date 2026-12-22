@@ -5,15 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import re
 
-TOOL_DOMAINS = {
-    "desk_schedule": frozenset({"todo_manage", "timer_remind", "plan_schedule", "special_dates"}),
-    "memory_vault": frozenset({"memory_drawer", "memory_recall", "memory_sync"}),
-    "workspace_media": frozenset({"local_workspace", "media_craft"}),
-    "channels_push": frozenset({"notify_wechat", "feishu_doc", "feishu_send_or_drive"}),
-    "peer_diplomat": frozenset({"peer_send", "peer_ping"}),
-    "system_worker": frozenset({"pc_control", "worker_ctl", "theme_customize", "persona_customize", "cloud_standby_ctl"}),
-    "evolve_scout": frozenset({"capability_scout", "skill_forge"}),
-}
+from core.tool_catalog import TOOL_DOMAINS
 
 _PATTERNS = {
     domain: re.compile(pattern, re.IGNORECASE)
@@ -60,8 +52,8 @@ _PATTERNS = {
 _EXPLAIN = re.compile(
     r"原理|是什么|什么是|为什么|(?:有|哪)(?:什么|些)?类型|区别|对比|怎么工作|讲讲|教我|"
     r"解释|介绍|了解|教程|流程|步骤|怎么(?:注册|使用|安装|配置|写|学|用)|"
-    r"长难句|怎么理解|示意图|流程图|画.{0,3}图|"
-    r"\b(?:what is|how does|explain|difference between|diagram|circuit|walkthrough|tutorial|guide)\b",
+    r"长难句|怎么理解|"
+    r"\b(?:what is|how does|explain|difference between|walkthrough|tutorial|guide)\b",
     re.IGNORECASE,
 )
 # Switching and explicit continuation may be expressed jointly with another request.
@@ -94,13 +86,13 @@ def prefetch_for_turn(user_text: str, *, peer_names: Iterable[str] = ()) -> set[
             if len(norm) >= 2 and (norm in low_text or norm.replace(".", "") in compact_text):
                 domains.add("peer_diplomat")
                 break
-    if "peer_diplomat" in domains:
-        domains.add("desk_schedule")
     if not domains and _EXPLAIN.search(user_text):
         return set()
-    if "channels_push" in domains:
+    if "channels_push" in domains and "peer_diplomat" not in domains:
         domains.add("workspace_media")
     if not 1 <= len(domains) <= (3 if "channels_push" in domains else 2):
-        # Keep the paired destination available even when combining many domains.
-        return set(TOOL_DOMAINS["peer_diplomat"]) if "peer_diplomat" in domains else None
+        # A hint cannot decide who the recipient is. Keep both routes on collision.
+        if "peer_diplomat" not in domains:
+            return None
+        domains.intersection_update({"peer_diplomat", "channels_push"})
     return set().union(*(TOOL_DOMAINS[domain] for domain in domains))

@@ -226,9 +226,13 @@ async def local_reply(channel, base, raw, original, header, wrapper, engine, ref
             channel.cash_receipt = None
             return None
         command = "probe", entry
+    from app import task_path
+    task_path.tool("memory_drawer", command[0])
     try:
         return await asyncio.to_thread(_execute, command, base, engine, today, channel, text)
     except ValueError:
+        task_path.fault("blocked")
         return "未处理，请检查金额、币种或日期。金额须大于零且最多两位小数。"
     except (OSError, OverflowError, RuntimeError, sqlite3.Error):
+        task_path.fault()
         return "暂时无法核对本机账本，请稍后在总览确认记录后再试。"
