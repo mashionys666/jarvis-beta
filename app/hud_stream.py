@@ -22,6 +22,8 @@ class ReplyStream:
         self.handle = None
         self.question = None
         self.started = time.monotonic()
+        from app.turn_updates import TurnUpdates
+        self.updates = TurnUpdates()
         self.feedback = TurnFeedback()
         self.received = 0.0
 

@@ -65,7 +65,9 @@ STAGE_TTL_SEC = 600.0  # 10 分钟暂存有效期
 STAGE_MAX_FILES = 10
 STAGE_MAX_BYTES = 25 * 1024 * 1024  # 单批上限 25MB 原始字节
 STAGE_ACK_DEBOUNCE_SEC = 1.5  # 连发多文件防刷屏合并回执窗口
-IMAGE_BURST_DEBOUNCE_SEC = 3.5  # 相册连发多图自动聚合并发窗口
+# Only uncaptioned albums wait. Live input is bound to a task instead of extending a timer.
+IMAGE_BURST_DEBOUNCE_SEC = 3.5
+_MEDIA_RETRY = "附件没能完整接收，这批还没处理。请重新发送附件和说明。"
 _VIDEO_TYPES = frozenset({"video", "shortvideo"})
 _WECOM_MESSAGE_TYPES = frozenset({"text", "image", "voice", "file"}) | _VIDEO_TYPES
 _VIDEO_UNAVAILABLE_REPLY = "当前暂未开启视频解析能力，您可以截图或发文件给我处理。"
@@ -220,7 +222,7 @@ def _prune_basket_if_expired_locked(basket: _StageBasket, now: float) -> None:
         basket.clear_all()
 
 
-def _take_staged_attachments(user_key: str) -> tuple[list[dict], _StageBasket | None, int]:
+def _take_staged_attachments(user_key: str) -> tuple[list[dict] | None, _StageBasket | None, int]:
     with _STAGE_LOCK:
         basket = _WECOM_STAGE.get(user_key)
         if basket is None:
@@ -228,7 +230,19 @@ def _take_staged_attachments(user_key: str) -> tuple[list[dict], _StageBasket | 
         _prune_basket_if_expired_locked(basket, time.monotonic())
         items = [*basket.items, *basket.burst_images]
         basket.clear_all()
-        return items, basket, basket.generation
+        generation = basket.generation
+    # The caption owns this exact batch now. Never wait on network I/O under
+    # the shared lock or silently dispatch a partial request on download failure.
+    deadline = time.monotonic() + 58
+    for item in items:
+        ready = item.get("ready")
+        if ready is not None and not ready.wait(max(0, deadline - time.monotonic())):
+            return None, basket, generation
+        if not item.get("raw_bytes"):
+            return None, basket, generation
+    if sum(len(item["raw_bytes"]) for item in items) > STAGE_MAX_BYTES:
+        return None, basket, generation
+    return items, basket, generation
 
 
 def _parse_content_disposition_filename(disp: str) -> str:
@@ -467,7 +481,9 @@ def _wecom_fetch_media(media_id: str) -> bytes:
     access_token = str(tok_data["access_token"])
     mq = urllib.parse.urlencode({"access_token": access_token, "media_id": media_id})
     with _DIRECT.open(f"{WECOM_ORIGIN}/cgi-bin/media/get?{mq}", timeout=45) as mr:
-        raw = mr.read()
+        raw = mr.read(STAGE_MAX_BYTES + 1)
+        if not raw or len(raw) > STAGE_MAX_BYTES:
+            raise ValueError("invalid media size")
         ctype = (mr.headers.get("Content-Type") or "").lower()
         if "application/json" in ctype or ("text/plain" in ctype and raw.lstrip().startswith(b"{")):
             raise RuntimeError(f"media/get error: {raw.decode('utf-8', errors='replace')[:160]}")
@@ -523,8 +539,39 @@ def _try_wake_desktop_and_retry(
     return _try_forward_to_desktop(raw, secret_token, timeout_sec=255, is_wechat=is_wechat)
 
 
-def _answer_payload_unified(payload: dict, fallback_text: str, secret_token: str, require_desktop: bool = False) -> str:
+def _chat_scope(user_key, token):
+    if not token or not user_key or user_key == "default":
+        return ""
+    return hmac.digest(token.encode(), ("primary-chat/" + user_key).encode(), "sha256")[:16].hex()
+
+
+def _media_target(user_key, token):
+    # A single local tunnel probe on arrival, never a heartbeat or an upload.
+    chat = _chat_scope(user_key, token)
+    if not chat:
+        return ""
+    conn = http.client.HTTPConnection("127.0.0.1", 47292, timeout=0.7)
+    try:
+        conn.request("GET", "/health", headers={"Authorization": f"Bearer {token}", "X-Jarvis-Chat": chat})
+        response = conn.getresponse()
+        if response.status == 200:
+            target = json.loads(response.read(1024)).get("active_input")
+            if isinstance(target, str) and len(target) == 32:
+                return target
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        pass
+    finally:
+        conn.close()
+    return ""
+
+
+def _answer_payload_unified(payload: dict, fallback_text: str, secret_token: str, require_desktop: bool = False,
+                            *, user_key="") -> str:
     payload = {"source": "wechat", **payload}
+    if chat := _chat_scope(user_key, secret_token):
+        payload["interactive_chat"] = chat
+        if payload.get("text") != fallback_text:
+            payload["owner_text"] = fallback_text
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     desk = _try_forward_to_desktop(raw, secret_token, timeout_sec=255, is_wechat=True)
     if desk is None and _SENTINEL.is_online() and _should_auto_wake_desktop(fallback_text, require_desktop=require_desktop):
@@ -542,6 +589,7 @@ def _answer_with_staged_attachments(
     secret_token: str,
     *,
     is_voice_recog: bool = False,
+    user_key: str = "",
 ) -> str:
     """将攒齐的多份附件与老板指令一次性打包发往本机 /ask；若本机未开机则自动走云端离线文档提取+DeepSeek顶班。"""
     audio_items = [it for it in staged_items if it.get("kind") == "audio" or it["ext"].lower() in AUDIO_EXTS]
@@ -571,7 +619,7 @@ def _answer_with_staged_attachments(
         payload = {"text": prompt_txt + "回复中请勿提及音频文件。", "display_label": display, "voice_without_transcript": True}
     else:
         if len(staged_items) == 1:
-            prompt_txt = f"{get_owner_title()} 从微信发来一张图片，请直接结合上下文分析回答。"
+            prompt_txt = f"{get_owner_title()} 从微信发来一张图片，请仅依据图片和明确的上文要求作答。目的不清时简短询问，不要自行查找其他资料或执行操作。"
             disp = "[微信图片]"
         else:
             prompt_txt = f"{get_owner_title()} 从微信连发了 {len(staged_items)} 张图片，请一并结合上下文综合分析回答。"
@@ -580,8 +628,21 @@ def _answer_with_staged_attachments(
 
     payload["attachments"] = att_payload
     full_payload = {"source": "wechat", **payload}
+    if chat := _chat_scope(user_key, secret_token):
+        full_payload.update(interactive_chat=chat, owner_text=clean_q, material_only=not clean_q)
+    targets = {item["target"] for item in staged_items if item.get("target")}
+    if len(targets) > 1:
+        return "附件分属不同任务，请单独发送需要一起处理的资料。"
+    if targets:
+        full_payload["append_to"] = next(iter(targets))
+        if not clean_q and not audio_items:
+            full_payload["display_label"] = f"[微信补充附件×{len(staged_items)}]"
     raw = json.dumps(full_payload, ensure_ascii=False).encode("utf-8")
     desk = _try_forward_to_desktop(raw, secret_token, timeout_sec=255, is_wechat=True)
+    if targets:
+        if desk and (desk.get("async_handoff") or desk.get("reply")):
+            return read_desktop_wechat_reply(desk)
+        return "无法确认本机是否收到补充资料，请先核对任务结果。"
     has_image = any(
         it.get("kind") == "image" or str(it.get("ext") or "").lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
         for it in staged_items
@@ -648,34 +709,100 @@ def _schedule_image_burst_locked(user_key: str, basket: _StageBasket, secret_tok
         basket.burst_timer.cancel()
 
     generation = basket.generation
+    live = not basket.hold_mode and all(x.get("target") for x in basket.items + basket.burst_images)
 
     def _fire_burst() -> None:
         with _STAGE_LOCK:
             b = _WECOM_STAGE.get(user_key)
-            if b is not basket or b.generation != generation or b.burst_timer is not t or not b.burst_images:
+            if b is not basket or b.generation != generation or b.burst_timer is not t or not (b.items or b.burst_images):
                 return
             b.burst_timer = None
-            if b.hold_mode or b.items:
+            if b.hold_mode or (b.items and not live):
                 # 窗口期内老板发了文件或开启了暂存模式：并入暂存篮等文字指令
                 b.items.extend(b.burst_images)
                 b.burst_images.clear()
                 return
-            burst = list(b.burst_images)
-            b.burst_images.clear()
+            burst = [*b.items, *b.burst_images]
+            b.clear_all()
         try:
-            ans = _answer_with_staged_attachments("", burst, secret_token)
+            ans = _answer_with_staged_attachments("", burst, secret_token, user_key=user_key)
             if ans:
                 send_wechat(get_agent_display_name(), ans)
         except Exception as exc:
             send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的图片时遇到异常：{exc}")
 
-    t = threading.Timer(IMAGE_BURST_DEBOUNCE_SEC, _fire_burst)
+    t = threading.Timer(min(0.35, IMAGE_BURST_DEBOUNCE_SEC) if live else IMAGE_BURST_DEBOUNCE_SEC, _fire_burst)
     t.daemon = True
     basket.burst_timer = t
     t.start()
 
 
-def _process_wecom_message(info: dict, secret_token: str) -> None:
+def _reserve_media(info: dict):
+    """Register arrival before starting a worker. A slow fetch must not split one turn."""
+    kind = (info.get("MsgType") or "").strip().lower()
+    if kind not in ("image", "file") or not (info.get("MediaId") or "").strip():
+        return None
+    user_key = (info.get("FromUserName") or "default").strip() or "default"
+    with _STAGE_LOCK:
+        basket = _WECOM_STAGE.setdefault(user_key, _StageBasket())
+        now = time.monotonic()
+        _prune_basket_if_expired_locked(basket, now)
+        if len(basket.items) + len(basket.burst_images) >= STAGE_MAX_FILES:
+            return (basket, None)
+        basket.cancel_timers()
+        basket.seq += 1
+        item = {"ready": threading.Event(), "seq": basket.seq, "kind": kind, "ts": now}
+        if kind == "file" or basket.hold_mode or basket.items:
+            basket.items.extend(basket.burst_images)
+            basket.burst_images.clear()
+            basket.items.append(item)
+        else:
+            basket.burst_images.append(item)
+        basket.updated_at = now
+        return basket, item
+
+
+def _receive_media(info, user_key, reservation, secret_token):
+    if reservation is None:
+        return
+    basket, item = reservation
+    if item is None:
+        send_wechat(get_agent_display_name(), f"单批最多接收 {STAGE_MAX_FILES} 个附件，超出部分未接收。")
+        return
+    media_id = info["MediaId"].strip()
+    target = "" if basket.hold_mode else _media_target(user_key, secret_token)
+    try:
+        raw = _wecom_fetch_media(media_id)
+        stem = "image" if item["kind"] == "image" else "attachment"
+        name, ext = _resolve_wecom_attachment_name(info, media_id, raw, stem, seq=item["seq"])
+    except Exception:
+        raw = b""
+    with _STAGE_LOCK:
+        pending = basket.items + basket.burst_images
+        owned = _WECOM_STAGE.get(user_key) is basket and item in pending
+        if raw and (not owned or sum(len(i.get("raw_bytes", b"")) for i in pending) + len(raw) <= STAGE_MAX_BYTES):
+            item.update(raw_bytes=raw, name=name, ext=ext, target=target if not basket.hold_mode else "")
+        item["ready"].set()
+        if not owned:
+            # Already owned by the caption, cancelled, or expired. Never re-arm a timer.
+            return
+        if not item.get("raw_bytes"):
+            basket.clear_all()
+        else:
+            basket.updated_at = time.monotonic()
+            if basket.items:
+                basket.ack_recent_names.append((name, item["kind"]))
+            if any(not i.get("raw_bytes") for i in pending):
+                return
+            if basket.items and (basket.hold_mode or not all(i.get("target") for i in pending)):
+                _schedule_stage_ack_locked(user_key, basket)
+            else:
+                _schedule_image_burst_locked(user_key, basket, secret_token)
+            return
+    send_wechat(get_agent_display_name(), _MEDIA_RETRY)
+
+
+def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -> None:
     """统一处理企微回调解密后的消息（支持多文件/多图攒齐暂存、相册连发去抖聚合与文字一键打包触发）。"""
     msg_type = (info.get("MsgType") or "").strip().lower()
     if msg_type not in _WECOM_MESSAGE_TYPES:
@@ -685,79 +812,8 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         return
     user_key = (info.get("FromUserName") or "default").strip() or "default"
 
-    if msg_type == "file":
-        media_id = (info.get("MediaId") or "").strip()
-        if not media_id:
-            return
-        file_bytes = _wecom_fetch_media(media_id)
-        limit_msg = ""
-        with _STAGE_LOCK:
-            basket = _WECOM_STAGE.setdefault(user_key, _StageBasket())
-            now = time.monotonic()
-            _prune_basket_if_expired_locked(basket, now)
-            if basket.burst_images:
-                if basket.burst_timer is not None:
-                    basket.burst_timer.cancel()
-                    basket.burst_timer = None
-                basket.items.extend(basket.burst_images)
-                basket.burst_images.clear()
-            basket.seq += 1
-            fname, fext = _resolve_wecom_attachment_name(info, media_id, file_bytes, "attachment", seq=basket.seq)
-            cur_bytes = sum(len(x["raw_bytes"]) for x in basket.items)
-            if len(basket.items) >= STAGE_MAX_FILES or (cur_bytes + len(file_bytes)) > STAGE_MAX_BYTES:
-                limit_msg = (
-                    f"⚠️ 暂存失败：《{fname}》超出单批上限（最多 {STAGE_MAX_FILES} 个附件 / 总计 25MB，当前已有 {len(basket.items)} 个）。"
-                    "请先打字处理当前这批，或发「清空」重来。"
-                )
-            else:
-                basket.items.append({"name": fname, "ext": fext, "raw_bytes": file_bytes, "kind": "file", "ts": now})
-                basket.ack_recent_names.append((fname, "file"))
-                basket.updated_at = now
-                _schedule_stage_ack_locked(user_key, basket)
-        if limit_msg:
-            send_wechat(get_agent_display_name(), limit_msg)
-        return
-
-    if msg_type == "image":
-        media_id = (info.get("MediaId") or "").strip()
-        if not media_id:
-            return
-        img_bytes = _wecom_fetch_media(media_id)
-        limit_msg = ""
-        with _STAGE_LOCK:
-            basket = _WECOM_STAGE.setdefault(user_key, _StageBasket())
-            now = time.monotonic()
-            _prune_basket_if_expired_locked(basket, now)
-            basket.seq += 1
-            iname, iext = _resolve_wecom_attachment_name(info, media_id, img_bytes, "image", seq=basket.seq)
-            if basket.hold_mode or len(basket.items) > 0:
-                if basket.burst_images:
-                    if basket.burst_timer is not None:
-                        basket.burst_timer.cancel()
-                        basket.burst_timer = None
-                    basket.items.extend(basket.burst_images)
-                    basket.burst_images.clear()
-                cur_bytes = sum(len(x["raw_bytes"]) for x in basket.items)
-                if len(basket.items) >= STAGE_MAX_FILES or (cur_bytes + len(img_bytes)) > STAGE_MAX_BYTES:
-                    limit_msg = (
-                        f"⚠️ 暂存失败：图片超出单批上限（最多 {STAGE_MAX_FILES} 个附件 / 总计 25MB，当前已有 {len(basket.items)} 个）。"
-                        "请先打字处理当前这批，或发「清空」重来。"
-                    )
-                else:
-                    basket.items.append({"name": iname, "ext": iext, "raw_bytes": img_bytes, "kind": "image", "ts": now})
-                    basket.ack_recent_names.append((iname, "image"))
-                    basket.updated_at = now
-                    _schedule_stage_ack_locked(user_key, basket)
-            else:
-                cur_bytes = sum(len(x["raw_bytes"]) for x in basket.burst_images)
-                if len(basket.burst_images) >= STAGE_MAX_FILES or (cur_bytes + len(img_bytes)) > STAGE_MAX_BYTES:
-                    limit_msg = f"⚠️ 连发图片超出单批上限（最多 {STAGE_MAX_FILES} 张 / 总计 25MB）。"
-                else:
-                    basket.burst_images.append({"name": iname, "ext": iext, "raw_bytes": img_bytes, "kind": "image", "ts": now})
-                    basket.updated_at = now
-                    _schedule_image_burst_locked(user_key, basket, secret_token)
-        if limit_msg:
-            send_wechat(get_agent_display_name(), limit_msg)
+    if msg_type in ("file", "image"):
+        _receive_media(info, user_key, reservation or _reserve_media(info), secret_token)
         return
 
     if msg_type == "text":
@@ -795,6 +851,8 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                 if basket.burst_images:
                     basket.items.extend(basket.burst_images)
                     basket.burst_images.clear()
+                for item in basket.items:
+                    item.pop("target", None)
                 basket.hold_mode = True
                 basket.updated_at = now
             send_wechat(
@@ -817,13 +875,17 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
             send_wechat(get_agent_display_name(), wecom_voice.UNREADABLE)
             return
         staged, claimed_basket, generation = _take_staged_attachments(user_key)
+        if staged is None:
+            send_wechat(get_agent_display_name(), _MEDIA_RETRY)
+            return
         if media_id and not user_q:
             try:
+                target = _media_target(user_key, secret_token)
                 raw_audio = _wecom_fetch_media(media_id)
                 if not raw_audio:
                     raise ValueError("empty voice media")
                 audio, ext = wecom_voice.desktop_audio(raw_audio)
-                staged.append({"name": f"voice_{int(time.time())}{ext}", "ext": ext, "raw_bytes": audio, "kind": "audio"})
+                staged.append({"name": f"voice_{int(time.time())}{ext}", "ext": ext, "raw_bytes": audio, "kind": "audio", "target": target})
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
                 if not user_q:
                     with _STAGE_LOCK:
@@ -834,11 +896,11 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
                     send_wechat(get_agent_display_name(), f"暂时未能读取这条语音，{get_owner_title()}。请重发语音或发文字指令。")
                     return
         if staged:
-            ans = _answer_with_staged_attachments(user_q, staged, secret_token, is_voice_recog=bool(user_q))
+            ans = _answer_with_staged_attachments(user_q, staged, secret_token, is_voice_recog=bool(user_q), user_key=user_key)
         else:
             payload = _attach_pending_mail_hint(user_q)
             payload["display_label"] = f"🎙 {user_q}"
-            ans = _answer_payload_unified(payload, user_q, secret_token)
+            ans = _answer_payload_unified(payload, user_q, secret_token, user_key=user_key)
         if ans:
             send_wechat(get_agent_display_name(), ans)
         return
@@ -863,10 +925,13 @@ def _process_wecom_message(info: dict, secret_token: str) -> None:
         return
 
     staged, _, _ = _take_staged_attachments(user_key)
+    if staged is None:
+        send_wechat(get_agent_display_name(), _MEDIA_RETRY)
+        return
     if staged:
-        ans = _answer_with_staged_attachments(user_q, staged, secret_token)
+        ans = _answer_with_staged_attachments(user_q, staged, secret_token, user_key=user_key)
     else:
-        ans = _answer_payload_unified(_attach_pending_mail_hint(user_q), user_q, secret_token)
+        ans = _answer_payload_unified(_attach_pending_mail_hint(user_q), user_q, secret_token, user_key=user_key)
 
     if ans:
         send_wechat(get_agent_display_name(), ans)
@@ -1041,9 +1106,11 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
             if msg_type not in _WECOM_MESSAGE_TYPES or relay.intercept_primary(info):
                 return
 
+            reservation = _reserve_media(info)
+
             def _bg_reply() -> None:
                 try:
-                    _process_wecom_message(info, secret_token)
+                    _process_wecom_message(info, secret_token, reservation=reservation)
                 except Exception as exc:
                     send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的消息时遇到异常：{exc}")
 

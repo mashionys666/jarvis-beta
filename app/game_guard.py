@@ -105,24 +105,10 @@ class AgyOfflineError(RuntimeError):
 
 
 def hidden_startupinfo() -> subprocess.STARTUPINFO | None:
-    """构造 Windows 零窗口隐藏 STARTUPINFO（非 Windows 返回 None）。"""
-    if sys.platform != "win32":
-        return None
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 0  # SW_HIDE
-    return si
+    return jarvis_proc.hidden_kwargs().get("startupinfo")
 
 
-def win_subprocess_kwargs(*, below_normal: bool = False) -> dict[str, Any]:
-    """统一生成跨平台安全的隐藏子进程参数字典（Windows 注入 CREATE_NO_WINDOW + SW_HIDE）。"""
-    if sys.platform != "win32":
-        return {}
-    flags = SUBPROCESS_FLAGS if below_normal else CREATE_NO_WINDOW
-    return {
-        "creationflags": flags,
-        "startupinfo": hidden_startupinfo(),
-    }
+win_subprocess_kwargs = jarvis_proc.win_subprocess_kwargs
 
 
 # ---------------------------------------------------------------------------

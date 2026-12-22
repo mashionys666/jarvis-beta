@@ -25,11 +25,6 @@ from scripts import export_public_repo
 
 ROOT = paths.ROOT_DIR
 SPAWN_APIS = {"Popen", "run", "check_output", "check_call", "call", "getoutput", "getstatusoutput"}
-A_LINE = {
-    "app/jarvis_hud.py", "app/hud_attachments.py", "app/hud_motion.py", "app/hud_orb.py",
-    "app/hud_theme.py", "app/hud_voice.py", "app/hud_widgets.py", "app/hud_win32.py",
-    "app/hud_win32_guard.py",
-}
 VISIBLE_ROOT = {"启动 Jarvis.vbs", "jarvis_ctl.py", "requirements.txt", "README.md", "LICENSE", "AGENTS.md"}
 
 
@@ -47,9 +42,14 @@ class ProcessTests(unittest.TestCase):
         found = []
         for path in candidates:
             relative = path.relative_to(ROOT).as_posix()
-            if relative in A_LINE or relative == "core/proc.py":
+            if relative == "core/proc.py":
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+            interactive = {
+                n.lineno for fn in tree.body
+                if isinstance(fn, ast.FunctionDef) and fn.name == "_run_agy_login"
+                for n in ast.walk(fn) if isinstance(n, ast.Call)
+            } if relative == "scripts/cockpit_server.py" else set()
             modules = {"subprocess"}
             imported = set()
             for node in ast.walk(tree):
@@ -65,7 +65,14 @@ class ProcessTests(unittest.TestCase):
                 )
                 direct = isinstance(function, ast.Name) and function.id in imported
                 options = {key.arg: ast.unparse(key.value) for key in call.keywords}
-                asynchronous = ast.unparse(function) in {"asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell"}
+                name = ast.unparse(function)
+                if name in {"os.system", "os.popen"}:
+                    found.append(f"{relative}:{call.lineno}")
+                if (name in {"jarvis_proc.popen", "proc.popen", "jarvis_proc.run", "proc.run"}
+                        and options.get("visible", "False") != "False"
+                        and not path.name.startswith("test_") and call.lineno not in interactive):
+                    found.append(f"{relative}:{call.lineno}")
+                asynchronous = name in {"asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell"}
                 if asynchronous:
                     supplied = options.get(None, "")
                     if "win_subprocess_kwargs(" not in supplied and not (
@@ -111,6 +118,11 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(args["startupinfo"].wShowWindow, 0)
             self.assertEqual(args["startupinfo"].lpAttributeList, {"handle_list": [42]})
             self.assertEqual((originals.dwFlags, originals.wShowWindow), (4, 9))
+            # A request to detach or allocate a new console would defeat the hidden default.
+            for incompatible in (8, 16):
+                opts = proc.hidden_kwargs(creationflags=0x4200 | incompatible)
+                self.assertEqual(opts["creationflags"], 0x08004200)
+            self.assertEqual(proc.win_subprocess_kwargs(below_normal=True)["creationflags"], 0x08004000)
             proc.popen(["login"], visible=True, creationflags=16, startupinfo=originals)
             popen.assert_called_once_with(["login"], creationflags=16, startupinfo=originals)
             proc.popen(["gui"], show_gui=True)
@@ -121,6 +133,39 @@ class ProcessTests(unittest.TestCase):
         with patch.object(proc.sys, "platform", "linux"), patch.object(subprocess, "run") as run:
             proc.run(["tool"], cwd="test")
             run.assert_called_once_with(["tool"], cwd="test")
+
+    @unittest.skipUnless(os.name == "nt", "Windows console inheritance")
+    def test_hud_host_and_unwrapped_grandchild_share_a_windowless_console(self):
+        # An underlying library can launch a console tool without our flags.
+        # Refuse to run that probe if the host itself has no inheritable console.
+        script = """
+import ctypes, subprocess, sys
+k = ctypes.windll.kernel32
+if k.GetConsoleWindow() or not k.GetConsoleProcessList((ctypes.c_ulong * 4)(), 4):
+    sys.exit(2)
+probe = 'import ctypes; print(int(bool(ctypes.windll.kernel32.GetConsoleWindow())))'
+print(subprocess.check_output([sys.executable, '-I', '-c', probe], text=True).strip())
+"""
+        for gui in (False, True):
+            with self.subTest(show_gui=gui), proc.popen(
+                [jarvis_ctl.resolve_gui_python(), "-I", "-c", script], show_gui=gui,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            ) as child:
+                stdout, stderr = child.communicate(timeout=12)
+                self.assertEqual(child.returncode, 0, stderr)
+                self.assertEqual(stdout.strip(), b"0")
+
+    def test_worker_passes_no_window_to_the_actual_wmi_launcher(self):
+        from scripts import worker_ctl
+
+        with patch.object(worker_ctl, "call_worker_ctl", return_value={"ok": False}), \
+                patch.object(proc, "run", return_value=SimpleNamespace(returncode=1)) as launch:
+            worker_ctl.start_worker_daemon(port=54321, token="synthetic")
+        script = launch.call_args.args[0][-1]
+        self.assertIn("Win32_ProcessStartup", script)
+        self.assertNotIn("CreateFlags=", script)
+        self.assertIn("ShowWindow=[uint16]0", script)
+        self.assertIn("ProcessStartupInformation = $si", script)
 
     def test_find_pythonw_fallback_chain(self):
         with tempfile.TemporaryDirectory() as tmp:

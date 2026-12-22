@@ -793,6 +793,8 @@ class SessionOrchestrator(_OrchestratorExecution):
         project_dirs: Sequence[str | Path] = (),
         submitted_at: float | None = None,
     ) -> None:
+        from app import turn_updates
+
         t_submit = time.monotonic() if submitted_at is None else submitted_at
         text = raw_text.strip()
         attachments = list(attachments or [])
@@ -1255,10 +1257,19 @@ class SessionOrchestrator(_OrchestratorExecution):
                         recent_handoff,
                         **execution_options,
                     )
+                    updates = turn_updates.CURRENT.get()
+                    if updates is not None and updates.received:
+                        # Do not reinterpret a delta as a session change, a confirmation or a retry of the original.
+                        if not full_reply.strip() or (ESCALATE_INLINE_RE.search(full_reply) and not _strip_escalate_tags(full_reply)):
+                            raise turn_updates.UpdateFailed
+                        scope_prompt = "\n".join([scope_prompt, *updates.history])
+                        execution_options["tainted"] = tainted_turn = True
+                        style_policy = replace(style_policy, may_rewrite=False)
                     initial_tag = actual_route.tag
                     # 若极速模型自判难度超标输出 [ESCALATE:...]，跨模式通用拦截并同族无感升档重算
                     esc_m = ESCALATE_RE.search(full_reply) if (
-                        not game_active and not actual_route.subscription_origin and actual_route.provider != "domestic"
+                        not (updates and updates.received) and not game_active
+                        and not actual_route.subscription_origin and actual_route.provider != "domestic"
                         and (not actions or actions.can_escalate(actual_route.provider, full_reply))
                     ) else None
                     if esc_m and len(full_reply.strip()) < 100:
@@ -1377,6 +1388,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     or getattr(ch, "pending_evolution", None)
                 )
 
+                if ch.name == "mobile":
+                    from app.wechat_output import protect_media_reply
+                    full_reply = protect_media_reply(full_reply)
                 disclosure_line = ""
                 if explicit_requested_mode and not is_route_matching_mode(actual_route, explicit_requested_mode):
                     requested_label = get_mode_label(explicit_requested_mode)
@@ -1467,6 +1481,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                 cards_str = ", ".join(f for f, _ in vault_cards) if vault_cards else "无"
                 src_tag = "iPhone" if ch.name == "mobile" else "HUD"
                 metrics = " | ".join(getattr(actions, "cli_timings", ()))
+                if updates and updates.received:
+                    metrics += f" additions={len(updates.history)} followups={updates.boundaries}"
                 with suppress(OSError, ValueError):
                     append_blackbox(
                         f"{src_tag} [{route_badge}] ({elapsed:.1f}s)",
@@ -1499,12 +1515,17 @@ class SessionOrchestrator(_OrchestratorExecution):
                 task_path.fault("blocked")
                 on_done(_l("模型目录中无法唯一确定这个型号和档位，已保留原设置。请在后台查看可选型号。",
                            "No unique matching model and effort. Current selection unchanged."))
-            except desktop_actions.NoAnswer:
+            except desktop_actions.NoAnswer as exc:
                 task_path.fault("unknown")
                 # Keep a partial response out of the transcript, style pass and session controls.
                 ch.last_turn_interrupted = True
                 if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
                     return on_done(_l("已恢复受保护文件，请检查其他操作结果。", "Protected files restored. Check other actions."))
+                if isinstance(exc, turn_updates.UpdateFailed):
+                    if actions:
+                        await asyncio.to_thread(actions.interrupted)
+                    return on_done(_l("没能确认补充内容已完整处理。已停在这里，请先核对之前的操作，避免重复执行。",
+                                      "I couldn't verify the update. Check any prior actions before retrying."))
                 # Mobile uses the same CLI stream but has no desktop receipt object.
                 on_done(await asyncio.to_thread(actions.interrupted) if actions else _l(
                     "还没有完整答复。请先核对执行结果，避免重复操作。",

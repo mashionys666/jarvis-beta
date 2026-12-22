@@ -407,6 +407,8 @@ _TECH = {
 
 
 def _technical(row: dict, l: Localize, root: Path, modules: Mapping[str, dict]) -> None:
+    if row["id"] not in _TECH:
+        return  # A source-file reference is optional for a functional node.
     ref, inputs, outputs, sources, tests = _TECH[row["id"]]
     row.update(
         contracts={"inputs": l(*inputs), "outputs": l(*outputs)},
@@ -562,12 +564,13 @@ def _parts(
     developer_mode: bool, live_server: bool, worker_online: bool, tool_states: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     def part(
-        part_id: str, title: tuple[str, str], description: tuple[str, str],
+        part_id: str, area: str, title: tuple[str, str], description: tuple[str, str],
         status: str, metrics: list[str], effect: tuple[str, str], action: str,
         dependencies: dict[str, tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         fallbacks = {key: l(*value) for key, value in (dependencies or {}).items()}
         return {
+            **({"area": area} if developer_mode else {}),
             "id": part_id, "title": l(*title), "description": l(*description), "status": status,
             "metrics": metrics, "unplugged_description": l(*effect), "action": action,
             "fixed": part_id in {"core", "protection"}, "depends_on": list(fallbacks), "fallback": fallbacks,
@@ -617,18 +620,18 @@ def _parts(
         skill_metrics.append(l(f"{len(modules)} 个源代码模块已计入", f"{len(modules)} source modules catalogued"))
 
     rows = [
-        part("core", ("核心管家底座", "Jarvis core"),
+        part("core", "core", ("核心管家底座", "Jarvis core"),
              ("消息调度 · 记忆底座 · 身份识别", "Message dispatch, memory and identity"),
              "lit" if entry_sources_present else "dormant",
              [l(f"{entry_sources_present} 个入口随应用提供", f"{entry_sources_present} entry points included")],
              ("主体在演示中保持运行。", "The core stays active in the simulation."), "config"),
-        part("brain", ("6 槽大脑与思维路由", "Six-slot model routing"),
+        part("brain", "brain", ("模型档位与思维路由", "Model routing"),
              ("按任务类型、附件和指定模式选择适合的模型，保留可用的备用选择。",
               "Chooses a model based on the task, its attachments and the requested mode, with fallback options where available."),
              route_status, route_metrics,
              ("自动模型选择及模型回答暂停。已保存的资料仍可查看。",
               "Automatic model selection and generated replies would pause. Saved material would remain available."), "brain"),
-        part("voice", ("语音听写模块", "Voice dictation"),
+        part("voice", "entry", ("语音听写模块", "Voice dictation"),
              ("把麦克风声音转成可预览和编辑的文字，再由你决定何时发送。",
               "Turns microphone audio into a preview you can edit and send when ready."),
              "lit" if voice_ready else ("degraded" if sys.platform == "win32" else "dormant"), voice_metrics,
@@ -637,7 +640,7 @@ def _parts(
                         "Offline transcription and editing can continue. Generated replies need a model.") if voice_ready else
                         ("可以键入请求并编辑已有草稿。自动回答需模型在线。",
                          "You can type requests and edit existing drafts. Generated replies need a model.")}),
-        part("planner", ("本地长期计划器", "Local long-term planner"),
+        part("planner", "execution", ("本地长期计划器", "Local long-term planner"),
              ("记录要提醒的事项，跟踪阶段进度，并在约定时间提醒或准备下一步。",
               "Keeps reminders, tracks progress and can prepare the next step at the scheduled time."),
              "degraded" if enabled is None else ("lit" if enabled else "dormant"), plan_metrics,
@@ -646,7 +649,7 @@ def _parts(
                         "Fixed reminders can still fire. Dynamic content waits for a model."),
               "skills": ("已有计划可查看，暂停通过对话添加或调整计划。",
                          "Saved plans remain visible. Adding or changing them through chat would pause.")}),
-        part("skills", (f"{len(skills)} 项按需技能包", "On-demand skills"),
+        part("skills", "skills", ("技能接入与授权", "Skill access"),
              ("按需处理待办、笔记、文档和其他已连接的操作。",
               "Handles to-dos, notes, documents and other enabled actions on request."),
              "lit" if lit else ("degraded" if any(s.get("state") == "DEGRADED" for s in skills.values()) else "dormant"),
@@ -655,13 +658,13 @@ def _parts(
               "Chat and saved material remain available. Invoking these actions through chat would pause."), "skills",
              {"brain": ("已配置能力可通过自己的入口使用，对话不会替你发起操作。",
                         "Configured skills remain available through their own controls. Chat would stop invoking them.")}),
-        part("channels", ("手机与微信通道", "Mobile and WeChat channels"),
+        part("channels", "channels", ("手机与微信通道", "Mobile and WeChat channels"),
              ("从桌面、手机或已配置的外部渠道接收请求，并把结果送回对应入口。",
               "Accepts requests from the desktop, phone or configured external channels and returns results through the appropriate entry."),
              channel_status, channel_metrics,
              ("暂停转发和外部通知。可以在本机查看需要跟进的工作。",
               "Forwarding and external notifications would pause. Follow-up items remain visible locally."), "links"),
-        part("peers", ("伙伴管家互联", "Paired assistant collaboration"),
+        part("peers", "channels", ("伙伴管家互联", "Paired assistant collaboration"),
              ("为已配对的助手准备消息和附件，让你检查草稿后再发送。",
               "Prepares messages and attachments for paired assistants, with a draft to review before sending."),
              "degraded" if peer_count is None or (peer_count and not relay) else ("lit" if peer_count and relay else "dormant"),
@@ -672,7 +675,7 @@ def _parts(
                            "You can keep preparing drafts for delivery when channels are available."),
               "brain": ("仍可手工准备消息，自动起草与整理摘要暂停。",
                         "You can still compose messages manually. Generated drafts and summaries would pause.")}),
-        part("worker", ("独立任务工坊", "Independent worker"),
+        part("worker", "execution", ("独立任务工坊", "Independent worker"),
              ("把耗时的文件处理和流水线作业交给独立工作环境，汇报进度和产物。",
               "Runs longer file-processing and workflow jobs in a separate work environment and reports progress and deliverables."),
              worker_status, worker_metrics,
@@ -690,7 +693,7 @@ def _parts(
         local_identity = _file(data / "memory" / ".agent_identity.json") is not None
         relay_status = "lit" if relay and signed_envelopes and local_identity else ("degraded" if relay else "dormant")
         rows.extend([
-            part("protection", ("核心防护与自演进引擎", "Core protection and self-evolution"),
+            part("protection", "core", ("核心防护与自演进引擎", "Core protection and self-evolution"),
                  ("核对受保护路径、完整性清单与当前身份基线。",
                   "Shows protected path coverage, integrity manifest presence and the current identity baseline."),
                  "lit" if protected and manifest and baseline else ("degraded" if protected else "dormant"),
@@ -703,7 +706,7 @@ def _parts(
                   l("Git 或工作树不可用", "Git or checkout unavailable")],
                  ("核心保护固定在底座上，推演期间始终保留完整性校验和回滚基线。",
                   "This fixed part preserves integrity checks and the rollback baseline during simulations."), "config"),
-            part("api_tools", ("纯 API 工具闭环与结果门禁", "API tool loop and result checks"),
+            part("api_tools", "core", ("纯 API 工具闭环与结果门禁", "API tool loop and result checks"),
                  ("按实例禁用策略开放结构化工具，核对停止状态与工具结果后再确认完成。",
                   "Exposes structured tools under the instance policy and checks the stop status and tool results before confirming completion."),
                  "degraded" if enabled_tools is None else ("lit" if enabled_tools else "dormant"),
@@ -717,7 +720,7 @@ def _parts(
                             "Tools remain accessible through their own controls. Model calls would pause."),
                   "skills": ("仍可查看工具定义，依赖未启用能力的操作不可调用。",
                              "Definitions remain visible. Actions that depend on inactive skills would be unavailable.")}),
-            part("relay_security", ("跨管家信封加密与中继防线", "Peer envelope and relay security"),
+            part("relay_security", "cloud", ("跨管家信封加密与中继防线", "Peer envelope and relay security"),
                  ("按配对关系验证签名。租户凭据通过 X25519 与 AES-GCM 密封，首次连接固定中继公钥（TOFU）。每租户推送限每小时 12 次、每天 48 次。",
                   "Verifies message signatures against pairings. Tenant credentials are sealed with X25519 and AES-GCM, with TOFU relay key pinning. Tenant pushes are limited to 12 per hour and 48 per day."),
                  relay_status,
@@ -881,9 +884,30 @@ def build_arch_blueprint(
     if developer_mode:
         for row in (*parts, *memory["layers"]):
             _technical(row, l, root, modules)
+        # Reuse the same snapshot as the parts view. No extra probes or account identifiers.
+        deployment = {
+            "desktop": listeners["desktop"] if live_server else None,
+            "mobile": listeners["mobile"] if live_server else None,
+            "worker": listeners["worker"] if live_server else None,
+            "primary": routes[0], "slots": routes[1], "alternatives": routes[2],
+            "voice_ready": voice_ready, "plans": plan_stats[0], "peers": peer_stats[0], "bridge": peer_stats[2],
+            "custom": slots.get("custom_provider_count"),
+            "routes": [
+                {"title": slot.get("title") or slot.get("slot"),
+                 "primary": _route_available(slot.get("primary"), providers),
+                 "backups": sum(_route_available(slot.get(k), providers) for k in ("fallback_1", "fallback_2"))}
+                for slot in slots.get("slots", ())
+            ],
+            "services": {
+                key: "blocked" if row.get("state") == "BLOCKED"
+                else _remote_channel(row, key == "cloud.relay" and peer_stats[1])
+                for key, row in skill_index.items()
+            },
+        }
     return {
         "developer_mode": bool(developer_mode),
-        **({"tree": {"channels": channel_stats[3], "tools": states}} if developer_mode else {}),
+        **({"tree": {"channels": channel_stats[3], "tools": states, "deployment": deployment}}
+           if developer_mode else {}),
         **_presentation_session(live_server, developer_mode),
         "overview": _overview(
             l, routes, lit_count, len(skills), open_items, voice_ready, providers or set(),

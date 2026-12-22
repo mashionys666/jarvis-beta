@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from core import proc as jarvis_proc
-from core.paths import ENV_TEMPLATE, HUD_LAUNCHER, JARVIS_CTL, OVERVIEW_LAUNCHER, ROOT_DIR, find_pythonw
+from core.paths import ENV_TEMPLATE, HUD_LAUNCHER, JARVIS_CTL, OVERVIEW_LAUNCHER, ROOT_DIR, find_python_cli
 
 CREATE_NO_WINDOW = 0x08000000
 LEGACY_IPC_HOST = "127.0.0.1"
@@ -44,8 +44,12 @@ WINDOWS_EPOCH_SECONDS = 11_644_473_600
 
 
 def resolve_gui_python() -> str:
-    """Return a console-less pythonw for GUI components (dynamic discovery, no hardcoded paths)."""
-    return find_pythonw()
+    """Pair the CLI interpreter with proc.popen's CREATE_NO_WINDOW.
+
+    A GUI interpreter has no console to pass on. On Windows a library's own
+    child can then allocate a new terminal, even if pythonw was started hidden.
+    """
+    return find_python_cli()
 
 
 def try_ipc_control_hud(

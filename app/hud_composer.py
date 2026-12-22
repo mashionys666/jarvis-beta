@@ -102,8 +102,42 @@ def bind_editor(hud):
     entry.bind("<Control-o>", lambda _e: hud.pick_files() or "break")
     entry.bind("<Up>", lambda event: restore(hud) if not (event.state & 0xD) else None)
     entry.bind("<Control-Return>", hud._on_return_key)
+    entry.bind("<Alt-Return>", lambda _e: supplement(hud))
     entry.bind("<KP_Enter>", hud._on_return_key)
     entry.bind("<Shift-KP_Enter>", hud._on_shift_return)
+
+
+def supplement(hud):
+    target = getattr(hud, "_reply_stream", None)
+    if target is not None:
+        hud._submit_from_input(supplement=target)
+    return "break"
+
+
+def offer_input(hud, target, draft):
+    from app.turn_updates import Addition
+
+    en = hud._ui_lang == "en"
+    message = ""
+    if any(project for _, project in draft.files):
+        message = "Send a workspace as a new task." if en else "切换工作目录请单独发送。"
+    else:
+        files = tuple(p for p, _ in draft.files)
+        text = "\n".join([*(hint for _, hint in draft.captions), draft.text]).strip()
+        label = "\n".join(filter(None, (draft.text, " ".join(f"[{p.name}]" for p in files))))
+        if target is hud._reply_stream and target.updates.offer(Addition(text, files, label)):
+            for p in files:
+                hud._snap_ctx_map.pop(p, None)
+            hud._last_draft = draft
+            streams = hud._pending_streams
+            before = streams[1].question if len(streams) > 1 else None
+            note = "Added to current task" if en else "补充到当前任务"
+            hud._add_bubble("user", label, f"{hud._now_hm()} · {note}", before=before)
+            return True
+        message = ("Can't add to that task. Your input is still here." if en
+                   else "这次没能追加，输入和附件已保留。")
+    hud._add_bubble("error", message, hud._now_hm())
+    return False
 
 
 def render_attachments(hud):

@@ -93,7 +93,7 @@ class StructureTests(LocalCase):
         self.assertIn("work_manual", {t["function"]["name"] for t in recovered})
         self.assertLess(len(json.dumps(focused)), len(json.dumps(full)) / 2)
 
-    def test_group_folding_retains_six_layers_and_thirteen_cards(self) -> None:
+    def test_deployment_keeps_module_index_out_of_the_user_tree(self) -> None:
         from app.test_cockpit_arch_and_skills import _NODE_HARNESS
         from core.arch_graph import _discover_modules
         from scripts.build_cockpit import build_cockpit_html
@@ -111,12 +111,17 @@ class StructureTests(LocalCase):
         page = self.base / "cockpit.html"
         page.write_text(html, encoding="utf-8")
         extra = """
-vm.runInContext("archExpandAll()", ctx);
-out.groupRows = cnt(store.archCardsGroup.innerHTML, /class="arch-subdomain"/g);
-vm.runInContext("toggleArchGroup('shell_desktop', 'render')", ctx);
-out.foldedChildren = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
-vm.runInContext("toggleArchGroup('shell_desktop', 'render')", ctx);
-out.reopenedChildren = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g);
+ctx.document.documentElement.dataset.theme = 'sovereign';
+vm.runInContext("deploymentMap.render()", ctx);
+const before = store.dmPlot.innerHTML;
+out.branches = cnt(before, /class="dm-point /g);
+out.hasModules = /[.](py|js)|arch-card/.test(before);
+vm.runInContext("deploymentMap.locate('worker')", ctx);
+out.worker = store.archInspectorBar.innerHTML;
+vm.runInContext("deploymentMap.act('shutdown'); deploymentMap.locate('home')", ctx);
+out.simulation = store.dmPlot.innerHTML.includes('Hosted alerts only');
+vm.runInContext("deploymentMap.act('shutdown')", ctx);
+out.restored = store.dmPlot.innerHTML === before;
 """
         harness = self.base / "harness.js"
         harness.write_text(_NODE_HARNESS.replace("console.log(JSON.stringify(out));", extra + "console.log(JSON.stringify(out));"),
@@ -124,10 +129,12 @@ out.reopenedChildren = cnt(store.archCardsGroup.innerHTML, /class="arch-child"/g
         result = jarvis_proc.run([node, str(harness), str(page)], capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         out = json.loads(result.stdout.splitlines()[-1])
-        self.assertEqual((out["layers"], out["cards"], out["childrenNone"]), (6, 13, 0))
-        self.assertGreater(out["groupRows"], 0)
-        self.assertGreater(out["reopenedChildren"], out["foldedChildren"])
-        self.assertEqual(out["reopenedChildren"], out["childrenAll"])
+        self.assertEqual((out["layers"], out["cards"]), (6, 13))
+        self.assertEqual(out["branches"], 6)
+        self.assertFalse(out["hasModules"])
+        self.assertIn("worker", out["worker"].lower())
+        self.assertTrue(out["simulation"])
+        self.assertTrue(out["restored"])
 
 
 class ApiLoopTests(unittest.IsolatedAsyncioTestCase):

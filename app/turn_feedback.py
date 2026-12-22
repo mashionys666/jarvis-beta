@@ -10,16 +10,24 @@ TURN_EVENT = ContextVar("active_turn_event", default=None)
 FINAL_FRAME = object()  # Signal only. Never pass the unvalidated answer to progress consumers.
 
 
-def submit_tracked(orch, feedback: TurnFeedback, *args, wechat_reply=False, **kwargs):
+def submit_tracked(orch, feedback: TurnFeedback, *args, wechat_reply=False, updates=None, **kwargs):
     # run_coroutine_threadsafe captures the submitting context. No event is
     # attached to a global "latest message", including for queued submissions.
-    from app import wechat_output
+    from app import turn_updates, wechat_output
+    from app.doc_extract import AUDIO_EXTS
+    has_material = wechat_reply and any(
+        Path(p).suffix.lower() not in AUDIO_EXTS for p in kwargs.get("attachments") or ()
+    )
     slot = wechat_output.CURRENT.set(wechat_output.new_slot() if wechat_reply else None)
+    media = wechat_output.MEDIA_INPUT.set(has_material)
     token = CURRENT.set(feedback)
+    inputs = turn_updates.CURRENT.set(updates)
     try:
         return orch.submit(*args, **kwargs)
     finally:
+        turn_updates.CURRENT.reset(inputs)
         CURRENT.reset(token)
+        wechat_output.MEDIA_INPUT.reset(media)
         wechat_output.CURRENT.reset(slot)
 
 

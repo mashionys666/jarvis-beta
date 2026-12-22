@@ -14,8 +14,19 @@ def hidden_kwargs(*, show_gui=False, **kwargs):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 1 if show_gui else subprocess.SW_HIDE  # SW_SHOWNORMAL for GUI apps
         kwargs["startupinfo"] = startup
-        kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+        # Windows ignores CREATE_NO_WINDOW if either allocation mode is present.
+        # Interactive sign-in deliberately goes through visible=True instead.
+        incompatible = 0x00000010 | 0x00000008  # CREATE_NEW_CONSOLE | DETACHED_PROCESS
+        flags = kwargs.get("creationflags", 0) & ~incompatible
+        kwargs["creationflags"] = flags | subprocess.CREATE_NO_WINDOW
     return kwargs
+
+
+def win_subprocess_kwargs(*, below_normal=False):
+    """Use the same no-console policy for asyncio and synchronous background tools."""
+    if sys.platform != "win32":
+        return {}
+    return hidden_kwargs(creationflags=0x00004000 if below_normal else 0)
 
 
 def run(*args, visible=False, **kwargs):

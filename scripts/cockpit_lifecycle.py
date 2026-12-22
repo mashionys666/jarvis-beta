@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from core import proc as jarvis_proc
-from core.paths import ROOT_DIR, find_pythonw
+from core.paths import ROOT_DIR, find_python_cli
 from core.settings import environment_for_jarvis_child
 
 
@@ -27,7 +27,7 @@ def schedule_server_restart(server: Any) -> None:
 def spawn_updated_cockpit(port: int) -> None:
     server_script = Path(__file__).with_name("cockpit_server.py").resolve()
     jarvis_proc.popen(
-        [find_pythonw(), str(server_script), "--serve-only", "--port", str(port)],
+        [find_python_cli(), str(server_script), "--serve-only", "--port", str(port)],
         cwd=ROOT_DIR, env=environment_for_jarvis_child(),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True,

@@ -545,7 +545,7 @@ class _LayeredParticleOrb:
         self._tail = np.linspace(0, 1, 166, dtype=np.float32)
         self._bg_cache_key = None
 
-    def _ensure_buffers(self) -> None:
+    def prepare_buffers(self) -> None:
         if self._buf is not None:
             return
         import numpy as np
@@ -661,9 +661,14 @@ class _LayeredParticleOrb:
         self.pointer_ny = 0.0
 
     def show(self, x: int, y: int, *, activate: bool = True) -> None:
-        self._ensure_buffers()
+        self.prepare_buffers()
         self._screen_x = int(x)
         self._screen_y = int(y)
+        if activate and not self._shown:
+            # Tk restores its stored geometry at deiconify, even after a native
+            # SetWindowPos. Synchronize it while hidden so the first frame is in place.
+            self._top.geometry(f"{self.size}x{self.size}+{self._screen_x}+{self._screen_y}")
+            self._top.update_idletasks()
         if self._hwnd:
             gwl_exstyle = -20
             ws_ex_layered = 0x00080000
@@ -842,7 +847,7 @@ class _LayeredParticleOrb:
     ) -> None:
         import numpy as np
 
-        self._ensure_buffers()
+        self.prepare_buffers()
         model = self.model
         buf = self._buf
         s = self.size

@@ -730,7 +730,7 @@ def build_cockpit_html(
 <title>{U('topbar.title')}</title>
 <style>
 {_read_asset('cockpit_base.css')}{_read_asset('cockpit_config.css')}{_read_asset('cockpit_ledger.css')}
-{_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_blueprint.css')}{_read_asset('cockpit_paths.css')}{_read_asset('cockpit_radar.css')}
+{_read_asset('cockpit_architecture.css')}{_read_asset('cockpit_blueprint.css')}{_read_asset('cockpit_deployment.css')}{_read_asset('cockpit_paths.css')}{_read_asset('cockpit_radar.css')}
 {(ROOT_DIR / 'scripts/cockpit_tour.css').read_text(encoding='utf-8')}
 </style>
 <style id="user-theme">{render_custom_cockpit_css(data_dir)}</style>
@@ -853,7 +853,7 @@ def build_cockpit_html(
 
 <script>
 {stage_js}{_read_asset('cockpit_config.js')}{_read_asset('cockpit_ledger.js')}{_read_asset('cockpit_identity.js')}
-{_read_asset('cockpit_architecture.js')}{_read_asset('cockpit_blueprint.js')}{_read_asset('cockpit_paths.js')}
+{_read_asset('cockpit_architecture.js')}{_read_asset('cockpit_blueprint.js')}{_read_asset('cockpit_neural.js')}{_read_asset('cockpit_deployment.js')}{_read_asset('cockpit_paths.js')}
 {(ROOT_DIR / 'scripts/cockpit_tour.js').read_text(encoding='utf-8')}
 {_read_asset('cockpit_radar.js')}
 </script>

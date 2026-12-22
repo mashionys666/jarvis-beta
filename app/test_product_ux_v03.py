@@ -615,6 +615,43 @@ class Win32HudTests(unittest.TestCase):
                 self.assertEqual(entry.cget("height"), 1)
                 self.assertEqual(hud.dock_canvas.winfo_height(), single_line_dock)
 
+    def test_hidden_start_never_maps_unfinished_hud_and_can_reopen(self):
+        mapped = []
+        init = tk.Tk.__init__
+
+        def trace_init(root, *args, **kwargs):
+            init(root, *args, **kwargs)
+            root.bind("<Map>", lambda e: mapped.append(1) if e.widget is root else None, add="+")
+
+        with mock.patch.object(tk.Tk, "__init__", trace_init):
+            hud = self._make_hud(taskbar=True)
+        hud.root.update()
+        self.assertFalse(mapped)
+        self.assertFalse(hud.root.winfo_ismapped())
+        orb = hud._orb_overlay
+        self.assertIsNotNone(orb)
+        show = self.enterContext(mock.patch.object(orb, "show", wraps=orb.show))
+        for _ in range(2):
+            show.reset_mock()
+            hud.show_window()
+            hud.root.update()
+            self.assertTrue(hud.root.winfo_ismapped())
+            self.assertEqual(show.call_args_list[0].args,
+                             (hud.orb_canvas.winfo_rootx(), hud.orb_canvas.winfo_rooty()))
+            self.assertGreater(float(hud.root.attributes("-alpha")), 0.9)
+            hud.hide_window()
+            hud.root.update()
+        self.assertEqual(len(mapped), 2)
+
+    def test_immediate_tray_hide_cancels_pending_first_frame(self):
+        hud = self._make_hud()
+        hud.show_window()
+        hud.withdraw_hud()
+        self._pump_until(hud, lambda: not hud._visible and not hud._minimizing)
+        hud.root.update()
+        self.assertFalse(hud.root.winfo_viewable())
+        self.assertFalse(hud._orb_overlay._shown)
+
     def test_startup_chips_align_with_dock_and_match_onboarding(self):
         from app import hud_theme, jarvis_hud
 

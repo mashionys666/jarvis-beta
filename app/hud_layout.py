@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tkinter as tk
 
+from app.composer_actions import COMPOSER_ACTIONS
 from app.hud_composer import bind_editor
 from app.hud_motion import GRID
 from app.hud_stage import ConversationPanel
@@ -83,42 +84,17 @@ def build_hud_layout(self) -> None:
     self.prompt_glyph.pack(side="left", anchor="center", padx=(4, GRID))
     self.input_text.pack(side="left", anchor="center", fill="x", expand=True, pady=2)
 
-    self.btn_snap = tk.Button(
-        btn_group,
-        text=hud_text("snip_label", self._ui_lang),
-        command=self.trigger_snip,
-        bg=self.BTN_BG,
-        fg=self.MUTED,
-        activebackground=t["pill_hover"],
-        activeforeground=t["bright"],
-        relief="flat",
-        bd=0,
-        cursor="hand2",
-        font=("Microsoft YaHei UI", 9),
-        padx=8,
-        pady=4,
-    )
-    self.btn_snap.pack(side="left", padx=(0, 5))
-    self.btn_snap.bind("<Button-3>", lambda _e: self.capture_active_screen())
-    self._tip_snap = tooltip(self.btn_snap, hud_text("tip_snapshot"))
-
-    self.btn_attach = tk.Button(
-        btn_group,
-        text=hud_text("file_label", self._ui_lang),
-        command=self.pick_files,
-        bg=self.BTN_BG,
-        fg=self.MUTED,
-        activebackground=t["pill_hover"],
-        activeforeground=t["bright"],
-        relief="flat",
-        bd=0,
-        cursor="hand2",
-        font=("Microsoft YaHei UI", 9),
-        padx=8,
-        pady=4,
-    )
-    self.btn_attach.pack(side="left", padx=(0, 5))
-    self._tip_attach = tooltip(self.btn_attach, hud_text("tip_attachments"))
+    for action in COMPOSER_ACTIONS:
+        control = tk.Button(
+            btn_group, text=hud_text(action.label, self._ui_lang), command=getattr(self, action.command),
+            bg=self.BTN_BG, fg=self.MUTED, activebackground=t["pill_hover"], activeforeground=t["bright"],
+            relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 9), padx=8, pady=4,
+        )
+        control.pack(side="left", padx=(0, 5))
+        if action.secondary:
+            control.bind("<Button-3>", lambda _event, key=action.secondary: getattr(self, key)())
+        setattr(self, f"btn_{action.control}", control)
+        setattr(self, f"_tip_{action.control}", tooltip(control, hud_text(action.tooltip)))
 
     self._voice_ui = HudVoice(self, btn_group)
 

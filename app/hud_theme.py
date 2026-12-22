@@ -6,6 +6,7 @@ import sys
 from importlib import reload
 from pathlib import Path
 
+from app.composer_actions import COMPOSER_ACTIONS
 from app.hud_widgets import _bind_hover
 from core.theme import resolve_theme
 from core.user_theme import get_custom_hud_overrides
@@ -152,7 +153,8 @@ class _HudTheme:
             widget.configure(bg=bg, fg=fg, activebackground=pressed or hover, activeforeground=pressed_fg or hover_fg)
             _bind_hover(widget, bg, hover, fg, hover_fg)
 
-        for button in (self.btn_snap, self.btn_attach):
+        inputs = [getattr(self, f"btn_{action.control}") for action in COMPOSER_ACTIONS]
+        for button in inputs:
             style(button, self.INPUT_BG, self.FG_SOFT, t["pill_active"], t["primary"],
                   pressed=t["pill_hover"], pressed_fg=t["bright"])
         self._voice_ui.refresh()
@@ -169,7 +171,7 @@ class _HudTheme:
             style(button, self.DOCK_BG, fg, t["pill_active"], t["bright"])
         style(self.btn_quit, self.DOCK_BG, t["danger"], t["danger_bg"], t["danger_hover"])
         for widget in (
-            self.btn_snap, self.btn_attach, self.btn_voice, self.btn_send, self.btn_new,
+            *inputs, self.btn_voice, self.btn_send, self.btn_new,
             self.btn_bb, self.btn_hide, self.btn_deck, self.btn_quit, self.ctrl_toggle_canvas,
         ):
             tooltip = getattr(widget, "_hud_tooltip", None)

@@ -126,18 +126,7 @@ def stage_outbox_file(src_path: Path, ttl_hours: int = 24) -> str:
         return f"https://{domain}/dl/{token}/{quoted}"
     return f"http://127.0.0.1:{MOBILE_PORT}/dl/{token}/{quoted}"
 CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")  # 可选兼容私网网段
-CREATE_NO_WINDOW = 0x08000000
-BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
-
-
-def _win_hidden_kwargs(*, below_normal: bool = False) -> dict:
-    if sys.platform != "win32":
-        return {}
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 0  # SW_HIDE
-    flags = (CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS) if below_normal else CREATE_NO_WINDOW
-    return {"creationflags": flags, "startupinfo": si}
+_win_hidden_kwargs = jarvis_proc.win_subprocess_kwargs
 
 
 def find_ngrok_exe() -> str | None:
@@ -249,6 +238,8 @@ class MobileGatewayServer:
         on_mobile_exchange: Callable[[str, str], None] | None = None,
         port: int = MOBILE_PORT,
     ) -> None:
+        from app.turn_updates import WeChatTurns
+        self._wechat_turns = WeChatTurns()
         self._orch = orchestrator
         self._on_exchange = on_mobile_exchange
         self._port = port
@@ -321,7 +312,11 @@ class MobileGatewayServer:
                 clean_path = self.path.split("?", 1)[0]
                 if clean_path.rstrip("/") == "/health":
                     # 绝不向外网泄露本机 Tailscale IP / 主机绑定信息
-                    self._send_json(200, {"ok": True, "service": "jarvis-mobile"})
+                    response = {"ok": True, "service": "jarvis-mobile"}
+                    chat = self.headers.get("X-Jarvis-Chat")
+                    if chat and self._check_auth():
+                        response["active_input"] = gateway._wechat_turns.target(chat)
+                    self._send_json(200, response)
                     return
                 if clean_path.rstrip("/") == "/wecom-callback":
                     from scripts.wecom_crypto import verify_echostr
@@ -433,6 +428,11 @@ class MobileGatewayServer:
                     return
 
                 text = str(body.get("text") or "").strip()
+                source = str(body.get("source") or "shortcut").strip().lower()
+                from app.turn_updates import Addition, wechat_chat
+                chat = wechat_chat(body, source, text)
+                turns = gateway._wechat_turns
+                target = body.get("append_to") or (turns.target(chat) if chat else "")
                 attachments: list[Path] = []
 
                 def _alloc_attach_path(safe_orig: str) -> Path:
@@ -449,26 +449,40 @@ class MobileGatewayServer:
                             return alt
                         seq += 1
 
+                def _decode_part(encoded: str) -> bytes:
+                    if "," in encoded and (source != "wechat" or encoded.startswith("data:")):
+                        encoded = encoded.split(",", 1)[1]
+                    raw = base64.b64decode(encoded, validate=source == "wechat")
+                    if source == "wechat" and not raw:
+                        raise ValueError("empty media part")
+                    return raw
+
+                def _save_part(path: Path, raw: bytes) -> None:
+                    with path.open("xb") as dest:
+                        try:
+                            dest.write(raw)
+                            dest.flush()
+                        except OSError:
+                            dest.close()
+                            path.unlink(missing_ok=True)
+                            raise
+                    attachments.append(path)
+
                 img_b64 = str(body.get("image_base64") or "").strip()
                 if img_b64:
                     try:
-                        if "," in img_b64:
-                            img_b64 = img_b64.split(",", 1)[1]
-                        raw_img = base64.b64decode(img_b64)
+                        raw_img = _decode_part(img_b64)
                         img_ext = sniff_extension_from_bytes(raw_img, ".jpg")
                         ATTACH_DIR.mkdir(parents=True, exist_ok=True)
                         img_path = ATTACH_DIR / f"mobile_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{img_ext}"
-                        img_path.write_bytes(raw_img)
-                        attachments.append(img_path)
+                        _save_part(img_path, raw_img)
                     except Exception:
                         pass
 
                 file_b64 = str(body.get("file_base64") or "").strip()
                 if file_b64:
                     try:
-                        if "," in file_b64:
-                            file_b64 = file_b64.split(",", 1)[1]
-                        raw_f = base64.b64decode(file_b64)
+                        raw_f = _decode_part(file_b64)
                         ext = str(body.get("file_ext") or "").strip()
                         if not ext:
                             ext = sniff_extension_from_bytes(raw_f, ".bin")
@@ -482,8 +496,7 @@ class MobileGatewayServer:
                             ext = re.sub(r"[^.a-zA-Z0-9]", "", ext)[:10] or ".bin"
                             ATTACH_DIR.mkdir(parents=True, exist_ok=True)
                             f_path = ATTACH_DIR / f"mobile_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{ext}"
-                        f_path.write_bytes(raw_f)
-                        attachments.append(f_path)
+                        _save_part(f_path, raw_f)
                     except Exception:
                         pass
 
@@ -496,26 +509,46 @@ class MobileGatewayServer:
                         if not b64_s:
                             continue
                         try:
-                            if "," in b64_s:
-                                b64_s = b64_s.split(",", 1)[1]
-                            raw_bytes = base64.b64decode(b64_s)
+                            raw_bytes = _decode_part(b64_s)
                             raw_ext = str(item.get("ext") or "").strip()
                             raw_name = str(item.get("name") or item.get("filename") or "").strip()
                             if not raw_ext and not Path(raw_name).suffix:
                                 raw_ext = sniff_extension_from_bytes(raw_bytes, ".bin")
                             safe_orig = sanitize_attachment_filename(raw_name, fallback_ext=raw_ext or ".bin")
                             dst_path = _alloc_attach_path(safe_orig)
-                            dst_path.write_bytes(raw_bytes)
-                            attachments.append(dst_path)
+                            _save_part(dst_path, raw_bytes)
                         except Exception:
                             continue
 
+                if source == "wechat":
+                    expected = int(bool(img_b64)) + int(bool(file_b64))
+                    if isinstance(raw_att_list, list):
+                        expected += len(raw_att_list)
+                    if (raw_att_list is not None and not isinstance(raw_att_list, list)) or len(attachments) != expected:
+                        # Only files exclusively created by this request may be discarded.
+                        for path in attachments:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        self._send_json(400, {"ok": False, "error": "incomplete_attachments",
+                                              "reply": "本机没收到完整附件，这次没有执行。请重新发送附件和说明。"})
+                        return
                 if not text and not attachments:
                     self._send_json(400, {"ok": False, "error": "empty_prompt", "reply": f"没有收到有效语音或文字内容，{get_owner_title()}。"})
                     return
 
-                source = str(body.get("source") or "shortcut").strip().lower()
                 display_q = str(body.get("display_label") or text or "[移动多媒体]").strip()
+                if target:
+                    item = Addition("" if body.get("material_only") is True else str(body.get("owner_text", text)),
+                                    tuple(attachments), display_q, body.get("voice_without_transcript") is True)
+                    if chat and turns.offer(chat, target, item):
+                        # The original request retains the only timer and the only response path.
+                        self._send_json(200, {"ok": True, "async_handoff": True, "appended": True, "reply": ""})
+                    else:
+                        self._send_json(200, {"ok": False, "reply": "没能追加到刚才的任务。请把这条内容单独发一次。"})
+                    return
+                updates = turns.start(chat) if chat else None
                 reply_path = "当前就在本人微信会话中，回复会自动回到这里，无需另行推送。" if source == "wechat" else ""
 
                 # 远程入口安全降权边界提示（避免使用“代码”等会误导意图分类的字眼，且底层有快照强回滚兜底）
@@ -543,9 +576,13 @@ class MobileGatewayServer:
                         pass
 
                 def _complete(reply_text: str, ok: bool) -> None:
+                    nonlocal display_q
+                    turns.finish(chat, updates)
                     with handoff_lock:
                         if done_evt.is_set():
                             return
+                        if updates and updates.history:
+                            display_q = "\n".join([display_q, *updates.history])
                         late = handed_off
                         if not late:
                             result.update(ok=ok, reply=reply_text)
@@ -558,14 +595,17 @@ class MobileGatewayServer:
                 ) else {}
                 from app.turn_feedback import TurnFeedback, submit_tracked
                 feedback = TurnFeedback()
-                submit_tracked(gateway._orch, feedback,
-                    safe_prompt,
-                    on_done=lambda text: _complete(text, True),
-                    on_error=lambda text: _complete(text, False),
-                    attachments=attachments,
-                    channel="mobile", wechat_reply=source == "wechat",
-                    **voice_options,
-                )
+                try:
+                    submit_tracked(gateway._orch, feedback,
+                        safe_prompt,
+                        on_done=lambda text: _complete(text, True),
+                        on_error=lambda text: _complete(text, False),
+                        attachments=attachments, updates=updates,
+                        channel="mobile", wechat_reply=source == "wechat",
+                        **voice_options,
+                    )
+                except Exception:
+                    _complete("本机暂时无法接收这次请求。", False)
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
                 notice_not_sent = threading.Event()
                 first, deadline = wechat_notice_schedule() if source == "wechat" else (0.0, 0.0)

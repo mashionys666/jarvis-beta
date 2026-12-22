@@ -68,6 +68,7 @@ class SkillNode:
     depends_on: tuple[str, ...] = ()
     exposed_tools: tuple[str, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
+    area: str = "skills"  # Functional home. Never controls grants or probe results.
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +715,7 @@ def _F(
 
 SKILL_NODES: tuple[SkillNode, ...] = (
     SkillNode(
-        id="core.brain", tier=0,
+        id="core.brain", tier=0, area="brain",
         title=("管家激活", "Butler Activation"),
         summary=("登录 CLI 订阅或填入任一 API Key，启用智能对话。", "Sign in to a CLI subscription or paste any API key to enable chat."),
         guide=(
@@ -739,7 +740,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         configured=_brain_configured, probe=_probe_brain,
     ),
     SkillNode(
-        id="notify.push", tier=1,
+        id="notify.push", tier=1, area="channels",
         title=("消息推送", "Push Notifications"),
         summary=("通过 PushPlus / Server酱 / 企业微信把结果推到手机。", "Push results to your phone via PushPlus, ServerChan or WeCom."),
         guide=(
@@ -758,7 +759,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         exposed_tools=("notify_wechat",), configured=_notify_configured, probe=_probe_notify,
     ),
     SkillNode(
-        id="mail.sentinel", tier=1,
+        id="mail.sentinel", tier=1, area="channels",
         title=("邮件哨兵", "Mail Sentinel"),
         summary=("只读巡检重要邮件并转为待办。", "Read-only watch over important mail, turned into to-dos."),
         guide=(
@@ -774,7 +775,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         configured=_mail_configured, probe=_probe_mail,
     ),
     SkillNode(
-        id="feishu.hub", tier=1,
+        id="feishu.hub", tier=1, area="channels",
         title=("飞书中枢", "Feishu Hub"),
         summary=("飞书文档读写与消息/文件直发。", "Feishu docs plus direct messages and file delivery."),
         guide=(
@@ -790,7 +791,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         exposed_tools=("feishu_doc", "feishu_send_or_drive"), configured=_feishu_configured, probe=_probe_feishu,
     ),
     SkillNode(
-        id="net.proxy", tier=1,
+        id="net.proxy", tier=1, area="channels",
         title=("网络通道", "Network Proxy"),
         summary=("配置并探测本机代理。", "Configure and detect a local proxy."),
         guide=(
@@ -808,7 +809,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         configured=_net_configured, probe=_probe_net,
     ),
     SkillNode(
-        id="brain.orchestra", tier=1, depends_on=("core.brain",),
+        id="brain.orchestra", tier=1, depends_on=("core.brain",), area="brain",
         title=("多脑协奏", "Brain Orchestra"),
         summary=("两个以上模型家族协同、交叉验证。", "Two or more model families cooperating and cross-checking."),
         guide=(
@@ -823,7 +824,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         configured=_orchestra_configured, probe=_probe_orchestra,
     ),
     SkillNode(
-        id="memory.sync", tier=1,
+        id="memory.sync", tier=1, area="memory",
         title=("记忆同步", "Memory Sync"),
         summary=("整理本机记忆与变更回执。云端待机需单独授权。", "Manage local records. Cloud standby needs separate consent."),
         guide=(
@@ -836,7 +837,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         exposed_tools=("memory_sync",), configured=_sync_configured, probe=_probe_sync,
     ),
     SkillNode(
-        id="jarvis.worker", tier=1,
+        id="jarvis.worker", tier=1, area="execution",
         title=("Worker 分身", "Jarvis Worker"),
         summary=("独立隔离的后台分身，承接重活与外包单。", "An isolated background twin for heavy jobs."),
         guide=(
@@ -851,7 +852,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         exposed_tools=("worker_ctl",), configured=_worker_configured, probe=_probe_worker,
     ),
     SkillNode(
-        id="cloud.relay", tier=2,
+        id="cloud.relay", tier=2, area="cloud",
         title=("云端中继", "Cloud Relay"),
         summary=("通过 SSH 隧道连接你的云服务器，作为离线兜底中继。", "Connect your cloud server over an SSH tunnel as an offline relay."),
         guide=(
@@ -867,7 +868,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         configured=_relay_configured, probe=_probe_relay,
     ),
     SkillNode(
-        id="wechat.duplex", tier=2, depends_on=("cloud.relay",),
+        id="wechat.duplex", tier=2, depends_on=("cloud.relay",), area="cloud",
         title=("微信双工", "WeChat Duplex"),
         summary=("在微信里双向对话：你发消息，管家通过云端回复。", "Two-way WeChat chat relayed through your cloud."),
         guide=(
@@ -886,7 +887,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         exposed_tools=("notify_wechat",), configured=_duplex_configured, probe=_probe_duplex,
     ),
     SkillNode(
-        id="cloud.standby", tier=2, depends_on=("cloud.relay",),
+        id="cloud.standby", tier=2, depends_on=("cloud.relay",), area="cloud",
         title=("云端待命脑", "Cloud Standby Brain"),
         summary=("本机离线时，云端用备用 API 继续接话。", "When your PC is offline, the cloud keeps answering with a standby API."),
         guide=(
@@ -901,7 +902,7 @@ SKILL_NODES: tuple[SkillNode, ...] = (
         configured=_standby_configured, probe=_probe_standby,
     ),
     SkillNode(
-        id="mobile.gateway", tier=2,
+        id="mobile.gateway", tier=2, area="entry",
         title=("手机网关", "Mobile Gateway"),
         summary=("让手机通过令牌安全访问管家。", "Let your phone reach your butler securely with a token."),
         guide=(

@@ -5,6 +5,7 @@ import base64
 from contextvars import ContextVar
 import io
 import os
+import re
 from pathlib import Path
 import stat
 from urllib.parse import unquote, urlsplit
@@ -17,8 +18,32 @@ from core.tenant_media import MAX_IMAGE_BYTES, encode_images
 CURRENT = ContextVar("wechat_reply_image", default=None)
 
 
+# Limit this to display text of a WeChat media turn. Do not transform the
+# original document, instruction, tool arguments or outbound file contents.
+MEDIA_INPUT = ContextVar("wechat_media_input", default=False)
+_IDENTIFIER = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])"
+    r"(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]|(?:\+?86[ -]?)?"
+    r"1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4})(?![A-Za-z0-9_])"
+)
+
+
+def protect_media_reply(text: str) -> str:
+    if not MEDIA_INPUT.get():
+        return text
+    return _IDENTIFIER.sub(lambda match: "••••" + match[0][-4:], text)
+
+
 def new_slot() -> str:
     return "wx-" + uuid4().hex[:20] + ".png"
+
+
+def media_guidance() -> str:
+    if not MEDIA_INPUT.get():
+        return ""
+    return ("Use the supplied material first. Sample values are not the user's data. "
+            "Do not search unrelated files, solicit IDs in chat or quote full identifiers. "
+            "For missing sensitive fields offer local completion. Never promise non-retention.")
 
 
 def instruction() -> str:

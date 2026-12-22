@@ -283,9 +283,10 @@ class AgyRunner:
             attachments, cwd, project_dirs,
             repo_access=repo_access, attach_scope_dir=attach_scope_dir, staging_enforced=staging_enforced,
         )
-        key = (route.model or "", extra, str(cwd), f"{compute_scope_skill_index_hash(cwd)}:{persona_hash}")
+        # ACP can expose one model ID with several reasoning levels.
         topic = agy_topic_key(project_dirs or (), topic_key)
-        return (*key, topic) if topic != "default" else key
+        return (route.model or "", extra, str(cwd), f"{compute_scope_skill_index_hash(cwd)}:{persona_hash}",
+                topic, route.effort or "")
 
     @staticmethod
     def _agent_env(data_dir: Path) -> dict[str, str]:
@@ -341,7 +342,7 @@ class AgyRunner:
         )
         await self._warm_pool.prewarm(
             key, exe=exe, env=env, enforce_guards=not _b._is_test_runtime(),
-            resume_conversation_id=resume_id,
+            resume_conversation_id=resume_id, interactive=True,
         )
 
     def warm_conversation_id(
@@ -793,30 +794,17 @@ class CodexRunner:
             dialogue_family=dialogue_family, project_mode=bool(allowed_dirs),
             recent_handoff=recent_handoff,
         )
-        cmd = [
-            *base_cmd,
-            "--search",
-            "exec",
-            "--json",
-            "--ephemeral",
-            # Skip the analytics flush on each short-lived desktop process.
-            # Still drain both pipes and require a successful exit before delivery.
-            "-c", "analytics.enabled=false",
-            "--skip-git-repo-check",
-            "-s",
-            "workspace-write",
-            "-c",
-            effort_cfg,
-            "-c",
-            'approval_policy="never"',
-            "-c",
-            'shell_environment_policy.inherit="all"',
+        configs = [
+            "-c", "analytics.enabled=false", "-c", effort_cfg,
+            "-c", 'approval_policy="never"', "-c", 'shell_environment_policy.inherit="all"',
             *_codex_persona_args(route.model or "codex"),
-            "-C",
-            str(cwd),
         ]
         if not allowed_dirs:
-            cmd.extend(["-c", "project_doc_max_bytes=0"])
+            configs.extend(["-c", "project_doc_max_bytes=0"])
+        cmd = [
+            *base_cmd, "--search", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+            "-s", "workspace-write", *configs, "-C", str(cwd),
+        ]
         if route.model:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
@@ -879,7 +867,17 @@ class CodexRunner:
             active_guard.enter_subprocess_guard()
 
         try:
-            out = await self._run_exec(cmd, payload, cwd, child_env, route)
+            from app.turn_updates import CURRENT
+            updates = CURRENT.get()
+            out = None
+            if updates is not None and updates.accepting:
+                from app import codex_live
+                out = await codex_live.ask(
+                    self, updates, base_cmd, configs, payload, attachments, cwd, extra_dirs,
+                    child_env, route,
+                )
+            if out is None:
+                out = await self._run_exec(cmd, payload, cwd, child_env, route)
         finally:
             if active_guard is not None:
                 active_guard.exit_subprocess_guard()

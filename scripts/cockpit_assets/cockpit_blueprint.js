@@ -10,7 +10,7 @@ let blueprintEdited = false;
 let blueprintWrites = Promise.resolve();
 let blueprintReadState = '';
 let blueprintDrawerOrigin = '';
-let bpTechnical = false;
+let bpDeployment = true;
 let bpTreeTimer;
 let bpSelection = '';
 
@@ -40,7 +40,7 @@ function storeBlueprintBoot(boot) {
 
 function clearBlueprintEngineering() {
   pathView.stop();
-  bpTechnical = false;
+  bpDeployment = true;
   bpSelection = '';
   clearTimeout(bpTreeTimer);
   const tree = bpElement('bpTree');
@@ -49,9 +49,7 @@ function clearBlueprintEngineering() {
     if (bundle?.archGraph?.blueprint?.developer_mode) bundle.archGraph = null;
   }
   if (archGraphCur?.blueprint?.developer_mode) archGraphCur = null;
-  archExpandedCards = null;
-  archFocusedCard = null;
-  archSelChild = null;
+  deploymentMap.reset();
   for (const id of ['bpPanelParts', 'bpPanelMemory', 'bpDrawerContent', 'bpDrawerTitle']) {
     const el = bpElement(id);
     if (el) el.textContent = '';
@@ -60,7 +58,6 @@ function clearBlueprintEngineering() {
     capTab = 'tools';
     if (inDrawer('capabilities')) closeDrawer();
   }
-  renderArch();
 }
 
 function syncBlueprintGraph(graph, fresh = false) {
@@ -75,9 +72,8 @@ function syncBlueprintGraph(graph, fresh = false) {
     if (restarted) {
       blueprintState = { ...BLUEPRINT_DEFAULTS };
       blueprintDrawerOrigin = '';
-      archExpandedCards = null;
-      archFocusedCard = null;
-      archSelChild = null;
+      bpDeployment = true;
+      deploymentMap.reset();
     } else if (!blueprintSynced && !blueprintEdited) {
       blueprintState = { ...BLUEPRINT_DEFAULTS, ...b.prefs };
     }
@@ -125,9 +121,7 @@ function showBlueprintTab(tab, focusTab = false) {
   if (!blueprintTabs().includes(tab)) return;
   if (tab !== blueprintState.tab) {
     blueprintDrawerOrigin = '';
-    archFocusedCard = null;
     changeBlueprintPreferences({ tab });
-    if (tab === 'topology') archFitView();
   }
   if (focusTab) bpElement('bpTab' + BLUEPRINT_TABS[tab])?.focus();
 }
@@ -267,9 +261,13 @@ function renderBlueprintEngineering(item, parts) {
   return `<section class="bp-engineering">
     <h3>${esc(bpText('engineering'))}</h3>${inputsOutputs}
     ${dependencies.length ? `<section><h3>${esc(bpText('dependencies'))}</h3><div class="bp-deps">${dependencies.join('')}</div></section>` : ''}
+    ${modules?.length || tests?.length || item.files?.length ? `<details class="dm-code">
+      <summary>${CUR_LANG === 'en' ? 'Source references' : '查看源码与测试'}</summary>
+      ${blueprintFiles(item.files)}
     ${modules?.length ? `<section><h3>${esc(bpText('sources'))}</h3>${blueprintFiles(modules.map(row => ({ ...row, limit: row.budget })))}</section>` : ''}
     ${tests?.length ? `<section><h3>${esc(bpText('tests'))}</h3>${blueprintFiles(tests.map(path => ({ path })))}</section>` : ''}
-    ${ref ? `<button type="button" class="arch-btn" data-bp-action="topology" data-bp-id="${esc(ref)}">${esc(bpText('locate'))}</button>` : ''}
+    </details>` : ''}
+    ${ref ? `<button type="button" class="arch-btn" data-bp-action="topology" data-bp-id="${esc(item.id)}">${esc(bpText('locate'))}</button>` : ''}
   </section>`;
 }
 
@@ -293,7 +291,7 @@ function renderBlueprintDrawer(b, effects) {
       ${effect ? `<div class="bp-impact">${blueprintStatus(effect.status, effect.status !== 'unplugged')}
         ${impact.map(message => `<p>${esc(message)}</p>`).join('')}</div>` : ''}</section>
     <section><h3>${esc(bpText('effect'))}</h3><p class="bp-muted">${esc(selected.unplugged_description)}</p></section>
-    ${developer ? blueprintFiles(selected.files) + renderBlueprintEngineering(selected, b.parts) : ''}
+    ${developer ? renderBlueprintEngineering(selected, b.parts) : ''}
     ${selected.action ? `<button type="button" class="arch-btn" data-bp-action="open" data-bp-id="${esc(selected.action)}">${esc(bpText('action_' + selected.action))}</button>` : ''}`;
 }
 
@@ -331,32 +329,29 @@ function renderBlueprint() {
   renderBlueprintReadState();
   const panel = bpElement('bpPanel' + BLUEPRINT_TABS[tab]);
   if (!panel) return;
+  if (!developer || tab !== 'topology' || !bpDeployment) deploymentMap.leave();
   if (!b) panel.textContent = bpText('unavailable');
   else if (tab === 'overview') panel.innerHTML = renderBlueprintOverview(b.overview);
   else if (tab === 'parts') panel.innerHTML = renderBlueprintParts(b.parts, effects);
   else if (tab === 'memory') panel.innerHTML = renderBlueprintMemory(b.memory, developer);
   else if (tab === 'paths' && developer) { /* Dedicated view below, separate from the service snapshot. */ }
   else if (developer) {
-    const showTree = !bpTechnical && b.tree && bpElement('bpTree');
-    for (const id of ['bpTechTools', 'archViewport', 'archInspectorBar']) {
-      const target = bpElement(id);
-      if (target) target.hidden = Boolean(showTree);
-    }
+    const business = !bpDeployment && Boolean(b.tree);
+    const toggle = bpElement('bpTechLink');
+    toggle.textContent = CUR_LANG === 'en' ? 'Anatomy' : '神经全景';
+    toggle.setAttribute('aria-pressed', String(!business));
     const back = bpElement('bpBackTree');
-    if (back) {
-      back.hidden = !b.tree;
-      back.textContent = CUR_LANG === 'en' ? 'Business view' : '返回业务树';
-    }
-    if (showTree) {
-      showTree.hidden = false;
+    back.hidden = !b.tree;
+    back.textContent = CUR_LANG === 'en' ? 'Business map' : '业务全景';
+    back.setAttribute('aria-pressed', String(business));
+    const tree = bpElement('bpTree');
+    tree.hidden = !business;
+    for (const id of ['bpShutdown', 'bpMotion', 'bpImmersive', 'archViewport']) bpElement(id).hidden = business;
+    if (business) {
       const markup = bpTreeView(b.tree);
-      if (showTree.innerHTML !== markup) showTree.innerHTML = markup;
+      if (tree.innerHTML !== markup) tree.innerHTML = markup;
       scheduleTreeRefresh();
-    } else {
-      if (bpElement('bpTree')) bpElement('bpTree').hidden = true;
-      if (archFocusedCard) centerArchCard(archFocusedCard);
-      else renderArch();
-    }
+    } else deploymentMap.render();
   }
   renderBlueprintDrawer(b, effects);
   pathView.sync();
@@ -418,11 +413,21 @@ function onBlueprintClick(event) {
     case 'technical':
     case 'tree':
       if (!blueprintDeveloper()) return;
-      bpTechnical = target.dataset.bpAction === 'technical';
-      archFocusedCard = null;
+      bpDeployment = target.dataset.bpAction === 'technical';
       renderBlueprint();
-      if (bpTechnical) archFitView();
-      bpElement(bpTechnical ? 'bpBackTree' : 'bpTechLink')?.focus({preventScroll:true});
+      bpElement(bpDeployment ? 'bpTechLink' : 'bpBackTree').focus({preventScroll:true});
+      break;
+    case 'zoom':
+    case 'fit':
+    case 'hide-detail':
+    case 'up':
+    case 'motion':
+    case 'immerse':
+    case 'node':
+    case 'shutdown':
+      if (blueprintDeveloper() && bpDeployment && blueprintState.tab === 'topology') {
+        deploymentMap.act(target.dataset.bpAction, id);
+      }
       break;
     case 'scenario':
       changeBlueprintPreferences({ scenario: id === blueprintState.scenario ? '' : id });
@@ -438,10 +443,9 @@ function onBlueprintClick(event) {
     case 'open': blueprintQuickAction(id); break;
     case 'topology':
       if (blueprintDeveloper()) {
-        bpTechnical = true;
+        bpDeployment = true;
         showBlueprintTab('topology');
-        centerArchCard(id);
-        bpElement('archSvg')?.focus({ preventScroll: true });
+        deploymentMap.locate(id);
       }
       break;
   }
@@ -460,20 +464,17 @@ bpElement('bpTabs')?.addEventListener('keydown', event => {
 // State comes from the same local snapshot as Parts. Never imply a successful send.
 function scheduleTreeRefresh() {
   clearTimeout(bpTreeTimer);
-  if (!isLive() || document.hidden || !blueprintDeveloper() || bpTechnical ||
+  if (!isLive() || document.hidden || !blueprintDeveloper() || bpDeployment ||
       blueprintState.tab !== 'topology' || !archMaskEl?.classList.contains('open')) return;
   bpTreeTimer = setTimeout(() => {
-    if (!document.hidden && !bpTechnical && blueprintDeveloper() &&
+    if (!document.hidden && !bpDeployment && blueprintDeveloper() &&
         blueprintState.tab === 'topology' && archMaskEl?.classList.contains('open')) void reloadArchGraph();
   }, 30000);
 }
 document.addEventListener?.('visibilitychange', scheduleTreeRefresh);
 
-function bpTreeView(tree) {
+function bpDomains(tree) {
   const t = (zh, en) => CUR_LANG === 'en' ? en : zh;
-  const stateName = {
-    enabled: t('已启用','Enabled'), inactive: t('未启用','Inactive'), restricted: t('受限','Restricted')
-  };
   const branches = [
     [t('通信与协作','Communication'), ['channels_push','peer_diplomat'], 'M4 4h16v12H9l-5 4z M8 9h8 M8 12h5'],
     [t('日程与提醒','Scheduling'), ['desk_schedule'], 'M4 6h16v14H4z M8 3v5 M16 3v5 M4 11h16 M8 15h3'],
@@ -484,9 +485,18 @@ function bpTreeView(tree) {
   const seen = new Set(branches.flatMap(row => row[1]));
   const extra = Object.keys(tree.groups).filter(key => !seen.has(key));
   if (extra.length) branches.push([t('其他能力','Other tools'), extra, 'M4 12h16 M12 4v16']);
+  return branches;
+}
+
+function bpTreeView(tree) {
+  const t = (zh, en) => CUR_LANG === 'en' ? en : zh;
+  const stateName = {
+    enabled: t('已启用','Enabled'), inactive: t('未启用','Inactive'), restricted: t('受限','Restricted')
+  };
+  const branches = bpDomains(tree);
   const all = Object.values(tree.groups).flat();
   const selected = all.find((row, index) => 'bpSkill' + index === bpSelection);
-  const enabled = rows => rows.filter(row => row.state === 'enabled').length;
+  const enabled = rows => rows.some(row => row.state === 'unknown') ? '—' : rows.filter(row => row.state === 'enabled').length;
   const pin = s => `<i class="jt-pin" data-state="${esc(s)}" aria-hidden="true"></i>`;
   const connection = row => `<span>${pin(row.state)}${esc(row.label)} <small>${esc(row.detail)}</small></span>`;
   const column = ([label, keys, icon]) => {
@@ -503,9 +513,9 @@ function bpTreeView(tree) {
     </section>`;
   };
   return `<div class="jt-page">
-    <header><div><strong>${t('业务全景','Business map')}</strong> <span>${all.length ? t(`已启用 ${enabled(all)} / ${all.length} 项工具`,`${enabled(all)} / ${all.length} tools enabled`) : t('暂无工具状态','Status unavailable')}</span></div>
+    <header><div><strong>${t('业务全景','Business map')}</strong> <span>${all.length && enabled(all)!=='—' ? t(`已启用 ${enabled(all)} / ${all.length} 项工具`,`${enabled(all)} / ${all.length} tools enabled`) : t('暂无工具状态','Status unavailable')}</span></div>
       <button type="button" class="arch-btn" id="bpLiveLink" onclick="showBlueprintTab('paths',true)">${t('任务实况','Task activity')} ↗</button>
-      <button type="button" class="arch-btn" id="bpTechLink" data-bp-action="technical">${t('工程细节','Technical map')} ↗</button></header>
+    </header>
     <div class="jt-input">${tree.channels.map(connection).join('')}</div>
     <div class="jt-root" id="bpLiveRoot">
       <div>${t('语言模型','Language model')}<small>${t('理解 · 规划 · 提议','Interpret · Plan · Propose')}</small></div>

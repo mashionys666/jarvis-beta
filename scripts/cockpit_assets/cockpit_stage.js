@@ -345,29 +345,35 @@ let angY = 0, orbitTime = 0, ringTime = 0, breathTime = 0, paraX = 0, paraY = 0;
 let linkTime = 0, animReq = null, lastStageTime = null, stageFrameDrawn = false;
 
 function drawStage(animate, dt = FRAME_SECONDS) {
+  drawParticleField(coreCtx, sw, sh, animate, dt, true);
+}
+
+// The overview sleeps under the architecture overlay. Both surfaces share one
+// simulation, palette and clock. Card attraction belongs only to the overview.
+function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false) {
   if (sw > 0 && sh > 0) {
-    stageFrameDrawn = true;
+    if (overview) stageFrameDrawn = true;
     const reduced = Boolean(reducedMotion?.matches);
     const speed = reduced ? MOTION.reducedSpeed : 1;
     const motionDt = animate ? dt * speed : 0;
     const frames = motionDt / FRAME_SECONDS;
     if (animate) {
       const parallax = 1 - Math.pow(0.955, frames);
-      paraX += (pointer.nx * 0.12 - paraX) * parallax;
-      paraY += (pointer.ny * 0.09 - paraY) * parallax;
+      paraX += ((overview ? pointer.nx * 0.12 : 0) - paraX) * parallax;
+      paraY += ((overview ? pointer.ny * 0.09 : 0) - paraY) * parallax;
       angY += MOTION.orbitRadiansPerSecond * MOTION.orbitSpeed * motionDt;
       orbitTime += MOTION.orbitSpeed * motionDt;
       breathTime += dt;
       linkTime += MOTION.linkSpeed * motionDt;
     }
 
-    const centerX = sw * 0.5, centerY = sh * 0.48;
+    const centerX = sw * 0.5, centerY = sh * (overview ? 0.48 : 0.5);
     const cx = centerX + paraX * 22;
     const cy = centerY + paraY * 18;
-    const scale = Math.min(sw, sh) * 0.215;
-    const stageRect = stageEl.getBoundingClientRect();
-    if (animate) updateRingStream(centerX, centerY, stageRect, frames);
-    const ringDt = motionDt * (1 - ringStream.still) * MOTION.orbitSpeed;
+    const scale = Math.min(sw, sh) * (overview ? 0.215 : 0.25);
+    const stageRect = overview ? stageEl.getBoundingClientRect() : null;
+    if (animate && overview) updateRingStream(centerX, centerY, stageRect, frames);
+    const ringDt = motionDt * (overview ? 1 - ringStream.still : 1) * MOTION.orbitSpeed;
     ringTime += ringDt;
     const ax = 0.34 + Math.sin(orbitTime * MOTION.orbitTiltRadiansPerSecond) * 0.10 + paraY;
     const ay = angY + paraX;
@@ -437,8 +443,8 @@ function drawStage(animate, dt = FRAME_SECONDS) {
 
     setProjection(stageView, ringAngle * 0.4, (0.34 + Math.sin(ringTime * MOTION.orbitTiltRadiansPerSecond) * 0.10) * 0.7,
       centerX, centerY, scale);
-    const att = ringStream.holding ? ringStream.active : 0;
-    const spring = settleFactors(motionDt, !ringStream.holding);
+    const att = overview && ringStream.holding ? ringStream.active : 0;
+    const spring = settleFactors(motionDt, !overview || !ringStream.holding);
     const amplitude = reduced ? MOTION.reducedAmplitude : 1;
     const jitter = MOTION.jitterPx * amplitude;
     const jitterTime = breathTime * speed * 1.15;
@@ -490,6 +496,8 @@ function drawStage(animate, dt = FRAME_SECONDS) {
       coreCtx.beginPath(); coreCtx.arc(sd.wx, sd.wy, rad, 0, TAU); coreCtx.fill();
     }
     coreCtx.restore();
+
+    if (!overview) return;
 
     // Connect the overview cards to the star core.
     linkCtx.clearRect(0, 0, sw, sh);
