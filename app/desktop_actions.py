@@ -67,14 +67,17 @@ def require_cli_reply(turn, text):
 async def local_reply(base, raw, original, header, *, wrapped, projects):
     """Read-only receipts and exact local commands. Never scan quoted text for consent."""
     import asyncio
+    from app import task_path
     from core.i18n import get_lang
     from core.triage_guard import _normalize
 
     message = original.strip()
     if message == "/receipts":
+        task_path.mark("receipts")
         return await asyncio.to_thread(recall, base, get_lang(base))
     if (not wrapped and not projects and raw.strip() == message and agenda_request(message)
             and header.strip() == _normalize(original).strip()):
+        task_path.mark("agenda")
         return await asyncio.to_thread(agenda, base, message)
     return None
 
@@ -347,7 +350,10 @@ class DesktopTurn:
                 or set(call) != {"jarvis_tool", "arguments"} or call["jarvis_tool"] != "notify_wechat"
                 or not isinstance(call["arguments"], dict)):
             return "无法确认工具请求是否安全，未追加执行。"
+        from app import task_path
+        task_path.tool("notify_wechat", "send")
         result = self.invoke(None, uuid4().hex, call["jarvis_tool"], call["arguments"])
+        task_path.receipt(result)
         return result["message"]
 
     def rejected(self):

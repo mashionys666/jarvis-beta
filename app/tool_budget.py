@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
@@ -32,6 +33,33 @@ def strip_leaked_tool_markup(text: str) -> str:
 
 def strip_cli_command_examples(text: str) -> str:
     return _SCRIPT_COMMAND.sub("", text)
+
+
+def model_receipt(name: str, action: str, result: dict, data_dir: Path | None) -> dict:
+    """Keep native absolute paths local. A delivered file must still pass attachment checks."""
+    if not result.get("ok"):
+        return result
+    if name in {"local_workspace", "media_craft"} and isinstance(result.get("data"), dict):
+        data = dict(result["data"])
+        path = data.pop("path", None)
+        if isinstance(path, str) and path:
+            root = Path(data_dir or get_data_dir(auto_bootstrap=False)) / "workspace"
+            try:
+                relative = Path(path).relative_to(root)
+                if not data.get("external") and ".." not in relative.parts:
+                    data["path"] = relative.as_posix()
+            except ValueError:
+                pass
+        return {**result, "data": data}
+    if (name, action) == ("memory_drawer", "record"):
+        try:
+            receipt = json.loads(result.get("output", ""))
+        except (ValueError, TypeError):
+            receipt = None
+        fields = ("ok", "uid", "drawer", "event_date", "direction", "currency", "amount", "category")
+        brief = {k: receipt[k] for k in fields if k in receipt} if isinstance(receipt, dict) else {}
+        return {**result, "output": json.dumps(brief, ensure_ascii=False, separators=(",", ":"))}
+    return result
 
 
 def budget_tool_output(

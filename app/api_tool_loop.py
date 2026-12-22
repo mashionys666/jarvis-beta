@@ -16,7 +16,8 @@ from uuid import uuid4
 
 from app.desktop_actions import CURRENT, NoAnswer
 from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
-from app.tool_budget import budget_tool_output, micro_compact_messages, strip_leaked_tool_markup
+from app import task_path
+from app.tool_budget import budget_tool_output, micro_compact_messages, model_receipt, strip_leaked_tool_markup
 from app.work_manual import LOOKUP, resolve_lookup
 from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
 from core.failover_budget import FailoverDenied, current_budget
@@ -414,10 +415,12 @@ async def run_api_tool_loop(
             request["tools"] = [{"functionDeclarations": schemas}] if is_gemini else schemas
         try:
             try:
+                task_path.mark("model")
                 response = await infer(request)
             except Exception as exc:
                 if metered or round_index or not schemas or not _tools_rejected(exc):
                     raise
+                task_path.mark("model", outcome="failed", force=True)
                 with _cache_lock:
                     if _cache_generation == gen_at_start:
                         _tools_unavailable_until[key] = time.monotonic() + _TOOL_CACHE_TTL
@@ -436,6 +439,7 @@ async def run_api_tool_loop(
         except Exception:
             if not executed:
                 raise
+            task_path.fault("unknown")
             break
         assistant_items = assistant.get("output", [assistant]) if responses else [assistant]
         clean = strip_leaked_tool_markup(reply)
@@ -456,24 +460,29 @@ async def run_api_tool_loop(
         details = [_call_details(call, protocol) for call in calls]
         ids = [ident for ident, _, _ in details]
         if len(ids) > 16 or any(not ident for ident in ids) or len(set(ids)) != len(ids):
+            task_path.fault("blocked")
             break
         if any(name == LOOKUP for _, name, _ in details):
             # Discovery and mutation never share a batch. A model cannot use
             # an unopened definition before the host rechecks the current set.
             if len(details) != 1 or LOOKUP not in allowed or lookups >= 2:
+                task_path.fault("blocked")
                 if desktop is not None:
                     desktop.hold("blocked")
                 return latest_confirmation or ("Use one separate manual lookup at a time. This batch was not run."
                                                if lang == "en" else "请单独查阅工作手册。这批操作没有执行。")
             ident, _, args = details[0]
             lookups += 1
+            task_path.mark("manual", force=True)
             additions, result = resolve_lookup(args, advertised, data_dir, tainted=tainted)
+            task_path.receipt(result)
             opened.update(additions)
             messages.extend(assistant_items)
             _with_tool_results(messages, [(ident, result)], protocol, call_names={ident: LOOKUP})
             refresh_catalog = True
             continue
         if len(details) > 1 and any(name in {"session_ctl", "skill_forge"} for _, name, _ in details):
+            task_path.fault("blocked")
             # A selection receipt terminates the turn. Never silently skip a sibling
             # call, or run its side effects before the selection can be checked.
             if desktop is not None:
@@ -491,10 +500,11 @@ async def run_api_tool_loop(
                 result = executed[fingerprint]
             else:
                 fresh = True
+                task_path.tool(name, args.get("action") if isinstance(args, dict) else "")
                 if name not in allowed or args is None:
                     if desktop is not None:
                         desktop.hold("blocked")
-                    result = {"ok": False, "message": "这项操作当前不可用，或缺少有效信息。"}
+                    result = {"ok": False, "status": "blocked", "message": "这项操作当前不可用，或缺少有效信息。"}
                 else:
                     now = time.monotonic()
                     tracked = TURN_EVENT.get()
@@ -518,6 +528,7 @@ async def run_api_tool_loop(
                         tracked(ToolReturn.FAILED if failed else ToolReturn.RECEIVED)
                     if (name == "notify_wechat" and desktop and desktop.supervised
                             and desktop.host_result is not None and len(details) == 1):
+                        task_path.receipt(result)
                         return desktop.host_result
                     if desktop and desktop.supervised:
                         desktop.readback = None
@@ -531,10 +542,13 @@ async def run_api_tool_loop(
                             and isinstance(args, dict) and args.get("action") == "record"):
                         from app.ledger_chat import capture_receipt
                         capture_receipt(desktop, output)
+                    result = model_receipt(name, args.get("action", ""), result, data_dir)
+                    output = result.get("output")
                     if isinstance(output, str):
                         result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
                     if result.get("status") == "confirmation_required":
                         if name in {"peer_send", "session_ctl", "skill_forge"}:
+                            task_path.receipt(result)
                             return result["message"]
                         latest_confirmation = str(result.get("message") or result.get("output") or "")
                     elif result.get("ok") and (
@@ -550,11 +564,19 @@ async def run_api_tool_loop(
                         confirmed_write = True
                     if result.get("tainted") or (name == "pc_control" and args.get("action") in {"clipboard-get", "clipboard_get"}):
                         tainted = True
+                task_path.receipt(result)
                 executed[fingerprint] = result
             results.append((ident, result))
-        if desktop is not None and desktop.uncertain:
-            # Never invite a second attempt after a possibly successful write.
-            return latest_confirmation or desktop.summary()
+            if len(results) < len(details) and result.get("ok") is not True:
+                # A single provider frame does not prove that its operations
+                # are independent. Keep any earlier receipt, skip the rest.
+                label = get_tool_display_name(name, lang) if name in allowed else ("Operation" if lang == "en" else "操作")
+                notice = (f"{label} was not confirmed. Remaining actions were skipped."
+                          if lang == "en" else f"{label}未确认完成，后续操作没有执行。")
+                receipt = latest_confirmation or (desktop.summary() if desktop is not None else "")
+                return (receipt + "\n" + notice).strip()
+            if desktop is not None and desktop.uncertain:
+                return latest_confirmation or desktop.summary()
         if not fresh:
             break
         _with_tool_results(messages, results, protocol, call_names={ident: name for ident, name, _ in details})

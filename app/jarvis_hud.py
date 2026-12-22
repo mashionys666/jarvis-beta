@@ -825,6 +825,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
                 return {"ok": True}
 
             bus.register("hud.blackbox", _open_blackbox)
+            from app.task_path import bind_hud
+            bind_hud(self, bus)
             bus.register("hud.wake", lambda _p: _on_bus_control({"action": "WAKE"}))
             bus.register("hud.snip", lambda _p: _on_bus_control({"action": "SNIP"}))
             bus.register("hud.control", _on_bus_control)

@@ -842,6 +842,20 @@ def build_architecture_graph(
         modules=modules, skills=skills, slots_overview=slots_overview, developer_mode=eff_dev,
         live_server=live_server, local_listeners=local_listeners,
     )
+    if eff_dev:
+        from app.tools import TOOL_SPECS
+        from core.tool_catalog import CATALOG
+
+        tree = blueprint["tree"]
+        groups = {}
+        for name, state in tree.pop("tools").items():
+            tool = TOOL_SPECS[name]
+            groups.setdefault(CATALOG[name].domain, []).append({
+                "id": name, "label": tool.label[int(eff_lang == "en")], "state": state,
+                "purpose": tool.description[int(eff_lang == "en")],
+                "actions": len(tool.actions),
+            })
+        tree["groups"] = groups
     # Explicit source roots preserve the discovery contract for local tooling.
     engineering = eff_dev or (root_dir is not None and developer_mode is None)
     if engineering:

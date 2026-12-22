@@ -9,14 +9,16 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import tools
+from core.tool_catalog import CLI_INLINE, CLI_QUICK
 from core.work_methods import shared_methods
 
 LOOKUP = "work_manual"
 MAX_PAGES = 4
-# Keep short, common calls available without a discovery round trip. Decisions
-# depend on the registered capability, not the wording of the user's request.
-_QUICK = frozenset({"todo_manage", "timer_remind", "memory_recall"})
-_INLINE = frozenset({"session_ctl", "notify_wechat"})
+
+
+def host_boundary(en):
+    return ("Jarvis updates are checked and installed by the user in Cockpit only."
+            if en else "Jarvis 版本检查与安装由用户在管理后台操作。")
 
 
 def _python() -> str:
@@ -33,7 +35,8 @@ def _entry(tool, en, py, *, supervised=False):
         return f"- {tool.name}: {purpose}"
     if tool.name == "notify_wechat" and supervised:
         return ('- notify_wechat: return ONLY {"jarvis_tool":"notify_wechat","arguments":{"title":"…","body":"…"}}. '
-                'Optional image (absolute PNG/JPEG path) or file. Desktop confirms and sends. Do not execute or ask for chat confirmation.')
+                'Attach an existing image (absolute PNG/JPEG path) or supported file. The primary relay takes text and images only. '
+                'Desktop confirms and sends. Do not execute or ask for chat confirmation.')
     command = tool.command.replace("-m app.memory_tree", "app/memory_tree.py").replace("-m app.local_workspace", "app/local_workspace.py")
     command = re.sub(r"(?<=py -3 )((?:app|scripts|core)/[a-z_]+\.py)\b",
                      lambda match: f'"{(tools._ROOT / match[1]).resolve()}"', command)
@@ -50,8 +53,8 @@ def cli_index(lang: str, *, project=False) -> str:
     prompt += ("Use the index only when needed. Read details by ID (up to four, space separated)."
                if en else "工作手册按需查阅。用下列命令加工具 ID 查看用法，空格分隔，最多四项。")
     command = f'{py} "{Path(__file__).resolve()}"'
-    lines = [prompt, command + " <id>"]
-    hot = _INLINE if project else _INLINE | _QUICK
+    lines = [prompt, command + " <id>", host_boundary(en)]
+    hot = CLI_INLINE if project else CLI_INLINE | CLI_QUICK
     for tool in tools.ATOMIC_TOOLS:
         if tool.name not in available:
             continue
@@ -72,7 +75,7 @@ def cli_pages(ids: list[str], lang: str) -> str:
     """No path input, execution, writes, or expansion of host-only protocols."""
     available = tools._api_tool_names()
     pages = {tool.name: tool for tool in tools.ATOMIC_TOOLS
-             if tool.name in available and tool.name not in _INLINE}
+             if tool.name in available and tool.name not in CLI_INLINE}
     if not 1 <= len(ids) <= MAX_PAGES or not all(key in pages for key in ids):
         raise ValueError("Unknown or unavailable manual page")
     py = _python()
@@ -84,6 +87,11 @@ def lookup_schema(names, lang, *, methods=()):
     en = lang == "en"
     choices = sorted(names) + list(methods)
     detail = " · ".join(f"{slug} {desc}" for slug, desc in methods.items()) if methods else ""
+    if methods:
+        # A reviewed method may refer to a business concept rather than a tool ID.
+        # Show only labels for eligible unopened tools, never their command lines.
+        labels = ", ".join(f"{k}={tools.get_tool_display_name(k, lang)}" for k in sorted(names))
+        detail = f"{detail}\n{labels}"
     description = ("Read only. Request 1–4 IDs to load their tools or approved guides. No action is taken."
                    if en else "只读。指定一至四个 ID 按需加载对应工具或已批准的方法，不执行操作。")
     return {"name": LOOKUP, "description": description + (" " + detail if detail else ""),
@@ -106,6 +114,16 @@ def resolve_lookup(args, advertised, data_dir, *, tainted=False):
         guides = shared_methods(data_dir, requested=requested)
     if not opened <= live or requested != guides.keys():
         return set(), {"ok": False, "message": "Unavailable manual page."}
+    # A reviewed guide may point to tools in the current index. Never follow
+    # another guide or expand the page budget, even if the text requests it.
+    for key, body in guides.items():
+        header = body.removeprefix("# " + key[1:] + "\n").lstrip().partition("\n")[0].split()
+        if header[:1] == ["@tools"] and len(header) <= MAX_PAGES:
+            for name in header[1:]:
+                if len(opened) + len(requested) >= MAX_PAGES:
+                    break
+                if name in advertised and name in live and name in tools.TOOL_SPECS:
+                    opened.add(name)
     result = {"ok": True, "available_next": sorted(opened), "executed": False}
     if guides:
         result["reference_only"] = guides

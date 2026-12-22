@@ -18,16 +18,16 @@ from typing import Any
 
 from core.cron_plans import MAX_ACTIVE_PLANS, list_plans
 from core.identity import list_peers
-from core.paths import get_data_dir, require_plain_path
+from core.paths import require_plain_path
 from core.peer_settings import get_relay_settings
-from core.settings import get_setting, get_worker_root, load_config_toml
+from core.settings import get_setting, get_worker_root
 
 _PROCESS_BOOT_ID = secrets.token_hex(6)
 _PREFS_LOCK = threading.Lock()
 _PREF_LIMITS = {"scenario": 32, "selected_id": 64}
 _UNPLUGGED_ID_LIMIT = 48
 _UNPLUGGED_LIMIT = 16
-_PREF_TABS = {"overview", "parts", "memory", "topology"}
+_PREF_TABS = {"overview", "parts", "memory", "topology", "paths"}
 _PART_IDS = {"core", "brain", "voice", "planner", "skills", "channels", "peers", "worker"}
 _DEVELOPER_IDS = {"protection", "api_tools", "relay_security"}
 _SCENARIO_IDS = {"todo", "voice", "plan", "peer"}
@@ -89,7 +89,7 @@ def _presentation_session(live_server: bool, developer_mode: bool) -> dict[str, 
         return {"process_boot_id": None, "prefs": _default_prefs()}
     session = get_process_arch_session()
     prefs = session["prefs"]
-    tabs = _PREF_TABS if developer_mode else _PREF_TABS - {"topology"}
+    tabs = _PREF_TABS if developer_mode else _PREF_TABS - {"topology", "paths"}
     parts = _PART_IDS | _DEVELOPER_IDS if developer_mode else _PART_IDS
     if prefs["tab"] not in tabs:
         prefs["tab"] = "overview"
@@ -209,7 +209,7 @@ def _remote_channel(skill: Mapping[str, Any], configured: bool = False) -> str:
 
 
 def _channels(l: Localize, env: Path, skills: Mapping[str, dict], bridge: bool,
-              live_server: bool, listeners: Mapping[str, bool]) -> tuple[list[str], int, str]:
+              live_server: bool, listeners: Mapping[str, bool]) -> tuple[list[str], int, str, list[dict]]:
     def configured(*keys: str) -> bool:
         return all(get_setting(key, env_file=env) for key in keys)
 
@@ -235,7 +235,8 @@ def _channels(l: Localize, env: Path, skills: Mapping[str, dict], bridge: bool,
     }
     ready = sum(state in {"listening", "verified", "configured"} for _, state in matches)
     status = "degraded" if any(state == "degraded" for _, state in matches) else ("lit" if ready else "dormant")
-    return [f"{name} · {labels[state]}" for name, state in matches], ready, status
+    nodes = [dict(label=name, state=state, detail=labels[state]) for name, state in matches]
+    return [f"{name} · {labels[state]}" for name, state in matches], ready, status, nodes
 
 
 def _worker_status(data: Path, config: Path, env: Path, skills: Mapping[str, dict], online: bool) -> tuple[bool, bool, str]:
@@ -250,33 +251,25 @@ def _worker_status(data: Path, config: Path, env: Path, skills: Mapping[str, dic
     return ready, online, "lit" if available else ("degraded" if ready or state == "DEGRADED" else "dormant")
 
 
-def _api_tool_stats(data: Path, env: Path, skills: Mapping[str, dict], peers: int | None, bridge: bool) -> tuple[int, int, int]:
-    from app.tools import ATOMIC_TOOLS, TOOL_SPECS
-    from core.skill_registry import BASE_LOCAL_TOOLS, SKILL_NODES
+def _tool_states(data: Path, env: Path, skills: Mapping[str, dict], peers: int | None,
+                 bridge: bool, relay: bool = False) -> dict[str, str]:
+    from core.skill_nodes import SKILL_NODES
+    from core.skill_registry import disabled_tool_names
+    from core.tool_catalog import CATALOG, available_tools
 
-    # Use the same rules as model tool exposure, with this instance's resolved skill matrix.
-    available = set(BASE_LOCAL_TOOLS)
-    for node in SKILL_NODES:
-        if skills.get(node.id, {}).get("state") == "LIT":
-            available.update(node.exposed_tools)
-    if skills.get("core.brain", {}).get("state") == "LIT":
-        available.add("plan_schedule")
-    if peers:
-        available.add("peer_send")
-    if bridge:
-        available.add("notify_wechat")
+    # Instance inventory only. Do not infer a live conversation or desktop approval.
+    lit = {sid for sid, status in skills.items() if status.get("state") == "LIT"}
+    grants = (name for node in SKILL_NODES if node.id in lit for name in node.exposed_tools)
+    available = available_tools(grants, brain="core.brain" in lit, paired=bool(peers),
+                                primary=relay and not bridge, owner_route=bridge)
 
-    raw = get_setting("JARVIS_DISABLED_TOOLS", env_file=env)
-    if raw:
-        disabled = raw.split(",")
-    else:
-        settings_path = data / "config.toml" if data != get_data_dir(auto_bootstrap=False) else None
-        security = load_config_toml(settings_path).get("security", {})
-        disabled = security.get("disabled_tools", []) if isinstance(security, dict) else []
-        if isinstance(disabled, str):
-            disabled = disabled.split(",")
-    policy = {name.strip().casefold() for name in disabled if isinstance(name, str)} if isinstance(disabled, list) else set()
-    return len(ATOMIC_TOOLS), len((available & TOOL_SPECS.keys()) - policy), len(policy & TOOL_SPECS.keys())
+    policy = disabled_tool_names(data, env_file=env)
+    return {name: ("restricted" if name in policy else "enabled" if name in available else "inactive")
+            for name in CATALOG}
+
+
+def _api_tool_stats(states: Mapping[str, str]) -> tuple[int, int, int]:
+    return len(states), sum(v == "enabled" for v in states.values()), sum(v == "restricted" for v in states.values())
 
 
 def _protected_status(root: Path, data: Path) -> tuple[int, bool, bool, bool]:
@@ -566,7 +559,7 @@ def _parts(
     modules: Mapping[str, dict], skills: Mapping[str, dict],
     route: tuple[int, int, int], plans: tuple[int | None, int | None],
     peer_state: tuple[int | None, bool, bool], voice_ready: bool, channel_state: tuple[list[str], int, str],
-    developer_mode: bool, live_server: bool, worker_online: bool,
+    developer_mode: bool, live_server: bool, worker_online: bool, tool_states: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     def part(
         part_id: str, title: tuple[str, str], description: tuple[str, str],
@@ -692,10 +685,7 @@ def _parts(
     ]
     if developer_mode:
         protected, manifest, baseline, git = _protected_status(root, data)
-        try:
-            atomic_tools, enabled_tools, disabled_tools = _api_tool_stats(data, env, skills, peer_count, bridge)
-        except (ImportError, OSError, ValueError):
-            atomic_tools, enabled_tools, disabled_tools = None, None, None
+        atomic_tools, enabled_tools, disabled_tools = _api_tool_stats(tool_states) if tool_states else (None, None, None)
         signed_envelopes = "core/peer_protocol.py" in modules and "app/peer_bridge.py" in modules
         local_identity = _file(data / "memory" / ".agent_identity.json") is not None
         relay_status = "lit" if relay and signed_envelopes and local_identity else ("degraded" if relay else "dormant")
@@ -718,7 +708,7 @@ def _parts(
                   "Exposes structured tools under the instance policy and checks the stop status and tool results before confirming completion."),
                  "degraded" if enabled_tools is None else ("lit" if enabled_tools else "dormant"),
                  [l(f"已登记 {atomic_tools} 项工具", f"{atomic_tools} registered tools"),
-                   l(f"{enabled_tools} 个当前可用工具", f"{enabled_tools} tools currently available"),
+                   l(f"{enabled_tools} 个实例已启用工具", f"{enabled_tools} tools enabled on this instance"),
                   l(f"{disabled_tools} 个工具受禁用策略约束", f"{disabled_tools} registered tools disabled by policy")]
                  if enabled_tools is not None else [l("暂无法读取工具策略", "Tool policy unavailable")],
                  ("模型可继续生成文字，结构化工具调用暂停。",
@@ -871,9 +861,15 @@ def build_arch_blueprint(
     }
     channel_stats = _channels(l, env, skill_index, peer_stats[2], live_server, listeners)
     memory, open_items = _memory(l, data, plan_stats[0], developer_mode)
+    states = {}
+    if developer_mode:
+        try:
+            states = _tool_states(data, env, skill_index, peer_stats[0], peer_stats[2], peer_stats[1])
+        except (ImportError, OSError, ValueError):
+            pass
     parts = _parts(
         l, root, data, config, env, modules, skill_index, routes, plan_stats, peer_stats,
-        voice_ready, channel_stats, developer_mode, live_server, listeners["worker"],
+        voice_ready, channel_stats[:3], developer_mode, live_server, listeners["worker"], states,
     )
     brain = next(part for part in parts if part["id"] == "brain")
     for slot in slots.get("slots", ()):
@@ -887,6 +883,7 @@ def build_arch_blueprint(
             _technical(row, l, root, modules)
     return {
         "developer_mode": bool(developer_mode),
+        **({"tree": {"channels": channel_stats[3], "tools": states}} if developer_mode else {}),
         **_presentation_session(live_server, developer_mode),
         "overview": _overview(
             l, routes, lit_count, len(skills), open_items, voice_ready, providers or set(),

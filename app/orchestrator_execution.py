@@ -34,7 +34,7 @@ from core.identity import get_owner_title
 from core.orchestra import AgentTask
 from core.task_journal import save_task_checkpoint
 from app import desktop_actions
-from app import turn_feedback
+from app import turn_feedback, task_path
 from app.subscription_fallback import HandoffBlocked, SubscriptionAttempt, check_handoff_scope
 from app.subscription_signals import vendor_of
 from core.failover_budget import FailoverDenied
@@ -492,6 +492,13 @@ class _OrchestratorExecution:
         background_plan: bool = False,
     ) -> TurnHandle | None:
         stop = None
+        paths = getattr(self, "_task_paths", None)
+        trace = paths.begin("plan" if background_plan else channel) if isinstance(paths, task_path.TaskPaths) else None
+        if trace is not None:
+            on_done = trace.callback(on_done, "replied")
+            on_error = trace.callback(on_error, "failed")
+            if on_stopped is not None:
+                on_stopped = trace.callback(on_stopped, "cancelled")
         if background_plan:
             from app.style.delivery import finalize_channel_delivery
 
@@ -514,7 +521,7 @@ class _OrchestratorExecution:
             )
             if stop:
                 turn = stop.run(turn, on_stopped)
-        asyncio.run_coroutine_threadsafe(turn, self._loop)
+        asyncio.run_coroutine_threadsafe(trace.follow(turn) if trace is not None else turn, self._loop)
         return stop
 
     async def _run_scheduled_turn(self, prompt: str, on_done, on_error, channel: str) -> None:
@@ -522,6 +529,7 @@ class _OrchestratorExecution:
 
         mobile = self._get_channel(channel)
         async with mobile.lock:
+            task_path.mark("prepare")
             mobile.busy = True
             self._emit_busy(True)
             try:
@@ -530,6 +538,7 @@ class _OrchestratorExecution:
                 core_snap = _b._snapshot_core_files(self._ring0_guard)
                 try:
                     game_active, game_reason = _b.is_fullscreen_or_game_active()
+                    task_path.mark("route")
                     route = _b.decide_route(prompt, allow_quota_shift=False)
                     reply, _ = await self._execute_with_fallback(
                         turn, prompt, route, [], [], [], "", user_text="", tainted=True,
@@ -918,11 +927,17 @@ class _OrchestratorExecution:
         last_progress_at = float("-inf")
         last_step = ""
         feedback = turn_feedback.CURRENT.get()
+        trace = task_path.CURRENT.get()
+        cli_attempt = False
 
         def publish(attempt: int, hint) -> None:
             nonlocal last_progress_at, last_step
             if active_attempt != attempt or not hint:
                 return
+            if trace and cli_attempt:
+                trace.cli(hint)
+                if feedback is None and not isinstance(hint, str):
+                    return
             if feedback is not None:
                 if hint is turn_feedback.FINAL_FRAME:
                     feedback.finishing()
@@ -1009,6 +1024,8 @@ class _OrchestratorExecution:
             if turn_started is None:
                 turn_started = attempt_started
             active_attempt = idx
+            cli_attempt = route.provider in ("agy", "codex")
+            task_path.mark("context", force=True)
             if feedback is not None:
                 feedback.observe(turn_feedback.Phase.WAIT)
 
@@ -1029,6 +1046,7 @@ class _OrchestratorExecution:
                             route_handoff = seed_txt
                         except Exception:
                             route_handoff = ""
+                    task_path.mark("model", provider="orchestra")
                     reply = await self._run_orchestra_turn(
                         ch,
                         call_prompt,
@@ -1132,11 +1150,12 @@ class _OrchestratorExecution:
                     if preview_ok and runner_allows_prose_preview(runner):
                         preview = ReplyPreview(on_partial)
                     token = PREVIEW.set(preview)
-                    phase_token = turn_feedback.TURN_EVENT.set(on_progress if feedback is not None else None)
+                    phase_token = turn_feedback.TURN_EVENT.set(on_progress if feedback is not None or (trace and cli_attempt) else None)
                     stop_token = HTTP_STOP.set(stop if direct_api and not retry_round else None)
                     final = ""
                     try:
                         with takeover.meter(self.policy, runner) if via_api else nullcontext():
+                            task_path.model(route)
                             reply = await runner.ask(
                                 call_prompt, route, vault_cards, guard_alerts,
                                 attachments=call_attachments, recent_handoff=route_handoff, **runner_kwargs,
@@ -1164,6 +1183,7 @@ class _OrchestratorExecution:
                         ch.orchestra_handoff.clear()
                 if not isinstance(reply, str) or not reply.strip():
                     raise desktop_actions.NoAnswer
+                task_path.mark("check")
                 if route.provider == "agy":
                     self._last_auth_warn_ts = 0.0
                     self._next_dream_retry_mono = 0.0
@@ -1197,9 +1217,11 @@ class _OrchestratorExecution:
                     interrupted()
                 raise
             except desktop_actions.NoAnswer:
+                task_path.fault("unknown")
                 interrupted()
                 raise
             except Exception as exc:
+                task_path.fault("unknown" if getattr(exc, "work_uncertain", False) else "failed")
                 active = desktop_actions.CURRENT.get()
                 if getattr(exc, "work_uncertain", False) and takeover:
                     interrupted()

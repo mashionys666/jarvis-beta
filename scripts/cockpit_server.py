@@ -943,6 +943,10 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             self._send_html(self.server.build_live_html(eff_lang))
             return
 
+        if path == "/api/architecture/tasks":
+            from scripts.cockpit_paths import serve_paths
+            return serve_paths(self, parsed.query, resolve_theme)
+
         if path in ("/api/architecture", "/api/skills/list", "/api/i18n/lang"):
             if not self._check_host_and_origin(require_csrf_header=True):
                 return

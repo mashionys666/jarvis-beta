@@ -79,7 +79,8 @@ class StructureTests(LocalCase):
         names = {"session_ctl"} | set().union(*TOOL_DOMAINS.values())
         self.assertEqual(len(TOOL_DOMAINS), 7)
         self.assertEqual(prune_api_tools_for_turn("明天早上提醒我", names), TOOL_DOMAINS["desk_schedule"])
-        self.assertEqual(prune_api_tools_for_turn("给配对管家发消息", names),
+        self.assertEqual(prune_api_tools_for_turn("给配对管家发消息", names), TOOL_DOMAINS["peer_diplomat"])
+        self.assertEqual(prune_api_tools_for_turn("提醒我给配对管家发消息", names),
                          TOOL_DOMAINS["desk_schedule"] | TOOL_DOMAINS["peer_diplomat"])
         self.assertEqual(prune_api_tools_for_turn("二极管怎么工作", names), set())
         for text in ("", "帮我处理一下", "提醒我在飞书发账单备忘"):

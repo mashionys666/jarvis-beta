@@ -46,19 +46,33 @@ class _Destination(NamedTuple):
     primary_relay: str
 
 
+def _is_primary_route(url: str, member: bool) -> bool:
+    from core.settings import get_cloud_host
+
+    host = urlsplit(url).hostname
+    proxy = urlsplit(os.environ.get("WECOM_PROXY_URL", "").strip())
+    return bool(not member and host and proxy.scheme == "http" and proxy.hostname == host == get_cloud_host()
+                and os.environ.get("WECOM_TO_USER", "").strip() in ("", "@all")
+                and not os.environ.get("PUSHPLUS_TOKEN", "").strip())
+
+
+def primary_route_available(url: str) -> bool:
+    """Inspect the registered route without creating a device identity."""
+    from app.config import load_dotenv
+    from core.secure_relay import pinned_key
+
+    load_dotenv()
+    return _is_primary_route(url, False) and bool(pinned_key(url, get_data_dir(auto_bootstrap=False)))
+
+
 def _destination():
     from scripts import notify_wechat
     from core.identity import ensure_agent_identity
     from core.secure_relay import pinned_key
-    from core.settings import get_cloud_host
 
     config = notify_wechat.scheduled_destination()
     url, member = notify_wechat.get_relay_settings()
-    host = urlsplit(url).hostname
-    proxy = urlsplit(os.environ.get("WECOM_PROXY_URL", "").strip())
-    legacy = (not member and host and proxy.scheme == "http" and proxy.hostname == host == get_cloud_host()
-              and os.environ.get("WECOM_TO_USER", "").strip() in ("", "@all")
-              and not os.environ.get("PUSHPLUS_TOKEN", "").strip())
+    legacy = _is_primary_route(url, member)
     relay = url if url and (member or legacy) else ""
     identity = ensure_agent_identity()["instance_id"] if relay else ""
     pin = pinned_key(relay, get_data_dir(auto_bootstrap=False)) if relay else None
@@ -217,14 +231,18 @@ def execute(turn, fields, live):
     if target.primary_relay and "file" in attachments:
         return blocked("当前主管通道支持文字和图片，无法直接发送文件。")
     note = "\n\n将经已绑定的主管中继投递。连接中断时可能延迟送达。" if target.primary_relay else ""
+    from app import task_path
+    task_path.mark("confirm")
     if not turn.approve(preview + note):
         return blocked("未确认，微信未发送。")
+    task_path.mark("check")
     try:
         if not allowed() or target != _destination() or attachments != _attachments(fields, turn.base):
             return blocked("账号、权限或附件已改变，微信未发送。")
     except (OSError, ValueError):
         return blocked("无法复核微信附件或收件人，未发送。")
     paths = {key + "_path": path for key, (path, _) in attachments.items()}
+    task_path.mark("dispatch")
     if target.primary_relay and attachments:
         import base64
         from core.tenant_media import encode_image
