@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -44,10 +45,11 @@ _NO_REPLY = "这轮没有收到有效回复，请再试一次。"
 
 
 class TurnHandle:
-    """A desktop stop request, never a process kill or a promise of remote cancellation."""
+    """One foreground request. Only queue and provider waits can be interrupted."""
 
     def __init__(self):
         self.route_label = "Jarvis"
+        self.mobile = False
         self._lock = Lock()
         self._task = None
         self._phase = "queued"
@@ -75,16 +77,35 @@ class TurnHandle:
                 return False
             if self._task is not None:
                 try:
-                    self._task.get_loop().call_soon_threadsafe(self._task.cancel)
+                    self._task.get_loop().call_soon_threadsafe(self._interrupt)
                 except RuntimeError:
                     return False
             self._stopped = True
             self._phase = "stopping"
             return True
 
+    def _interrupt(self):
+        with self._lock:
+            if self._task and self._phase == "stopping":
+                self._task.cancel()
+
+    @contextmanager
+    def cli_wait(self):
+        if self._task is not asyncio.current_task():
+            yield
+            return
+        self._enter("waiting")
+        try:
+            yield
+        finally:
+            # A provider can finish before the event loop handles cancel().
+            # Never let a late answer pass through the tool or history boundary.
+            self.admitted()
+
     def _enter(self, phase):
         with self._lock:
             if self._stopped:
+                self._phase = "closing"
                 raise asyncio.CancelledError
             self._phase = phase
 
@@ -358,8 +379,8 @@ async def run_api_tool_loop(
 
     async def infer(request):
         stop = HTTP_STOP.get()
-        if (stop is not None and not executed and desktop and desktop.supervised
-                and not desktop.rows and not desktop.cli_pending):
+        if (stop is not None and not executed and (stop.mobile or (
+                desktop and desktop.supervised and not desktop.rows and not desktop.cli_pending))):
             return await stop.wait_for_response(send, request)
         return await asyncio.to_thread(send, request)
 

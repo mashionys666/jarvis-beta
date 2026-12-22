@@ -53,6 +53,43 @@ def _select(config, name, target):
     return matches.pop() if len(matches) == 1 else None
 
 
+async def _permission(params, session):
+    """Only the local owner can approve the exact ACP request, once."""
+    turn = desktop_actions.CURRENT.get()
+    approve = getattr(turn, "approve_native", None)
+    if not (approve and turn.supervised and not turn.closed and session
+            and isinstance(params, dict) and params.get("sessionId") == session):
+        return None
+    tool = params.get("toolCall")
+    options = params.get("options")
+    if not isinstance(tool, dict) or not tool.get("toolCallId") or not isinstance(options, list):
+        return None
+    choices = [o.get("optionId") for o in options if isinstance(o, dict) and o.get("kind") == "allow_once"]
+    if len(choices) != 1 or not isinstance(choices[0], str) or not choices[0]:
+        return None
+    if sum(isinstance(o, dict) and o.get("optionId") == choices[0] for o in options) != 1:
+        return None
+    raw = tool.get("rawInput")
+    if not isinstance(raw, dict) or not raw or tool.get("kind") not in ("execute", "read", "edit", "search"):
+        return None
+    # Show the provider's arguments, never a model-authored summary in their place.
+    import unicodedata
+    preview = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False)
+    if len(preview) > 1150 or preview.count("\n") > 22 or any(
+            unicodedata.category(c) in ("Cf", "Cs") for c in preview):
+        return None
+    en = turn.lang == "en"
+    prefix = ("Allow just this operation? It can run outside the sandbox." if en
+              else "仅允许本次操作？它可能在沙箱外执行。请核对以下参数。")
+    try:
+        ok = await asyncio.to_thread(approve, f"{prefix}\n\n{tool['kind']}\n{preview}")
+    except Exception:
+        return None
+    if ok is True and not turn.closed and not getattr(getattr(turn, "stop", None), "stopped", False):
+        return choices[0]
+    return None
+
+
 class Session:
     def __init__(self, proc):
         self.proc = proc
@@ -80,10 +117,16 @@ class Session:
                 raise ValueError("invalid ACP message")
             if "method" not in msg or "id" not in msg:
                 return msg
-            # Do not grant a new permission just because input was added.
-            self.denied = True
             if msg["method"] == "session/request_permission":
+                self.routing_only = False
+                choice = await _permission(msg.get("params"), self.session)
+                if choice:
+                    await self.write(id=msg["id"], result={"outcome": {"outcome": "selected", "optionId": choice}})
+                    continue
+                self.denied = True
                 await self.write(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
+                if self.session:
+                    raise desktop_actions.PermissionBlocked
             else:
                 await self.write(id=msg["id"], error={"code": -32601, "message": "Unsupported request"})
         raise EOFError
@@ -227,6 +270,12 @@ class Session:
             if notify:
                 notify(turn_feedback.FINAL_FRAME)
             return answer
+        except asyncio.CancelledError:
+            # Bound the notification even if a lost pipe has stopped draining.
+            from contextlib import suppress
+            with suppress(OSError, TimeoutError, RuntimeError):
+                await asyncio.wait_for(self.write(method="session/cancel", params={"sessionId": self.session}), 0.25)
+            raise
         finally:
             tasks = [task for task in (read, wake, adding) if task]
             for task in tasks:

@@ -187,6 +187,79 @@ class Interactive(unittest.TestCase):
         self.assertIn("Sample values", self.calls[-1][0])
         self.assertEqual(len(self.calls[-1][1]["attachments"]), 2)
 
+    def check_stopped(self, worker):
+        worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.outbound.assert_called_once()
+        self.assertRegex(self.outbound.call_args.args[-1], "Stopped|已停止")
+        self.gateway_mock.submit.assert_called_once()
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(cloud_node._media_target("person", "test"))
+        self.actions.assert_not_called()
+
+    def test_recognized_voice_stop_replaces_neither_the_question_nor_the_next_turn(self):
+        self.gateway()
+        worker = self.during(Content="核对日历")
+        self.message("voice", Recognition="停止。")
+        self.check_stopped(worker)
+
+    def test_audio_stop_without_cloud_transcript_has_one_return_path(self):
+        self.gateway()
+        worker = self.during(Content="Compare the documents")
+        with (mock.patch.object(cloud_node.wecom_voice, "desktop_audio", return_value=(b"fixture", ".wav")),
+              mock.patch("app.voice_stt.transcribe_turn_audio", return_value=["停止当前任务！"]) as stt):
+            self.message("voice", MediaId="audio")
+            stt.assert_awaited_once()
+        self.check_stopped(worker)
+
+    def test_explicit_text_stop_is_not_an_attachment_or_new_job(self):
+        self.gateway()
+        worker = self.during(Content="核对日历")
+        self.message("text", Content="停止")
+        self.check_stopped(worker)
+
+    def test_mobile_api_wait_stops_without_entering_the_supplement_stream(self):
+        self.gateway()
+        route = backends.RouteDecision("domestic", "fixture", "low", "Test", "offline")
+        backends.decide_route.return_value = backends.reuse_route_for_quota.return_value = route
+        def send(*args, **kwargs):
+            self.entered.set()
+            self.release.wait(5)
+            return "stale answer"
+        self.ctx.send.side_effect = send
+        worker = threading.Thread(target=self.message, args=("text",), kwargs={"Content":"Compare the documents"})
+        worker.start()
+        self.addCleanup(worker.join, 3)
+        self.addCleanup(self.release.set)
+        self.assertTrue(self.entered.wait(4))
+        target, control = cloud_node._turn_targets("person", "test")
+        self.assertFalse(target)
+        self.assertTrue(control)
+        self.message("voice", Recognition="停止")
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.release.set()
+        self.outbound.assert_called_once()
+        self.assertRegex(self.outbound.call_args.args[-1], "Stopped|已停止")
+        self.ctx.send.assert_called_once()
+
+    def test_control_is_never_extracted_from_ordinary_content_or_a_different_turn(self):
+        from core.turn_feedback import is_turn_stop
+        for text in ("不要停止", "翻译：停止", "停止提醒", "‘停止’", "stop working tomorrow"):
+            self.assertFalse(is_turn_stop(text))
+        inbox = WeChatTurns()
+        old = inbox.start("me")
+        old.handle = mock.Mock()
+        target = inbox.control_target("me")
+        new = inbox.start("me")
+        new.handle = mock.Mock()
+        self.assertEqual(inbox.control_target("me"), target)
+        self.assertTrue(inbox.stop("another", target))
+        inbox.finish("me", old)
+        self.assertTrue(inbox.stop("me", target))
+        old.handle.cancel.assert_not_called()
+        new.handle.cancel.assert_not_called()
+
     def test_expired_media_target_never_creates_a_new_task(self):
         gateway = self.gateway()
         data = {"text": "new", "source": "wechat", "interactive_chat": "a" * 32, "append_to": "b" * 32}

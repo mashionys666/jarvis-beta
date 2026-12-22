@@ -193,6 +193,37 @@ class Transport(IsolatedAsyncioTestCase):
             await self.updates.take()
         self.ch.record_attachment_outcome.assert_not_called()
 
+    async def test_native_stop_targets_only_the_running_session(self):
+        sent = asyncio.Event()
+        self.respond = lambda msg: sent.set()
+        client = agy_live.Session(self.proc)
+        client.session = "demo"
+        wait = asyncio.create_task(client.prompt("fixture", 2))
+        await asyncio.wait_for(sent.wait(), 1)
+        wait.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await wait
+        self.assertEqual(self.writes[-1]["method"], "session/cancel")
+        self.assertEqual(self.writes[-1]["params"], {"sessionId": "demo"})
+
+    async def test_native_codex_interrupt_references_the_accepted_turn(self):
+        def ack(msg):
+            if msg["method"] == "turn/start":
+                self.emit(id=msg["id"], result={"turn": {"id": "original"}})
+        self.respond = ack
+        client = codex_live.Session(self.proc, self.updates)
+        client.thread = "shared"
+        wait = asyncio.create_task(client.drive("fixture", [], self.route, []))
+        for _ in range(100):
+            if client.turn:
+                break
+            await asyncio.sleep(0.005)
+        wait.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await wait
+        self.assertEqual(self.writes[-1]["method"], "turn/interrupt")
+        self.assertEqual(self.writes[-1]["params"], {"threadId": "shared", "turnId": "original"})
+
     async def test_permission_request_is_not_a_new_approval(self):
         def permission(msg):
             self.emit(id=5, result={})
@@ -203,6 +234,33 @@ class Transport(IsolatedAsyncioTestCase):
         self.assertEqual((await client.read())["id"], 5)
         self.assertTrue(client.denied)
         self.assertEqual(self.writes[0]["result"]["outcome"], {"outcome": "cancelled"})
+
+    async def test_requires_exact_one_time_permission_local_to_this_session(self):
+        from app import desktop_actions
+        turn = desktop_actions.DesktopTurn()
+        turn.supervised = True
+        turn.approve_native = mock.Mock(return_value=True)
+        self.addCleanup(desktop_actions.CURRENT.reset, desktop_actions.CURRENT.set(turn))
+        call = dict(kind="execute", toolCallId="c", title="decoy", rawInput={"CommandLine": "Write-Output example"})
+        once = dict(kind="allow_once", optionId="one")
+        req = dict(sessionId="here", toolCall=call, options=[once, dict(kind="allow_always", optionId="all")])
+        for bad in (dict(req, sessionId="other"), dict(req, options=[once, once]),
+                    dict(req, options=req["options"][1:]), dict(req, toolCall=dict(call, rawInput={})),
+                    dict(req, toolCall=dict(call, rawInput={"cmd": "a" * 1500}))):
+            self.assertIsNone(await agy_live._permission(bad, "here"))
+        turn.approve_native.assert_not_called()
+        self.respond = lambda msg: self.emit(id=10, result={})
+        self.emit(id=23, method="session/request_permission", params=req)
+        client = agy_live.Session(self.proc)
+        client.session = "here"
+        await client.read()
+        preview = turn.approve_native.call_args.args[0]
+        self.assertIn("Write-Output example", preview)
+        self.assertNotIn("decoy", preview)
+        self.assertEqual(self.writes[0]["result"]["outcome"], {"outcome":"selected", "optionId":"one"})
+        turn.approve_native.return_value = False
+        self.assertIsNone(await agy_live._permission(req, "here"))
+        self.assertEqual(turn.approve_native.call_count, 2)
 
     def test_model_effort_is_a_session_dimension_not_a_skills_revision(self):
         from app.agy_warm_pool import AgyWarmPool

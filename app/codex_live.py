@@ -149,6 +149,13 @@ class Session:
                             "threadId": self.thread, "expectedTurnId": self.turn,
                             "input": _input(delta.text + note, delta.files),
                         })
+        except asyncio.CancelledError:
+            if self.turn:
+                with suppress(OSError, TimeoutError, RuntimeError):
+                    await asyncio.wait_for(self.request("turn/interrupt", {
+                        "threadId": self.thread, "turnId": self.turn,
+                    }), 0.25)
+            raise
         finally:
             tasks = [task for task in (reader, pending) if task]
             for task in tasks:
