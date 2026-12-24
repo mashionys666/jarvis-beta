@@ -174,12 +174,28 @@ class Session:
         self.mode = option.get("currentValue")
         self.modes = {opt.get("value") for opt in option.get("options", [])}
 
+    def _mode_ack(self, update):
+        # ACP can deliver the notifications *after* set_config_option returned.
+        # They do not consume a tool call. Never infer a grant from an event.
+        if not self.mode:
+            return False
+        if update["sessionUpdate"] == "current_mode_update":
+            return (set(update) == {"sessionUpdate", "currentModeId"}
+                    and update["currentModeId"] == self.mode)
+        options = update.get("configOptions")
+        return (set(update) == {"sessionUpdate", "configOptions"}
+                and isinstance(options, list) and bool(options)
+                and all(isinstance(o, dict) and o.get("id") for o in options)
+                and [o.get("currentValue") for o in options if o["id"] == "mode"] == [self.mode])
+
     async def _work_mode(self):
         # A parked session can next serve a background job or read-only continuation.
         # Select against this request, never against the identity at prewarm time.
-        if not self.modes:
+        inspecting = getattr(CURRENT.get(), "inspecting", False)
+        if not self.modes and not inspecting:
             return
-        target = "auto" if native_work.owner_turn() and "auto" in self.modes else "default"
+        target = "plan" if inspecting else (
+            "auto" if native_work.automatic_turn() and "auto" in self.modes else "default")
         if self.mode == target:
             return
         if target not in self.modes:
@@ -248,6 +264,9 @@ class Session:
                                 first = time.monotonic()
                                 if notify:
                                     notify(turn_feedback.Phase.COMPOSE)
+                        elif kind in ("config_option_update", "current_mode_update"):
+                            if not self._mode_ack(u):
+                                raise UpdateFailed
                         elif kind in ("tool_call", "tool_call_update"):
                             output.clear()
                             self.routing_only = False

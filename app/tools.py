@@ -839,7 +839,9 @@ def get_api_tool_schemas(
     if turn and turn.supervised and not text_only:
         exposed.update(available & {"notify_wechat"})
     exposed.update(available.intersection(opened or ()))
-    if not inspect_all and (not text_only or exposed or retry_round):
+    # Hints optimize which full schemas are sent, never whether the model may
+    # discover other enabled capabilities. Explanations can include actions.
+    if not inspect_all:
         from app.work_manual import lookup_schema
         from core.work_methods import shared_methods
         methods = shared_methods(data_dir) if allow_guides and "skill_forge" in available else {}

@@ -109,11 +109,42 @@ class ProtocolTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.snapshots, ["前一句。", ""])
         self.assertEqual(result["output_text"], "最终答复。")
 
+    async def test_responses_terminal_tool_retracts_even_without_added_event(self):
+        body = (sse_event("response.output_text.delta", delta="先查一下。")
+                + sse_event("response.completed", response={"output": [
+                    {"type": "function_call", "name": "work_manual", "arguments": "{}", "call_id": "1"}]}))
+        result = await asyncio.to_thread(http_providers._parse_responses_sse_or_json,
+                                         body, on_delta=self.preview.http_delta)
+        self.assertEqual(self.snapshots, ["先查一下。", ""])
+        self.assertEqual(result["output"][0]["name"], "work_manual")
+
     def test_done_after_a_length_limit_does_not_promote_the_partial_answer(self):
         stream = BytesIO(chat_delta(content="A prefix.") +
                          b'data: {"choices":[{"finish_reason":"length","delta":{}}]}\n\ndata: [DONE]\n')
         with self.assertRaisesRegex(RuntimeError, "Incomplete"):
             http_providers._parse_chat_stream(stream, self.snapshots.append)
+
+    async def test_manual_stream_retracts_and_assembles_fragmented_call(self):
+        request = {"tools": [{"type": "function", "function": {"name": "work_manual"}}]}
+        observe = self.preview.http_options(request, "fixture-key")["on_delta"]
+        data = (chat_delta(content="先查一下。")
+                + chat_delta(tool_calls=[{"index": 0, "id": "call_1", "type": "function",
+                                          "function": {"name": "work_", "arguments": '{"ids":['}}])
+                + chat_delta(tool_calls=[{"index": 0, "function": {"name": "manual", "arguments": '"pc_control"]}'}}])
+                + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+                + b'data: [DONE]\n\n')
+        result = await asyncio.to_thread(http_providers._parse_chat_stream, BytesIO(data), observe)
+        self.assertEqual(self.snapshots, ["先查一下。", ""])
+        call = result["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(call["function"], {"name": "work_manual", "arguments": '{"ids":["pc_control"]}'})
+        self.assertEqual(self.preview.http_options({}, "fixture-key"), {})
+
+    def test_partial_tool_call_never_becomes_a_response(self):
+        fragment = chat_delta(tool_calls=[{"index": 0, "id": "call_1", "function":
+                                           {"name": "work_manual", "arguments": "{"}}])
+        for suffix in (b'data: [DONE]\n\n', b''):
+            with self.subTest(suffix=suffix), self.assertRaises(RuntimeError):
+                http_providers._parse_chat_stream(BytesIO(fragment + suffix), self.snapshots.append)
 
     async def test_no_preview_after_cancellation_even_if_worker_survives(self):
         self.preview.feed("先显示。")
@@ -166,6 +197,31 @@ class DesktopTests(TestCase):
         self.assertIn("短波散射更强。后续解释", self.events[-1][1])
         self.assertEqual(self.ctx.orch._get_channel("desktop").recent_dialogue[-1][1], "短波散射更强。后续解释")
         self.request.assert_called_once()
+
+    def test_manual_tool_event_retracts_preview_and_followup_is_not_streamed(self):
+        reached = self.previewed
+
+        class PausedStream(BytesIO):
+            def readline(self):
+                line = super().readline()
+                if b'"tool_calls"' in line and not reached.wait(2):
+                    raise TimeoutError("desktop did not see an early response")
+                return line
+
+        first = PausedStream(chat_delta(content="先查看。")
+            + chat_delta(tool_calls=[{"index": 0, "id": "call_1", "type": "function",
+                                      "function": {"name": "work_manual", "arguments": '{"ids":["pc_control"]}'}}])
+            + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+            + b'data: [DONE]\n\n')
+        final = BytesIO(b'{"choices":[{"message":{"role":"assistant","content":"final answer"}}]}')
+        self.request.side_effect = [first, final]
+        self.submit()
+        self.assertEqual(self.events[:2], [("preview", "先查看。"), ("preview", "")])
+        self.assertEqual(self.events[-1], ("done", "final answer"))
+        requests = [json.loads(call.args[0].data) for call in self.request.call_args_list]
+        self.assertTrue(requests[0]["stream"])
+        self.assertNotIn("stream", requests[1])
+        self.assertIn("pc_control", [item["function"]["name"] for item in requests[1]["tools"]])
 
     def test_broken_stream_retracts_preview_and_never_enters_history(self):
         self.request.return_value = BytesIO(chat_delta(content="不完整答复。"))

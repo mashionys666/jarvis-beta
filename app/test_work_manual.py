@@ -151,7 +151,7 @@ class ManualTests(unittest.TestCase):
     def test_chat_and_known_tool_cost_no_discovery_turn(self):
         _, requests = self.run_loop(["OK"], text="What is a prism?")
         self.assertEqual(len(requests), 1)
-        self.assertNotIn("tools", requests[0])
+        self.assertIn("work_manual", _definitions(requests[0]))
         with patch.object(api_tool_loop, "execute_structured_tool", return_value={"ok": True}) as execute:
             _, requests = self.run_loop([_call("openai", "todo_manage", {"action": "list"}), "OK"], text="今天的待办")
             self.assertEqual(len(requests), 2)
@@ -229,13 +229,13 @@ class ManualTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertFalse(work_manual.resolve_lookup({"ids": [key]}, {key}, self.base)[1]["ok"])
 
-    def test_desktop_explanations_keep_the_no_tool_preview_path(self):
+    def test_desktop_explanations_keep_discovery_available(self):
         from app import desktop_actions
         self.available.return_value.add("notify_wechat")
         token = desktop_actions.CURRENT.set(desktop_actions.DesktopTurn(self.base, supervised=True))
         try:
             _, requests = self.run_loop(["OK"], text="What is a prism?")
-            self.assertNotIn("tools", requests[0])
+            self.assertIn("work_manual", _definitions(requests[0]))
             _, requests = self.run_loop(["OK"], text="Make this reach my phone.")
             self.assertIn("notify_wechat", _definitions(requests[0]))
         finally:

@@ -358,6 +358,10 @@ class AgyWarmSession:
             self._routing_only = self._acp.routing_only
             self._last_send_timing = self._acp.timing
             return answer
+        from app.turn_updates import CURRENT, UpdateFailed
+        if getattr(CURRENT.get(), "inspecting", False):
+            # A legacy pipe cannot attest to a permission-mode change.
+            raise UpdateFailed
         chunk = json.dumps(
             {"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": payload}]}},
             ensure_ascii=False,

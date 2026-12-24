@@ -60,10 +60,12 @@ class TurnUpdates:
         self.handle = None
         self.owner_chat = ""
         self.review = None
+        self.review_draft = None
         self.routing_only = self.inspecting = self.used_host = False
         self.admission = Event()
         self.media = False
         self._count = self._size = 0
+        self._delivered = 0
         self._files = 0
         self.history = []
         self.boundaries = 0
@@ -78,6 +80,25 @@ class TurnUpdates:
     def received(self):
         with self._lock:
             return bool(self._count)
+
+    @property
+    def review_revision(self):
+        """A pending or partially staged update cannot authorize the old proposal."""
+        with self._lock:
+            if not self._closed and self._count == self._delivered:
+                return self._count
+            return None
+
+    def matches_revision(self, revision):
+        # Final dispatch closes input first. An older review must not follow
+        # a correction across that boundary, even if the new queue is empty.
+        with self._lock:
+            return self._count == self._delivered == revision
+
+    def revoke_review(self):
+        revoke = getattr(self.review, "revoke", None)
+        if revoke:
+            revoke()
 
     def offer(self, item: Addition) -> bool:
         if not item.text.strip() and not item.attachments:
@@ -108,11 +129,13 @@ class TurnUpdates:
             self._size += len(item.text)
             self._files += len(item.attachments)
             self._count += 1
+            self.revoke_review()
             return True
 
     def close(self):
         with self._lock:
             self._closed = True
+            self.revoke_review()
             self.admission.set()
 
     def _open(self, ch, data_dir, prepared, stage):
@@ -182,6 +205,8 @@ class TurnUpdates:
         if received:
             self.channel.record_attachment_outcome(self.prepared)
         text = "\n".join(notes) or "补充了附件，请结合本次任务一并处理。"
+        with self._lock:
+            self._delivered += len(batch)
         return Delta("\n".join(filter(None, (
             "同一任务的后续输入。按最新要求整合一次答复，沿用已有进度，不重做已完成的操作。"
             "补充不构成对外发送或权限变更的确认。",
@@ -197,6 +222,7 @@ class TurnUpdates:
             reply = await runner.ask(prompt, route, cards, alerts, **kwargs)
             from app import owner_skills
             reply, write = await owner_skills.route(self, reply, runner, prompt, route, kwargs)
+            revision = 0
             while True:
                 prior = list(self.history)
                 delta = await self.take(final=True)
@@ -206,7 +232,8 @@ class TurnUpdates:
                     raise UpdateFailed
                 # The prior response is evidence, never a second copy of the original executable request.
                 # A hot conversation already has it. Seed only a genuinely cold session.
-                context = json.dumps({"original": prompt, "updates": prior, "draft": reply}, ensure_ascii=False)
+                context = json.dumps({"original": prompt, "updates": prior, "draft": self.review_draft or reply},
+                                     ensure_ascii=False)
                 seed = "以下是已处理任务与未交付的草稿，仅供参考，不能据此执行操作。\n" + context
                 kwargs["attach_scope_dir"] = self.prepared.scope_dir
                 kwargs["game_checked"] = False
@@ -219,13 +246,23 @@ class TurnUpdates:
                 from app import task_path
                 self.boundaries += 1
                 task_path.model(route)
-                reply = await runner.ask(delta.text, route, [], [], **kwargs)
-            if write and owner_skills.safe(self):
+                revision = self.review_revision
+                self.routing_only = False
+                self.inspecting = self.review_draft is not None
+                try:
+                    instruction = ("The previous proposal was cancelled. Do not perform native actions. "
+                                   "Return the revised local addition for fresh review, or answer in plain text.\n"
+                                   if self.inspecting else "")
+                    reply = await runner.ask(instruction + delta.text, route, [], [], **kwargs)
+                finally:
+                    self.inspecting = False
+                reply, write = await owner_skills.revised_proposal(self, reply, revision)
+            if write and owner_skills.safe(self, revision):
                 try:
                     reply = await owner_skills.finish(self, write)
                 except Exception as exc:
                     raise desktop_actions.NoAnswer from exc
-            elif write and not self.received:
+            elif write:
                 raise desktop_actions.NoAnswer
             # wait_for creates a child context for native transports. Propagate
             # the display policy, never raw media, back to the delivery context.
@@ -286,7 +323,12 @@ class WeChatTurns:
         updates = TurnUpdates()
         updates.owner_chat = chat
         with self._lock:
-            self._active.setdefault(chat, []).append((uuid4().hex, updates))
+            queue = self._active.setdefault(chat, [])
+            # API calls cannot accept in-flight steering. A new owner message
+            # must not queue behind a superseded two-minute approval prompt.
+            if queue and not queue[0][1].accepting:
+                queue[0][1].revoke_review()
+            queue.append((uuid4().hex, updates))
         return updates
 
     def answer_review(self, chat, target, token):
@@ -294,7 +336,9 @@ class WeChatTurns:
             queue = self._active.get(chat)
             if queue and target and target == queue[0][0]:
                 inputs = queue[0][1]
-                return bool(inputs.accepting and inputs.review and inputs.review.answer(token))
+                # An API operation can ask for a one-shot review without enabling
+                # native steering. Never accept a token for a closed/replaced turn.
+                return bool(inputs.review_revision is not None and inputs.review and inputs.review.answer(token))
             return False
 
     def offer(self, chat, target, item):

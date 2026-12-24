@@ -631,6 +631,9 @@ class AgyRunner:
         conv_id: str | None, payload: str, new_cards: dict[str, str], epoch: int,
     ) -> str:
         import app.backends as _b
+        from app.turn_updates import CURRENT, UpdateFailed
+        if getattr(CURRENT.get(), "inspecting", False):
+            raise UpdateFailed
 
         _, extra_dirs, cwd, *_ = key
         cmd = [exe, "--output-format", "stream-json", "--print-timeout", "0", "--sandbox"]
@@ -749,6 +752,8 @@ class CodexRunner:
         self._lineage_seal_path = seal_path
         self._active = False
         self._recent_turns: list[tuple[str, str]] = []
+        self._history_scope: tuple | None = None
+        self._history_epoch = 0
         self._active_proc: asyncio.subprocess.Process | None = None
         self._loaded_cards: set[str] = set()
         self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
@@ -793,20 +798,6 @@ class CodexRunner:
         cwd = Path(allowed_dirs[0]) if allowed_dirs else ensure_butler_runtime_isolated()
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
         effort_cfg = f'model_reasoning_effort="{route.effort}"'
-        recent_block = ""
-        if not recent_handoff and self._recent_turns:
-            snippets = [format_turn(u[:160], a[:200]) for u, a in self._recent_turns[-3:]]
-            recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
-
-        payload = _b.build_cold_start_prompt(
-            f"{recent_block}{prompt}{att_block}{_b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))}",
-            vault_cards=vault_cards,
-            guard_alerts=guard_alerts,
-            include_agents=False,
-            include_persona=False,
-            dialogue_family=dialogue_family, project_mode=bool(allowed_dirs),
-            recent_handoff=recent_handoff,
-        )
         configs = [
             "-c", "analytics.enabled=false", "-c", effort_cfg,
             "-c", 'approval_policy="never"', "-c", 'shell_environment_policy.inherit="all"',
@@ -860,6 +851,39 @@ class CodexRunner:
         child_env["JARVIS_DATA_DIR"] = str(data_dir)
         child_env["JARVIS_MANAGED_TURN"] = "1"
         _prepend_python_dir_to_env(child_env)
+        from app import native_work
+        from app.turn_control import ORIGIN
+        from app.turn_updates import CURRENT
+        updates = CURRENT.get()
+        identity_note = _b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))
+        # Do not carry dialogue into a changed execution or approval boundary.
+        scope = (
+            str(cwd), tuple(sorted(extra_dirs)), hashlib.sha256(repr(configs).encode("utf-8")).digest(), route.model, route.effort,
+            dialogue_family, getattr(ORIGIN.get(), "key", None), str(data_dir),
+            bool(updates and updates.inspecting),
+            bool(updates and native_work.owner_turn() is updates),
+            hashlib.sha256(identity_note.encode("utf-8")).digest(),
+        )
+        if self._history_scope != scope:
+            self._recent_turns.clear()
+            self._history_scope = scope
+        epoch = self._history_epoch
+        update_start = len(updates.history) if updates is not None else 0
+        # A handoff is authoritative: older cached text could contradict a
+        # correction or disclose context intentionally omitted from it.
+        if recent_handoff:
+            self._recent_turns.clear()
+        history = self._recent_turns[-3:]
+        recent_block = ""
+        if history:
+            snippets = [format_turn(u, a) for u, a in history]
+            recent_block = "\n--- 本次会话近 3 轮记录（仅供参考，不要重做已完成的操作） ---\n" + "\n".join(snippets) + "\n"
+        payload = _b.build_cold_start_prompt(
+            f"{prompt}{att_block}{identity_note}",
+            vault_cards=vault_cards, guard_alerts=guard_alerts, include_agents=False,
+            include_persona=False, dialogue_family=dialogue_family, project_mode=bool(allowed_dirs),
+            recent_handoff=recent_handoff or recent_block,
+        )
         self.last_ring0_restored = []
         active_guard = _b._resolve_active_ring0_guard(self._ring0_guard)
         if active_guard is not None:
@@ -873,8 +897,6 @@ class CodexRunner:
             active_guard.enter_subprocess_guard()
 
         try:
-            from app.turn_updates import CURRENT
-            updates = CURRENT.get()
             out = None
             if updates is not None and updates.accepting:
                 from app import codex_live
@@ -882,6 +904,10 @@ class CodexRunner:
                     self, updates, base_cmd, configs, payload, attachments, cwd, extra_dirs,
                     child_env, route,
                 )
+            if out is None and updates is not None and updates.inspecting:
+                # The fallback exec command is workspace-write. Never promote a
+                # read-only evidence continuation to a writable execution.
+                raise desktop_actions.NoAnswer
             if out is None:
                 out = await self._run_exec(cmd, payload, cwd, child_env, route)
         finally:
@@ -896,12 +922,19 @@ class CodexRunner:
 
         if not out.strip():
             raise desktop_actions.NoAnswer
-        self._active = True
-        self._recent_turns.append((prompt, out))
-        if len(self._recent_turns) > 3:
-            self._recent_turns = self._recent_turns[-3:]
-        for f, _ in vault_cards:
-            self._loaded_cards.add(f)
+        if (epoch == self._history_epoch and self._history_scope == scope
+                and not (updates and getattr(getattr(updates, "handle", None), "stopped", False))):
+            self._active = True
+            additions = updates.history[update_start:] if updates is not None else []
+            user_turn = "\n".join((prompt, *additions)) if additions else prompt
+            def bounded(text: str) -> str:
+                return text if len(text) <= 900 else text[:440] + "\n[中间内容已截断]\n" + text[-440:]
+
+            self._recent_turns.append((bounded(user_turn), bounded(out)))
+            if len(self._recent_turns) > 3:
+                self._recent_turns = self._recent_turns[-3:]
+            for f, _ in vault_cards:
+                self._loaded_cards.add(f)
 
         return out
 
@@ -993,6 +1026,8 @@ class CodexRunner:
     async def destroy(self, reason: str) -> None:
         import app.backends as _b
 
+        self._history_epoch += 1
+        self._history_scope = None
         if self._active_proc and self._active_proc.returncode is None:
             try:
                 self._active_proc.kill()
@@ -1045,7 +1080,7 @@ class DomesticOpenAIRunner:
             },
             method="POST",
         )
-        if on_delta and not tools:
+        if on_delta:
             from app.http_providers import _chat_stream
             return _chat_stream(open_model_request, req, 60, on_delta)
         with open_model_request(req, timeout=60) as resp, watch_response(resp):
