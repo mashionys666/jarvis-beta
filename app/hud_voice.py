@@ -203,6 +203,7 @@ class HudVoice:
         self.tip = hud._tip_voice = _Tooltip(self.button, self.text("tip_voice"), theme=lambda: hud.THEME)
         self.button.bind("<Enter>", self.prepare, add="+")
         self.button.bind("<FocusIn>", self.prepare, add="+")
+        self.button.bind("<Button-3>", self.repair, add="+")
         self.meter = tk.Canvas(parent, width=37, height=21, bd=0, highlightthickness=0)
         self.bars = []
         for i, weight in enumerate(_BAR_WEIGHTS):
@@ -335,12 +336,21 @@ class HudVoice:
             if error is not None:
                 self._fallback("voice_install_error", error)
                 return
-            self.dialog_open = True
-            try:
-                if messagebox.askyesno(self.text("voice_title"), self.text("voice_enable"), parent=self.root):
-                    self._install()
-            finally:
-                self.dialog_open = False
+            self._offer_install("voice_enable")
+
+    def repair(self, _event=None):
+        if not (self.hud._quitting or self.dialog_open or self.install_cancel is not None
+                or self.source or self.pending or self.intent or self.held):
+            self._offer_install("voice_repair")
+        return "break"
+
+    def _offer_install(self, key):
+        self.dialog_open = True
+        try:
+            if messagebox.askyesno(self.text("voice_title"), self.text(key), parent=self.root):
+                self._install()
+        finally:
+            self.dialog_open = False
 
     def _install(self):
         from core import voice_assets
@@ -351,13 +361,14 @@ class HudVoice:
 
         def install():
             try:
-                voice_assets.install(progress=lambda p: self.hud._post_ui(self._progress, p), cancel=cancel)
+                result = voice_assets.install(progress=lambda p: self.hud._post_ui(self._progress, p), cancel=cancel)
             except voice_assets.InstallCancelled:
                 self.hud._post_ui(self._installed, "voice_cancelled", None)
             except Exception as exc:
                 self.hud._post_ui(self._installed, "voice_install_error", exc)
             else:
-                self.hud._post_ui(self._installed, "voice_ready", None)
+                key = "voice_ready" if result["codec"] else "voice_no_codec"
+                self.hud._post_ui(self._installed, key, None)
 
         threading.Thread(target=install, name="VoiceInstall", daemon=True).start()
 
@@ -374,7 +385,7 @@ class HudVoice:
         self.install_cancel = None
         if error is None:
             self._notice(key)
-            if key == "voice_ready":
+            if key in ("voice_ready", "voice_no_codec"):
                 self.prepare()
         else:
             self.refresh()

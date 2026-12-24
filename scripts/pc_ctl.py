@@ -34,7 +34,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core import installed_apps, proc as jarvis_proc
+from core import installed_apps, packaged_apps, proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from app.config import ATTACH_DIR  # noqa: E402
 from core.paths import get_memory_dir  # noqa: E402
@@ -380,19 +380,29 @@ def app_control(alias: str, *, start: bool) -> dict[str, Any]:
     target, reason = installed_apps.resolve(alias, preset)
     if not target:
         return {"ok": False, "alias": alias, "reason": reason}
-    clients = _matching_clients(target)
-    if clients is None:
+    packaged = isinstance(target, packaged_apps.PackagedApp)
+
+    def running():
+        if packaged:
+            return packaged_apps.running(target)
+        clients = _matching_clients(target)
+        return None if clients is None else bool(clients)
+
+    active = running()
+    if active is None:
         return {"ok": False, "alias": alias, "reason": "unverified"}
-    active = bool(clients)
     if active or not start:
         return {"ok": True, "alias": alias, "running": active, "already_running": active}
     try:
-        _launch(target)
+        if packaged:
+            packaged_apps.activate(target)
+        else:
+            _launch(target)
     except OSError as exc:
         return {"ok": False, "alias": alias, "reason": "elevation" if getattr(exc, "winerror", 0) == 740 else "start"}
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        if _matching_clients(target):
+        if running():
             return {"ok": True, "alias": alias, "running": True, "already_running": False}
         time.sleep(0.2)
     return {"ok": False, "alias": alias, "reason": "unverified"}

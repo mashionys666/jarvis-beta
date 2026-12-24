@@ -435,7 +435,10 @@ class MobileGatewayServer:
                 turns = gateway._wechat_turns
                 # Pin before decoding media or starting speech recognition.
                 pinned = body.get("control_for", body.get("append_to", turns.control_target(chat)))
-                target = body.get("append_to") or (turns.target(chat) if chat else "")
+                target = body["append_to"] if "append_to" in body else (turns.target(chat) if chat else "")
+                if "append_to" in body and not target and chat and turns.control_target(chat) and not pinned:
+                    self._send_json(200, {"ok": False, "reply": "收到资料后任务已切换，请重新发送，避免用错资料。"})
+                    return
                 attachments: list[Path] = []
 
                 def _alloc_attach_path(safe_orig: str) -> Path:

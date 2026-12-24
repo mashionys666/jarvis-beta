@@ -66,6 +66,29 @@ class ManualTests(unittest.TestCase):
         ))
         return answer, requests
 
+    def test_hosted_cli_cold_start_resolves_default_and_explicit_data_roots(self):
+        from app import turn_control, turn_updates
+        from types import SimpleNamespace
+
+        async def build(channel, root):
+            inputs = turn_updates.TurnUpdates()
+            owner = turn_control.ORIGIN.set(turn_control.Origin(channel))
+            active = turn_updates.CURRENT.set(inputs)
+            try:
+                inputs._open(SimpleNamespace(name=channel), root, SimpleNamespace(staged=()), None)
+                prompt = config.build_cold_start_prompt("Compare the two options.", include_agents=False)
+                self.assertIn(str((root or self.base) / "workspace"), prompt)
+                self.assertIn("jarvis_read", prompt)
+            finally:
+                inputs.close()
+                turn_updates.CURRENT.reset(active)
+                turn_control.ORIGIN.reset(owner)
+
+        for channel in ("desktop", "mobile"):
+            for root in (None, self.base / "separate"):
+                with self.subTest(channel=channel, root=root):
+                    asyncio.run(build(channel, root))
+
     def test_daily_and_project_have_one_role_and_different_memory(self):
         for name, value in {"memory/rules.md": "OWNER-BOUNDARY", "memory/profile.md": "PRIVATE-PROFILE",
                             "memory/vault/INDEX.md": "PERSONAL-INDEX", "dashboard/TODAY.md": "OFFICE-LUNCH"}.items():

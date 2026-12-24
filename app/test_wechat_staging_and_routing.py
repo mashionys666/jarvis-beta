@@ -137,6 +137,33 @@ class WeChatMultiFileStagingTests(unittest.TestCase):
     def test_download_error_after_caption_never_sends_a_bare_instruction(self):
         self._slow_image_case("text", fail=True)
 
+    def test_worker_cannot_rebind_an_incoming_file_to_a_later_task(self):
+        c = cloud_node
+        media = dict(MsgType="file", MediaId="doc", FileName="notes.txt", FromUserName="alpha")
+        for original in ("a" * 32, ""):
+            with (self.subTest(original=original), mock.patch.object(c, "_turn_targets",
+                  return_value=(original, original)) as targets,
+                  mock.patch.object(c, "_wecom_fetch_media", return_value=b"example"),
+                  mock.patch.object(threading, "Timer")):
+                reserved = c._reserve_media(media, "stub")
+                targets.return_value = ("b" * 32, "b" * 32)
+                c._process_wecom_message(media, "stub", reservation=reserved)
+                items, _, _ = c._take_staged_attachments("alpha")
+                self.assertEqual([item["target"] for item in items], [original])
+                targets.assert_called_once_with("alpha", "stub")
+
+    def test_spoken_review_never_reaches_model_or_claims_staged_files(self):
+        c = cloud_node
+        with (mock.patch.object(c, "_turn_targets", return_value=("", "")),
+              mock.patch.object(c, "_answer_payload_unified") as model,
+              mock.patch.object(c, "_take_staged_attachments", return_value=([], None, 0)) as take,
+              mock.patch.object(c, "send_wechat") as send):
+            c._process_wecom_message(dict(MsgType="voice", FromUserName="alpha",
+                                         Recognition="授权 123456789ABC"), "stub")
+            model.assert_not_called()
+            take.assert_not_called()
+            send.assert_called_once()
+
     def test_album_order_and_cancel_survive_late_downloads(self):
         c = cloud_node
         image = dict(MsgType="image", MediaId="a", FromUserName="alpha")

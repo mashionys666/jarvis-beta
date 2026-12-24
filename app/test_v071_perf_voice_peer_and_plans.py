@@ -166,6 +166,9 @@ class VoiceAndRoutingTests(LocalFixture):
             self.assertIn("处理完成", submit("请听取并回应这条语音。", [attachment], True))
             stt.assert_called_once_with(attachment)
             self.assertEqual(run.call_args.kwargs["scope_prompt"], "离线转写后的请求")
+            for spoken in ("授权 123456789ABC", "停止。"):
+                stt.return_value = spoken
+                self.assertIn("未执行", submit("请听取并回应这条语音。", [attachment], True))
             stt.return_value = ""
             guidance = submit("请听取并回应这条语音。", [attachment], True)
             self.assertEqual(len(guidance.splitlines()), 2)

@@ -267,6 +267,23 @@ class Interactive(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.gateway_mock.submit.assert_not_called()
 
+    def test_delayed_voice_stop_and_idle_media_cannot_target_a_new_job(self):
+        gateway = self.gateway()
+        pending = dict(MsgType="voice", FromUserName="person", Recognition="停止")
+        idle = cloud_node._reserve_control(pending, "test")
+        self.assertEqual(idle, ("", ""))
+        worker = self.during(Content="整理第一份资料")
+        cloud_node._process_wecom_message(pending, "test", control_scope=idle)
+        self.assertIn("没找到", self.outbound.call_args.args[-1])
+        data = {"source": "wechat", "interactive_chat": cloud_node._chat_scope("person", "test"),
+                "text": "another job", "append_to": ""}
+        result = gateway.forward(json.dumps(data).encode(), "test")
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.gateway_mock.submit.call_count, 1)
+        self.outbound.reset_mock()
+        self.message("text", Content="停止")
+        self.check_stopped(worker)
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
 class DesktopControl(unittest.TestCase):

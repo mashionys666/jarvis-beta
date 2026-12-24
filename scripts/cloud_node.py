@@ -571,9 +571,8 @@ def _turn_targets(user_key, token):
     return "", ""
 
 
-def _stop_turn(user_key, token):
+def _stop_turn(user_key, token, target):
     # No wake, API fallback, automatic retry or attachment consumption on control messages.
-    _, target = _turn_targets(user_key, token)
     if not target:
         return "没找到可停止的微信任务。请确认桌面在线并已支持停止。"
     body = dict(text="停止", source="wechat", interactive_chat=_chat_scope(user_key, token), control_for=target)
@@ -648,18 +647,21 @@ def _answer_with_staged_attachments(
     full_payload = {"source": "wechat", **payload}
     if chat := _chat_scope(user_key, secret_token):
         full_payload.update(interactive_chat=chat, owner_text=clean_q, material_only=not clean_q)
-    targets = {item["target"] for item in staged_items if item.get("target")}
+    targets = {item["target"] for item in staged_items if "target" in item}
     if len(targets) > 1:
         return "附件分属不同任务，请单独发送需要一起处理的资料。"
     if len(audio_items) == 1 and "control_for" in audio_items[0]:
         full_payload["control_for"] = audio_items[0]["control_for"]
     if targets:
+        # An explicitly empty target means the file arrived outside a live turn.
+        # A legacy sender omitting append_to still gets the old lookup behavior.
         full_payload["append_to"] = next(iter(targets))
+    if full_payload.get("append_to"):
         if not clean_q and not audio_items:
             full_payload["display_label"] = f"[微信补充附件×{len(staged_items)}]"
     raw = json.dumps(full_payload, ensure_ascii=False).encode("utf-8")
     desk = _try_forward_to_desktop(raw, secret_token, timeout_sec=255, is_wechat=True)
-    if targets or full_payload.get("control_for"):
+    if full_payload.get("append_to") or full_payload.get("control_for"):
         if desk and (desk.get("async_handoff") or desk.get("reply")):
             return read_desktop_wechat_reply(desk)
         return "无法确认本机是否收到补充资料，请先核对任务结果。"
@@ -757,7 +759,7 @@ def _schedule_image_burst_locked(user_key: str, basket: _StageBasket, secret_tok
     t.start()
 
 
-def _reserve_media(info: dict):
+def _reserve_media(info: dict, secret_token: str = ""):
     """Register arrival before starting a worker. A slow fetch must not split one turn."""
     kind = (info.get("MsgType") or "").strip().lower()
     if kind not in ("image", "file") or not (info.get("MediaId") or "").strip():
@@ -779,7 +781,16 @@ def _reserve_media(info: dict):
         else:
             basket.burst_images.append(item)
         basket.updated_at = now
-        return basket, item
+        held = basket.hold_mode
+        item["target"] = ""
+    # Reserve ordering before probing. The webhook has already been acknowledged.
+    # No tunnel I/O under the basket lock, and no re-probe by a delayed worker.
+    if not held and secret_token:
+        target = _media_target(user_key, secret_token)
+        with _STAGE_LOCK:
+            if not item.get("held"):  # Explicit hold may have detached this batch meanwhile.
+                item["target"] = target
+    return basket, item
 
 
 def _receive_media(info, user_key, reservation, secret_token):
@@ -790,7 +801,6 @@ def _receive_media(info, user_key, reservation, secret_token):
         send_wechat(get_agent_display_name(), f"单批最多接收 {STAGE_MAX_FILES} 个附件，超出部分未接收。")
         return
     media_id = info["MediaId"].strip()
-    target = "" if basket.hold_mode else _media_target(user_key, secret_token)
     try:
         raw = _wecom_fetch_media(media_id)
         stem = "image" if item["kind"] == "image" else "attachment"
@@ -801,7 +811,7 @@ def _receive_media(info, user_key, reservation, secret_token):
         pending = basket.items + basket.burst_images
         owned = _WECOM_STAGE.get(user_key) is basket and item in pending
         if raw and (not owned or sum(len(i.get("raw_bytes", b"")) for i in pending) + len(raw) <= STAGE_MAX_BYTES):
-            item.update(raw_bytes=raw, name=name, ext=ext, target=target if not basket.hold_mode else "")
+            item.update(raw_bytes=raw, name=name, ext=ext)
         item["ready"].set()
         if not owned:
             # Already owned by the caption, cancelled, or expired. Never re-arm a timer.
@@ -822,7 +832,17 @@ def _receive_media(info, user_key, reservation, secret_token):
     send_wechat(get_agent_display_name(), _MEDIA_RETRY)
 
 
-def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -> None:
+def _reserve_control(info, secret_token):
+    """Pin short-lived control scope before queuing any speech or control work."""
+    from core.turn_feedback import is_turn_stop, review_token
+    voice = (info.get("MsgType") or "").strip().lower() == "voice"
+    text = (info.get("Recognition" if voice else "Content") or "").strip()
+    if (voice and not text) or is_turn_stop(text) or review_token(text):
+        return _turn_targets((info.get("FromUserName") or "").strip() or "default", secret_token)
+    return "", ""
+
+
+def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, control_scope=None) -> None:
     """统一处理企微回调解密后的消息（支持多文件/多图攒齐暂存、相册连发去抖聚合与文字一键打包触发）。"""
     msg_type = (info.get("MsgType") or "").strip().lower()
     if msg_type not in _WECOM_MESSAGE_TYPES:
@@ -833,31 +853,30 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -
     user_key = (info.get("FromUserName") or "default").strip() or "default"
 
     if msg_type in ("file", "image"):
-        _receive_media(info, user_key, reservation or _reserve_media(info), secret_token)
+        _receive_media(info, user_key, reservation or _reserve_media(info, secret_token), secret_token)
         return
 
-    from core.turn_feedback import is_turn_stop
-    if is_turn_stop(info.get("Content" if msg_type == "text" else "Recognition") or ""):
-        if ans := _stop_turn(user_key, secret_token):
+    from core.turn_feedback import is_turn_stop, review_token
+    user_q = (info.get("Content" if msg_type == "text" else "Recognition") or "").strip()
+    target, control = control_scope or _reserve_control(info, secret_token)
+    if is_turn_stop(user_q):
+        if ans := _stop_turn(user_key, secret_token, control):
             send_wechat(get_agent_display_name(), ans)
+        return
+    if review_token(user_q):
+        # Voice recognition and typed controls share the one-shot owner protocol.
+        chat = _chat_scope(user_key, secret_token)
+        ack = None
+        if chat and control:
+            body = dict(text=user_q, source="wechat", interactive_chat=chat, control_for=control)
+            ack = _try_forward_to_desktop(json.dumps(body).encode(), secret_token, timeout_sec=30, is_wechat=True)
+        if not ack or not ack.get("async_handoff"):
+            send_wechat(get_agent_display_name(), "本会话没有匹配的有效授权，未执行操作。" if not control or ack
+                        else "未收到电脑回执，请核对任务状态。")
         return
 
     if msg_type == "text":
-        user_q = (info.get("Content") or "").strip()
         if not user_q:
-            return
-        from core.turn_feedback import review_token
-        if review_token(user_q):
-            # Never let an owner token consume attachments, wake a machine or reach a model.
-            _, target = _turn_targets(user_key, secret_token)
-            chat = _chat_scope(user_key, secret_token)
-            ack = None
-            if chat and target:
-                body = dict(text=user_q, source="wechat", interactive_chat=chat, control_for=target)
-                ack = _try_forward_to_desktop(json.dumps(body).encode(), secret_token, timeout_sec=30, is_wechat=True)
-            if not ack or not ack.get("async_handoff"):
-                send_wechat(get_agent_display_name(), "本会话没有匹配的有效授权，未执行操作。" if not target or ack
-                            else "未收到电脑回执，请核对任务状态。")
             return
         control_text = extract_trusted_header(user_q)
         if _is_full_wake_command(control_text):
@@ -891,7 +910,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -
                     basket.items.extend(basket.burst_images)
                     basket.burst_images.clear()
                 for item in basket.items:
-                    item.pop("target", None)
+                    item.update(target="", held=True)
                 basket.hold_mode = True
                 basket.updated_at = now
             send_wechat(
@@ -908,12 +927,10 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -
             send_wechat(get_agent_display_name(), "🗑 已清空暂存的附件。")
             return
     else:  # voice
-        user_q = (info.get("Recognition") or "").strip()
         media_id = (info.get("MediaId") or "").strip()
         if not user_q and not media_id:
             send_wechat(get_agent_display_name(), wecom_voice.UNREADABLE)
             return
-        target, control = _turn_targets(user_key, secret_token) if not user_q else ("", "")
         if control:
             # A spoken control is separate from any staged file collection.
             staged, claimed_basket, generation = [], None, 0
@@ -1149,11 +1166,12 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
             if msg_type not in _WECOM_MESSAGE_TYPES or relay.intercept_primary(info):
                 return
 
-            reservation = _reserve_media(info)
+            reservation = _reserve_media(info, secret_token)
+            control_scope = _reserve_control(info, secret_token)
 
             def _bg_reply() -> None:
                 try:
-                    _process_wecom_message(info, secret_token, reservation=reservation)
+                    _process_wecom_message(info, secret_token, reservation=reservation, control_scope=control_scope)
                 except Exception as exc:
                     send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的消息时遇到异常：{exc}")
 
