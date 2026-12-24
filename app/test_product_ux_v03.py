@@ -652,36 +652,33 @@ class Win32HudTests(unittest.TestCase):
         self.assertFalse(hud.root.winfo_viewable())
         self.assertFalse(hud._orb_overlay._shown)
 
-    def test_startup_chips_align_with_dock_and_match_onboarding(self):
+    def test_connected_desktop_keeps_composer_free_of_suggestions(self):
         from app import hud_theme, jarvis_hud
 
         hud = self._make_hud(fallback=True)
-        hud._startup_mode = "starters"
         hud.show_window()
-        for lang, theme_name, needs_onboarding, expected in (
-            ("zh-CN", "sovereign", True, "查一下近期安排与死线"),
-            ("en", "standard", False, "Check upcoming deadlines"),
-            ("zh-CN", "standard", True, "认识一下我的工作习惯"),
-            ("en", "standard", True, "Learn my work habits"),
-        ):
+        for lang, theme in (("zh-CN", "sovereign"), ("en", "standard")):
             with (
-                self.subTest(lang=lang, theme=theme_name, needs_onboarding=needs_onboarding),
-                mock.patch.object(jarvis_hud, "is_onboarding_needed", return_value=needs_onboarding),
+                self.subTest(lang=lang, theme=theme),
                 mock.patch.object(jarvis_hud, "get_lang", return_value=lang),
-                mock.patch.object(hud_theme, "resolve_theme", return_value=theme_name),
+                mock.patch.object(hud_theme, "resolve_theme", return_value=theme),
                 mock.patch.object(hud, "_submit_text") as submit,
             ):
-                hud._retheme(theme_name)
+                hud._brain_lit = False
+                hud._startup_mode = "welcome"
+                hud._render_startup_actions()
+                self.assertEqual(len(hud._startup_bar.winfo_children()), 1)
+                hud._brain_lit = True
+                hud._dismiss_startup_actions()
+                hud._retheme(theme)
                 hud.apply_language(lang)
                 hud.root.update()
-                first, _, last = hud._startup_bar.winfo_children()
-                self.assertEqual(first.winfo_rootx(), hud.dock_inner.winfo_rootx())
-                self.assertEqual(last.winfo_rootx() + last.winfo_width(),
-                                 hud.dock_inner.winfo_rootx() + hud.dock_inner.winfo_width())
-                button, = last.winfo_children()
-                self.assertEqual(button.cget("text").split(" ", 1)[1], expected)
-                button.invoke()
-                submit.assert_called_once_with(expected, [])
+                self.assertIsNone(hud._startup_mode)
+                self.assertFalse(hud._startup_bar.winfo_manager())
+                self.assertEqual(hud._startup_bar.winfo_children(), [])
+                self.assertTrue(hud.input_text.winfo_ismapped())
+                self.assertTrue(hud.btn_send.winfo_ismapped())
+                submit.assert_not_called()
 
     def _assert_warm_tk_colors(self, widget, colors):
         for color in {str(color).upper() for color in colors} - {"", "#010203"}:

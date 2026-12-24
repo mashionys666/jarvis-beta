@@ -186,10 +186,8 @@ const neuralScene = (() => {
         const t=animate ? clamp((now-s.tween.start)/460,0,1) : 1;
         interpolate(s,t*t*(3-2*t));
       }
-      if(animate && (!s.last||now-s.last>=32)){
-        s.paint(true,s.last?Math.min(.05,(now-s.last)/1000):1/60);
-        s.last=now;
-      }
+      const dt=animate ? particleDelta(s,now) : 0;
+      if(dt>0)s.paint(true,dt);
       if(s.tween||animate)s.raf=requestAnimationFrame(tick);
     };
     s.raf=requestAnimationFrame(tick);

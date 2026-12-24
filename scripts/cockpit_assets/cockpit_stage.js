@@ -344,7 +344,8 @@ function roundedCardHaloPoint(out, u, halo, pad) {
 
 const stageView = {}, projectedDot = {}, haloShape = {}, haloPoint = {};
 let angY = 0, orbitTime = 0, ringTime = 0, breathTime = 0, paraX = 0, paraY = 0;
-let linkTime = 0, animReq = null, lastStageTime = null, stageFrameDrawn = false;
+let linkTime = 0, animReq = null, stageFrameDrawn = false;
+const stageClock = {last: null};
 
 function drawStage(animate, dt = FRAME_SECONDS) {
   drawParticleField(coreCtx, sw, sh, animate, dt, true, overviewPlay);
@@ -534,26 +535,28 @@ function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false, play 
   }
 }
 
-const STAGE_ACTIVE_MS = 3000;
-const STAGE_IDLE_MS = 1000 / 30;
-let stageFastUntil = null;
-// Keep all timing on the browser frame clock. Input never starts a second
-// loop or wakes a paused canvas. The next scheduled frame resumes immediately.
-for (const event of ['pointermove', 'pointerdown', 'pointerover', 'focusin', 'keydown', 'wheel']) {
-  document.addEventListener(event, () => { stageFastUntil = null; }, { passive: true });
+// Both visible canvases aim for 60 fps, independent of pointer activity.
+// Carry the deadline forward to avoid rounding 144 Hz displays down to 48 fps.
+function particleDelta(clock, now) {
+  const period = FRAME_SECONDS * 1000;
+  if (clock.last !== null && now < clock.next - 1) return 0;
+  const dt = clock.last === null ? FRAME_SECONDS : Math.min(.05, (now - clock.last) / 1000);
+  const late = clock.last === null || now - clock.next >= period;
+  clock.next = (late ? now : clock.next) + period;
+  clock.last = now;
+  return dt;
 }
 
 function renderFrame(timestamp) {
   animReq = null;
   if (document.hidden || !DATA.overview?.any_provider_connected) return;
-  if (stageFastUntil === null || lastStageTime === null) stageFastUntil = timestamp + STAGE_ACTIVE_MS;
-  // Allow a millisecond of jitter at 60/120 Hz. Integrate the full elapsed
-  // interval since the last draw, including skipped vsyncs.
-  if (timestamp < stageFastUntil || timestamp - lastStageTime >= STAGE_IDLE_MS - 1) {
-    const dt = lastStageTime === null ? FRAME_SECONDS : Math.min(0.05, (timestamp - lastStageTime) / 1000);
-    lastStageTime = timestamp;
-    drawStage(true, dt);
+  // Some webviews update matches without dispatching a change event.
+  if (reducedMotion?.matches) {
+    syncStageAnimation(true);
+    return;
   }
+  const dt = particleDelta(stageClock, timestamp);
+  if (dt > 0) drawStage(true, dt);
   animReq = requestAnimationFrame(renderFrame);
 }
 
@@ -565,7 +568,7 @@ function syncStageAnimation(redraw = false) {
     if (animReq === null) animReq = requestAnimationFrame(renderFrame);
     return;
   }
-  lastStageTime = null;
+  stageClock.last = null;
   if (animReq !== null) {
     cancelAnimationFrame(animReq);
     animReq = null;

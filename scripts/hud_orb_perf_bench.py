@@ -70,31 +70,39 @@ def sample_interaction(hud, seconds):
     from app import hud_win32_guard as guard
 
     mode = hud._orb_mode
-    surface = mode._surface
-    x, y, size = surface._frame
+    overlay = hud._orb_overlay
+    pinned = mode.compact
+    x, y, size = mode._surface._frame if pinned else (0, 0, overlay.size)
     center = (x + size // 2, y + size // 2)
-    present = surface.overlay.render_and_blit
+    present = overlay.render_and_blit
     results = {}
     stamps = []
 
     def record(*args, **kwargs):
         present(*args, **kwargs)
         stamps.append(time.perf_counter())
+        if not pinned and name == "touch":
+            overlay.set_pointer(point(), stamps[-1])
 
     def move():
         return center[0] + round(size * .17 * math.sin(time.perf_counter() * 4)), center[1]
 
     outside = (x - 1, y - 1)
-    samples = (("touch", move, False), ("parked", lambda: center, False),
-               ("working", lambda: outside, True), ("recovered", lambda: outside, False))
+    samples = (("idle", lambda: outside, False), ("touch", move, False),
+               ("parked", lambda: center, False), ("fullscreen", lambda: outside, True),
+               ("recovered", lambda: outside, False))
     with ExitStack() as stack:
         stack.enter_context(patch.object(mode.low_power, "enabled", True))
         stack.enter_context(patch.object(mode.low_power, "poll", lambda: None))
-        stack.enter_context(patch.object(guard, "fullscreen_busy", lambda: False))
-        stack.enter_context(patch.object(guard, "window_at", lambda pos: surface.hwnd))
-        stack.enter_context(patch.object(surface.overlay, "render_and_blit", record))
-        for name, point, working in samples:
-            with patch.object(guard, "cursor_position", point), patch.object(guard, "other_app_in_use", lambda: working):
+        stack.enter_context(patch.object(mode, "_poll_idle", lambda *_: None))
+        stack.enter_context(patch.object(guard, "window_at", lambda pos: overlay._hwnd))
+        stack.enter_context(patch.object(overlay, "render_and_blit", record))
+        for name, point, fullscreen in samples:
+            if not pinned:
+                overlay.set_pointer(None, 0)
+                if name == "touch":
+                    overlay.set_pointer(center, time.monotonic())
+            with patch.object(guard, "cursor_position", point), patch.object(guard, "fullscreen_busy", lambda: fullscreen):
                 # Let any contact easing or power polling finish before measuring.
                 hud.root.after(950, hud.root.quit)
                 hud.root.mainloop()
@@ -105,9 +113,12 @@ def sample_interaction(hud, seconds):
                 duration = time.perf_counter() - wall
                 if len(stamps) < 2:
                     raise RuntimeError(f"Orb did not paint in {name}")
+                intervals = [b-a for a, b in zip(stamps, stamps[1:])]
                 results[name] = {
                     "fps": round((len(stamps)-1) / (stamps[-1]-stamps[0]), 2),
-                    "p95_frame_ms": p95([b - a for a, b in zip(stamps, stamps[1:])]),
+                    "p95_frame_ms": p95(intervals),
+                    "jitter_ms": round(statistics.pstdev(intervals)*1000, 2),
+                    "over_50ms": sum(dt > .050 for dt in intervals),
                     "cpu_one_core_pct": round(100 * (time.process_time()-cpu) / duration, 2),
                 }
     return results
@@ -118,6 +129,9 @@ def measure(hud, cycles, idle_seconds, interaction_seconds=0):
     mode.low_power.enabled = False
     pump_until(hud.root, lambda: hud._visible and hud._orb_overlay is not None and hud._orb_overlay._shown)
     overlay = hud._orb_overlay
+    if interaction_seconds:
+        hud.set_dormant(False)
+        full = sample_interaction(hud, interaction_seconds)
     user = ctypes.windll.user32
     user.IsWindowVisible.argtypes = [wintypes.HWND]
     user.IsWindowVisible.restype = wintypes.BOOL
@@ -196,6 +210,7 @@ def measure(hud, cycles, idle_seconds, interaction_seconds=0):
         "p95_transition_frame_ms": p95([b - a for a, b in zip(frame_times, frame_times[1:]) if a and b]),
         "idle_seconds": round(elapsed, 2),
         "idle_fps": round(frames / elapsed, 2),
+        "full_window": full if interaction_seconds else {},
         "interaction": interaction,
         "rss_median_mib": round(statistics.median(memory), 2),
         "rss_peak_mib": round(max(memory), 2),
