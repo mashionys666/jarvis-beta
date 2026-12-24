@@ -1135,6 +1135,9 @@ class _OrchestratorExecution:
                             route_handoff, _ = self._ensure_ledger().build_seed_context(
                                 ch.name, max_recent_tokens=4000, resume_adjacent=isinstance(runner, _b.CodexRunner),
                             )
+                            if (route_handoff and isinstance(runner, _b.CodexRunner)
+                                    and not (is_fallback_hop or owner_scope or tainted or retry_round)):
+                                runner_kwargs["adjacent_history"] = True
                         except Exception:
                             route_handoff = ""
                     if via_api:

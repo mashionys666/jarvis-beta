@@ -10,6 +10,7 @@ import unicodedata
 from uuid import UUID
 
 from core.paths import require_plain_path
+from core import packaged_apps
 
 
 def app_key(name: str) -> str:
@@ -145,13 +146,12 @@ def _target(raw: str) -> Path | None:
     return None
 
 
-def resolve(name: str, configured: str = "") -> tuple[Path | None, str]:
+def resolve(name: str, configured: str = "") -> tuple[Path | packaged_apps.PackagedApp | None, str]:
     """Only a unique exact registration is actionable. No disk crawl or guesses."""
     key = app_key(name)
     if sys.platform != "win32":
         return None, "unsupported"
-    if configured and (p := _target(configured)):
-        return p, ""
+    configured_target = _target(configured) if configured else None
     candidates = set()
     for label, raw in _registrations():
         try:
@@ -167,8 +167,15 @@ def resolve(name: str, configured: str = "") -> tuple[Path | None, str]:
             except (ValueError, OSError):
                 continue
     targets = {p for raw in candidates if (p := _target(raw))}
-    if len(targets) == 1:
-        return targets.pop(), ""
-    if targets:
+    if configured_target:
+        targets.add(configured_target)
+    packages, checked = packaged_apps.resolve(name.strip())
+    if len(targets) + len(packages) > 1:
         return None, "ambiguous"
+    if targets:
+        return targets.pop(), ""
+    if not checked:
+        return None, "unverified"
+    if packages:
+        return packages.pop(), ""
     return None, "unsupported" if candidates else "missing"

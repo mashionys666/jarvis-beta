@@ -792,7 +792,14 @@ def transcribe_audio_attachment(path: Path) -> str:
         activate()
         import numpy as np
 
-        samples = _read_pcm_wav(path, np) if suffix == ".wav" else _read_compressed_audio(path, np)
+        if suffix == ".wav":
+            try:
+                samples = _read_pcm_wav(path, np)
+            except (wave.Error, EOFError):
+                # WAV is a container and can also contain non-PCM audio.
+                samples = _read_compressed_audio(path, np)
+        else:
+            samples = _read_compressed_audio(path, np)
         return _attachment_stt.transcribe(samples).strip()
     except Exception as exc:
         _LOG.debug("Audio attachment decode failed (%s)", type(exc).__name__)

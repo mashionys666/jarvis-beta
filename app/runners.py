@@ -754,6 +754,7 @@ class CodexRunner:
         self._recent_turns: list[tuple[str, str]] = []
         self._history_scope: tuple | None = None
         self._history_epoch = 0
+        self._file_receipt = None
         self._active_proc: asyncio.subprocess.Process | None = None
         self._loaded_cards: set[str] = set()
         self._ring0_guard: Ring0IntegrityGuard | None = ring0_guard
@@ -778,6 +779,7 @@ class CodexRunner:
         attach_scope_dir: Path | None = None,
         staging_enforced: bool = False,
         game_checked: bool = False,
+        adjacent_history: bool = False,
     ) -> str:
         import app.backends as _b
 
@@ -857,16 +859,30 @@ class CodexRunner:
         updates = CURRENT.get()
         identity_note = _b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))
         # Do not carry dialogue into a changed execution or approval boundary.
-        scope = (
+        access = (
             str(cwd), tuple(sorted(extra_dirs)), hashlib.sha256(repr(configs).encode("utf-8")).digest(), route.model, route.effort,
-            dialogue_family, getattr(ORIGIN.get(), "key", None), str(data_dir),
+            getattr(ORIGIN.get(), "key", None), str(data_dir),
             bool(updates and updates.inspecting),
             bool(updates and native_work.owner_turn() is updates),
             hashlib.sha256(identity_note.encode("utf-8")).digest(),
         )
+        # A file turn and a subsequent spoken follow-up use different style
+        # instructions, even when their identity and execution scope are equal.
+        scope = (access, dialogue_family)
+        if self._history_scope is None or self._history_scope[0] != access:
+            self._file_receipt = None
         if self._history_scope != scope:
             self._recent_turns.clear()
             self._history_scope = scope
+        # Short-lived file pointers follow the same identity and project
+        # boundary as the ephemeral conversation, never a replacement handoff.
+        channel = getattr(updates, "channel", None)
+        receipt = getattr(channel, "last_attachment_outcome", None)
+        if attachments or not adjacent_history or receipt is not self._file_receipt:
+            self._file_receipt = None
+        elif receipt and updates.accepting:
+            from app.attachment_prompt import previous_file_references
+            att_block += await asyncio.to_thread(previous_file_references, receipt, scope_resolved)
         epoch = self._history_epoch
         update_start = len(updates.history) if updates is not None else 0
         # A handoff is authoritative: older cached text could contradict a
@@ -925,6 +941,8 @@ class CodexRunner:
         if (epoch == self._history_epoch and self._history_scope == scope
                 and not (updates and getattr(getattr(updates, "handle", None), "stopped", False))):
             self._active = True
+            if updates and updates.accepting and getattr(getattr(updates, "prepared", None), "accepted_records", ()):
+                self._file_receipt = getattr(channel, "last_attachment_outcome", None)
             additions = updates.history[update_start:] if updates is not None else []
             user_turn = "\n".join((prompt, *additions)) if additions else prompt
             def bounded(text: str) -> str:
@@ -1028,6 +1046,7 @@ class CodexRunner:
 
         self._history_epoch += 1
         self._history_scope = None
+        self._file_receipt = None
         if self._active_proc and self._active_proc.returncode is None:
             try:
                 self._active_proc.kill()

@@ -139,6 +139,11 @@ class TurnUpdates:
             self.admission.set()
 
     def _open(self, ch, data_dir, prepared, stage):
+        # The journal uses None for the normal installation. Resolve it once
+        # so the manual, subsequent attachments and host tools share one root.
+        if data_dir is None:
+            from core.paths import get_data_dir
+            data_dir = get_data_dir(auto_bootstrap=False)
         self.stage = stage
         self.channel, self.data_dir, self.prepared = ch, data_dir, prepared
         self.ready = asyncio.Event()

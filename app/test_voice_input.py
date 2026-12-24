@@ -457,6 +457,27 @@ class HudPreviewTests(unittest.TestCase):
         self.root.after(220, self.root.quit)
         self.root.mainloop()
 
+    def test_voice_repair_requires_explicit_consent_and_idle_capture(self):
+        self.assertTrue(self.ui.button.bind("<Button-3>"))
+        with patch("app.hud_voice.messagebox.askyesno", side_effect=[False, True]) as confirm, \
+             patch.object(self.ui, "_install") as install:
+            self.ui.repair()
+            install.assert_not_called()
+            self.assertFalse(self.ui.dialog_open)
+            self.ui.repair()
+            install.assert_called_once()
+            self.ui.toggle()
+            self.ui.repair()
+            self.assertEqual(confirm.call_count, 2)
+            self.voice.start.assert_called_once()
+            self.voice.stop.assert_not_called()
+
+    def test_partial_install_preserves_voice_without_claiming_decoder_ready(self):
+        with patch.object(self.ui, "_notice") as notice:
+            self.ui._installed("voice_no_codec", None)
+        notice.assert_called_once_with("voice_no_codec")
+        self.voice.warm_up.assert_called_once()
+
     def test_inline_preview_edit_guard_and_final_replacement(self):
         self.ui.toggle()
         self.update_preview("Meet.", "tomorrow")
@@ -803,7 +824,8 @@ class AssetTests(unittest.TestCase):
                     for name in assets.FILES:
                         (directory / name).touch()
 
-                with patch.object(assets, "_install_deps"), patch.object(assets, "_from_archive", download):
+                with patch.object(assets, "_install_deps"), patch.object(assets, "_install_optional_codec"), \
+                     patch.object(assets, "_from_archive", download):
                     if failure:
                         with self.assertRaises(type(failure)):
                             assets.install(root)
@@ -845,6 +867,7 @@ class AssetTests(unittest.TestCase):
         for name in assets.PACKAGES:
             (external / (name + ".py")).write_text("", encoding="utf-8")
         self.enterContext(patch.object(sys, "path", [str(external), *sys.path]))
+        (external / "imageio_ffmpeg.py").write_text("", encoding="utf-8")
         model_dir = assets.model_dir(root)
         model_dir.mkdir(parents=True)
         files = {}

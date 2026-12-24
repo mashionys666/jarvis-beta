@@ -41,7 +41,8 @@ class InstalledApplications(TestCase):
         from core import installed_apps as apps
         from pathlib import Path
         items = [("Nebula Game", "other.exe"), ("Nebula Studio", "alpha.exe")]
-        with mock.patch.object(apps.sys, "platform", "win32"), mock.patch.object(apps, "_programs", return_value=[]), \
+        with mock.patch.object(apps.packaged_apps, "resolve", return_value=(set(), True)), \
+             mock.patch.object(apps.sys, "platform", "win32"), mock.patch.object(apps, "_programs", return_value=[]), \
              mock.patch.object(apps, "_registrations", return_value=items), mock.patch.object(apps, "_target", side_effect=Path):
             self.assertEqual(apps.resolve("Nebula")[1], "missing")
             self.assertEqual(apps.resolve("NEBULAstudio")[0], Path("alpha.exe"))

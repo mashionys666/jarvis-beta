@@ -65,6 +65,46 @@ class CodexContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(self.payloads[-1]), 6000)
         self.assertIn("中间内容已截断", self.payloads[-1])
 
+    async def test_scoped_file_pointer_survives_style_change_but_not_replacement(self):
+        import tempfile
+        from app.hud_attachments import sha256_regular_file
+        from app.turn_control import ORIGIN, Origin
+        from app.attachment_prompt import _format_attachment_prompt
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        document = folder / "details.csv"
+        document.write_text("id,price\nfoo,17", encoding="utf-8")
+        rec = {"staged_path": document, "sha256": sha256_regular_file(document)}
+        receipt = {"accepted": [rec], "status": "accepted"}
+        channel = SimpleNamespace(last_attachment_outcome=receipt)
+        updates = SimpleNamespace(inspecting=False, accepting=True, history=[], handle=None, channel=channel,
+                                  prepared=SimpleNamespace(accepted_records=(rec,)))
+        input_token = turn_updates.CURRENT.set(updates)
+        origin_token = ORIGIN.set(Origin("wechat/me"))
+        try:
+            async def inspect(runner, state, base, configs, payload, *args):
+                self.payloads.append(payload)
+                return "ok"
+            with mock.patch("app.codex_live.ask", side_effect=inspect), \
+                 mock.patch("app.native_work.owner_turn", return_value=updates):
+                opts = dict(attach_scope_dir=folder, staging_enforced=True)
+                self.assertIn("foo,17", _format_attachment_prompt([document]))
+                await self.ask("first", attachments=[document], **opts)
+                updates.prepared.accepted_records = ()
+                await self.ask("change quantity", adjacent_history=True, dialogue_family="openai", **opts)
+                self.assertIn("details.csv", self.payloads[-1])
+                self.assertNotIn("foo,17", self.payloads[-1])
+                document.write_text("changed", encoding="utf-8")
+                await self.ask("again", adjacent_history=True, **opts)
+                self.assertNotIn("details.csv", self.payloads[-1])
+                document.write_text("id,price\nfoo,17", encoding="utf-8")
+                ORIGIN.set(Origin("wechat/another"))
+                await self.ask("different user", adjacent_history=True, **opts)
+                self.assertNotIn("details.csv", self.payloads[-1])
+        finally:
+            turn_updates.CURRENT.reset(input_token)
+            ORIGIN.reset(origin_token)
+
     async def test_config_and_project_boundaries(self):
         await self.ask("private-first")
         with mock.patch.object(runners, "_codex_persona_args", return_value=["-c", "changed"]):

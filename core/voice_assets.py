@@ -27,6 +27,7 @@ PACKAGES = {
     "sounddevice": "sounddevice==0.5.6",
     "numpy": "numpy==2.2.6",
 }
+CODEC_PACKAGE = "imageio-ffmpeg==0.6.0"
 RELEASE = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 ARCHIVE_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{RELEASE}.tar.bz2"
 MIRROR = "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
@@ -186,6 +187,43 @@ def _install_deps(target, cancel):
     importlib.invalidate_caches()
 
 
+def _has_codec(target):
+    paths = [str(target), *[p for p in sys.path if p != str(target)]]
+    return bool(shutil.which("ffmpeg")) or PathFinder.find_spec("imageio_ffmpeg", paths) is not None
+
+
+def _install_optional_codec(target, cancel):
+    """Add a decoder only during explicit setup; failure must not disable PCM voice."""
+    if _has_codec(target):
+        return
+    if target.exists() and not require_plain_path(target / MARKER).is_file():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".voice-", suffix=".installing", dir=target.parent) as temp:
+        stage = Path(temp) / "packages"
+        try:
+            _run(["-m", "pip", "--disable-pip-version-check", "install", "--no-cache-dir",
+                  "--only-binary=:all:", "--timeout", "15", "--retries", "1",
+                  "--no-deps", "--target", str(stage), CODEC_PACKAGE], cancel)
+        except RuntimeError:
+            return
+        package = stage / "imageio_ffmpeg"
+        if not (package / "__init__.py").is_file():
+            return
+        _check_cancel(cancel)
+        if target.exists():
+            # Keep loaded recognizer DLLs and the current install in place.
+            # The codec wheel is self-contained. Publish its import directory last.
+            for metadata in stage.glob("imageio_ffmpeg-*.dist-info"):
+                if not (target / metadata.name).exists():
+                    metadata.rename(target / metadata.name)
+            package.rename(target / package.name)
+        else:
+            (stage / MARKER).write_text("Jarvis voice runtime\n", encoding="utf-8")
+            stage.rename(target)
+    importlib.invalidate_caches()
+
+
 def _verified(path, expected, cancel):
     size, digest = expected
     if _size(path) != size:
@@ -292,6 +330,10 @@ def install(data_dir=None, *, progress=None, cancel=None) -> dict:
             _check_cancel(cancel)
             report(0)
             _install_deps(deps, cancel)
+            try:
+                _install_optional_codec(deps, cancel)
+            except OSError:
+                pass  # Optional codec failure must not disable the PCM runtime.
             marker = require_plain_path(deps / MARKER)
             if marker.is_file():
                 inventory.record("voice-python", marker, "pip")
@@ -307,7 +349,7 @@ def install(data_dir=None, *, progress=None, cancel=None) -> dict:
         finally:
             _clean_installer_remnants(deps, directory)
         report(100)
-        return _availability(deps, directory)
+        return {**_availability(deps, directory), "codec": _has_codec(deps)}
 
 
 def uninstall(data_dir=None) -> dict:

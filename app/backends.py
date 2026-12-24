@@ -827,9 +827,12 @@ class SessionOrchestrator(_OrchestratorExecution):
                         attachments.remove(voice[0])
                         transcribe = has_audio_early = False
                     elif voice_without_transcript and len(voice) == 1:
+                        from core.turn_feedback import is_turn_stop, review_token
                         parts = await transcribe_turn_audio(voice)
                         if not parts[0]:
-                            return on_done("暂时无法转写这条语音。\n请在微信中转成文字后重发，或检查离线语音识别。")
+                            return on_done("暂时无法转写这条语音。\n请在微信中转成文字后重发，或右键点击电脑端麦克风检查语音组件。")
+                        if is_turn_stop(parts[0]) or review_token(parts[0]):
+                            return on_done("这条语音没有对应的进行中任务，未执行操作。")
                         attachments.remove(voice[0])
                         text, user_utterance, scope_prompt = wrapper_prefix + parts[0], parts[0], parts[0]
                         transcribe = has_audio_early = False
