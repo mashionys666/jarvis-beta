@@ -15,7 +15,7 @@ from uuid import uuid4
 from core.file_store import file_lock, read_json, write_json
 from core.paths import get_data_dir
 from core.todo_receipts import checksum, present, safe, todo_body
-from app.tools import _call_arguments, is_read_action, get_tool_display_name
+from app.tools import _call_arguments, is_read_action, get_tool_display_name, execute_structured_tool
 
 CURRENT: ContextVar[DesktopTurn | None] = ContextVar("desktop_actions", default=None)
 
@@ -410,7 +410,7 @@ class DesktopTurn:
         self.rows.append({"name": "", "status": status})
         return {"ok": False, "status": "blocked", "message": _LABELS[status][self.lang == "en"]}
 
-    def invoke(self, execute, batch, name, args, **options):
+    def invoke(self, execute, batch, name, args, *, host_transfer=False, **options):
         try:
             action, fields = _call_arguments(name, args)
         except (KeyError, TypeError, ValueError):
@@ -442,7 +442,8 @@ class DesktopTurn:
                 turns = data["turns"]
                 # Convert only this request's still-live, action-free CLI claim.
                 # Persist the tool claim and retire the CLI marker in one write.
-                transfer = (execute is None and self.cli_pending and self.cli_routing_only
+                transfer = ((execute is None or (host_transfer and execute is execute_structured_tool))
+                            and self.cli_pending and self.cli_routing_only
                             and data.get("cli_pending") == self.key and not self.rows)
                 if self.path is not None and self.key not in turns and not transfer:
                     # Storage loss or eviction must never reopen an active claim.

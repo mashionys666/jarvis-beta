@@ -23,6 +23,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from app.turn_control import ORIGIN
 from core import proc as jarvis_proc
 from core.cron_plans import MODES as PLAN_MODES, SCHEDULE_PATTERN
 from core.schedule.fresh import FEEDS
@@ -48,9 +49,9 @@ class AtomicTool:
     tier: str = ""
 
 
-_PLAN_PURPOSE = "管理长期计划、分阶段任务、进度和顺延。只需按时提醒时用 timer_remind，不重复设计划。"
+_PLAN_PURPOSE = "管理长期计划、分阶段任务、进度和顺延。每隔 N 天用 everyNd@HH:MM（双周 every14d@09:00），start_date 为首次执行日期。只需按时提醒时用 timer_remind，不重复设计划。"
 _PLAN_PURPOSE += " 需要查新时用 fresh_digest，source 选匹配的公开源，prompt 为本地筛选词（| 表示或，* 表示全部）。set-source 可按用户要求转换旧计划。仅本机上线后查最近24小时的标题与原文链接。agent_prompt 不能联网查新。"
-_PLAN_PURPOSE_EN = "Schedule recurring work with progress and deferral. Use timer_remind alone for simple alerts. Use fresh_digest for dated headlines and links on the desktop only, with source and prompt (keywords separated by | or * for all). Use set-source to convert an existing plan on request. agent_prompt has no web access."
+_PLAN_PURPOSE_EN = "Schedule recurring work with progress and deferral. Use everyNd@HH:MM anchored on start_date (first execution), e.g. every14d@09:00. Use timer_remind alone for simple alerts. Use fresh_digest for dated headlines and links on the desktop only, with source and prompt (keywords separated by | or * for all). Use set-source to convert an existing plan on request. agent_prompt has no web access."
 
 
 _SPECIAL_DATES_PURPOSE = "记录和管理公历或农历生日、纪念日、忌日与节日。确认某个日期后，本次停催，下一年恢复。"
@@ -166,8 +167,8 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="pc_control",
-        purpose="本机白名单电脑操控：常规项直接办（status/本机截屏/本机代理开关/UU远程开关/常用软件开合/音量媒体/锁屏/剪贴板/撤销关机）。仅在用户明确要求并授权时附加微信投递。高危项（shutdown/reboot/sleep/kill-proc）强制先 prepare 生成确认码请老板二次确认，获批后再 confirm 执行",
-        command='py -3 scripts/pc_ctl.py [status | screen [--send-wechat] | proxy status|on|off | uu status|on|off | app-open <别名> | app-close <别名> | media mute|vol-up|vol-down|play-pause | lock | cancel-shutdown | clipboard-get | clipboard-set "<文>" | top-procs | prepare shutdown|reboot|sleep|kill-proc [--delay 60] [--target <进程>] | confirm <确认码>]',
+        purpose="本机白名单电脑操控：常规项直接办（status/本机截屏/本机代理开关/按名称启动和查询已安装的应用/关闭常用软件/音量媒体/锁屏/剪贴板/撤销关机）。仅在用户明确要求并授权时附加微信投递。高危项（shutdown/reboot/sleep/kill-proc）强制先 prepare 生成确认码请老板二次确认，获批后再 confirm 执行",
+        command='py -3 scripts/pc_ctl.py [status | screen [--send-wechat] | proxy status|on|off | uu status|on|off | app-open <应用名> | app-status <应用名> | app-close <别名> | media mute|vol-up|vol-down|play-pause | lock | cancel-shutdown | clipboard-get | clipboard-set "<文>" | top-procs | prepare shutdown|reboot|sleep|kill-proc [--delay 60] [--target <进程>] | confirm <确认码>]',
     ),
     AtomicTool(
         name="memory_drawer",
@@ -550,8 +551,8 @@ TOOL_SPECS = {
     "pc_control": ToolSpec(
         "scripts/pc_ctl.py",
         ("电脑操控", "PC control"),
-        ("查询状态、执行白名单本机操作。关机、重启、睡眠和强杀先生成确认码，然后按用户本轮亲自提供的确认码执行。",
-         "Inspect PC status and perform allowlisted local operations. Power and force-stop actions prepare a code and require it in the current user message."),
+        ("按名称打开已安装的应用用 app_open(alias=应用名)，自动核对运行状态。仅查询用 app_status。关机、重启、睡眠和强杀先生成确认码，然后按用户本轮亲自提供的确认码执行。",
+         "Use app_open(alias=display name) to launch an installed app, app_status to inspect only. Power and force-stop actions prepare a code and require it in the current user message."),
         {
             "status": Action("read"),
             "top-procs": Action("read", optional=("limit",)),
@@ -561,6 +562,7 @@ TOOL_SPECS = {
             "proxy": Action("write", ("value",)),
             "uu": Action("write", ("value",)),
             "app-open": Action("write", ("alias",)),
+            "app-status": Action("read", ("alias",)),
             "app-close": Action("write", ("alias",)),
             "media": Action("write", ("value",)),
             "lock": Action("write"),
@@ -576,7 +578,7 @@ TOOL_SPECS = {
         {
             "value": _text("Text for clipboard_set, status/on/off for the two switches, or a media key such as mute, vol-down or play-pause."),
             "limit": _int("Maximum process rows.", 1, 20),
-            "alias": _enum("An allowlisted app or folder alias.", *_PC_APPS, *_PC_DIRS),
+            "alias": _text("Installed app name. No paths, switches or executable filenames. Closing requires a configured alias.", limit=96),
             "operation": _enum("Operation to prepare.", *sorted(_PC_HIGH_RISK)),
             "delay": _int("Shutdown or restart delay in seconds.", 10, 3600),
             "target": _text("Executable basename for kill-proc.", limit=64, pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]{1,63}$"),
@@ -663,13 +665,53 @@ _FIELD_ALIASES = {
     ("pc_control", "uu"): {"setting": "value"},
     ("pc_control", "media"): {"setting": "value"},
     ("pc_control", "app-open"): {"value": "alias"},
+    ("pc_control", "app-status"): {"value": "alias"},
     ("pc_control", "app-close"): {"value": "alias"},
 }
 _OUTBOUND_TIMEOUT_SECONDS = 300
 _ATTACHMENT_MAX_BYTES = 30_000_000
 _OUTPUT_MAX_CHARS = 256_000
 _DISPATCH_LOCK = threading.RLock()
-_PENDING_APPROVALS: dict[str, tuple[float, bytes]] = {}
+
+@dataclass(frozen=True)
+class _Pending:
+    expires: float
+    digest: bytes
+    origin: str
+    base: Path
+    name: str
+    args: dict
+
+
+_PENDING_APPROVALS: dict[str, _Pending] = {}
+
+
+def _prune(now):
+    for code, pending in tuple(_PENDING_APPROVALS.items()):
+        if pending.expires <= now:
+            del _PENDING_APPROVALS[code]
+
+
+def _remember(code, base, name, args, digest):
+    _prune(time.monotonic())
+    if len(_PENDING_APPROVALS) >= 64:
+        del _PENDING_APPROVALS[next(iter(_PENDING_APPROVALS))]
+    origin = ORIGIN.get()
+    _PENDING_APPROVALS[code] = _Pending(
+        time.monotonic() + _OUTBOUND_TIMEOUT_SECONDS, digest, origin.key if origin else "",
+        base, name, deepcopy(args),
+    )
+
+
+def _pending(code, base):
+    _prune(time.monotonic())
+    pending = _PENDING_APPROVALS.get(code)
+    origin = ORIGIN.get()
+    if pending and pending.base == base and pending.origin == (origin.key if origin else ""):
+        return pending
+    return None
+
+
 _SYSTEM_ENV = frozenset({
     "PATH", "PATHEXT", "OS", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP", "TMPDIR",
     "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
@@ -875,6 +917,13 @@ def _call_arguments(name: str, arguments: dict | str) -> tuple[str, dict]:
             raise ValueError(f"{key} 的值无效。")
         elif key in {"date", "due", "start", "end", "start_date"}:
             date.fromisoformat(value)
+    if name == "pc_control":
+        # Legacy clients may still submit the previous switch format.
+        if action == "uu" and args["value"] in {"on", "status"}:
+            return ("app-open" if args["value"] == "on" else "app-status"), {"alias": "uu"}
+        if action in {"app-open", "app-status", "app-close"}:
+            from core.installed_apps import app_key
+            app_key(args["alias"])
     return action, args
 
 
@@ -1062,7 +1111,7 @@ def _pc_argv(action: str, args: dict, base: Path) -> list[str]:
         if action == "media" and setting not in {"mute", "vol-down", "vol-up", "next", "prev", "play-pause"}:
             raise ValueError("媒体操作无效。")
         return [action, setting]
-    if action in {"app-open", "app-close"}:
+    if action in {"app-open", "app-status", "app-close"}:
         if action == "app-close" and args["alias"] not in _PC_APPS:
             raise ValueError("只支持关闭白名单中的应用。")
         return [action, args["alias"]]
@@ -1114,21 +1163,50 @@ def _approval(
     for file in files:
         fingerprint.update(sha256_file(file))
     digest = fingerprint.digest()
-    now = time.monotonic()
-    for token, (expires, _) in tuple(_PENDING_APPROVALS.items()):
-        if expires <= now:
-            del _PENDING_APPROVALS[token]
     if code:
-        if _user_confirmed(code, user_text) and _PENDING_APPROVALS.get(code, (0.0, b""))[1] == digest:
+        pending = _pending(code, base)
+        if _user_confirmed(code, user_text) and pending and pending.digest == digest:
             del _PENDING_APPROVALS[code]
             return None
         return _tool_result("blocked", "请在当前消息中提供与待确认操作匹配的确认码。")
-    if len(_PENDING_APPROVALS) >= 64:
-        del _PENDING_APPROVALS[next(iter(_PENDING_APPROVALS))]
     token = secrets.token_hex(6).upper()
-    _PENDING_APPROVALS[token] = (now + _OUTBOUND_TIMEOUT_SECONDS, digest)
-    message = f"请确认{_approval_preview(name, action, args, files)}。5 分钟内回复「确认 {token}」。"
-    return _tool_result("confirmation_required", message, confirmation_required=True, confirmation_code=token, pending=True)
+    _remember(token, base, name, dict(args, action=action, confirmation_code=token), digest)
+    preview = f"请确认{_approval_preview(name, action, args, files)}"
+    message = f"{preview}。5 分钟内回复「确认 {token}」。"
+    return _tool_result("confirmation_required", message, confirmation_required=True, confirmation_code=token, pending=True, summary=preview)
+
+
+def _pc_launch_receipt(argv, process):
+    """Report only the evidence the local launcher can actually observe."""
+    try:
+        data = json.loads(process.stdout or "")
+    except (TypeError, ValueError):
+        data = None
+    if process.returncode != 0 or not isinstance(data, dict):
+        return _tool_result("unknown", "电脑没有返回可核实的状态，未重复执行。")
+    alias = argv[1]
+    if data.get("alias") != alias:
+        return _tool_result("unknown", "电脑未返回匹配的应用状态，未重复操作。")
+    if data.get("ok") is not True:
+        reason = data.get("reason")
+        if reason == "ambiguous":
+            return _tool_result("blocked", f"电脑里有多个同名的「{alias}」，请给我更完整的应用名。")
+        if reason == "missing":
+            return _tool_result("error", f"没找到「{alias}」，请核对开始菜单里的名称。")
+        if reason == "unsupported":
+            return _tool_result("blocked", f"「{alias}」没有可直接启动的普通应用入口。")
+        if reason == "elevation":
+            return _tool_result("blocked", f"Windows 要求管理员授权，「{alias}」没有启动。")
+        return _tool_result("unknown", f"未能核实「{alias}」的运行状态，未重复操作。")
+    running = data.get("running")
+    if argv[0] == "app-status" and type(running) is bool:
+        message = f"「{alias}」正在运行。" if running else f"没检测到「{alias}」在运行。"
+        return _tool_result("success", message, output=message, tainted=True)
+    if argv[0] == "app-open" and running is True and type(data.get("already_running")) is bool:
+        state = "已在运行" if data["already_running"] else "已启动"
+        message = f"「{alias}」{state}。"
+        return _tool_result("success", message, output=message)
+    return _tool_result("unknown", f"未能核实「{alias}」的运行状态，未重复操作。")
 
 
 def _process_output(name: str, action: str, process: subprocess.CompletedProcess, read_only: bool) -> dict:
@@ -1185,7 +1263,45 @@ def is_read_action(name: str, action: str, args: dict) -> bool:
     )
 
 
-def execute_structured_tool(
+def confirm_owner_request(text: str, data_dir):
+    """Consume only a standalone owner reply. No model reconstruction of arguments."""
+    match = re.fullmatch(r"(?:(?i:confirm|(?:请)?确认(?:码)?)\s*[:：]?\s*)?([0-9A-F]{12}|[0-9A-F]{4})[。.!！]?", text.strip())
+    if not match or not ORIGIN.get():
+        return None
+    code = match[1]
+    base = require_plain_path(Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False))
+    with _DISPATCH_LOCK:
+        pending = _pending(code, base)
+        if not pending:
+            if len(code) == 4 and text.strip() == code and code not in _PENDING_APPROVALS:
+                return None
+            return "本会话没有匹配的有效确认，未执行操作。"
+        result = execute_structured_tool(pending.name, pending.args, user_text=text, data_dir=base)
+    return result["message"]
+
+
+def execute_structured_tool(name, arguments, **options):
+    result = _execute(name, arguments, **options)
+    code = result.get("confirmation_code")
+    origin = ORIGIN.get()
+    if not (code and origin and origin.approve):
+        return result
+    # No lock across an interactive prompt. Revalidate payload, file hashes,
+    # enabled capabilities and authorization after the user answers.
+    try:
+        approved = origin.approve(result["summary"]) is True
+    except Exception:
+        approved = False
+    with _DISPATCH_LOCK:
+        pending = _PENDING_APPROVALS.get(code)
+        if pending and pending.origin == origin.key and pending.name == name:
+            if approved and pending.expires > time.monotonic():
+                return _execute(name, pending.args, **{**options, "user_text": code})
+            del _PENDING_APPROVALS[code]
+    return _tool_result("blocked", "未取得有效授权，操作已取消。", declined=True)
+
+
+def _execute(
     name: str, arguments: dict | str, *, user_text: str = "", tainted: bool = False, data_dir: Path | str | None = None,
     todo_token: str = "", still_active: Callable[[], bool] | None = None,
 ) -> dict:
@@ -1217,6 +1333,14 @@ def execute_structured_tool(
         needs_confirmation = False
         try:
             base = require_plain_path(Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False))
+            if (name, action) == ("pc_control", "confirm") and (ORIGIN.get() or args["code"] in _PENDING_APPROVALS):
+                pending = _pending(args["code"], base)
+                if not pending or pending.name != name:
+                    return _tool_result("blocked", "请回到发起操作的会话确认。")
+                del _PENDING_APPROVALS[args["code"]]
+                path = _data_path(base, "memory/.pc_ctl_pending.json")
+                if not path.is_file() or pending.digest != sha256_file(path):
+                    return _tool_result("blocked", "待确认的电脑操作已变更，未执行。")
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
@@ -1322,7 +1446,16 @@ def execute_structured_tool(
         except (OSError, RuntimeError, ValueError, ImportError, sqlite3.Error):
             result = _tool_result("error", "工具无法执行，请核对参数和运行环境。")
         else:
-            result = _process_output(name, action, process, read_only)
+            if name == "pc_control" and action in {"app-open", "app-status"} and args["alias"] not in _PC_DIRS:
+                result = _pc_launch_receipt(argv, process)
+            else:
+                result = _process_output(name, action, process, read_only)
+            if name == "pc_control" and ORIGIN.get() and (code := result.get("confirmation_code")):
+                try:
+                    digest = sha256_file(_data_path(base, "memory/.pc_ctl_pending.json"))
+                except (OSError, ValueError, RuntimeError):
+                    return _tool_result("blocked", "未核实电脑操作的确认记录，未执行。")
+                _remember(code, base, name, {"action": "confirm", "code": code}, digest)
         if started is not None:
             tier = "read" if read_only else "write"
             if needs_confirmation or (name == "pc_control" and action in _PC_HIGH_RISK | {"prepare", "confirm"}):

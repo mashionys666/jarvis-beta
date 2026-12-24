@@ -7,8 +7,6 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -16,6 +14,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from app.desktop_actions import CURRENT, NoAnswer
+from app.turn_control import HTTP_STOP, TurnHandle as TurnHandle  # public compatibility
 from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
 from app import task_path
 from app.tool_budget import budget_tool_output, micro_compact_messages, model_receipt, strip_leaked_tool_markup
@@ -42,128 +41,6 @@ _COMPLETION_CLAIM = re.compile(
 _CORRECTION = "系统核对：你刚才尚未调用任何工具，请实际调用对应工具完成落盘后再回复；若无法调用则如实说明。"
 _UNVERIFIED = "这项操作还没有完成。"
 _NO_REPLY = "这轮没有收到有效回复，请再试一次。"
-
-
-class TurnHandle:
-    """One foreground request. Only queue and provider waits can be interrupted."""
-
-    def __init__(self):
-        self.route_label = "Jarvis"
-        self.mobile = False
-        self._lock = Lock()
-        self._task = None
-        self._phase = "queued"
-        self._stopped = False
-
-    @property
-    def phase(self):
-        with self._lock:
-            return self._phase
-
-    @property
-    def can_cancel(self):
-        return self.phase in ("queued", "waiting")
-
-    @property
-    def stopped(self):
-        with self._lock:
-            return self._stopped
-
-    def cancel(self) -> bool:
-        # Lock the boundary against both queue admission and the transition
-        # from the HTTP response into a potentially side-effecting tool call.
-        with self._lock:
-            if self._phase not in ("queued", "waiting"):
-                return False
-            if self._task is not None:
-                try:
-                    self._task.get_loop().call_soon_threadsafe(self._interrupt)
-                except RuntimeError:
-                    return False
-            self._stopped = True
-            self._phase = "stopping"
-            return True
-
-    def _interrupt(self):
-        with self._lock:
-            if self._task and self._phase == "stopping":
-                self._task.cancel()
-
-    @contextmanager
-    def cli_wait(self):
-        if self._task is not asyncio.current_task():
-            yield
-            return
-        self._enter("waiting")
-        try:
-            yield
-        finally:
-            # A provider can finish before the event loop handles cancel().
-            # Never let a late answer pass through the tool or history boundary.
-            self.admitted()
-
-    def _enter(self, phase):
-        with self._lock:
-            if self._stopped:
-                self._phase = "closing"
-                raise asyncio.CancelledError
-            self._phase = phase
-
-    def admitted(self):
-        self._enter("running")
-
-    async def run(self, turn, on_stopped):
-        with self._lock:
-            self._task = asyncio.current_task()
-            already_stopped = self._stopped
-        try:
-            if already_stopped:
-                turn.close()
-            else:
-                await turn
-        except asyncio.CancelledError:
-            if not self.stopped:
-                raise
-        finally:
-            with self._lock:
-                self._task = None
-                self._phase = "done"
-            if self.stopped:
-                on_stopped()
-
-    async def wait_for_response(self, send, request):
-        # Only the owning coroutine can offer cancellation. Other tasks may
-        # inherit its context, but must never make that coroutine interruptible.
-        if self._task is not asyncio.current_task():
-            return await asyncio.to_thread(send, request)
-
-        def transmit():
-            token = _TRANSMITTING.set(self)
-            try:
-                check_http_stop()
-                return send(request)
-            finally:
-                _TRANSMITTING.reset(token)
-
-        self._enter("waiting")
-        try:
-            return await asyncio.to_thread(transmit)
-        finally:
-            # A stop may win before the queued task.cancel reaches the loop.
-            # Recheck synchronously before parsing, retrying, or invoking tools.
-            self.admitted()
-
-
-HTTP_STOP: ContextVar[TurnHandle | None] = ContextVar("http_stop", default=None)
-_TRANSMITTING: ContextVar[TurnHandle | None] = ContextVar("transmitting", default=None)
-
-
-def check_http_stop():
-    # A blocking read can outlive the UI turn. Do not start another request
-    # or read further stream events on behalf of the abandoned turn.
-    stop = _TRANSMITTING.get()
-    if stop is not None and stop.stopped:
-        raise asyncio.CancelledError
 
 
 def clear_tool_availability_cache() -> None:
@@ -377,10 +254,15 @@ async def run_api_tool_loop(
         desktop.api = True
         desktop.lang = lang
 
+    writes_started = False
+
     async def infer(request):
         stop = HTTP_STOP.get()
-        if (stop is not None and not executed and (stop.mobile or (
-                desktop and desktop.supervised and not desktop.rows and not desktop.cli_pending))):
+        if stop is not None and (stop.mobile or (
+                desktop and desktop.supervised and not desktop.uncertain and not desktop.cli_pending)):
+            # No tool runs concurrently with infer(). Once its receipt has been
+            # stored, cancelling the summary is safe and cannot replay the tool.
+            stop.has_receipt |= writes_started
             return await stop.wait_for_response(send, request)
         return await asyncio.to_thread(send, request)
 
@@ -515,6 +397,8 @@ async def run_api_tool_loop(
         execute = (partial(desktop.invoke, execute_structured_tool, uuid4().hex)
                    if desktop is not None else execute_structured_tool)
         fresh = False
+        from app.owner_skills import predeclared_addition
+        linked = not tainted and not executed and predeclared_addition(details)
         for ident, name, args in details:
             fingerprint = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
             if fingerprint in executed:
@@ -522,11 +406,14 @@ async def run_api_tool_loop(
             else:
                 fresh = True
                 task_path.tool(name, args.get("action") if isinstance(args, dict) else "")
-                if name not in allowed or args is None:
+                if name not in allowed or args is None or not isinstance(args.get("action", ""), str):
                     if desktop is not None:
                         desktop.hold("blocked")
                     result = {"ok": False, "status": "blocked", "message": "这项操作当前不可用，或缺少有效信息。"}
                 else:
+                    from app.tools import is_read_action
+                    if not is_read_action(name, args.get("action", ""), args):
+                        writes_started = True
                     now = time.monotonic()
                     tracked = TURN_EVENT.get()
                     if tracked:
@@ -540,13 +427,18 @@ async def run_api_tool_loop(
                     try:
                         result = await asyncio.to_thread(
                             execute, name, args, user_text=user_text,
-                            tainted=tainted, data_dir=data_dir,
+                            # Only the exact addition already in this frame. Later rounds
+                            # still inherit the full untrusted-data barrier.
+                            tainted=tainted and not (linked and ident == ids[-1]), data_dir=data_dir,
                         )
                     except (OSError, RuntimeError, ValueError):
                         result = {"ok": False, "message": "这项操作遇到本地执行错误。"}
                     if tracked:
                         failed = result.get("ok") is False and result.get("status") != "confirmation_required"
                         tracked(ToolReturn.FAILED if failed else ToolReturn.RECEIVED)
+                    if result.get("declined"):
+                        task_path.receipt(result)
+                        return result["message"]
                     if (name == "notify_wechat" and desktop and desktop.supervised
                             and desktop.host_result is not None and len(details) == 1):
                         task_path.receipt(result)
@@ -568,7 +460,7 @@ async def run_api_tool_loop(
                     if isinstance(output, str):
                         result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
                     if result.get("status") == "confirmation_required":
-                        if name in {"peer_send", "session_ctl", "skill_forge"}:
+                        if name in {"peer_send", "session_ctl", "skill_forge"} or result.get("confirmation_code"):
                             task_path.receipt(result)
                             return result["message"]
                         latest_confirmation = str(result.get("message") or result.get("output") or "")

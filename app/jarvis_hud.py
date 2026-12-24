@@ -262,6 +262,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         from app.owner_wechat import confirm_on_desktop
         self.orchestrator.approve_native = lambda preview: confirm_on_desktop(
             self, preview, title="Gemini · Allow once" if self._ui_lang == "en" else "Gemini · 单次操作授权")
+        self.orchestrator.approve_action = lambda preview: confirm_on_desktop(
+            self, preview, title="Allow once" if self._ui_lang == "en" else "单次操作授权")
         self.orchestrator.approve_owner_push = lambda preview: confirm_on_desktop(self, preview)
         self.orchestrator.approve_model_selection = lambda title, preview: confirm_on_desktop(
             self, preview, title=title)
@@ -1248,7 +1250,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             if stopped:
                 self._orb_mode.discard_request(event_id)
                 from app.turn_updates import stopped_message
-                message = stopped_message(self._ui_lang)
+                message = stopped_message(self._ui_lang, getattr(stream, "handle", None))
                 self._add_bubble("jarvis", message, self._now_hm(), before=before)
                 return
             if not error and self._visible:

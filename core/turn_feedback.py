@@ -6,6 +6,13 @@ from threading import Lock
 from time import monotonic
 
 
+def review_token(text: str) -> str:
+    """Only accept the one-time protocol token, never a conversational affirmation."""
+    import re
+    match = re.fullmatch(r"授权\s*([a-fA-F0-9]{12})", text.strip())
+    return match[1].upper() if match else ""
+
+
 def is_turn_stop(text: str) -> bool:
     """Explicit standalone voice/button command. Never search inside content."""
     import unicodedata

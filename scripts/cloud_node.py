@@ -846,6 +846,19 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None) -
         user_q = (info.get("Content") or "").strip()
         if not user_q:
             return
+        from core.turn_feedback import review_token
+        if review_token(user_q):
+            # Never let an owner token consume attachments, wake a machine or reach a model.
+            _, target = _turn_targets(user_key, secret_token)
+            chat = _chat_scope(user_key, secret_token)
+            ack = None
+            if chat and target:
+                body = dict(text=user_q, source="wechat", interactive_chat=chat, control_for=target)
+                ack = _try_forward_to_desktop(json.dumps(body).encode(), secret_token, timeout_sec=30, is_wechat=True)
+            if not ack or not ack.get("async_handoff"):
+                send_wechat(get_agent_display_name(), "本会话没有匹配的有效授权，未执行操作。" if not target or ack
+                            else "未收到电脑回执，请核对任务状态。")
+            return
         control_text = extract_trusted_header(user_q)
         if _is_full_wake_command(control_text):
             if _is_desktop_tunnel_alive():

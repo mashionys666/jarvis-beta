@@ -272,9 +272,9 @@ class AgyWarmSession:
 
     async def _launch(self, exe, env, enforce_guards, idle_timeout, resume_conversation_id, *, live):
         model, extra_dirs, cwd, *_ = self.key
-        cmd = [exe, "acp", "--stdio", "--disable-telemetry"] if live else [
+        cmd = [exe, "acp", "--stdio", "--disable-telemetry", "--sandbox"] if live else [
             exe, "--input-format", "stream-json", "--output-format", "stream-json",
-            "--dangerously-skip-permissions", "--disable-slash-commands", "--print-timeout", "0",
+            "--sandbox", "--disable-slash-commands", "--print-timeout", "0",
             "--model", model,
         ]
         for directory in extra_dirs:

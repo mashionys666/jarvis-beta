@@ -121,6 +121,48 @@ class Transport(IsolatedAsyncioTestCase):
                 self.acp_event("answer")
                 self.emit(id=self.first_prompt, result={"stopReason": "end_turn"})
 
+    def verified_owner(self):
+        from app.turn_control import ORIGIN, Origin
+        self.updates.owner_chat = "fixture"
+        self.addCleanup(ORIGIN.reset, ORIGIN.set(Origin("wechat/fixture")))
+
+    async def test_native_mode_selected_per_request_on_a_warm_session(self):
+        self.verified_owner()
+        self.respond = self.acp
+        client = agy_live.Session(self.proc)
+        await client.setup(str(self.root), "Fixture (Medium)", None)
+        self.options.append(dict(id="mode", currentValue="default",
+                                 options=[dict(value="default"), dict(value="auto")]))
+        client._modes(self.options)
+        await client._work_mode()
+        self.assertEqual(client.mode, "auto")
+        before = len(self.writes)
+        await client._work_mode()
+        self.assertEqual(len(self.writes), before)
+        self.updates.inspecting = True
+        await client._work_mode()
+        self.assertEqual(client.mode, "default")
+        self.updates.inspecting = False
+        self.updates.owner_chat = "other"
+        await client._work_mode()
+        self.assertEqual(client.mode, "default")
+        self.assertNotIn("session/prompt", [x["method"] for x in self.writes])
+
+    async def test_codex_one_command_decision_cannot_cross_turns(self):
+        self.verified_owner()
+        client = codex_live.Session(self.proc, self.updates)
+        self.assertEqual(client.policy, "on-request")
+        client.thread, client.turn = "thread", "live"
+        self.respond = lambda _: None
+        params = dict(threadId="thread", turnId="live", itemId="call", command="example", cwd=str(self.root))
+        for i, request in enumerate((dict(params, turnId="old"), params)):
+            self.emit(method="item/commandExecution/requestApproval", id=i, params=request)
+        self.emit(id=3, result={})
+        with mock.patch.object(codex_live.native_work, "review", return_value=True) as check:
+            await client.read()
+            check.assert_awaited_once()
+        self.assertEqual([x["result"]["decision"] for x in self.writes], ["decline", "accept"])
+
     async def test_acp_same_session_before_first_response_keeps_model_and_effort(self):
         self.respond = self.acp
         client = agy_live.Session(self.proc)
@@ -195,7 +237,13 @@ class Transport(IsolatedAsyncioTestCase):
 
     async def test_native_stop_targets_only_the_running_session(self):
         sent = asyncio.Event()
-        self.respond = lambda msg: sent.set()
+        self.updates.handle = SimpleNamespace(stopped=True, stop_result="")
+        def respond(msg):
+            if msg.get("method") == "session/cancel":
+                self.emit(id=999, result={"stopReason": "cancelled"})
+                self.emit(id=self.writes[0]["id"], result={"stopReason": "cancelled"})
+            sent.set()
+        self.respond = respond
         client = agy_live.Session(self.proc)
         client.session = "demo"
         wait = asyncio.create_task(client.prompt("fixture", 2))
@@ -203,11 +251,17 @@ class Transport(IsolatedAsyncioTestCase):
         wait.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await wait
+        self.assertEqual(self.updates.handle.stop_result, "ack")
         self.assertEqual(self.writes[-1]["method"], "session/cancel")
         self.assertEqual(self.writes[-1]["params"], {"sessionId": "demo"})
 
     async def test_native_codex_interrupt_references_the_accepted_turn(self):
+        self.updates.handle = SimpleNamespace(stopped=True, stop_result="")
         def ack(msg):
+            if msg["method"] == "turn/interrupt":
+                self.emit(id=msg["id"], result={})
+                self.emit(method="turn/completed", params=dict(threadId="other", turn=dict(id="original", status="interrupted")))
+                self.emit(method="turn/completed", params=dict(threadId="shared", turn=dict(id="original", status="interrupted")))
             if msg["method"] == "turn/start":
                 self.emit(id=msg["id"], result={"turn": {"id": "original"}})
         self.respond = ack
@@ -221,6 +275,7 @@ class Transport(IsolatedAsyncioTestCase):
         wait.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await wait
+        self.assertEqual(self.updates.handle.stop_result, "ack")
         self.assertEqual(self.writes[-1]["method"], "turn/interrupt")
         self.assertEqual(self.writes[-1]["params"], {"threadId": "shared", "turnId": "original"})
 
@@ -239,6 +294,7 @@ class Transport(IsolatedAsyncioTestCase):
         from app import desktop_actions
         turn = desktop_actions.DesktopTurn()
         turn.supervised = True
+        self.ch.name = "desktop"
         turn.approve_native = mock.Mock(return_value=True)
         self.addCleanup(desktop_actions.CURRENT.reset, desktop_actions.CURRENT.set(turn))
         call = dict(kind="execute", toolCallId="c", title="decoy", rawInput={"CommandLine": "Write-Output example"})

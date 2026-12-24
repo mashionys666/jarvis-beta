@@ -24,7 +24,7 @@ from app.hud_attachments import (
 )
 from app.orchestrator_helpers import _ChannelState, channel_attach_scope_key
 from app.cli_stream import PREVIEW, ReplyPreview, preview_allowed
-from app.api_tool_loop import HTTP_STOP, TurnHandle
+from app.turn_control import HTTP_STOP, TurnHandle
 from app.router import OrchestraBranch, RouteDecision, domestic_model_label
 from app.self_evolve_bridge import EvolutionBridge, EvolutionCodingBackendMissingError
 from app.transcript import format_turn
@@ -1177,7 +1177,7 @@ class _OrchestratorExecution:
                                     and ch.name in ("desktop", "mobile") and not updates.received and not is_fallback_hop):
                                 reply = await updates.run(
                                     ch, self._journal_data_dir(), prepared, prepare_turn_attachments, runner,
-                                    call_prompt, route, vault_cards, guard_alerts, **runner_kwargs,
+                                    call_prompt, route, vault_cards, guard_alerts, owner_text=user_text or scope_prompt, **runner_kwargs,
                                 )
                             else:
                                 reply = await runner.ask(call_prompt, route, vault_cards, guard_alerts, **runner_kwargs)

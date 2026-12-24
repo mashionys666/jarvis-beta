@@ -15,9 +15,21 @@ from app.doc_extract import AUDIO_EXTS
 CURRENT: ContextVar[TurnUpdates | None] = ContextVar("active_owner_input", default=None)
 
 
-def stopped_message(lang="zh-CN"):
+def stopped_message(lang="zh-CN", handle=None):
+    result = getattr(handle, "stop_result", "")
+    if result == "queued":
+        return "Stopped before starting." if lang == "en" else "已停止，任务还没开始。"
+    if result == "ack":
+        return ("Model client confirmed interruption. Previous actions still apply." if lang == "en"
+                else "模型客户端已确认中断。已执行的操作不会撤销。")
+    if getattr(handle, "has_receipt", False):
+        return ("Stopped waiting for the summary. Earlier operations still apply. Provider cancellation unconfirmed."
+                if lang == "en" else "已停止等待总结。之前的操作仍然有效，模型端未确认中断。")
+    if result == "disconnected":
+        return ("Disconnected. The provider has not confirmed cancellation." if lang == "en"
+                else "已停止并断开连接。服务端未确认中断。")
     return ("Stopped waiting for this turn. Completed actions haven't been undone. Remote work may still finish."
-            if lang == "en" else "已停止当前任务。已执行的操作不会撤销，已发到外部的请求仍可能完成。")
+            if lang == "en" else "已停止本轮等待。模型端未确认中断，已执行的操作不会撤销。")
 
 
 class UpdateFailed(desktop_actions.NoAnswer):
@@ -46,6 +58,9 @@ class TurnUpdates:
         self._loop = None
         self._pending = []
         self.handle = None
+        self.owner_chat = ""
+        self.review = None
+        self.routing_only = self.inspecting = self.used_host = False
         self.admission = Event()
         self.media = False
         self._count = self._size = 0
@@ -173,11 +188,15 @@ class TurnUpdates:
             wechat_output.media_guidance(), wechat_output.instruction(), text,
         ))), tuple(files))
 
-    async def run(self, ch, data_dir, prepared, stage, runner, prompt, route, cards, alerts, **kwargs):
+    async def run(self, ch, data_dir, prepared, stage, runner, prompt, route, cards, alerts, *, owner_text="", **kwargs):
         """Native steering consumes additions in the runner. Other CLIs continue at a result boundary."""
         self._open(ch, data_dir, prepared, stage)
+        self.owner_text = owner_text
+        self.routing_only = False
         try:
             reply = await runner.ask(prompt, route, cards, alerts, **kwargs)
+            from app import owner_skills
+            reply, write = await owner_skills.route(self, reply, runner, prompt, route, kwargs)
             while True:
                 prior = list(self.history)
                 delta = await self.take(final=True)
@@ -201,6 +220,13 @@ class TurnUpdates:
                 self.boundaries += 1
                 task_path.model(route)
                 reply = await runner.ask(delta.text, route, [], [], **kwargs)
+            if write and owner_skills.safe(self):
+                try:
+                    reply = await owner_skills.finish(self, write)
+                except Exception as exc:
+                    raise desktop_actions.NoAnswer from exc
+            elif write and not self.received:
+                raise desktop_actions.NoAnswer
             # wait_for creates a child context for native transports. Propagate
             # the display policy, never raw media, back to the delivery context.
             if self.media:
@@ -258,9 +284,18 @@ class WeChatTurns:
     def start(self, chat):
         from uuid import uuid4
         updates = TurnUpdates()
+        updates.owner_chat = chat
         with self._lock:
             self._active.setdefault(chat, []).append((uuid4().hex, updates))
         return updates
+
+    def answer_review(self, chat, target, token):
+        with self._lock:
+            queue = self._active.get(chat)
+            if queue and target and target == queue[0][0]:
+                inputs = queue[0][1]
+                return bool(inputs.accepting and inputs.review and inputs.review.answer(token))
+            return False
 
     def offer(self, chat, target, item):
         with self._lock:
