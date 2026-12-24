@@ -119,6 +119,23 @@ class Interactive(unittest.TestCase):
     def message(self, kind, **fields):
         cloud_node._process_wecom_message(dict(MsgType=kind, FromUserName="person", **fields), "test")
 
+    def test_wechat_version_selection_reaches_only_the_mobile_conversation(self):
+        self.gateway()
+        self.release.set()
+        catalog = {"codex": ["gpt-9.4-elm", "gpt-9.40-oak"], "agy": []}
+        with mock.patch("app.model_sync.cli_models", side_effect=lambda provider, path=None: catalog[provider]), \
+             mock.patch("app.router.resolve_configured_slot_route", return_value=None), \
+             mock.patch.object(backends, "classify_turn_intent", side_effect=AssertionError("no inference")):
+            self.message("text", Content="切GPT9.4")
+            self.message("voice", Recognition="切换GPT9.4 Elm")
+        self.assertEqual(self.outbound.call_count, 2)
+        for call in self.outbound.call_args_list:
+            self.assertIn("gpt-9.4-elm", call.args[-1])
+        channels = self.ctx.orch._channels
+        self.assertEqual(channels["mobile"].selected_model, "gpt-9.4-elm")
+        self.assertIsNone(channels["desktop"].selected_model)
+        self.assertFalse(self.calls)
+
     def during(self, kind="text", **fields):
         errors = []
 

@@ -908,7 +908,7 @@ class HudBilingualTests(IsolatedCase):
         hud._placeholder_active = False
         hud._draw_status_badge = mock.MagicMock()
         hud._poll_theme = mock.Mock()
-        for attr in ("btn_send", "btn_new", "btn_deck", "btn_bb", "btn_hide", "btn_quit", "_tray", "input_text"):
+        for attr in ("btn_send", "btn_new", "btn_deck", "btn_bb", "btn_quit", "_tray", "input_text"):
             setattr(hud, attr, mock.MagicMock())
         hud._post_ui = mock.MagicMock()
         return hud
@@ -978,7 +978,7 @@ class HudBilingualTests(IsolatedCase):
         hud.btn_new.configure.assert_called_with(text="New Topic")
         hud.btn_deck.configure.assert_called_with(text="Cockpit")
         hud.btn_bb.configure.assert_called_with(text="Blackbox")
-        hud.btn_hide.configure.assert_called_with(text="Hide")
+        self.assertNotIn("btn_hide", vars(hud))
         hud.btn_quit.configure.assert_called_with(text="Quit ×")
         hud._tray.set_tooltip.assert_called_with("Atlas · Online")
         self.assertEqual(hud._status_text, "AUTO · Configured")

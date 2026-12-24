@@ -472,7 +472,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             ("btn_new", "act_new"),
             ("btn_deck", "act_deck"),
             ("btn_bb", "act_bb"),
-            ("btn_hide", "act_hide"),
             ("btn_quit", "act_quit"),
         ):
             w = getattr(self, attr, None)
@@ -485,7 +484,6 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             ("_tip_new", "tip_new"),
             ("_tip_deck", "tip_deck"),
             ("_tip_bb", "tip_bb"),
-            ("_tip_hide", "tip_hide"),
             ("_tip_quit", "tip_quit"),
             ("_tip_send", "tip_send"),
             ("_tip_toggle", "tip_toggle"),

@@ -6,14 +6,167 @@ import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
-from app.hud_motion import ORB_ACTIVE_PERIOD, ORB_IDLE_PERIOD, OrbMotion, OrbRenderStyle
-from app.hud_orb import NeuralSphereModel, _LayeredParticleOrb
+from app.hud_motion import ORB_ACTIVE_PERIOD, ORB_IDLE_PERIOD, OrbCadence, OrbMotion, OrbRenderStyle
+from app.hud_orb import MAX_LAYERED_PARTICLES, NeuralSphereModel, _LayeredParticleOrb, _subpixel_kernel
+from app.hud_orbits import OrbitDust
+from app.hud_orb_play import HOLD_SECONDS, OrbPlay, silhouettes
 from app.hud_orb_mode import HudOrbMode, OrbDrag, OrbFrame, OrbHover, UnreadBadge
 from app.hud_orb_surface import ORB_MODE_SIZE, ORB_MODE_SIZES, OrbSurface, decorate_orb
 from app.hud_theme import HUD_THEMES
 
 
 class LivingOrbTests(unittest.TestCase):
+    def test_hold_cycles_shapes_and_returns_without_opening(self):
+        play = OrbPlay()
+        for i in range(len(silhouettes()) + 1):
+            start = i * 5
+            play.press((20, 20), start)
+            self.assertGreater(play.sample(start + .40).charge, .5)
+            self.assertFalse(play.release((20, 20), start + HOLD_SECONDS + .02, tap=True))
+            cue = play.sample(start + 1.5)
+            self.assertEqual((cue.form, cue.blend), (i % len(silhouettes()), 1.))
+            self.assertEqual(play.sample(start + 4).blend, 0.)
+            self.assertFalse(play.open_due(start + 4))
+
+    def test_double_tap_never_opens_and_drag_does_not_count_as_a_tap(self):
+        play = OrbPlay()
+        point = (120, 130)
+        play.press(point, 0.)
+        self.assertFalse(play.release(point, .06, tap=True))
+        self.assertFalse(play.open_due(.1))
+        play.press(point, .2)
+        self.assertTrue(play.release(point, .24, tap=True))
+        self.assertFalse(play.open_due(1.))
+        play.press(point, 2.)
+        play.cancel_press()
+        play.release((190, 130), 2.85, tap=False, drag_dx=70)
+        self.assertGreater(play.sample(2.95).swing, 0.)
+        self.assertFalse(play.open_due(3.5))
+        self.assertEqual(play.sample(5.).swing, 0.)
+        play.press(point, 6.)
+        play.release(point, 6.03, tap=True)
+        play.reset()
+        self.assertFalse(play.open_due(7.))
+
+    def test_extended_dust_moves_continuously_and_does_not_steal_clicks(self):
+        import numpy as np
+        from app.hud_orb_surface import expand_hit
+
+        dust = OrbitDust()
+        self.assertTrue(np.any(dust.rate > 0) and np.any(dust.rate < 0))
+        x, y, strength = dust.project(.6, .0, .0, .0)
+        # The outer wings are visible, but the area outside the original sphere
+        # must still let clicks through to another app.
+        wide = np.flatnonzero((np.hypot(x, y) > .41) & (strength > .1))
+        self.assertGreater(wide.size, dust.count // 4)
+        self.assertTrue(all(not expand_hit(int((x[i]+.5)*260), int((y[i]+.5)*260), 260) for i in wide))
+        next_x, next_y, _ = dust.project(.601, .0, .0, .0)
+        motion = np.hypot(next_x - x, next_y - y)
+        self.assertGreater(motion.mean(), 0.)
+        self.assertLess(motion.max(), .002)
+        for tilt in (-.30, 0, .30):
+            px, py, gain = dust.project(15., tilt, -.25, 1.)
+            self.assertTrue(np.isfinite(gain).all() and (gain >= 0).all())
+            self.assertFalse(gain[np.maximum(np.abs(px), np.abs(py)) >= .493].any())
+        # Any number of intermediate frames yields the same final pose.
+        np.testing.assert_array_equal(dust.project(.6, .0, .0, .0), (x, y, strength))
+
+    def test_orbit_pixels_at_all_compact_sizes_preserve_transparent_edges(self):
+        import numpy as np
+
+        dust = OrbitDust()
+        orb = object.__new__(_LayeredParticleOrb)
+        orb._kerns = (_subpixel_kernel(1, .68), _subpixel_kernel(2, 1.04))
+        tint = np.array([.4, .6, 1.], dtype=np.float32)
+        for size in (*ORB_MODE_SIZES.values(), 390, 640):
+            orb.size = size
+            buf = np.zeros((4, size, size), dtype=np.float32).transpose(1, 2, 0)
+            dust.paint(buf, 1.2, -.24, .16, 1., tint, tint, tint, orb._splat)
+            self.assertFalse(buf[[0, -1], :, :].any() or buf[:, [0, -1], :].any())
+            self.assertTrue(np.all(buf[..., 0] <= buf[..., 1]))
+            self.assertTrue(np.all(buf[..., 1] <= buf[..., 2]))
+            self.assertGreater(np.count_nonzero(buf[..., 3]), 500)
+
+    def test_precise_timer_only_during_contact_and_released_on_hide(self):
+        request = Mock()
+        clock = OrbCadence(request)
+        for i, contact in enumerate([False, True, True, False]):
+            clock.delay(i, i+.001, interacting=contact, background=False)
+            if contact:
+                request.return_value.assert_not_called()
+        request.assert_called_once_with()
+        request.return_value.assert_called_once_with()
+        clock.delay(5, 5.001, interacting=True, background=True)
+        clock.reset()
+        clock.reset()
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.return_value.call_count, 2)
+
+    def test_rate_switches_compensate_render_time_without_catchup_bursts(self):
+        clock = OrbCadence()
+        now = 0.
+        for touch, other_app, target in [(False, False, 30), (False, True, 12),
+                                         (True, True, 60), (False, False, 30)]:
+            start = now
+            for i in range(120):
+                done = now + (i % 7 + 1) * .001
+                delay = clock.delay(now, done, interacting=touch, background=other_app)
+                self.assertGreater(delay, 0)
+                now = done + delay / 1000
+            self.assertAlmostEqual(120 / (now - start), target, delta=.02)
+        self.assertGreater(clock.delay(now, now + 1, interacting=False, background=False), 1)
+
+    def test_only_motion_on_exposed_sphere_activates_pointer_response(self):
+        overlay = object.__new__(_LayeredParticleOrb)
+        overlay.size = 260
+        surface = object.__new__(OrbSurface)
+        surface.overlay = overlay
+        surface._frame = (100, 200, 260)
+        surface._windows, surface._badge_scale = [20], 0
+        with patch("app.hud_orb_surface.win32.window_at", return_value=20) as window:
+            for t, point, touching in [(0, (101, 201), False), (1, (230, 330), True),
+                                       (2, (230, 330), False), (3, (231, 330), True)]:
+                surface.track(point if surface.hovered(point) else None, t)
+                self.assertEqual(overlay.interacting(t), touching)
+            self.assertEqual((overlay.pointer_x, overlay.pointer_y), (131, 130))
+            window.return_value = 42
+            self.assertFalse(surface.hovered((230, 330)))
+            surface.track(None, 3.1)
+            self.assertFalse(overlay.interacting(3.1))
+
+    def test_foreground_activity_is_local_recent_and_wrap_safe(self):
+        import os
+        from app import hud_win32_guard as guard
+        user = Mock()
+        stamp, owner, name = 0xfffffff0, os.getpid() + 1, "Other"
+        user.GetLastInputInfo.side_effect = lambda p: setattr(p._obj, "stamp", stamp) or 1
+        user.GetWindowThreadProcessId.side_effect = lambda h, p: setattr(p._obj, "value", owner) or 1
+        user.GetClassNameW.side_effect = lambda h, buf, n: setattr(buf, "value", name) or len(name)
+        with patch.object(guard, "_user32", return_value=user), patch.object(guard.ctypes, "windll", create=True) as w:
+            w.kernel32.GetTickCount.return_value = 100
+            self.assertTrue(guard.other_app_in_use())
+            name = "WorkerW"
+            self.assertFalse(guard.other_app_in_use())
+            name, owner = "Other", os.getpid()
+            self.assertFalse(guard.other_app_in_use())
+            owner = os.getpid() + 1
+            w.kernel32.GetTickCount.return_value = 5100
+            self.assertFalse(guard.other_app_in_use())
+            user.GetWindowTextW.assert_not_called()
+
+    def test_dust_moves_by_fractions_of_a_pixel(self):
+        import numpy as np
+        orb = object.__new__(_LayeredParticleOrb)
+        orb.size = 24
+        orb._kerns = (_subpixel_kernel(1, .68),)
+        centers = []
+        for x in (10., 10.25, 10.5, 10.75, 11.):
+            buf = np.zeros((4, 24, 24), dtype=np.float32).transpose(1, 2, 0)
+            orb._splat(buf, np.array([x]), np.array([10.]), np.ones((1, 4)), 0)
+            alpha = buf[..., 3]
+            centers.append(float((alpha * np.arange(24)).sum() / alpha.sum()))
+        self.assertTrue(all(.10 < b - a < .40 for a, b in zip(centers, centers[1:])))
+
     def test_activity_and_listening_interpolate_only_at_frame_boundaries(self):
         motion = OrbMotion(0.0, 0.0, 0.34, 0.0)
         idle = motion.step(0.05, busy=False, listening=False)
@@ -70,6 +223,9 @@ class LivingOrbTests(unittest.TestCase):
         model = NeuralSphereModel(layered=True)
         self.assertEqual((len(model._net_xyz), len(model._core_theta), len(model._dust_theta)), (120, 90, 270))
         self.assertEqual(len(model._sparks), 10)
+        total = sum(map(len, (model._net_xyz, model._core_theta, model._dust_theta,
+                              model._sparks, model.fiber_u, model.orbits.theta)))
+        self.assertLessEqual(total, MAX_LAYERED_PARTICLES)
         self.assertGreater(len(model._edge_a), 200)
         core, dust = model._core_theta.copy(), model._dust_theta.copy()
         model.step_all(1.0, 1.0, 1.0)
@@ -85,6 +241,7 @@ class LivingOrbTests(unittest.TestCase):
         mode._transition = Mock(state="orb")
         mode._motion = OrbMotion(0.0, 0.0, 0.34, 0.0)
         mode._hover = OrbHover()
+        mode._play = OrbPlay()
         mode._badge = UnreadBadge()
         mode._display_unread = 0
         mode._surface = Mock()
@@ -102,6 +259,7 @@ class LivingOrbTests(unittest.TestCase):
         mode.hud = Mock()
         mode._transition = Mock(state="orb", frame=OrbFrame(10, 20, 260, 0.0))
         mode._drag = OrbDrag()
+        mode._play = OrbPlay()
         mode._dpi = 96
         mode.position = (10, 20)
         mode._reposition, mode._save = Mock(), Mock()
@@ -121,12 +279,12 @@ class LivingOrbTests(unittest.TestCase):
             mode._save.assert_called_once()
             mode._pointer("press", center)
             mode._pointer("release", center)
-            mode.hud._post_ui.assert_called_once_with(mode.expand_from_menu)
-            mode.hud._post_ui.reset_mock()
+            self.assertTrue(mode._play.open_due(math.inf))
+            self.assertFalse(mode._play.open_due(math.inf))
             mode._surface._badge_scale = 1
             mode._pointer("press", badge)
             mode._pointer("release", badge)
-            mode.hud._post_ui.assert_called_once_with(mode.expand_from_menu)
+            self.assertTrue(mode._play.open_due(math.inf))
 
     def test_hover_delays_fades_and_empty_raster_has_no_badge(self):
         import numpy as np

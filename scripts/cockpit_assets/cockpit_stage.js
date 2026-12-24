@@ -4,7 +4,7 @@ let CUR_LANG = (DATA.lang === 'en') ? 'en' : 'zh-CN';
 
 function loadPalette() {
   const css = getComputedStyle(document.documentElement);
-  const names = ['g0', 'g1', 'g2', 'ring', 'ring2', 'edge', 'node-hi', 'node-lo', 'dot', 'dust-hi', 'dust-lo'];
+  const names = ['g0', 'g1', 'g2', 'ring', 'ring2', 'edge', 'node-hi', 'node-lo', 'dot', 'dust-hi', 'dust-lo', 'prism'];
   return Object.fromEntries(names.map(name => [name, css.getPropertyValue(`--c-${name}`).trim()]));
 }
 
@@ -141,6 +141,8 @@ const ringStream = {
 };
 const CARD_NEAR_PX = 125;
 const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+const overviewPlay = window.orbitField?.bind(document.querySelector('.core-hotspot'),undefined,
+  ()=>!DATA.overview?.any_provider_connected);
 let hoverCardId = null;
 let pointer = { x: -9999, y: -9999, nx: 0, ny: 0, active: false };
 
@@ -345,15 +347,16 @@ let angY = 0, orbitTime = 0, ringTime = 0, breathTime = 0, paraX = 0, paraY = 0;
 let linkTime = 0, animReq = null, lastStageTime = null, stageFrameDrawn = false;
 
 function drawStage(animate, dt = FRAME_SECONDS) {
-  drawParticleField(coreCtx, sw, sh, animate, dt, true);
+  drawParticleField(coreCtx, sw, sh, animate, dt, true, overviewPlay);
 }
 
 // The overview sleeps under the architecture overlay. Both surfaces share one
 // simulation, palette and clock. Card attraction belongs only to the overview.
-function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false) {
+function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false, play = null) {
   if (sw > 0 && sh > 0) {
     if (overview) stageFrameDrawn = true;
     const reduced = Boolean(reducedMotion?.matches);
+    const cue = !reduced && animate ? play?.() : null;
     const speed = reduced ? MOTION.reducedSpeed : 1;
     const motionDt = animate ? dt * speed : 0;
     const frames = motionDt / FRAME_SECONDS;
@@ -384,6 +387,7 @@ function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false) {
 
     coreCtx.clearRect(0, 0, sw, sh);
     coreCtx.save();
+    if(cue?.blend)coreCtx.globalAlpha=1-.89*cue.blend;
 
     const rg = coreCtx.createRadialGradient(cx, cy, 2, cx, cy, scale * 1.55);
     rg.addColorStop(0, particleColor('g0', 0.40 * glowBreath));
@@ -425,6 +429,8 @@ function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false) {
       coreCtx.beginPath(); coreCtx.arc(px, py, rad, 0, Math.PI * 2); coreCtx.fill();
     }
 
+    setProjection(stageView, ay * .52, ax-.41, cx, cy, scale*.93);
+    window.orbitField?.filaments(coreCtx,stageView,scale,orbitTime*1.6);
     setProjection(stageView, ay * 0.7, ax, cx, cy, scale * 0.92);
     for (let i = 0; i < CORE_DOTS.length; i++) {
       const cp = CORE_DOTS[i];
@@ -491,12 +497,14 @@ function drawParticleField(coreCtx, sw, sh, animate, dt, overview = false) {
       sd.wy = y + jitter * Math.sin(jitterTime + sd.phase);
       const nz = Math.max(0, Math.min(1, (pz + 1.6) / 3.2));
       const alpha = (0.14 + nz * 0.68) * dustBreath;
-      const rad = (0.7 + nz * 1.25) * sd.sz;
+      const rad = (0.5 + nz * 1.03) * sd.sz;
       coreCtx.fillStyle = particleColor(nz > 0.7 ? 'dust-hi' : 'dust-lo', alpha.toFixed(2));
       coreCtx.beginPath(); coreCtx.arc(sd.wx, sd.wy, rad, 0, TAU); coreCtx.fill();
     }
     coreCtx.restore();
 
+    window.orbitField?.paint(coreCtx,cx,cy,scale*3.48,orbitTime*1.6,paraX,paraY,cue,
+      [palette.ring,palette['dust-hi'],palette.prism]);
     if (!overview) return;
 
     // Connect the overview cards to the star core.

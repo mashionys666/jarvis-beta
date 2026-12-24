@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import math
 import random
 import time
 import tkinter as tk
 
 from app import hud_win32_guard as win32
+from app.hud_motion import OrbCadence
+from app.hud_orbits import OrbitDust
 from app.hud_theme import HUD_THEMES
 from app.hud_win32 import (
     DRAG_PX,
@@ -128,7 +131,7 @@ def _build_orb_glow_photo(size: int, mode: str, theme: str | dict = "standard", 
         return None
 
 
-MAX_LAYERED_PARTICLES = 1024
+MAX_LAYERED_PARTICLES = 4096
 
 
 class NeuralSphereModel:
@@ -203,7 +206,8 @@ class NeuralSphereModel:
 
         rng = np.random.default_rng(1337)
         n_core, n_net, n_dust, n_sparks = 90, 120, 270, 10
-        if n_core + n_net + n_dust + n_sparks > MAX_LAYERED_PARTICLES:
+        lanes, samples = 4, 128
+        if n_core + n_net + n_dust + n_sparks + lanes * samples + OrbitDust.count > MAX_LAYERED_PARTICLES:
             raise ValueError("Layered particle count exceeds the renderer limit")
 
         # 1. 内核 90 颗高频聚能粒子
@@ -271,6 +275,12 @@ class NeuralSphereModel:
         self._dust_phase = np.concatenate(phases).astype(np.float32)
         self._dust_ox = np.zeros(n_dust, dtype=np.float32)
         self._dust_oy = np.zeros(n_dust, dtype=np.float32)
+        self.orbits = OrbitDust()
+        # Two fine filaments on each side of the existing neural shell.
+        u = np.linspace(-1., 1., samples, dtype=np.float32)
+        self.fiber_u = np.tile(u, lanes)
+        self.fiber_lane = np.repeat(np.array([-.9, -.62, .48, .8], dtype=np.float32), samples)
+        self.fiber_fade = (1 - self.fiber_u ** 2) ** .7
 
     def project(
         self,
@@ -406,6 +416,18 @@ def dx_dy_kern(kx, ky, kern):
     )
 
 
+@lru_cache(maxsize=12)
+def _subpixel_kernel(radius, sigma):
+    """Share a small fractional-pixel atlas across window sizes and DPI switches."""
+    import numpy as np
+    dx, dy, _ = _make_gaussian_kernel(radius, sigma)
+    offsets = np.arange(-4, 5, dtype=np.float32) / 8
+    x = (dx[None, :] - offsets[:, None]) ** 2
+    y = (dy[None, :] - offsets[:, None]) ** 2
+    atlas = np.exp(-(y[:, None] + x[None, :]) / (2 * sigma ** 2)).astype(np.float32)
+    return dx, dy, atlas
+
+
 def _load_particle_math():
     """Tiny element-wise kernels don't need a per-CPU OpenBLAS pool.
 
@@ -481,6 +503,9 @@ class _LayeredParticleOrb:
         self._top.bind("<Escape>", lambda _e: on_escape())
 
         self.pointer_active = False
+        self._last_touch = float("-inf")
+        self._last_draw = None
+        self._touch = 0.0
         self.pointer_x = -9999.0
         self.pointer_y = -9999.0
         self.pointer_nx = 0.0
@@ -572,10 +597,13 @@ class _LayeredParticleOrb:
         self._hit_alpha = hit_disk.astype(np.float32) * (_ORB_HIT_ALPHA / 255)
         self._out_bgra[..., 3][hit_disk] = _ORB_HIT_ALPHA
 
+        # Preserve fine highlights on larger / high-DPI orbs without scaling a bitmap.
+        grain = min(3, max(0, round((s - 260) / 65)))
+        extra = int(grain > 0)
         self._kerns = (
-            _make_gaussian_kernel(1, 0.80),  # 3x3 锐利细星尘
-            _make_gaussian_kernel(2, 1.12),  # 5x5 清晰主粒子
-            _make_gaussian_kernel(3, 1.50),  # 7x7 高亮火花
+            _subpixel_kernel(1 + extra, .68 + grain * .095),
+            _subpixel_kernel(2 + extra, 1.04 + grain * .12),
+            _subpixel_kernel(3 + extra, 1.50 + grain * .15),
         )
         self._wire_img = Image.new("L", (s, s), 0)
         self._wire_draw = ImageDraw.Draw(self._wire_img)
@@ -632,11 +660,14 @@ class _LayeredParticleOrb:
         self._wire_draw = None
 
     def _handle_press(self, event: tk.Event) -> None:
+        self._handle_hover(event)
+        self._last_touch = time.monotonic()
         self._gesture.press(event.x_root, event.y_root)
         self._on_drag_start(event)
 
     def _handle_motion_drag(self, event: tk.Event) -> None:
         if self._gesture.move(event.x_root, event.y_root):
+            self._last_touch = time.monotonic()
             self._on_drag_move(event)
 
     def _handle_release(self, event: tk.Event) -> str | None:
@@ -647,18 +678,30 @@ class _LayeredParticleOrb:
             return "break"
         return None
 
-    def _handle_hover(self, event: tk.Event) -> None:
-        self.pointer_x = float(event.x)
-        self.pointer_y = float(event.y)
+    def set_pointer(self, point, now):
+        if point is None:
+            self.pointer_active = False
+            self.pointer_nx = self.pointer_ny = 0.0
+            self._last_touch = float("-inf")
+            return
+        if not self.pointer_active or point != (self.pointer_x, self.pointer_y):
+            self._last_touch = now
+        self.pointer_x, self.pointer_y = point
         half = self.size * 0.5
-        self.pointer_nx = max(-1.0, min(1.0, (event.x - half) / half))
-        self.pointer_ny = max(-1.0, min(1.0, (event.y - half) / half))
+        self.pointer_nx = max(-1.0, min(1.0, (point[0] - half) / half))
+        self.pointer_ny = max(-1.0, min(1.0, (point[1] - half) / half))
         self.pointer_active = True
 
+    def interacting(self, now):
+        return self.pointer_active and now - self._last_touch < .42
+
+    def _handle_hover(self, event: tk.Event) -> None:
+        half = self.size * .5
+        inside = math.hypot(event.x - half, event.y - half) <= self.size * .285
+        self.set_pointer((event.x, event.y) if inside else None, time.monotonic())
+
     def _handle_leave(self, _event: tk.Event) -> None:
-        self.pointer_active = False
-        self.pointer_nx = 0.0
-        self.pointer_ny = 0.0
+        self.set_pointer(None, 0)
 
     def show(self, x: int, y: int, *, activate: bool = True) -> None:
         self.prepare_buffers()
@@ -719,10 +762,10 @@ class _LayeredParticleOrb:
 
     def hide_and_release(self) -> None:
         self._shown = False
+        self.set_pointer(None, 0)
+        self._last_draw = None
+        self._touch = self._para_x = self._para_y = 0.0
         self._gesture.reset()
-        self.pointer_active = False
-        self.pointer_nx = 0.0
-        self.pointer_ny = 0.0
         try:
             self._top.withdraw()
         except Exception:
@@ -757,41 +800,70 @@ class _LayeredParticleOrb:
     def _apply_repel_vec(self, px, py, ox, oy):
         import numpy as np
 
-        if self.pointer_active:
+        if self.pointer_active and self._touch > .02:
             dx = px - self.pointer_x
             dy = py - self.pointer_y
             dist = np.hypot(dx, dy)
-            hit = (dist > 1.0) & (dist < 88.0)
+            radius = self.size * .23
+            hit = (dist > 1.0) & (dist < radius)
             if np.any(hit):
-                force = (1.0 - dist[hit] / 88.0) * 15.0
-                ox[hit] += ((dx[hit] / dist[hit]) * force - ox[hit]) * 0.24
-                oy[hit] += ((dy[hit] / dist[hit]) * force - oy[hit]) * 0.24
+                force = (1.0 - dist[hit] / radius) * radius * .18 * self._touch
+                ox[hit] += ((dx[hit] / dist[hit]) * force - ox[hit]) * self._response
+                oy[hit] += ((dy[hit] / dist[hit]) * force - oy[hit]) * self._response
             miss = ~hit
             if np.any(miss):
-                ox[miss] *= 0.86
-                oy[miss] *= 0.86
+                ox[miss] *= self._relax
+                oy[miss] *= self._relax
         else:
-            ox *= 0.86
-            oy *= 0.86
+            ox *= self._relax
+            oy *= self._relax
         return px + ox, py + oy
 
     def _splat(self, buf, px, py, bgr_a, kern_idx: int) -> None:
         import numpy as np
 
-        dx, dy, kflat = self._kerns[kern_idx]
+        dx, dy, atlas = self._kerns[kern_idx]
         s = self._rsize
-        pad = 3 if kern_idx == 2 else (2 if kern_idx == 1 else 1)
+        pad = int(dx[-1])
         xi = np.rint(px).astype(np.int32)
         yi = np.rint(py).astype(np.int32)
         ok = (xi >= pad) & (xi < s - pad) & (yi >= pad) & (yi < s - pad)
         if not np.any(ok):
             return
         colors = bgr_a[ok]
+        sub_x = np.rint((px[ok] - xi[ok]) * 8).astype(np.int32) + 4
+        sub_y = np.rint((py[ok] - yi[ok]) * 8).astype(np.int32) + 4
+        kflat = atlas[sub_y, sub_x]
         centers = yi[ok] * s + xi[ok]
         indices = (centers[:, None] + (dy * s + dx)).ravel()
         for channel in range(4):
             weights = (colors[:, channel, None] * kflat).ravel()
             np.add.at(buf[..., channel].ravel(), indices, weights)
+
+    def _filaments(self, buf, ay, ax, radius, phase, front, hot, energy, voice):
+        """Light travels over a tilted, folded surface. Rear strands stay translucent."""
+        import numpy as np
+        m = self.model
+        u, lane = m.fiber_u, m.fiber_lane
+        theta = u * 1.85 + lane * 1.16 + phase * .17
+        radius_y = .31 + .09 * math.sin(phase * .61) + .12 * energy
+        y = lane * .40 + radius_y * np.sin(2.1 * theta + phase * .34)
+        rim = np.sqrt(np.maximum(0., .95 - y*y))
+        mid = self.size * .5
+        x, y, z = self._proj_vec(rim * np.sin(theta), y, rim * np.cos(theta),
+                                  ay * .52, ax - .41, mid, mid, radius * .93)
+        crest = np.maximum(0., np.cos(u * 4 - phase * 1.45 + lane)) ** 10
+        intensity = m.fiber_fade * (.24 + .40 * crest + .17 * energy) * (.79 + .55 * z)
+        colors = np.empty((len(u), 4), dtype=np.float32)
+        colors[:, :3] = front + (hot - front) * crest[:, None]
+        cool = np.maximum(0., lane) * (1 - voice) * .84
+        colors[:, :3] += (self._prism - colors[:, :3]) * cool[:, None]
+        colors[:, 3] = 1.
+        self._splat(buf, x, y, colors * intensity[:, None], 0)
+        # Only the leading edges bloom; no full-window blur or persistent trail buffers.
+        peak = crest > .42
+        glow = (.17 * intensity[peak] * crest[peak])[:, None]
+        self._splat(buf, x[peak], y[peak], colors[peak] * glow, 2)
 
     def _light_path(self, buf, phase, mode, elapsed, front, hot):
         """Two foreshortened particle trails. Converge on send, open on first
@@ -827,9 +899,10 @@ class _LayeredParticleOrb:
             self._splat(buf, px, py, color, 0)
             self._splat(buf, px[:7], py[:7], color[:7] * .73, 2)
 
-    def step_particles(self, active: bool) -> None:
+    def step_particles(self, active: bool, frames=1.0) -> None:
         self.model.step_all(
-            2.1 if active else 0.9, 1.85 if active else 0.85, 1.65 if active else 0.85,
+            frames * (2.1 if active else 0.9), frames * (1.85 if active else 0.85),
+            frames * (1.65 if active else 0.85),
         )
 
     def render_and_blit(
@@ -844,6 +917,8 @@ class _LayeredParticleOrb:
         compact=None,
         decorate=None,
         signal=None,
+        mic_level=0.0,
+        cue=None,
     ) -> None:
         import numpy as np
 
@@ -853,8 +928,14 @@ class _LayeredParticleOrb:
         s = self.size
         cx = cy = s * 0.5
 
-        self._para_x += (self.pointer_nx * 0.24 - self._para_x) * 0.10
-        self._para_y += (self.pointer_ny * 0.18 - self._para_y) * 0.10
+        now = time.monotonic()
+        dt = .033 if self._last_draw is None else min(.1, max(0, now - self._last_draw))
+        self._last_draw = now
+        self._response, self._relax = -math.expm1(-dt * 11), math.exp(-dt * 6)
+        hit = self.interacting(now)
+        self._touch += (float(hit) - self._touch) * -math.expm1(-dt * (12 if hit else 4))
+        self._para_x += (self.pointer_nx * .41 * self._touch - self._para_x) * self._response
+        self._para_y += (self.pointer_ny * .31 * self._touch - self._para_y) * self._response
         ay = angle_y + self._para_x
         ax = angle_x + self._para_y
         vb = max(0.0, min(1.0, voice_blend))
@@ -871,6 +952,9 @@ class _LayeredParticleOrb:
             core_gain += (compact.core_brightness - 1.0) * amount
             if compact.unread_tint:
                 c_halo += (self._unread_color - c_halo) * (0.15 * amount * compact.unread_tint)
+        voice_energy = min(1., max(0., mic_level)) * vb
+        breath *= 1.0 + .052 * voice_energy
+        core_gain *= 1.0 + .27 * voice_energy
         scale = s * 0.245 * (0.93 + 0.07 * tightness) * breath
         inner_scale = ring_scale = scale
         if compact is not None:
@@ -887,7 +971,7 @@ class _LayeredParticleOrb:
 
         # Quantize the halo so consecutive frames can reuse the same background.
         halo_mix = 0.18 + 0.17 * math.sin(pulse_phase * 1.1)
-        cache_key = (int(round(vb * 20.0)), bool(busy), round(halo_mix, 2))
+        cache_key = (int(round(vb * 20.0)), bool(busy), round(halo_mix, 2), round(core_gain * 40))
         if compact is not None:
             cache_key = (cache_key[0], round(halo_mix * 40), round(activity * 50),
                          round(core_gain * 40), round(amount * 50), round(compact.unread_tint * 20))
@@ -928,7 +1012,7 @@ class _LayeredParticleOrb:
         mz_edges = 0.5 * (nz[ea] + nz[eb])
         nx_l = nx.tolist()
         ny_l = ny.tolist()
-        alphas_l = np.clip(22.0 + (mz_edges + 1.0) * 34.0, 12.0, 95.0).astype(np.int32).tolist()
+        alphas_l = np.clip(14.0 + (mz_edges + 1.0) ** 2 * 23.0, 14.0, 106.0).astype(np.int32).tolist()
         for k_idx, (ia, ib) in enumerate(zip(ea.tolist(), eb.tolist())):
             wdraw.line((nx_l[ia], ny_l[ia], nx_l[ib], ny_l[ib]), fill=alphas_l[k_idx], width=1)
 
@@ -957,7 +1041,7 @@ class _LayeredParticleOrb:
         wv = pixels[indices].astype(np.float32) * (1.0 / 255.0)
         # Only tint the sparse wire pixels. Keep the gold core and the
         # established voice/compact palettes independent of the reply effect.
-        if compact is None and vb < 1:
+        if vb < 1:
             tilt = ((indices % s) + (indices // s) - s) * (1.55 / s)
             mix = np.clip(tilt, 0, .87).astype(np.float32) * (1 - vb)
             warmth = np.clip(-tilt, 0, .87).astype(np.float32) * (1 - vb)
@@ -979,6 +1063,16 @@ class _LayeredParticleOrb:
             + np.maximum((net_z[:, None] - 0.75) / 0.25, 0.0) * (c_hot - c_front)
         )
         net_col[:, 3] = 0.20 + net_z * 0.72
+        net_col *= (.57 + .43 * net_z[:, None])
+        self._filaments(buf, ay, ax, inner_scale, pulse_phase, c_front, c_hot,
+                        max(voice_energy, self._touch, activity * .5), vb)
+        if self._touch > .02 and self.pointer_active:
+            distance = np.hypot(nx - self.pointer_x, ny - self.pointer_y) / inner_scale
+            local = np.maximum(0., 1. - distance * 2.1) ** 2 * self._touch
+            halo = np.empty_like(net_col)
+            halo[:, :3] = c_hot
+            halo[:, 3] = 1.
+            self._splat(buf, nx, ny, halo * local[:, None], 2)
         if signal is not None and signal[1] < .76 and compact is None:
             # A single wave travels across the actual projected nodes. No
             # full-frame filter and no animation job once the event has passed.
@@ -1050,18 +1144,30 @@ class _LayeredParticleOrb:
         da = (0.14 + dnz * 0.68) * tw
         dust_col = np.empty((len(dpx), 4), dtype=np.float32)
         dust_col[:, :3] = c_front + (c_hot - c_front) * dnz[:, None]
-        if compact is None and vb < 1:
+        if vb < 1:
             tint = np.clip((dpx + dpy - s) / (s * .43), 0, 1) * (1 - vb)
             dust_col[:, :3] += (self._prism - dust_col[:, :3]) * tint[:, None]
-            if signal is not None:
+            if compact is None and signal is not None:
                 self._light_path(buf, pulse_phase, *signal, c_front, c_hot)
         dust_col[:, 3] = da * model._dust_sz
+        dust_col[:, :3] *= (.32 + da[:, None]) * model._dust_sz[:, None]
         d_near = dnz > 0.68
         d_far = ~d_near
         if np.any(d_far):
             self._splat(buf, dpx[d_far], dpy[d_far], dust_col[d_far] * 0.56, 0)
         if np.any(d_near):
             self._splat(buf, dpx[d_near], dpy[d_near], dust_col[d_near] * 0.74, 1)
+
+        if cue and cue.blend:
+            # Dim just the mesh and star light. Preserve the native hit disk.
+            buf[..., :3] *= 1. - .78 * cue.blend
+            buf[..., 3] *= 1. - .48 * cue.blend
+            np.maximum(buf[..., 3], self._hit_alpha, out=buf[..., 3])
+        model.orbits.paint(
+            buf, pulse_phase, self._para_x * .72, self._para_y * .85,
+            max(voice_energy, self._touch, activity * .5),
+            c_front, self._prism + (c_front - self._prism) * vb, c_hot, self._splat, cue,
+        )
 
         # 7. 原生 1:1 预乘 BGRA32 原位转换并提交 Win32 DWM 合成（无缩放模糊）
         alpha = buf[..., 3]
@@ -1106,8 +1212,8 @@ class _LayeredParticleOrb:
         if self._edge_fade is None:
             y, x = np.ogrid[:size, :size]
             center = (size - 1) / 2
-            radial = np.hypot(x - center, y - center) / size
-            t = np.clip((0.495 - radial) / 0.09, 0.0, 1.0).astype(np.float32)
+            border = np.maximum(np.abs(x - center), np.abs(y - center)) / size
+            t = np.clip((0.495 - border) / 0.055, 0.0, 1.0).astype(np.float32)
             self._edge_fade = 255.0 * t * t * (3.0 - 2.0 * t)
         if amount == 1.0:
             return self._edge_fade
@@ -1287,9 +1393,13 @@ class _HudOrbAnimation:
     def _start_anim(self) -> None:
         if self._anim_job is not None or not self._visible or self._orb_dormant:
             return
+        self._orb_clock = OrbCadence(win32.request_interaction_timer)
+        self._orb_last = time.monotonic()
         self._tick_anim()
 
     def _stop_anim(self) -> None:
+        if clock := getattr(self, "_orb_clock", None):
+            clock.reset()
         if self._anim_job is not None:
             try:
                 self.root.after_cancel(self._anim_job)
@@ -1307,7 +1417,7 @@ class _HudOrbAnimation:
             except Exception:
                 pass
 
-    def _render_orb_frame(self, *, animate: bool = False, active: bool = False) -> None:
+    def _render_orb_frame(self, *, animate: bool = False, active: bool = False, frames=1.0) -> None:
         mode = getattr(self, "_orb_mode", None)
         if mode and mode.compact:
             return
@@ -1321,7 +1431,7 @@ class _HudOrbAnimation:
             self._draw_neural_orb()
             return
         if animate:
-            self._orb_overlay.step_particles(active=active)
+            self._orb_overlay.step_particles(active=active, frames=frames)
         try:
             self._sync_orb_position()
             signal = None
@@ -1334,6 +1444,7 @@ class _HudOrbAnimation:
                     signal = ("done", now - self._reply_flash)
             self._orb_overlay.render_and_blit(
                 signal=signal,
+                mic_level=getattr(getattr(self, "_voice_ui", None), "level", 0.) if self.voice.listening else 0.,
                 angle_y=self._angle_y,
                 angle_x=self._angle_x,
                 pulse_phase=self._pulse_phase,
@@ -1349,24 +1460,25 @@ class _HudOrbAnimation:
     def _tick_anim(self) -> None:
         mode = getattr(self, "_orb_mode", None)
         if not self._visible or self._orb_dormant or (mode and mode.compact):
+            self._orb_clock.reset()
             self._anim_job = None
             return
 
-        hovering = self._orb_overlay is not None and self._orb_overlay.pointer_active
+        now = time.monotonic()
+        frames = min(.10, max(0., now - self._orb_last)) / .042
+        self._orb_last = now
         active = self._busy or self.voice.listening
         target_tight = 0.86 if self._busy else 1.0
         target_voice = 1.0 if self.voice.listening else 0.0
-        self._orb_tightness += (target_tight - self._orb_tightness) * 0.16
-        self._voice_blend += (target_voice - self._voice_blend) * 0.22
+        self._orb_tightness += (target_tight - self._orb_tightness) * (1 - .84 ** frames)
+        self._voice_blend += (target_voice - self._voice_blend) * (1 - .78 ** frames)
 
-        self._angle_y += 0.044 if active else 0.015
+        self._angle_y += (0.044 if active else 0.015) * frames
         self._angle_x = 0.34 + 0.12 * math.sin(self._pulse_phase * 0.38)
-        self._pulse_phase += 0.14 if active else 0.048
+        self._pulse_phase += (0.14 if active else 0.048) * frames
         self._frame_count += 1
 
-        t_render0 = time.perf_counter()
-        self._render_orb_frame(animate=True, active=active)
-        render_ms = (time.perf_counter() - t_render0) * 1000.0
+        self._render_orb_frame(animate=True, active=active, frames=frames)
 
         if self._busy:
             if panel := getattr(self, "_conversation", None):
@@ -1377,14 +1489,12 @@ class _HudOrbAnimation:
             self._refresh_busy_hint()
             self._draw_status_badge()
 
-        idle_sec = time.monotonic() - self._last_interact_mono
         if self._orb_overlay is None:
-            target_ms = 60
-        elif active or hovering:
-            target_ms = 34
-        elif idle_sec < 25.0:
-            target_ms = 42
+            self._orb_clock.reset()
+            delay_ms = max(60, round((time.monotonic() - now) * 2000))
         else:
-            target_ms = 85
-        delay_ms = max(target_ms, int(render_ms * 2.0) + 8)
+            delay_ms = self._orb_clock.delay(
+                now, time.monotonic(), interacting=self._orb_overlay.interacting(now),
+                background=getattr(mode, "coasting", False),
+            )
         self._anim_job = self.root.after(delay_ms, self._tick_anim)

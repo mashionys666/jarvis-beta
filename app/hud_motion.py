@@ -17,12 +17,42 @@ def lerp(start: float, end: float, progress: float) -> float:
     return start + (end - start) * progress
 
 
-ORB_IDLE_FPS = 12
-ORB_ACTIVE_FPS = 30
+ORB_BACKGROUND_FPS = 12
+ORB_IDLE_FPS = 30
+ORB_ACTIVE_FPS = 60
 ORB_IDLE_PERIOD = 5.5
 ORB_ACTIVE_PERIOD = 2.2
 ORB_IDLE_SPEED = 0.7
 ORB_ACTIVE_SPEED = 2.2
+
+
+class OrbCadence:
+    """Use wall time for motion, and one deadline per visible window for painting."""
+    def __init__(self, request_timer=None):
+        self._request_timer = request_timer
+        self._release = None
+        self.deadline = None
+        self.last_fps = None
+
+    def reset(self):
+        if self._release is not None:
+            self._release()
+            self._release = None
+        self.deadline = self.last_fps = None
+
+    def delay(self, start, end, *, interacting, background):
+        fps = ORB_ACTIVE_FPS if interacting else ORB_BACKGROUND_FPS if background else ORB_IDLE_FPS
+        if self.deadline is None or fps != self.last_fps:
+            self.reset()
+            if interacting and self._request_timer is not None:
+                self._release = self._request_timer()
+            self.deadline = start
+        self.last_fps = fps
+        self.deadline += 1 / fps
+        # Never spin to catch up after a stalled compositor or a display change.
+        if self.deadline <= end:
+            self.deadline = end + min(1 / fps, max(.002, (end - start) * .4))
+        return max(1, round((self.deadline - end) * 1000))
 
 
 @dataclass(frozen=True)

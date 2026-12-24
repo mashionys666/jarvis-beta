@@ -136,6 +136,13 @@ class OrbSurface:
     def hovered(self, point) -> bool:
         return self.hit(point) and win32.window_at(point) in self._windows
 
+    def track(self, point, now):
+        if point is None or self._frame is None:
+            self.overlay.set_pointer(None, now)
+        else:
+            x, y, _ = self._frame
+            self.overlay.set_pointer((point[0] - x, point[1] - y), now)
+
     def _install_hook(self) -> None:
         _ensure_win32_sigs()
         user = ctypes.windll.user32
@@ -203,7 +210,7 @@ class OrbSurface:
                 raise OSError("Could not attach floating orb window procedure")
             self._windows.append(hwnd)
 
-    def present(self, x, y, size, motion, style, decoration, *, busy, tightness, badge_scale=0) -> None:
+    def present(self, x, y, size, motion, style, decoration, *, busy, tightness, badge_scale=0, mic_level=0., cue=None) -> None:
         overlay = self.overlay
         self._frame = x, y, size
         self._badge_scale = badge_scale
@@ -211,8 +218,7 @@ class OrbSurface:
             self._style = _USER32.GetWindowLongW(self.hwnd, -20)
             win32.set_noactivate(self.hwnd)
             overlay._gesture.reset()
-            overlay.pointer_active = False
-            overlay.pointer_nx = overlay.pointer_ny = 0.0
+            overlay.set_pointer(None, 0)
         if overlay.size != size:
             overlay.release_buffers()
             overlay.size = size
@@ -220,7 +226,7 @@ class OrbSurface:
         overlay.render_and_blit(
             angle_y=motion.angle_y, angle_x=motion.angle_x, pulse_phase=motion.pulse_phase,
             busy=busy, voice_blend=motion.voice, tightness=tightness,
-            compact=style, decorate=decoration,
+            compact=style, decorate=decoration, mic_level=mic_level, cue=cue,
         )
         if not self.visible:
             self.visible = True
@@ -255,6 +261,7 @@ class OrbSurface:
     def hand_back(self) -> None:
         """Keep the last frame mapped while the full HUD takes over the same HWND."""
         self.visible = False
+        self.overlay.set_pointer(None, 0)
         self._frame = None
         self.release_capture()
         if self._style is not None:

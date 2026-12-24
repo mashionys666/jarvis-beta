@@ -8,6 +8,37 @@ from unittest.mock import patch
 
 @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
 class NativeOrbTests(unittest.TestCase):
+    def test_pin_hold_double_tap_to_tray_then_restore(self):
+        from app.test_product_ux_v03 import Win32HudTests
+        fixture = Win32HudTests()
+        self.addCleanup(fixture.doCleanups)
+        h = fixture._make_hud(taskbar=True)
+        mode = h._orb_mode
+        self.enterContext(patch.object(mode, "_save"))
+        h.show_window()
+        h.root.update()
+        self.assertFalse(hasattr(h, "btn_hide"))
+        mode._controls["orb_pin"][0].invoke()
+        fixture._pump_until(h, lambda: mode._transition.state == "orb")
+        x, y, size = mode._surface._frame
+        point = x + size // 2, y + size // 2
+        with patch("app.hud_orb_mode.win32.left_button_down", return_value=True), \
+             patch("app.hud_orb_mode.win32.cursor_position", return_value=point):
+            mode._pointer("press", point)
+            fixture._pump_until(h, lambda: mode._play.held)
+            mode._pointer("release", point)
+            self.assertFalse(mode._play.open_due(float("inf")))
+            self.assertEqual(mode._transition.state, "orb")
+        for _ in range(2):
+            mode._pointer("press", point)
+            mode._pointer("release", point)
+            mode._pointer("cancel", None)  # WM_CAPTURECHANGED after releasing the mouse
+        fixture._pump_until(h, lambda: not mode.compact)
+        self.assertFalse(h._visible or mode.pinned or mode.suspended or mode._surface.visible)
+        self.assertIsNone(mode._orb_job)
+        h.toggle_visibility()
+        fixture._pump_until(h, lambda: h._visible)
+
     def test_tray_worker_cannot_change_the_live_pointer_abi(self):
         from app import hud_win32 as native, hud_win32_guard as guard
 

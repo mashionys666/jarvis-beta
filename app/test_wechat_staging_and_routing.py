@@ -227,13 +227,19 @@ class WeChatMultiFileStagingTests(unittest.TestCase):
             self.assertNotIn("attachments", desktop_payloads[0])
             self.assertIn("暂存的 2 个附件继续保留", sent_wechat[-1])
 
+            # The cloud relay has no access to the owner's CLI catalog.
+            cloud_node._process_wecom_message(
+                {"FromUserName": "boss", "MsgType": "text", "Content": "切换GPT12.7 Orbit"}, "tok",
+            )
+            self.assertNotIn("attachments", desktop_payloads[-1])
+            self.assertIn("暂存的 2 个附件继续保留", sent_wechat[-1])
             # 3. Now send actual instruction -> flushes BOTH files + text in ONE /ask call!
             cloud_node._process_wecom_message(
                 {"FromUserName": "boss", "MsgType": "text", "Content": "帮我核对正文引用与 bib"},
                 "tok",
             )
-            self.assertEqual(len(desktop_payloads), 2)
-            bundled = desktop_payloads[1]
+            self.assertEqual(len(desktop_payloads), 3)
+            bundled = desktop_payloads[2]
             self.assertEqual(bundled["text"], "帮我核对正文引用与 bib")
             self.assertEqual(len(bundled["attachments"]), 2)
             self.assertEqual(bundled["attachments"][0]["name"], "paper_v1.docx")
@@ -246,8 +252,8 @@ class WeChatMultiFileStagingTests(unittest.TestCase):
                 {"FromUserName": "boss", "MsgType": "text", "Content": "谢谢"},
                 "tok",
             )
-            self.assertEqual(len(desktop_payloads), 3)
-            self.assertNotIn("attachments", desktop_payloads[2])
+            self.assertEqual(len(desktop_payloads), 4)
+            self.assertNotIn("attachments", desktop_payloads[-1])
 
     def test_hold_mode_batches_images_and_clear_resets_basket(self) -> None:
         img1 = b"\xff\xd8\xff\xe0img1"

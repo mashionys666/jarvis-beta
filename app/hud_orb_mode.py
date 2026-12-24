@@ -14,7 +14,8 @@ from app import hud_winter
 from app.hud_alerts import BackgroundAlerts, migrate_alerts, peer_card_source
 from app.hud_idle_collapse import IdleCollapse
 from app.hud_low_power import LowPowerGuard, LowPowerSensitivity
-from app.hud_motion import GRID, ORB_ACTIVE_FPS, ORB_IDLE_FPS, HudAnimation, OrbMotion, lerp
+from app.hud_motion import GRID, HudAnimation, OrbCadence, OrbMotion, lerp
+from app.hud_orb_play import OrbPlay
 from app.hud_orb_surface import (
     HOVER_FADE_SECONDS, HOVER_SECONDS, ORB_MODE_SIZES, OrbSurface, badge_scale, decorate_orb,
 )
@@ -207,6 +208,7 @@ class HudOrbMode:
         self._dpi = 96
         self._surface: OrbSurface | None = None
         self._drag = OrbDrag()
+        self._play = OrbPlay()
         self._badge = UnreadBadge()
         self._display_unread = 0
         self._alerts = BackgroundAlerts()
@@ -233,7 +235,8 @@ class HudOrbMode:
         self._background_seen: set[str] = set()
         self._motion = None
         self._hover = OrbHover()
-        self._frame_deadline = None
+        self._cadence = OrbCadence(win32.request_interaction_timer)
+        self.coasting = False
 
     @property
     def compact(self) -> bool:
@@ -255,10 +258,12 @@ class HudOrbMode:
         import tkinter as tk
 
         for name, glyph, command in (
-            ("orb_pin", "📌", self.toggle),
+            ("orb_pin", "\ue718", self.toggle),
             ("alerts_enabled", "🔔", self.toggle_alerts),
         ):
             button = tk.Button(parent, text=glyph, command=command, **button_config)
+            if name == "orb_pin":
+                button.configure(font=("Segoe MDL2 Assets", 11), padx=8)
             button.pack(side="left")
             self._controls[name] = button, tooltip(button, "")
         self.refresh_controls()
@@ -347,6 +352,7 @@ class HudOrbMode:
                 return False
         self._stop_orb_tick()
         self._drag.cancel()
+        self._play.reset()
         self._hover = OrbHover()
         self.pinned = to_orb
         self._clear_background_alerts()
@@ -415,19 +421,22 @@ class HudOrbMode:
         unread = self._display_unread if self._transition.state == "orb" else 0
         pulse = self._badge.pulse if unread and not self.dnd else 0
         settled = self._transition.state == "orb"
+        cue = self._play.sample(motion.now) if settled else None
         winter = (max(0.0, (amount - .68) / .32)
                   if self._transition.state != "full" and hud_winter.in_season() else 0.0)
         if winter or (settled and (unread or self._hover.opacity)):
             def decoration(pixels):
                 if winter:
-                    hud_winter.paint(pixels, motion.now, winter)
+                    hud_winter.paint(pixels, motion.now, winter, cue=cue)
                 if settled and (unread or self._hover.opacity):
                     decorate_orb(pixels, hud.THEME, self._dpi, unread=unread, pulse=pulse, hint=self._hover.opacity)
         try:
             self._surface.present(
                 frame.x, frame.y, frame.size, motion, style, decoration,
                 busy=hud._busy, tightness=lerp(hud._orb_tightness, 1.0, amount),
+                mic_level=getattr(getattr(hud, "_voice_ui", None), "level", 0.) if hud.voice.listening else 0.,
                 badge_scale=badge_scale(pulse) if unread else 0,
+                cue=cue,
             )
         except OSError:
             _LOG.exception("Could not render the floating orb")
@@ -468,7 +477,7 @@ class HudOrbMode:
             self._animation.cancel()
 
     def _stop_orb_tick(self) -> None:
-        self._frame_deadline = None
+        self._cadence.reset()
         if self._orb_job is not None:
             self.root.after_cancel(self._orb_job)
             self._orb_job = None
@@ -478,6 +487,9 @@ class HudOrbMode:
         if self._transition.state != "orb":
             return
         now = time.monotonic()
+        if self._play.open_due(now):
+            self.expand_from_menu()
+            return
         try:
             point = win32.cursor_position()
             hovered = self._drag.start is None and self._surface.hovered(point)
@@ -497,20 +509,18 @@ class HudOrbMode:
                 else:
                     self._pointer("release", point)
                     self._surface.release_capture()
+        if self._transition.state != "orb":
+            return
+        pressed = self._drag.start is not None
+        self._surface.track(point if hovered or pressed else None, now)
         self._paint(self._transition.frame)
         if self._transition.state != "orb":
             return
         self._topmost.tick(self._surface.hwnd)
-        active = self._motion.target or self._motion.activity > 0 or self._badge.pulse > 0
-        # The small, unattended sphere can coast. Its simulation advances by
-        # elapsed time, and hover, drag and notification pulses wake it up.
-        engaged = self._drag.start is not None or self._hover.entered is not None or self._hover.opacity
-        fps = ORB_ACTIVE_FPS if active or engaged else ORB_IDLE_FPS
-        period = 1 / fps
-        deadline = (self._frame_deadline or now) + period
-        rendered = time.monotonic()
-        self._frame_deadline = max(rendered, deadline)
-        self._orb_job = self.root.after(max(1, round((deadline - rendered) * 1000)), self._orb_tick)
+        engaged = pressed or self._surface.overlay.interacting(now)
+        coast = self.coasting and self._play.started is None and not self._play.kick
+        delay = self._cadence.delay(now, time.monotonic(), interacting=engaged, background=coast)
+        self._orb_job = self.root.after(delay, self._orb_tick)
 
     def _reposition(self, point=None, *, dpi=None) -> None:
         if self._transition.state != "orb":
@@ -528,25 +538,39 @@ class HudOrbMode:
         if action == "cancel":
             if self._drag.dragging:
                 self._save()
+            if self._drag.start is not None:
+                self._play.cancel_press()
             self._drag.cancel()
         if point is None or self._transition.state != "orb":
             return
         on_orb = self._surface.hit(point)
         if action == "menu" and on_orb:
+            self._play.reset()
             self.hud._post_ui(self._show_menu, point)
         elif action == "press" and on_orb:
             self._drag.press(point, self.position, win32.drag_threshold(self._dpi), on_orb=on_orb)
+            self._play.press(point, time.monotonic())
         elif action == "move":
             position = self._drag.move(point)
             if position is not None:
+                self._play.cancel_press()
                 self._reposition(position)
-        elif action == "release":
+        elif action == "release" and self._drag.start is not None:
+            dx = point[0] - self._drag.start[0]
             position, expand = self._drag.release(point, on_orb=on_orb)
+            hide = self._play.release(point, time.monotonic(), tap=expand, drag_dx=dx if position else 0)
             if position is not None:
                 self._reposition(position)
                 self._save()
-            if expand:
-                self.hud._post_ui(self.expand_from_menu)
+            if hide:
+                self.hud._post_ui(self._hide_pinned)
+
+    def _hide_pinned(self):
+        if self._transition.state == "orb" and not self.suspended:
+            self.pinned = False
+            self._save()
+            self._hide_to_tray()
+            self.refresh_controls()
 
     def _dpi_changed(self, dpi: int) -> None:
         # Handling via the Tk pump avoids recursive messages from UpdateLayeredWindow.
@@ -614,9 +638,13 @@ class HudOrbMode:
         tray.set_suspended_tooltip(status or None)
 
     def _enter_suspend(self) -> None:
+        self._hide_to_tray()
+
+    def _hide_to_tray(self) -> None:
         self._animation.cancel()
         self._stop_orb_tick()
         self._drag.cancel()
+        self._play.reset()
         self._badge.stop_pulse()
         self._focus_on_expand = False
         self.status_voice.silence()
@@ -786,6 +814,7 @@ class HudOrbMode:
             return
         self._next_check = now + 0.2
         fullscreen = win32.fullscreen_busy()
+        self.coasting = not self.suspended and self.low_power.enabled and (fullscreen or win32.other_app_in_use())
         if not self.suspended:
             self._sync_voice()
             self.status_voice.tick()

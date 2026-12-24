@@ -67,7 +67,7 @@ from app.http_providers import (  # noqa: E402
     test_provider_connectivity as test_provider_connectivity,
 )
 from app import model_sync, subscription_settings  # noqa: E402
-from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, _version_key, get_model_tiers  # noqa: E402
+from app.model_sync import CACHE_FILE as MODEL_CACHE_FILE, DEFAULT_TIERS, _derive_tiers, get_model_tiers  # noqa: E402
 from core.paths import get_data_dir  # noqa: E402
 from core.settings import get_cloud_host  # noqa: E402
 from core.toolchain import (  # noqa: E402
@@ -227,7 +227,7 @@ PROVIDER_TEMPLATES: tuple[dict[str, Any], ...] = (
         "protocol": "openai_responses",
         "base_url": "https://",
         "use_proxy": "auto",
-        "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+        "models": [DEFAULT_TIERS["gpt_go"], DEFAULT_TIERS["gpt_deep"]],
     },
 )
 
@@ -780,8 +780,8 @@ def inspect_codex_auth_status() -> dict[str, Any]:
         return {"installed": False, "logged_in": False, "auth_mode": "", "models": []}
     auth_file = model_sync.codex_home() / "auth.json"
     models = model_sync.cli_models("codex", MODEL_CACHE_FILE)
-    if not models:
-        models = ["gpt-6.2-sol", "gpt-6.2-astra"]
+    if not models and model_sync._stamp(model_sync.codex_home() / "models_cache.json") is None:
+        models = [DEFAULT_TIERS["gpt_go"], DEFAULT_TIERS["gpt_deep"]]
 
     has_auth = False
     auth_mode = ""
@@ -999,9 +999,6 @@ def _connected_slots(connected, config_path, env_path):
         return slots
     codex_models = connected.get("codex", {}).get("models", [])
     tiers = _derive_tiers(connected.get("agy", {}).get("models", []), codex_models)
-    # Prefer models in the user's live catalog over a hard-coded major-version list.
-    codex_fallback = max((m for m in codex_models if model_sync._stable(m) and "terra" not in m.lower()),
-                         key=lambda m: (not re.search(r"mini|nano", m, re.I), _version_key(m)), default=None)
     slots = {}
     for definition in BRAIN_SLOT_DEFINITIONS:
         slot = definition["slot"]
@@ -1016,7 +1013,7 @@ def _connected_slots(connected, config_path, env_path):
             elif pid == "codex":
                 preferred = tiers.get("gpt_deep" if deep else "gpt_go")
                 if preferred not in models:
-                    preferred = codex_fallback
+                    continue
             elif pid == "watergate_openai":
                 preferred = provider["deep_model" if deep else "go_model"]
             elif pid == "watergate_gemini":
@@ -1079,11 +1076,7 @@ def get_provider_display_tag(provider_id: str, model: str | None, effort: str = 
             eff_short = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}.get(baked, eff_short)
         return f"{model_sync.agy_display_label(m)}·{eff_short}"
     if provider_id == "codex":
-        if "astra" in mlow:
-            return f"Astra·{eff_short}"
-        if "sol" in mlow:
-            return f"Sol·{eff_short}"
-        return f"Codex·{eff_short}"
+        return f"{model_sync.codex_display_label(m)}·{eff_short}"
     if provider_id == "domestic":
         return domestic_model_label(m)
     if provider_id in ("watergate", "watergate_openai"):

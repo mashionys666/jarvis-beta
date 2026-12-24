@@ -1125,12 +1125,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                             force_once_effort = level
                     ch.clear_routing_context(keep_dialogue=True)
                     if force_once_mode == "auto" or intent.persistent_lock:
-                        await self._apply_inner_session_ctl(ch, {
-                            "action": "set_mode", "mode": force_once_mode, "effort": force_once_effort, "model": choice,
-                        })
+                        receipt = await self._commit_switch(ch, force_once_mode, force_once_effort, choice, "intent")
                         if not attachments and not has_attached_switch_task(user_utterance):
-                            probe = probe_selection(ch, force_once_mode, decide_route) if choice else None
-                            on_done(format_switch_reply(force_once_mode, force_once_effort, probe))
+                            on_done(receipt)
                             return
 
                 previous_dirs = ch.active_project_dirs
@@ -1526,10 +1523,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                     if actions and not actions.uncertain and not ch.last_turn_interrupted and not touched_core:
                         await asyncio.to_thread(actions.returned)
 
-            except UnavailableSelection:
+            except UnavailableSelection as exc:
                 task_path.fault("blocked")
-                on_done(_l("模型目录中无法唯一确定这个型号和档位，已保留原设置。请在后台查看可选型号。",
-                           "No unique matching model and effort. Current selection unchanged."))
+                with suppress(OSError, ValueError):
+                    append_blackbox(f"会话设置 [{ch.name}]", "- unchanged · " + ("ambiguous" if exc.choices else "unavailable"))
+                on_done(exc.reply(_l))
             except desktop_actions.NoAnswer as exc:
                 blocked = isinstance(exc, desktop_actions.PermissionBlocked)
                 task_path.fault("blocked" if blocked else "unknown")

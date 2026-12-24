@@ -28,6 +28,7 @@
     --c-dot: 206,244,255;
     --c-dust-hi: 224,242,254;
     --c-dust-lo: 110,205,252;
+    --c-prism: 94,234,212;
     accent-color: var(--acc);
   }
   :root[data-theme="sovereign"] {
@@ -54,6 +55,7 @@
     --c-dot: 255,232,168;
     --c-dust-hi: 255,246,214;
     --c-dust-lo: 244,154,88;
+    --c-prism: 188,159,246;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {

@@ -79,6 +79,75 @@ class ChannelSelectionTests(unittest.TestCase):
         with self.assertRaises(UnavailableSelection):
             parse_channel_switch("切 Google 的 Horizon medium")
 
+    def test_version_is_a_catalog_constraint_not_a_family_or_prefix(self):
+        self.catalog += ["gpt-12.9-orchid", "gpt-12.90-iris", "gpt-12-mint",
+                         "gpt-12.9.1-mint", "Gemini 15 Orbit (High)"]
+        for phrase in ("切GPT12.9", "切换GPT12.9 Orchid", "切到ＧＰＴ１２．９", "切gpt12.9Orchid",
+                       "switch to gpt-12.9-orchid", "切到 OpenAI 的 gpt 12.9"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(parse_channel_switch(phrase), ("gpt", "medium", "gpt-12.9-orchid"))
+        self.assertEqual(parse_channel_switch("切GPT12.9 high"), ("gpt", "high", "gpt-12.9-orchid"))
+        self.assertEqual(parse_channel_switch("切Gemini15 Orbit high"), ("gemini", "high", "Gemini 15 Orbit (High)"))
+        for phrase in ("切GPT12.91", "切GPT12.9 mint", "切 GPT12.9.7", "切GPT12.9 Orchidβ"):
+            with self.subTest(phrase=phrase), self.assertRaises(UnavailableSelection):
+                parse_channel_switch(phrase)
+        self.catalog += ["gpt-12.9-mint"]
+        with self.assertRaises(UnavailableSelection) as rejected:
+            parse_channel_switch("切到gpt12.9")
+        self.assertEqual(set(rejected.exception.choices), {"gpt-12.9-mint", "gpt-12.9-orchid"})
+        self.assertEqual(parse_channel_switch("切gpt12.9 mint")[2], "gpt-12.9-mint")
+        for phrase in ("切GPT12.9？", "不要切GPT12.9", "记录\n切GPT12.9", "引用『切GPT12.9』"):
+            self.assertEqual(parse_channel_switch(phrase), (None, None, None))
+
+    def test_exact_selection_in_both_channels_and_next_turn_without_model_call(self):
+        self.catalog += ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]
+        audit = self.enterContext(mock.patch.object(backends, "append_blackbox"))
+        self.enterContext(mock.patch.object(backends, "is_fullscreen_or_game_active", return_value=(False, "")))
+        orch = backends.SessionOrchestrator(HudSettings(mode="auto"), ledger_path=self.config.with_suffix(".db"),
+                                            enable_cloud_sync=False)
+        self.addCleanup(orch.shutdown)
+        orch._safe_memory_guard = mock.AsyncMock(return_value={"alerts": []})
+        calls = []
+        async def answer(prompt, route, *args, **kwargs):
+            calls.append(route.model)
+            return "ok"
+        for state in orch._channels.values():
+            for runner in state.runners.values():
+                runner.ask = answer
+
+        def submit(text, channel):
+            ready, messages, errors = threading.Event(), [], []
+            orch.submit(text, lambda result: (messages.append(result), ready.set()),
+                        lambda failure: (errors.append(failure), ready.set()), channel=channel)
+            self.assertTrue(ready.wait(6))
+            self.assertFalse(errors, errors)
+            return messages[0]
+
+        for channel in ("mobile", "desktop"):
+            calls.clear()
+            with mock.patch.object(backends, "classify_turn_intent", side_effect=AssertionError("no inference")):
+                for text in ("切GPT6.3", "切换GPT6.3 Astra"):
+                    self.assertIn("gpt-6.3-astra", submit(text, channel))
+                    audit.assert_any_call(f"会话设置 [{channel}]", "- applied · direct · gpt · gpt-6.3-astra")
+                    audit.reset_mock()
+                self.assertIn("gpt-6.2-sol", submit("切GPT6.2", channel))
+                self.assertIn("保留原设置", submit("切GPT8.9", channel))
+                self.assertFalse(calls)
+            self.assertEqual(orch._channels[channel].selected_model, "gpt-6.3-astra")
+            self.assertIn("gpt-6.2-sol", submit("切GPT6.2，帮我算总价", channel))
+            self.assertFalse(calls)
+            self.assertIn("gpt-6.3-astra", submit("/status", channel))
+            submit("再举个例子", channel)
+            self.assertEqual(calls, ["gpt-6.3-astra"])
+            if channel == "mobile":
+                self.assertIsNone(orch._channels["desktop"].selected_model)
+            submit("切换GPT6.2 Sol，帮我算总价", channel)
+            self.assertEqual(calls[-1], "gpt-6.2-sol")
+            audit.assert_any_call(f"会话设置 [{channel}]", "- applied · intent · gpt · gpt-6.2-sol")
+            submit("用GPT6.3帮我算总价", channel)
+            self.assertEqual(calls[-1], "gpt-6.3-astra")
+            self.assertEqual(orch._channels[channel].selected_model, "gpt-6.2-sol")
+
     def test_real_submit_roundtrip_with_control_receipts(self):
         for key, value in (("is_fullscreen_or_game_active", (False, "")), ("is_agy_auth_tripped", (False, ""))):
             self.enterContext(mock.patch.object(backends, key, return_value=value))
