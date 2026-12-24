@@ -72,7 +72,7 @@ from app.policy import (  # noqa: E402
     format_orchestra_blackbox_detail,
 )
 from app import desktop_actions, memory_tree, session_ctl, task_path  # noqa: E402
-from app.api_tool_loop import TurnHandle  # noqa: E402
+from app.turn_control import TurnHandle  # noqa: E402
 from app.brain_config import CustomApiRunner, _find_codex_cmd, get_brain_config  # noqa: E402,F401
 from app.router import (  # noqa: E402
     domestic_model_label,
@@ -793,7 +793,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         project_dirs: Sequence[str | Path] = (),
         submitted_at: float | None = None,
     ) -> None:
-        from app import turn_updates
+        from app import turn_updates, turn_control, tools
 
         t_submit = time.monotonic() if submitted_at is None else submitted_at
         text = raw_text.strip()
@@ -810,6 +810,8 @@ class SessionOrchestrator(_OrchestratorExecution):
             ch.busy = True
             self._emit_busy(True)
             actions = action_token = None
+            origin = turn_control.origin_for(ch.name, turn_updates.CURRENT.get(), getattr(self, "approve_action", None))
+            origin_token = turn_control.ORIGIN.set(origin)
             try:
                 user_utterance = _strip_system_wrapper(text)
                 scope_prompt = user_utterance if scope_prompt is None else scope_prompt
@@ -834,6 +836,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 tainted_turn = transcribe or ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
+                if origin and not (tainted_turn or attachments or voice_without_transcript or project_dirs):
+                    confirmation = await asyncio.to_thread(tools.confirm_owner_request, original_user_text, self._journal_data_dir())
+                    if confirmation is not None:
+                        return on_done(confirmation)
                 local = await self._local_turn(ch, raw_text, original_user_text, control_text, wrapper_prefix,
                                                project_dirs, attachments, tainted_turn, has_audio_early)
                 if local is not None:
@@ -1261,6 +1267,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                         **execution_options,
                     )
                     updates = turn_updates.CURRENT.get()
+                    if updates and updates.used_host:
+                        style_policy = replace(style_policy, may_rewrite=False)
+                        execution_options["tainted"] = True
                     if updates is not None and updates.received:
                         # Do not reinterpret a delta as a session change, a confirmation or a retry of the original.
                         if not full_reply.strip() or (ESCALATE_INLINE_RE.search(full_reply) and not _strip_escalate_tags(full_reply)):
@@ -1271,7 +1280,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     initial_tag = actual_route.tag
                     # 若极速模型自判难度超标输出 [ESCALATE:...]，跨模式通用拦截并同族无感升档重算
                     esc_m = ESCALATE_RE.search(full_reply) if (
-                        not (updates and updates.received) and not game_active
+                        not (updates and (updates.received or updates.used_host)) and not game_active
                         and not actual_route.subscription_origin and actual_route.provider != "domestic"
                         and (not actions or actions.can_escalate(actual_route.provider, full_reply))
                     ) else None
@@ -1530,6 +1539,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if _detect_and_revert_core_changes(core_snap, guard=self._ring0_guard):
                     return on_done(_l("已恢复受保护文件，请检查其他操作结果。", "Protected files restored. Check other actions."))
                 if blocked:
+                    if ch.name == "mobile":
+                        return on_done(_l("这一步需要额外权限，未取得本次授权，任务已停止。",
+                                          "Stopped. The additional permission was not granted."))
                     if actions:
                         await asyncio.to_thread(actions.interrupted)
                     return on_done(_l("这一步需要在桌面单次授权，未获授权，任务已停下。此前已执行的操作不会撤销。",
@@ -1554,6 +1566,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 self._emit_status("执行异常", channel=ch.name)
                 on_error(clamp_boss_view(err_msg, 5))
             finally:
+                turn_control.ORIGIN.reset(origin_token)
                 if action_token is not None:
                     actions.closed = True
                     if not (stop and stop.stopped):

@@ -6,7 +6,7 @@ from contextlib import suppress
 import json
 import time
 
-from app import desktop_actions
+from app import desktop_actions, native_work
 from app.cli_stream import CliResult
 from app.config import CLI_IDLE_TIMEOUT_SEC, CLI_WALL_TIMEOUT_SEC
 from app.attachment_prompt import IMAGE_EXTS, _format_attachment_prompt
@@ -29,7 +29,7 @@ def _input(text, files):
 
 
 class Session:
-    """One local process, one ephemeral thread. No automatic approval of server requests."""
+    """A single owner turn. Native workspace access, no session-wide escalation."""
 
     def __init__(self, proc, updates):
         self.proc, self.updates = proc, updates
@@ -37,6 +37,7 @@ class Session:
         self.thread = self.turn = ""
         self.active = desktop_actions.CURRENT.get()
         self.result = CliResult("codex")
+        self.policy = "on-request" if native_work.owner_turn() is updates else "never"
 
     async def write(self, message):
         self.proc.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -55,6 +56,19 @@ class Session:
             frame = json.loads(line)
             if "method" not in frame or "id" not in frame:
                 return frame
+            if frame["method"] == "item/commandExecution/requestApproval":
+                p = frame.get("params", {})
+                accepted = False
+                if (self.policy == "on-request" and self.turn and self.thread and isinstance(p, dict)
+                        and p.get("threadId") == self.thread and p.get("turnId") == self.turn
+                        and p.get("itemId") and p.get("kind", "command") == "command"
+                        and not p.get("networkApprovalContext") and not p.get("environmentId")
+                        and all(isinstance(p.get(k), str) and p[k].strip() for k in ("command", "cwd"))
+                        and native_work.owner_turn() is self.updates):
+                    self.result.routing_only = False
+                    accepted = await native_work.review("execute", {"command": p["command"], "cwd": p["cwd"]})
+                await self.write({"id": frame["id"], "result": {"decision": "accept" if accepted else "decline"}})
+                continue
             await self.write({"id": frame["id"], "error": {"code": -32601, "message": "Unsupported request"}})
 
     async def setup(self, cwd, route):
@@ -70,9 +84,9 @@ class Session:
         await call("initialize", {"clientInfo": {"name": "jarvis", "title": "Jarvis", "version": "1.0.0"}})
         await self.write({"method": "initialized", "params": {}})
         started = await call("thread/start", {"cwd": str(cwd), "ephemeral": True, "model": route.model or None,
-                                               "sandbox": "workspace-write", "approvalPolicy": "never"})
+                                               "sandbox": "workspace-write", "approvalPolicy": self.policy})
         self.thread = started["thread"]["id"]
-        if not self.thread or started.get("approvalPolicy") != "never":
+        if not self.thread or started.get("approvalPolicy") != self.policy:
             raise ValueError("incompatible CLI")
 
     def observe(self, method, params):
@@ -91,8 +105,9 @@ class Session:
             await asyncio.to_thread(self.active.arm_cli)
         start = await self.request("turn/start", {
             "threadId": self.thread, "input": _input(payload, files), "effort": route.effort or None,
-            "approvalPolicy": "never",
-            "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": writable_dirs, "networkAccess": False},
+            "approvalPolicy": self.policy,
+            "sandboxPolicy": ({"type": "readOnly", "networkAccess": False} if self.updates.inspecting else
+                              {"type": "workspaceWrite", "writableRoots": writable_dirs, "networkAccess": False}),
         })
         steer = reader = pending = None
         try:
@@ -137,6 +152,7 @@ class Session:
                                 raise desktop_actions.NoAnswer
                             if self.active and self.active.supervised:
                                 self.active.cli_routing_only = self.result.routing_only
+                            self.updates.routing_only = self.result.routing_only
                             return self.result.answer.strip()
                         if self.turn and p.get("turnId") == self.turn:
                             self.observe(method, p)
@@ -151,10 +167,17 @@ class Session:
                         })
         except asyncio.CancelledError:
             if self.turn:
-                with suppress(OSError, TimeoutError, RuntimeError):
-                    await asyncio.wait_for(self.request("turn/interrupt", {
-                        "threadId": self.thread, "turnId": self.turn,
-                    }), 0.25)
+                from app.turn_control import interrupt
+
+                def confirmed(frame):
+                    params = frame.get("params", {})
+                    turn = params.get("turn", {})
+                    return (frame.get("method") == "turn/completed" and params.get("threadId") == self.thread
+                            and turn.get("id") == self.turn and turn.get("status") == "interrupted")
+
+                await interrupt(self.updates, reader, lambda: self.request("turn/interrupt", {
+                    "threadId": self.thread, "turnId": self.turn,
+                }), self.read, confirmed)
             raise
         finally:
             tasks = [task for task in (reader, pending) if task]

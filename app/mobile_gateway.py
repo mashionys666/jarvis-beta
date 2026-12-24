@@ -564,6 +564,13 @@ class MobileGatewayServer:
                         attachments = []
                         display_q = "🎙 " + owner_text
                         body = {}
+                from app.native_work import MobileReview
+                from core.turn_feedback import review_token
+                if chat and (token := review_token(owner_text)):
+                    accepted = not attachments and turns.answer_review(chat, pinned, token)
+                    self._send_json(200, {"ok": True, "async_handoff": bool(accepted),
+                                          "reply": "" if accepted else "本会话没有匹配的有效授权，未执行操作。"})
+                    return
                 if chat and not attachments and is_turn_stop(owner_text):
                     notice = turns.stop(chat, pinned)
                     self._send_json(200, {"ok": True, "async_handoff": not notice, "reply": notice})
@@ -580,11 +587,11 @@ class MobileGatewayServer:
                 updates = turns.start(chat) if chat else None
                 reply_path = "当前就在本人微信会话中，回复会自动回到这里，无需另行推送。" if source == "wechat" else ""
 
-                # 远程入口安全降权边界提示（避免使用“代码”等会误导意图分类的字眼，且底层有快照强回滚兜底）
+                if updates is not None:
+                    updates.review = MobileReview(lambda body: send_wechat(get_agent_display_name(), body)[0])
                 safe_prompt = (
-                    "【来源：远程移动入口（允许查信息、记待办/胶囊、产图/文档、日常助理及通过 pc_ctl 白名单操控本机"
-                    f"——其中关机/重启/睡眠/强杀进程须先向老板二次确认；严禁静默删改核心系统配置或泄露凭据）{reply_path}】\n"
-                    f"{text}"
+                    "【来源：远程移动入口。本人请求按已授权的工作区和原生能力办理。"
+                    f"不可逆操作须确认，保护凭据与系统配置。{reply_path}】\n{text}"
                 )
 
                 done_evt = threading.Event()
@@ -627,7 +634,7 @@ class MobileGatewayServer:
                 try:
                     if updates is not None:
                         from app.turn_updates import stopped_message
-                        voice_options["on_stopped"] = lambda: _complete(stopped_message(get_lang()), True)
+                        voice_options["on_stopped"] = lambda: _complete(stopped_message(get_lang(), updates.handle), True)
                     submit_tracked(gateway._orch, feedback,
                         safe_prompt,
                         on_done=lambda text: _complete(text, True),
@@ -647,7 +654,7 @@ class MobileGatewayServer:
                         return
                     title = get_agent_display_name()
                     notice = build_wechat_slow_notice(feedback=feedback)
-                    if not done_evt.is_set():
+                    if not done_evt.is_set() and not (updates and updates.review and updates.review.waiting):
                         accepted, code = send_wechat(title, notice)
                         if not accepted and code in ("WECOM_CONFIG_ERR", "WECOM_PRE_SEND_UNAVAILABLE"):
                             notice_not_sent.set()

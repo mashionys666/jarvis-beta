@@ -21,6 +21,7 @@ from typing import Any
 
 from app import config, desktop_actions, model_sync
 from app.api_tool_loop import plain_api_reply, run_api_tool_loop
+from app.turn_control import open_model_request, watch_response
 from app.cli_stream import PREVIEW
 from app.agy_warm_pool import AgySessionKey, AgyWarmError, AgyWarmPool, live_agy_conversation_ids
 from app.game_guard import run_agy_async as _native_run_agy_async
@@ -87,6 +88,13 @@ def _is_repo_path(candidate: Path, root: Path, *, excluded: Sequence[Path] = ())
     except (OSError, RuntimeError, ValueError):
         pass
     return False
+
+
+def _work_dirs(data_dir: Path):
+    """Grant a durable work area, never the entire installed profile or engine."""
+    work = require_plain_path(data_dir / "workspace")
+    work.mkdir(parents=True, exist_ok=True)
+    return [p for p in (get_memory_dir(data_dir), get_dashboard_dir(data_dir), work) if p.is_dir()]
 
 
 def resolve_agy_execution_cwd(
@@ -248,8 +256,7 @@ class AgyRunner:
             attachment_dirs = {path.expanduser().resolve().parent for path in attachments}
         if project_dirs is None:
             data_dir = get_data_dir(auto_bootstrap=False)
-            configured = [get_memory_dir(data_dir), get_dashboard_dir(data_dir)]
-            directories = {path.resolve() for path in configured if path.is_dir()}
+            directories = {path.resolve() for path in _work_dirs(data_dir)}
         else:
             from app.hud_attachments import resolve_attach_root
 
@@ -626,7 +633,7 @@ class AgyRunner:
         import app.backends as _b
 
         _, extra_dirs, cwd, *_ = key
-        cmd = [exe, "--output-format", "stream-json", "--print-timeout", "0", "--dangerously-skip-permissions"]
+        cmd = [exe, "--output-format", "stream-json", "--print-timeout", "0", "--sandbox"]
         if route.model:
             cmd.extend(["--model", route.model])
         for directory in extra_dirs:
@@ -815,15 +822,8 @@ class CodexRunner:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
         data_dir = get_data_dir(auto_bootstrap=False)
-        if data_dir.resolve() == _b.ROOT_DIR.resolve():
-            # Source checkouts can also be the data directory. Never grant
-            # write access to the entire checkout for a normal conversation.
-            if not allowed_dirs:
-                for path in (get_memory_dir(data_dir), get_dashboard_dir(data_dir)):
-                    if path.is_dir() and not path.is_relative_to(cwd):
-                        extra_dirs.append(str(path))
-        elif not allowed_dirs and data_dir.exists() and not data_dir.is_relative_to(cwd):
-            extra_dirs.append(str(data_dir))
+        if not allowed_dirs:
+            extra_dirs.extend(str(path) for path in _work_dirs(data_dir) if not path.is_relative_to(cwd))
         scope_resolved = attach_scope_dir.expanduser().resolve() if attach_scope_dir is not None else None
         enforce_staging = bool(staging_enforced or scope_resolved is not None)
         if enforce_staging and scope_resolved is not None and scope_resolved.is_dir():
@@ -1047,8 +1047,8 @@ class DomesticOpenAIRunner:
         )
         if on_delta and not tools:
             from app.http_providers import _chat_stream
-            return _chat_stream(urllib.request.urlopen, req, 60, on_delta)
-        with urllib.request.urlopen(req, timeout=60) as resp:
+            return _chat_stream(open_model_request, req, 60, on_delta)
+        with open_model_request(req, timeout=60) as resp, watch_response(resp):
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         return data
 

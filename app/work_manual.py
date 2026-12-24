@@ -54,9 +54,20 @@ def cli_index(lang: str, *, project=False) -> str:
                if en else "工作手册按需查阅。用下列命令加工具 ID 查看用法，空格分隔，最多四项。")
     command = f'{py} "{Path(__file__).resolve()}"'
     lines = [prompt, command + " <id>", host_boundary(en)]
+    from app.turn_updates import CURRENT as INPUT
+    from app.turn_control import ORIGIN
+    from app import owner_skills
+    inputs = INPUT.get()
+    hosted = not project and ORIGIN.get() and inputs and inputs.accepting and not inputs.prepared.staged
+    if hosted:
+        lines.append(owner_skills.guide(available))
+        if not inputs.inspecting:
+            lines.append("Save deliverables under " + str(inputs.data_dir / "workspace") + ".")
     hot = CLI_INLINE if project else CLI_INLINE | CLI_QUICK
     for tool in tools.ATOMIC_TOOLS:
         if tool.name not in available:
+            continue
+        if hosted and tool.name in owner_skills.READS:
             continue
         if tool.name in hot:
             lines.append(_entry(tool, en, py, supervised=bool(turn and turn.supervised)))

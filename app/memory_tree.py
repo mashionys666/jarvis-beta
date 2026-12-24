@@ -245,6 +245,40 @@ def tokenize_for_fts(text: str) -> str:
     return " ".join(dict.fromkeys(tokens))
 
 
+def related_note_term(base: Path | None, question: str) -> str:
+    """Return only a phrase the owner already typed, never a note or a stored value."""
+    from contextlib import closing
+    from difflib import SequenceMatcher
+    from core.paths import require_plain_path
+
+    text = question.casefold().strip()
+    if not text or len(text) > 512:
+        return ""
+    tokens = [t for t in tokenize_for_fts(text).split() if len(t) >= 2][:64]
+    if not tokens:
+        return ""
+    try:
+        path = require_plain_path(Path(base or get_data_dir(auto_bootstrap=False)) / "memory" / "memory_tree.db")
+        if not path.is_file():
+            return ""
+        expr = " OR ".join(f'"{term}"' for term in tokens)
+        terms = set()
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+            rows = db.execute("""
+                SELECT substr(n.content, 1, 512) FROM drawer_entries_fts f
+                JOIN drawer_entries n ON n.id = f.entry_id
+                WHERE drawer_entries_fts MATCH ? AND n.drawer = 'notes' AND n.direction = 'note'
+                ORDER BY rank LIMIT 8""", (expr,))
+            for (content,) in rows:
+                match = SequenceMatcher(None, text, content.casefold(), autojunk=False).find_longest_match()
+                phrase = text[match.a:match.a + match.size].strip()
+                if 4 <= len(phrase) <= 48 and sum(c.isalpha() for c in phrase) >= 4:
+                    terms.add(phrase)
+        return terms.pop() if len(terms) == 1 else ""
+    except (OSError, ValueError, sqlite3.Error):
+        return ""
+
+
 def normalize_drawer_name(drawer: str | None) -> str:
     """将任意中英文抽屉名规范化为安全目录名（内置 ledger/notes/ideas 语义归并，禁止路径穿越）。"""
     raw = (drawer or "").strip()

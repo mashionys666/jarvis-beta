@@ -42,7 +42,7 @@ class DesktopTurnStop(TestCase):
 
     def wire_http(self, open_request):
         self.ctx.send.side_effect = lambda *args, **kw: self.native_http(None, *args, **kw)
-        return self.enterContext(mock.patch.object(runners.urllib.request, "urlopen", side_effect=open_request))
+        return self.enterContext(mock.patch.object(runners, "open_model_request", side_effect=open_request))
 
     def test_queued_turn_never_runs_or_stops_its_predecessor(self):
         def send(*args, **kwargs):
@@ -97,7 +97,13 @@ class DesktopTurnStop(TestCase):
         self.assertNotIn("garden", str(self.orch._get_channel("desktop").recent_dialogue))
         checkpoint.assert_not_called()
 
-    def test_receipt_and_post_tool_reply_are_not_interruptible(self):
+    def test_tool_itself_is_protected_but_its_summary_can_be_stopped(self):
+        self.check_post_tool(True)
+
+    def test_receipt_still_accompanies_a_completed_reply(self):
+        self.check_post_tool(False)
+
+    def check_post_tool(self, interrupt):
         real = api_tool_loop.execute_structured_tool
         post_tool, complete = threading.Event(), threading.Event()
         self.addCleanup(complete.set)
@@ -122,11 +128,16 @@ class DesktopTurnStop(TestCase):
         self.assertFalse(handle.cancel())
         self.release.set()
         self.assertTrue(post_tool.wait(5))
-        self.assertFalse(handle.cancel())
+        if interrupt:
+            self.assertTrue(handle.cancel())
+            self.assertTrue(done.wait(5))
+            self.assertEqual(events, [("stopped", "")])
+            self.assertTrue(handle.has_receipt)
         complete.set()
         self.assertTrue(done.wait(5))
-        self.assertEqual([event for event, _ in events], ["done"])
-        self.assertIn("Write verified", events[0][1].action_summary)
+        if not interrupt:
+            self.assertEqual([event for event, _ in events], ["done"])
+            self.assertIn("Write verified", events[0][1].action_summary)
         self.assertIn("Write verified", self.ctx.submit("/receipts"))
         dispatch.assert_called_once()
         self.assertEqual((self.ctx.base / "dashboard" / "todos.md").read_text(encoding="utf-8").count("garden"), 1)

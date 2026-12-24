@@ -253,7 +253,7 @@ class ButlerPolicy(OrchestraPolicy):
             exe,
             "--output-format",
             "json",
-            "--dangerously-skip-permissions",
+            "--sandbox",
             "--model",
             model_name,
         ]

@@ -34,7 +34,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core import proc as jarvis_proc
+from core import installed_apps, proc as jarvis_proc
 from core.identity import get_agent_display_name, get_owner_title
 from app.config import ATTACH_DIR  # noqa: E402
 from core.paths import get_memory_dir  # noqa: E402
@@ -364,10 +364,38 @@ def uu_control(action: str) -> dict[str, Any]:
             "uu_service_running": svc_running,
         }
     if act == "on":
-        return app_open("uu")
+        result = app_control("uu", start=True)
+        return dict(result, uu_gui_running=result.get("running", False))
     if act == "off":
         return app_close("uu")
     raise ValueError(f"未知 uu 动作：{action}")
+
+
+def app_control(alias: str, *, start: bool) -> dict[str, Any]:
+    key = installed_apps.app_key(alias)
+    entry = APP_WHITELIST.get(key, {})
+    preset = entry.get("path", "") if entry.get("kind") == "app" and entry.get("proc") else ""
+    if key in {"proxy", LEGACY_PROXY_NAME}:
+        preset = ""
+    target, reason = installed_apps.resolve(alias, preset)
+    if not target:
+        return {"ok": False, "alias": alias, "reason": reason}
+    clients = _matching_clients(target)
+    if clients is None:
+        return {"ok": False, "alias": alias, "reason": "unverified"}
+    active = bool(clients)
+    if active or not start:
+        return {"ok": True, "alias": alias, "running": active, "already_running": active}
+    try:
+        _launch(target)
+    except OSError as exc:
+        return {"ok": False, "alias": alias, "reason": "elevation" if getattr(exc, "winerror", 0) == 740 else "start"}
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if _matching_clients(target):
+            return {"ok": True, "alias": alias, "running": True, "already_running": False}
+        time.sleep(0.2)
+    return {"ok": False, "alias": alias, "reason": "unverified"}
 
 
 def app_open(alias: str) -> dict[str, Any]:
@@ -384,8 +412,13 @@ def app_open(alias: str) -> dict[str, Any]:
     if entry["kind"] == "dir":
         os.startfile(str(target))
         return {"ok": True, "alias": key, "opened": str(target)}
+    _launch(target)
+    return {"ok": True, "alias": key, "launched": str(target)}
+
+
+def _launch(target: Path) -> None:
     jarvis_proc.popen(
-        [str(target)],
+        [str(target)], shell=False,
         env=local_program_environment(),
         cwd=str(target.parent) if target.exists() else str(ROOT_DIR),
         stdin=subprocess.DEVNULL,
@@ -394,7 +427,6 @@ def app_open(alias: str) -> dict[str, Any]:
         show_gui=True,
         close_fds=True,
     )
-    return {"ok": True, "alias": key, "launched": str(target)}
 
 
 def app_close(alias: str) -> dict[str, Any]:
@@ -618,8 +650,8 @@ def main() -> int:
     p_uu = sub.add_parser("uu", help="网易 UU 远程开关与状态")
     p_uu.add_argument("action", choices=("status", "on", "off"))
 
-    p_ao = sub.add_parser("app-open", help="打开白名单软件或常用目录")
-    p_ao.add_argument("alias")
+    for name in ("app-open", "app-status"):
+        sub.add_parser(name, help="按名称启动或查询已安装的桌面软件").add_argument("alias")
 
     p_ac = sub.add_parser("app-close", help="关闭白名单软件")
     p_ac.add_argument("alias")
@@ -664,8 +696,10 @@ def main() -> int:
         out = proxy_control(args.action, mode=args.mode)
     elif args.cmd == "uu":
         out = uu_control(args.action)
-    elif args.cmd == "app-open":
+    elif args.cmd == "app-open" and APP_WHITELIST.get(args.alias, {}).get("kind") == "dir":
         out = app_open(args.alias)
+    elif args.cmd in {"app-open", "app-status"}:
+        out = app_control(args.alias, start=args.cmd == "app-open")
     elif args.cmd == "app-close":
         out = app_close(args.alias)
     elif args.cmd == "open-url":

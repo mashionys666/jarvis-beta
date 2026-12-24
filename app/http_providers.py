@@ -23,7 +23,8 @@ from typing import Any, BinaryIO
 
 from core import proc as jarvis_proc
 from core.failover_budget import FailoverDenied, current_budget, metered_request
-from app.api_tool_loop import _extract_output_text_from_items, check_http_stop, plain_api_reply, run_api_tool_loop
+from app.api_tool_loop import _extract_output_text_from_items, plain_api_reply, run_api_tool_loop
+from app.turn_control import check_http_stop, instrument_opener, watch_response
 from app.config import ENV_FILE
 from app.cli_stream import PREVIEW
 
@@ -352,9 +353,9 @@ def _chat_stream(open_request, request, timeout, on_delta):
                 and re.search(rb"unsupported|not supported|unknown|invalid|not allowed|unrecognized", body, re.I)):
             raise urllib.error.HTTPError(exc.url, exc.code, exc.msg, exc.headers, BytesIO(body)) from exc
         check_http_stop()
-        with open_request(request, timeout=timeout) as plain:
+        with open_request(request, timeout=timeout) as plain, watch_response(plain):
             return json.loads(plain.read().decode("utf-8", errors="replace"))
-    with response:
+    with response, watch_response(response):
         try:
             return _parse_chat_stream(response, on_delta)
         except (OSError, ValueError) as exc:
@@ -627,6 +628,7 @@ def execute_protocol_call_sync(
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         for idx, opener in enumerate(openers):
             check_http_stop()
+            instrument_opener(opener)
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             attempt_timeout = min(timeout_sec, 12.0) if (not budget and idx == 0 and len(openers) > 1) else timeout_sec
             if budget:
@@ -640,7 +642,7 @@ def execute_protocol_call_sync(
                     if on_delta and active_protocol == "openai" and not payload.get("tools"):
                         data = _chat_stream(opener.open, req, attempt_timeout, on_delta)
                     else:
-                        with opener.open(req, timeout=attempt_timeout) as resp:
+                        with opener.open(req, timeout=attempt_timeout) as resp, watch_response(resp):
                             if active_protocol == "openai_responses":
                                 response_headers = getattr(resp, "headers", None) or {}
                                 content_type = str(response_headers.get("Content-Type") or "")

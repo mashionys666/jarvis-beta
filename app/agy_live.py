@@ -7,7 +7,7 @@ import json
 import os
 import time
 
-from app import desktop_actions, turn_feedback
+from app import desktop_actions, native_work, turn_feedback
 from app.model_sync import _EFFORT_SUFFIX_RE
 from app.attachment_prompt import _format_attachment_prompt
 from app.subscription_signals import protocol_rejection, reject_before_work
@@ -54,11 +54,8 @@ def _select(config, name, target):
 
 
 async def _permission(params, session):
-    """Only the local owner can approve the exact ACP request, once."""
-    turn = desktop_actions.CURRENT.get()
-    approve = getattr(turn, "approve_native", None)
-    if not (approve and turn.supervised and not turn.closed and session
-            and isinstance(params, dict) and params.get("sessionId") == session):
+    """A native one-time challenge belongs to the originating owner turn."""
+    if not (session and isinstance(params, dict) and params.get("sessionId") == session):
         return None
     tool = params.get("toolCall")
     options = params.get("options")
@@ -72,22 +69,7 @@ async def _permission(params, session):
     raw = tool.get("rawInput")
     if not isinstance(raw, dict) or not raw or tool.get("kind") not in ("execute", "read", "edit", "search"):
         return None
-    # Show the provider's arguments, never a model-authored summary in their place.
-    import unicodedata
-    preview = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False)
-    if len(preview) > 1150 or preview.count("\n") > 22 or any(
-            unicodedata.category(c) in ("Cf", "Cs") for c in preview):
-        return None
-    en = turn.lang == "en"
-    prefix = ("Allow just this operation? It can run outside the sandbox." if en
-              else "仅允许本次操作？它可能在沙箱外执行。请核对以下参数。")
-    try:
-        ok = await asyncio.to_thread(approve, f"{prefix}\n\n{tool['kind']}\n{preview}")
-    except Exception:
-        return None
-    if ok is True and not turn.closed and not getattr(getattr(turn, "stop", None), "stopped", False):
-        return choices[0]
-    return None
+    return choices[0] if await native_work.review(tool["kind"], raw) else None
 
 
 class Session:
@@ -99,6 +81,8 @@ class Session:
         self.denied = False
         self.routing_only = False
         self.timing = {}
+        self.mode = None
+        self.modes = set()
 
     async def write(self, **fields):
         wire = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=False) + "\n"
@@ -182,7 +166,32 @@ class Session:
             if not value and effort == "xhigh":
                 value = _select(config, "thought_level", "Extra")
             await choose("thought_level", value)
+        self._modes(config)
         return self.session
+
+    def _modes(self, config):
+        option = next((item for item in config if item.get("id") == "mode"), {})
+        self.mode = option.get("currentValue")
+        self.modes = {opt.get("value") for opt in option.get("options", [])}
+
+    async def _work_mode(self):
+        # A parked session can next serve a background job or read-only continuation.
+        # Select against this request, never against the identity at prewarm time.
+        if not self.modes:
+            return
+        target = "auto" if native_work.owner_turn() and "auto" in self.modes else "default"
+        if self.mode == target:
+            return
+        if target not in self.modes:
+            raise UpdateFailed
+        key = await self.request("session/set_config_option", sessionId=self.session, configId="mode", value=target)
+        while True:
+            msg = await self.read()
+            if msg.get("id") == key:
+                self._modes(msg.get("result", {}).get("configOptions", []))
+                if self.mode != target:
+                    raise UpdateFailed
+                return
 
     async def prompt(self, payload, idle):
         updates = CURRENT.get()
@@ -190,6 +199,7 @@ class Session:
             updates = None
         files = updates.prepared.staged if updates and self.images else ()
         message = await asyncio.to_thread(_content, payload, files) if files else _content(payload, ())
+        await asyncio.wait_for(self._work_mode(), min(8, idle))
         started = time.monotonic()
         unanswered = {await self.request("session/prompt", sessionId=self.session, prompt=message)}
         self.routing_only, self.denied = True, False
@@ -265,16 +275,29 @@ class Session:
             if not answer:
                 raise desktop_actions.NoAnswer
             self.routing_only &= not self.denied
+            if updates:
+                updates.routing_only = self.routing_only
             self.timing = {"calls": len(tools), "llm_s": time.monotonic() - started,
                            "ttft_s": first - started if first else None}
             if notify:
                 notify(turn_feedback.FINAL_FRAME)
             return answer
         except asyncio.CancelledError:
-            # Bound the notification even if a lost pipe has stopped draining.
-            from contextlib import suppress
-            with suppress(OSError, TimeoutError, RuntimeError):
-                await asyncio.wait_for(self.write(method="session/cancel", params={"sessionId": self.session}), 0.25)
+            from app.turn_control import interrupt
+
+            def confirmed(frame):
+                if ("method" in frame or "error" in frame or frame.get("id") not in unanswered
+                        or frame.get("result", {}).get("stopReason") != "cancelled"):
+                    return False
+                unanswered.remove(frame["id"])
+                return not unanswered
+
+            async def read_result():
+                return json.loads(await self.proc.stdout.readline())
+
+            await interrupt(CURRENT.get(), read,
+                            lambda: self.write(method="session/cancel", params={"sessionId": self.session}),
+                            read_result, confirmed)
             raise
         finally:
             tasks = [task for task in (read, wake, adding) if task]

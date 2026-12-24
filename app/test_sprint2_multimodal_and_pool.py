@@ -603,7 +603,7 @@ class WarmAgyPoolTests(unittest.IsolatedAsyncioTestCase):
         args = self.proc.call_args.args
         self.assertEqual(args[:11], (
             "agy.exe", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--dangerously-skip-permissions", "--disable-slash-commands", "--print-timeout", "0",
+            "--sandbox", "--disable-slash-commands", "--print-timeout", "0",
             "--model", "fixture-model",
         ))
         self.assertEqual(process.stdin.drain.await_count, 2)

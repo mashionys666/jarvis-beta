@@ -12,7 +12,7 @@ from core.file_store import file_lock, read_json, write_json
 from core.paths import get_data_dir, require_plain_path
 
 MAX_ACTIVE_PLANS = 32
-SCHEDULE_PATTERN = r"(daily|workday|mon|tue|wed|thu|fri|sat|sun)@([01][0-9]|2[0-3]):([0-5][0-9])"
+SCHEDULE_PATTERN = r"(daily|workday|mon|tue|wed|thu|fri|sat|sun|every[1-9][0-9]{0,2}d)@([01][0-9]|2[0-3]):([0-5][0-9])"
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MODES = ("agent_prompt", "static_remind", "fresh_digest")
 
@@ -72,7 +72,7 @@ def add_plan(
     elif source:
         raise ValueError("只有查新计划能指定来源。")
     if re.fullmatch(SCHEDULE_PATTERN, schedule) is None:
-        raise ValueError("计划时间应为 daily@HH:MM、workday@HH:MM 或 mon@HH:MM 至 sun@HH:MM。")
+        raise ValueError("计划时间应为 daily@HH:MM、workday@HH:MM、mon@HH:MM 至 sun@HH:MM 或 every14d@HH:MM 等间隔。")
     starts = date.fromisoformat(start_date) if start_date is not None else date.today()
     plan = {
         "id": uuid4().hex[:12], "title": title, "schedule": schedule, "start_date": starts.isoformat(),
@@ -184,9 +184,12 @@ def remove_plan(query_or_id: str, *, data_dir: Path | None = None) -> dict:
 
 def is_due(plan: dict, now: datetime) -> bool:
     today = now.date().isoformat()
-    if not plan["enabled"] or today < plan["start_date"] or today <= plan["skip_until"] or today == plan["last_run_date"]:
+    if not plan["enabled"] or today < plan["start_date"] or today <= plan["skip_until"] or today <= plan["last_run_date"]:
         return False
     cadence, hm = plan["schedule"].split("@", 1)
+    if match := re.fullmatch(r"every([1-9][0-9]{0,2})d", cadence):
+        elapsed = (now.date() - date.fromisoformat(plan["start_date"])).days
+        return elapsed % int(match[1]) == 0 and now.strftime("%H:%M") >= hm
     weekday = now.weekday()
     return now.strftime("%H:%M") >= hm and (
         cadence == "daily" or (cadence == "workday" and weekday < 5) or cadence == WEEKDAYS[weekday]
