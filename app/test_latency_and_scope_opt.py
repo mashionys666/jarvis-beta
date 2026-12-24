@@ -40,8 +40,9 @@ def _make_junction(link: Path, target: Path) -> bool:
     if sys.platform == "win32":
         from core import proc as jarvis_proc
         res = jarvis_proc.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-            capture_output=True, text=True, check=False,
+            ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
+            # cmd uses the system code page even under Python UTF-8 mode.
+            capture_output=True, check=True,
         )
         return res.returncode == 0
     try:
@@ -658,7 +659,7 @@ class Round1RemediationTests(unittest.IsolatedAsyncioTestCase):
             target_dir = self.root / "target_dir"
             target_dir.mkdir()
             link_dir = ext / "linked_dir"
-            _make_junction(link_dir, target_dir)
+            self.assertTrue(_make_junction(link_dir, target_dir))
             reply_l, _ = await orch._execute_with_fallback(ch, "看目录", route, [], [], [link_dir], "")
             ask_mock.assert_not_awaited()
             self.assertIn("linked_dir", reply_l)
@@ -948,7 +949,7 @@ class Round1RemediationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(emitted, [], prompt)
                 self.assertEqual(progress_hints, ["正在查看附件…"], prompt)
 
-        # 3. Positive streaming proof on pure non-executing HTTP path (DomesticOpenAIRunner with tools=[]):
+        # 3. Positive streaming proof with only the read-only discovery manual:
         #    ordinary teaching prompts MUST stream progressive preview before [DONE]!
         dom_route = router.RouteDecision("domestic", "deepseek-chat", "medium", "DeepSeek", "test")
         teaching_prompts = (
@@ -991,7 +992,7 @@ class Round1RemediationTests(unittest.IsolatedAsyncioTestCase):
                     )
                 sent_body = json.loads(urlopen_mock.call_args.args[0].data)
                 self.assertTrue(sent_body.get("stream"), sent_body)
-                self.assertNotIn("tools", sent_body)
+                self.assertEqual([tool["function"]["name"] for tool in sent_body["tools"]], ["work_manual"])
                 self.assertTrue(emitted and "第一步先理解概念。" in emitted[0], emitted)
                 self.assertEqual(reply, "第一步先理解概念。第二步再动手练习。")
 

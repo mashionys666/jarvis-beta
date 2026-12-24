@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from contextlib import nullcontext
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
@@ -14,7 +15,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from app.desktop_actions import CURRENT, NoAnswer
-from app.turn_control import HTTP_STOP, TurnHandle as TurnHandle  # public compatibility
+from app.turn_control import HTTP_STOP, ORIGIN, TurnHandle as TurnHandle  # public compatibility
 from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
 from app import task_path
 from app.tool_budget import budget_tool_output, micro_compact_messages, model_receipt, strip_leaked_tool_markup
@@ -288,6 +289,9 @@ async def run_api_tool_loop(
     corrected = False
     executed = {}
     confirmed_write = False
+    # Only successful, local owner reads qualify for a reviewed continuation.
+    # External context, earlier writes and partial failures never grant authority.
+    local_reads_only = not tainted
     latest_confirmation = ""
     last_status_at = float("-inf")
     limit_field = next(
@@ -397,9 +401,15 @@ async def run_api_tool_loop(
         execute = (partial(desktop.invoke, execute_structured_tool, uuid4().hex)
                    if desktop is not None else execute_structured_tool)
         fresh = False
-        from app.owner_skills import predeclared_addition
+        from app.owner_skills import READS, local_addition, predeclared_addition, review_addition
         linked = not tainted and not executed and predeclared_addition(details)
         for ident, name, args in details:
+            if linked and ident == ids[-1] and not local_reads_only:
+                # A failed read may carry no untrusted data, but the promised
+                # prerequisite is still missing. Don't execute the linked add.
+                task_path.fault("blocked")
+                return ("Could not verify the requested information. Nothing was added." if lang == "en"
+                        else "未能完整核对所需资料，没有执行新增操作。")
             fingerprint = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
             if fingerprint in executed:
                 result = executed[fingerprint]
@@ -412,7 +422,18 @@ async def run_api_tool_loop(
                     result = {"ok": False, "status": "blocked", "message": "这项操作当前不可用，或缺少有效信息。"}
                 else:
                     from app.tools import is_read_action
-                    if not is_read_action(name, args.get("action", ""), args):
+                    action = args.get("action", "")
+                    reviewed = False
+                    if not is_read_action(name, action, args):
+                        if (ORIGIN.get() and local_reads_only and executed and not writes_started
+                                and len(details) == 1 and local_addition(name, args)):
+                            stop = HTTP_STOP.get()
+                            with stop.cli_wait() if stop else nullcontext():
+                                reviewed = await review_addition(name, args)
+                            if not reviewed:
+                                task_path.fault("blocked")
+                                return ("No approval received. Nothing was added." if lang == "en"
+                                        else "未取得本次确认，没有执行新增操作。")
                         writes_started = True
                     now = time.monotonic()
                     tracked = TURN_EVENT.get()
@@ -427,9 +448,8 @@ async def run_api_tool_loop(
                     try:
                         result = await asyncio.to_thread(
                             execute, name, args, user_text=user_text,
-                            # Only the exact addition already in this frame. Later rounds
-                            # still inherit the full untrusted-data barrier.
-                            tainted=tainted and not (linked and ident == ids[-1]), data_dir=data_dir,
+                            # Never clear taint on the next action or the next inference.
+                            tainted=tainted and not (reviewed or (linked and ident == ids[-1])), data_dir=data_dir,
                         )
                     except (OSError, RuntimeError, ValueError):
                         result = {"ok": False, "message": "这项操作遇到本地执行错误。"}
@@ -477,6 +497,8 @@ async def run_api_tool_loop(
                         confirmed_write = True
                     if result.get("tainted") or (name == "pc_control" and args.get("action") in {"clipboard-get", "clipboard_get"}):
                         tainted = True
+                local_reads_only &= bool(result.get("ok") and isinstance(args, dict)
+                                         and args.get("action") in READS.get(name, ()))
                 task_path.receipt(result)
                 executed[fingerprint] = result
             results.append((ident, result))

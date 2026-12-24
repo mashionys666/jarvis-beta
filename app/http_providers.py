@@ -331,7 +331,7 @@ def build_protocol_request(
 
 
 def _chat_stream(open_request, request, timeout, on_delta):
-    """Enable Chat SSE for one tool-free turn, preserving endpoints that only return JSON."""
+    """Enable Chat SSE for a preview-eligible turn, preserving JSON fallback."""
     payload = json.loads(request.data)
     if current_budget():
         payload["stream_options"] = {"include_usage": True}
@@ -366,6 +366,8 @@ def _chat_stream(open_request, request, timeout, on_delta):
 def _parse_chat_stream(response, on_delta):
     stream = response if callable(getattr(response, "readline", None)) else BytesIO(response.read())
     parts = []
+    calls = {}
+    finish_reason = None
     usage = None
     incomplete = False
     for raw in iter(stream.readline, b""):
@@ -398,9 +400,39 @@ def _parse_chat_stream(response, on_delta):
             raise RuntimeError("Incomplete Chat stream")
         delta = choice.get("delta") or {}
         if (choice.get("index", 0) != 0 or delta.get("role", "assistant") != "assistant"
-                or delta.get("tool_calls") or delta.get("function_call")
-                or choice.get("finish_reason") not in (None, "stop")):
+                or delta.get("function_call")
+                or choice.get("finish_reason") not in (None, "stop", "tool_calls")):
             raise RuntimeError("Unexpected non-text Chat stream")
+        if "tool_calls" in delta and delta["tool_calls"] is not None:
+            on_delta(None)
+            fragments = delta["tool_calls"]
+            if not isinstance(fragments, list) or not fragments:
+                raise RuntimeError("Invalid Chat tool stream")
+            for fragment in fragments:
+                if not isinstance(fragment, dict):
+                    raise RuntimeError("Invalid Chat tool stream")
+                index = fragment.get("index")
+                if type(index) is not int or not 0 <= index < 32:
+                    raise RuntimeError("Invalid Chat tool stream")
+                call = calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if fragment.get("type") not in (None, "function"):
+                    raise RuntimeError("Invalid Chat tool stream")
+                ident = fragment.get("id")
+                if ident is not None:
+                    if not isinstance(ident, str) or (call["id"] and call["id"] != ident):
+                        raise RuntimeError("Invalid Chat tool stream")
+                    call["id"] = ident
+                function = fragment.get("function") or {}
+                if not isinstance(function, dict):
+                    raise RuntimeError("Invalid Chat tool stream")
+                for key in ("name", "arguments"):
+                    value = function.get(key)
+                    if value is not None:
+                        if not isinstance(value, str) or len(call["function"][key]) + len(value) > 65536:
+                            raise RuntimeError("Invalid Chat tool stream")
+                        call["function"][key] += value
+        if choice.get("finish_reason"):
+            finish_reason = choice["finish_reason"]
         part = delta.get("content")
         if isinstance(part, str) and part:
             parts.append(part)
@@ -410,6 +442,14 @@ def _parse_chat_stream(response, on_delta):
             raise RuntimeError("Incomplete Chat stream")
         incomplete = True
     reply = {"choices": [{"message": {"role": "assistant", "content": "".join(parts)}}]}
+    if calls and not incomplete:
+        if (finish_reason != "tool_calls" or sorted(calls) != list(range(len(calls)))
+                or any(not c["id"] or not c["function"]["name"] or not c["function"]["arguments"] for c in calls.values())):
+            raise RuntimeError("Incomplete Chat tool stream")
+        reply["choices"][0]["message"]["tool_calls"] = [calls[i] for i in sorted(calls)]
+        reply["choices"][0]["finish_reason"] = "tool_calls"
+    elif finish_reason == "tool_calls" and not incomplete:
+        raise RuntimeError("Incomplete Chat tool stream")
     if incomplete:
         reply["choices"][0]["finish_reason"] = "incomplete"
     if usage:
@@ -476,6 +516,8 @@ def _parse_responses_sse_or_json(
                         or item.get("role", "assistant") != "assistant"
                         or item.get("phase") == "commentary"):
                     on_delta(None)
+            elif kind.startswith("response.function_call") and on_delta:
+                on_delta(None)
             elif kind in {"response.failed", "error"}:
                 response = event.get("response")
                 error = response.get("error") if isinstance(response, Mapping) else event.get("error")
@@ -486,6 +528,9 @@ def _parse_responses_sse_or_json(
                 response = event.get("response")
                 if isinstance(response, Mapping):
                     data = dict(response)
+                    if on_delta and any(isinstance(item, Mapping) and item.get("type") not in ("message", "reasoning")
+                                        for item in (data.get("output") or [])):
+                        on_delta(None)
                 break
     if on_delta and not complete:
         raise RuntimeError("Incomplete Responses stream")
@@ -639,7 +684,7 @@ def execute_protocol_call_sync(
                 charge = nullcontext()
             try:
                 with charge as settle:
-                    if on_delta and active_protocol == "openai" and not payload.get("tools"):
+                    if on_delta and active_protocol == "openai":
                         data = _chat_stream(opener.open, req, attempt_timeout, on_delta)
                     else:
                         with opener.open(req, timeout=attempt_timeout) as resp, watch_response(resp):
@@ -647,7 +692,7 @@ def execute_protocol_call_sync(
                                 response_headers = getattr(resp, "headers", None) or {}
                                 content_type = str(response_headers.get("Content-Type") or "")
                                 data = _parse_responses_sse_or_json(
-                                    resp, content_type=content_type, on_delta=None if payload.get("tools") else on_delta,
+                                    resp, content_type=content_type, on_delta=on_delta,
                                 )
                             else:
                                 data = json.loads(resp.read().decode("utf-8", errors="replace"))

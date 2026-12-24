@@ -260,9 +260,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             on_progress=lambda hint: self._post_ui(self._on_progress, hint),
         )
         from app.owner_wechat import confirm_on_desktop
-        self.orchestrator.approve_native = lambda preview: confirm_on_desktop(
-            self, preview, title="Gemini · Allow once" if self._ui_lang == "en" else "Gemini · 单次操作授权")
-        self.orchestrator.approve_action = lambda preview: confirm_on_desktop(
+        self.orchestrator.approve_native = self.orchestrator.approve_action = lambda preview: confirm_on_desktop(
             self, preview, title="Allow once" if self._ui_lang == "en" else "单次操作授权")
         self.orchestrator.approve_owner_push = lambda preview: confirm_on_desktop(self, preview)
         self.orchestrator.approve_model_selection = lambda title, preview: confirm_on_desktop(

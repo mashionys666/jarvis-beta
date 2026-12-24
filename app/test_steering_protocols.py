@@ -132,7 +132,7 @@ class Transport(IsolatedAsyncioTestCase):
         client = agy_live.Session(self.proc)
         await client.setup(str(self.root), "Fixture (Medium)", None)
         self.options.append(dict(id="mode", currentValue="default",
-                                 options=[dict(value="default"), dict(value="auto")]))
+                                 options=[dict(value="default"), dict(value="auto"), dict(value="plan")]))
         client._modes(self.options)
         await client._work_mode()
         self.assertEqual(client.mode, "auto")
@@ -141,12 +141,49 @@ class Transport(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.writes), before)
         self.updates.inspecting = True
         await client._work_mode()
-        self.assertEqual(client.mode, "default")
+        self.assertEqual(client.mode, "plan")
         self.updates.inspecting = False
         self.updates.owner_chat = "other"
         await client._work_mode()
         self.assertEqual(client.mode, "default")
         self.assertNotIn("session/prompt", [x["method"] for x in self.writes])
+
+    async def test_legacy_session_cannot_receive_evidence_in_write_mode(self):
+        self.verified_owner()
+        self.updates.inspecting = True
+        client = agy_live.Session(self.proc)
+        client.mode, client.modes = "auto", {"auto", "default"}
+        with self.assertRaises(UpdateFailed):
+            await client._work_mode()
+        self.assertFalse(self.writes)
+
+    async def test_acp_late_mode_notices_do_not_look_like_actions(self):
+        self.verified_owner()
+        client = agy_live.Session(self.proc)
+        client.session = "shared"
+        client.mode, client.modes = "auto", {"auto", "plan"}
+
+        def respond(msg):
+            for event in events:
+                self.emit(method="session/update", params=dict(sessionId="shared", update=event))
+            self.acp_event('{"jarvis_read":[]}')
+            self.emit(id=msg["id"], result={"stopReason": "end_turn"})
+        self.respond = respond
+        for mode in ("auto", "plan"):
+            client.mode = mode
+            self.updates.inspecting = mode == "plan"
+            events = [dict(sessionUpdate="current_mode_update", currentModeId=mode),
+                      dict(sessionUpdate="config_option_update", configOptions=[dict(id="mode", currentValue=mode)])]
+            await client.prompt("fixture", 2)
+            self.assertTrue(self.updates.routing_only)
+            for other in (dict(sessionUpdate="tool_call", toolCallId="t"), dict(sessionUpdate="future_action")):
+                events.insert(0, other)
+                await client.prompt("fixture", 2)
+                self.assertFalse(self.updates.routing_only)
+                events.pop(0)
+        events = [dict(sessionUpdate="current_mode_update", currentModeId="auto")]
+        with self.assertRaises(UpdateFailed):
+            await client.prompt("fixture", 2)
 
     async def test_codex_one_command_decision_cannot_cross_turns(self):
         self.verified_owner()

@@ -76,7 +76,7 @@ _PRIVATE_INPUT = re.compile(_PRIVATE_CORE, re.IGNORECASE)
 
 
 def preview_allowed(prompt: str) -> bool:
-    """Allow progressive prose preview only when the turn exposes zero API tools and contains no private/control markers."""
+    """Allow provisional prose only for low-risk prompts without private markers."""
     from core.tool_tree import TOOL_DOMAINS, prune_api_tools_for_turn
     from core.triage_guard import redact_secrets
 
@@ -164,7 +164,16 @@ class ReplyPreview:
     def http_options(self, request: dict, key: str) -> dict:
         # This method runs inside the serial tool loop. Never project a tool
         # request, its results, or the followup round after a correction.
-        if self._http_started or request.get("tools"):
+        tools = request.get("tools") or []
+        manual_only = (len(tools) == 1 and isinstance(tools[0], dict)
+                       and tools[0].get("type") == "function"
+                       and isinstance(tools[0].get("function"), dict)
+                       and tools[0]["function"].get("name") == "work_manual")
+        # Responses API uses a flattened function definition.
+        manual_only |= (len(tools) == 1 and isinstance(tools[0], dict)
+                        and tools[0].get("type") == "function"
+                        and tools[0].get("name") == "work_manual")
+        if self._http_started or (tools and not manual_only):
             self._http_started = True
             self.http_delta(None)
             return {}

@@ -5,6 +5,7 @@ import asyncio
 import json
 import secrets
 import unicodedata
+from threading import Lock
 
 from app import desktop_actions
 from app.turn_control import ORIGIN
@@ -13,10 +14,10 @@ from core.redaction import redact_secrets
 
 
 def owner_turn():
-    """Only a live, first-party run. Background jobs and tool-result continuations never qualify."""
+    """Eligibility to ASK. Material is data, never an implicit approval."""
     origin, inputs = ORIGIN.get(), CURRENT.get()
     if not (origin and inputs and inputs.accepting and not inputs.inspecting
-            and not inputs.received and not inputs.prepared.staged
+            and inputs.review_revision is not None
             and not getattr(inputs.handle, "stopped", False)):
         return None
     if ((inputs.channel.name == "desktop" and origin.key == "desktop")
@@ -26,25 +27,41 @@ def owner_turn():
     return None
 
 
+def automatic_turn():
+    """Keep native auto mode separate from the ability to request permission."""
+    inputs = owner_turn()
+    return bool(inputs and not inputs.prepared.staged and not inputs.received)
+
+
 class MobileReview:
     """One future on the running task. No queue, stored command or replay after stop."""
     def __init__(self, send):
         self.send = send
         self.pending = None
+        self._lock = Lock()
 
     @property
     def waiting(self):
-        return self.pending is not None
+        with self._lock:
+            return self.pending is not None
 
     async def ask(self, text):
-        if (self.waiting or len(text.encode("utf8")) > 1400 or redact_secrets(text) != text
+        if (len(text.encode("utf8")) > 1400 or redact_secrets(text) != text
                 or redact_secrets(text.replace('"', "")) != text.replace('"', "")):
             return False
         loop = asyncio.get_running_loop()
         token = secrets.token_hex(6).upper()
         answer = loop.create_future()
-        self.pending = (token, loop, answer)
+        pending = (token, loop, answer)
+        with self._lock:
+            if self.pending is not None:
+                return False
+            self.pending = pending
         try:
+            # Close the gap between validation by the caller and registration.
+            inputs = CURRENT.get()
+            if inputs and inputs.review is self and inputs.review_revision is None:
+                return False
             message = f"{text}\n两分钟内回复「授权 {token}」仅允许这一次，或回复「停止」。"
             async with asyncio.timeout(120):
                 if not await asyncio.to_thread(self.send, message):
@@ -53,19 +70,29 @@ class MobileReview:
         except (TimeoutError, OSError):
             return False
         finally:
-            self.pending = None
+            with self._lock:
+                if self.pending is pending:
+                    self.pending = None
             answer.cancel()
 
     def answer(self, token):
-        # Called on the HTTP worker. The original task owns consuming this one-shot answer.
-        pending = self.pending
-        if not pending or not secrets.compare_digest(token, pending[0]):
-            return False
+        return self._resolve(True, token)
+
+    def revoke(self):
+        return self._resolve(False, "")
+
+    def _resolve(self, approved, token):
+        # Claim on the HTTP thread, before scheduling the owning event loop.
+        with self._lock:
+            pending = self.pending
+            if not pending or (approved and not secrets.compare_digest(token, pending[0])):
+                return False
+            self.pending = None
         _, loop, answer = pending
 
         def settle():
-            if pending is self.pending and not answer.done():
-                answer.set_result(True)
+            if not answer.done():
+                answer.set_result(approved)
         try:
             loop.call_soon_threadsafe(settle)
             return True
@@ -79,7 +106,9 @@ async def review(kind, raw):
     inputs = CURRENT.get()
     if not isinstance(raw, dict) or not raw or getattr(inputs, "inspecting", False):
         return False
-    if inputs and (inputs.received or not inputs.accepting):
+    revision = inputs.review_revision if inputs else None
+    if inputs and (revision is None or not inputs.accepting or
+                   (ORIGIN.get() and owner_turn() is not inputs)):
         return False
     try:
         preview = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False)
@@ -94,12 +123,12 @@ async def review(kind, raw):
             phone = getattr(inputs, "review", None)
             if owner_turn() is not inputs or not phone:
                 return False
-            return await phone.ask(text) and owner_turn() is inputs
+            return await phone.ask(text) and owner_turn() is inputs and revision == inputs.review_revision
         approve = getattr(turn, "approve_native", None)
         if not (approve and turn.supervised and not turn.closed):
             return False
         ok = await asyncio.to_thread(approve, text)
         return (ok is True and not turn.closed and not getattr(getattr(turn, "stop", None), "stopped", False)
-                and not (inputs and (inputs.received or not inputs.accepting)))
+                and not (inputs and (revision != inputs.review_revision or not inputs.accepting)))
     except Exception:
         return False
