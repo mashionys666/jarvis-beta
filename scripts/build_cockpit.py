@@ -26,6 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.brain_config import resolve_effective_slots_summary  # noqa: E402
 from app.config import ENV_FILE, load_dotenv  # noqa: E402
+from app.hud_orbits import cockpit_orbits  # noqa: E402
 from app.tools import ATOMIC_TOOLS  # noqa: E402
 from core.agy_quota import build_agy_quota_overview, get_cached_agy_quota  # noqa: E402
 from core.arch_graph import (  # noqa: E402
@@ -721,6 +722,9 @@ def build_cockpit_html(
     payload_json = json.dumps(_sanitize_payload(cockpit_payload), ensure_ascii=False).replace("<", "\\u003c")
 
     stage_js = _read_asset("cockpit_stage.js").replace("/*__COCKPIT_PAYLOAD__*/{}", payload_json, 1)
+    orbit_js = _read_asset("cockpit_orbits.js").replace(
+        "/*__ORB_DESIGN__*/null", json.dumps(cockpit_orbits(), separators=(",", ":")), 1,
+    )
 
     page = f"""<!DOCTYPE html>
 <html lang="{eff_lang}" data-theme="{theme}">
@@ -852,7 +856,7 @@ def build_cockpit_html(
   </dialog>
 
 <script>
-{stage_js}{_read_asset('cockpit_config.js')}{_read_asset('cockpit_ledger.js')}{_read_asset('cockpit_identity.js')}
+{orbit_js}{stage_js}{_read_asset('cockpit_config.js')}{_read_asset('cockpit_ledger.js')}{_read_asset('cockpit_identity.js')}
 {_read_asset('cockpit_architecture.js')}{_read_asset('cockpit_blueprint.js')}{_read_asset('cockpit_neural.js')}{_read_asset('cockpit_deployment.js')}{_read_asset('cockpit_paths.js')}
 {(ROOT_DIR / 'scripts/cockpit_tour.js').read_text(encoding='utf-8')}
 {_read_asset('cockpit_radar.js')}

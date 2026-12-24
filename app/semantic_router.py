@@ -66,7 +66,7 @@ effort: low/medium/high/xhigh when requested. reset_topic: start fresh.
 route slots (ONLY on a brand-new topic or clear jump to heavy deliverables): fast for chat, Q&A, quick game/web lookups, reminders and ledger; research for structured summaries, emails and translations; research_deep for multi-file research plus slides/reports; workload for actual coding, scripts or debugging; apex for adversarial review, rebuttal or explicit flagship."""
 
 
-def _mode_cue(header: str) -> tuple[str | None, bool, str | None]:
+def _mode_cue(header: str, *, require_selection=False) -> tuple[str | None, bool, str | None]:
     if not header or _NEGATED_SWITCH_RE.search(header) or router.is_routing_meta_question(header):
         return None, False, None
     parts = router.switch_clauses(header)
@@ -76,6 +76,8 @@ def _mode_cue(header: str) -> tuple[str | None, bool, str | None]:
     try:
         target, effort, _ = parse_channel_switch(lead)
     except UnavailableSelection:
+        if require_selection:
+            raise
         return None, False, None
     if not target:
         target, effort = router.parse_standalone_switch(header)
@@ -157,7 +159,7 @@ def _heuristic(
         slot = "research_deep"
     if reset:
         return SemanticIntent("reset_topic", slot)
-    target, persistent, effort = _mode_cue(header)
+    target, persistent, effort = _mode_cue(header, require_selection=daily)
     if target == "auto":
         return SemanticIntent("restore_auto", "fast", effort=effort, persistent_lock=True)
     if target:

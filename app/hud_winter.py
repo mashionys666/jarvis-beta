@@ -144,15 +144,21 @@ def _field():
 _FLAKES = tuple(_field())
 
 
-def paint(frame, elapsed, strength=1.0):
+def paint(frame, elapsed, strength=1.0, *, cue=None):
     """Blend small premultiplied BGRA sprites, using the orb's existing clock."""
     size = len(frame)
     if size < 96 or strength <= 0:
         return
-    _over(frame, _hat(size), round(size*.05), 0, strength)
+    swing = cue.swing if cue else 0.
+    charge = cue.charge if cue else 0.
+    blend = cue.blend if cue else 0.
+    # The cap bobs on landing, then makes room for the constellation.
+    _over(frame, _hat(size), round(size*(.05 + .045*swing)), round(size*(.05*charge + .026*abs(swing))),
+          strength * (1 - .92*blend))
     for x0,y0,speed,radius,phase in _FLAKES:
         v = (y0+elapsed*speed) % 1
         x = .09 + .82*x0 + .04*math.sin(phase+elapsed*.84) + .018*math.sin(elapsed*.46)
+        x = min(.96, max(.04, x - .08*swing*(1-v)))
         y = .04+.92*v
         distance = math.hypot(x-.5, y-.5)
         # Fade on entry/exit and keep the bright neural core legible.

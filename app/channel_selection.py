@@ -5,6 +5,7 @@ import re
 
 from app import model_sync, router
 from app.brain_config import resolve_brain_config_path
+from app.model_sync import MODEL_NAMESPACES as _NAMESPACES, reference_key
 from core.addressing import strip_address_prefix
 
 
@@ -24,10 +25,17 @@ def channel_mode(channel, desktop_mode):
 class UnavailableSelection(ValueError):
     """A named switch must not silently select a different model."""
 
+    def __init__(self, choices=()):
+        self.choices = tuple(sorted(choices))
+        super().__init__("No unique catalog selection")
 
-# Namespaces are properties of a provider, independent of a model generation.
-# A model identifier is always taken from the installed CLI inventory.
-_NAMESPACES = {"gemini": "google", "claude": "anthropic", "gpt": "openai"}
+    def reply(self, localize):
+        if self.choices:
+            options = " / ".join(self.choices[:4]) + (" …" if len(self.choices) > 4 else "")
+            return localize(f"匹配到多个型号，暂未切换。要用哪个？\n{options}",
+                            f"Which model did you mean? No change yet.\n{options}")
+        return localize("模型目录中无法唯一确定这个型号和档位，已保留原设置。请在后台查看可选型号。",
+                        "No unique matching model and effort. Current selection unchanged.")
 
 
 def _label(value):
@@ -43,14 +51,14 @@ def _choices():
             if not re.fullmatch(r"[\w .()/-]+", name):
                 continue
             if provider == "codex":
-                if not name.lower().startswith("gpt-"):
+                if not re.fullmatch(r"[a-zA-Z0-9][\w.-]*", name, re.ASCII):
                     continue
-                yield "gpt", name, _label(name.replace("-", " ")), None
+                yield "gpt", name, reference_key(name), None
                 continue
             suffix = model_sync._EFFORT_SUFFIX_RE.search(name)
             if not suffix:
                 continue
-            base = _label(name[:suffix.start()])
+            base = reference_key(name[:suffix.start()])
             family = base.partition(" ")[0]
             effort = (suffix[1] or suffix[2]).lower()
             if family in ("gemini", "claude") and effort in {"low", "medium", "high", "xhigh"}:
@@ -58,20 +66,34 @@ def _choices():
                 yield mode, name, base, effort
 
 
-def _references(base):
-    family = base.partition(" ")[0]
+def _references(base, mode):
+    family, _, tail = base.partition(" ")
+    if mode == "gpt" and family != mode:
+        # A CLI can also advertise a model outside the GPT naming convention.
+        # Accept the actual ID, without inventing a GPT version for it.
+        yield base, True
+        yield f"{_NAMESPACES[mode]} {base}", True
+        return
     plain = " ".join(model_sync._RELEASE_NUMBER.sub("", base).split())
-    aliases = {base, plain, base.partition(" ")[2], plain.partition(" ")[2]}
+    aliases = {base, plain, tail, plain.partition(" ")[2]}
+    version = model_sync._RELEASE_NUMBER.match(tail)
+    if version:
+        aliases.add(f"{family} {version[0]}")
     vendor = _NAMESPACES[family]
     for alias in aliases - {"", family}:
-        yield alias
-        yield f"{vendor} {alias}"
+        yield alias, alias == base
+        yield f"{vendor} {alias}", alias == base
 
 
 def _select(matches, effort):
     """Resolve a single catalog item. Never resolve a missing effort to a different tier."""
     if not matches:
         raise UnavailableSelection()
+    # An effort can select a tier, but the configured default must never
+    # silently break a tie between distinct models sharing a version or alias.
+    possible = {name for name, (_, level) in matches.items() if not effort or level in (None, effort)}
+    if len({model_sync._EFFORT_SUFFIX_RE.sub("", name).strip() for name in possible}) > 1:
+        raise UnavailableSelection(possible)
     if not effort:
         daily = router.resolve_configured_slot_route("fast")
         if daily and daily.model in matches:
@@ -96,22 +118,25 @@ def resolve_reference(value):
             if tail.startswith(("的", "'s ")):
                 text = prefix + " " + tail.lstrip("的").removeprefix("'s ").strip()
             break
-    matches = {}
-    effort = None
+    text = reference_key(text)
+    hits = []
     for mode, name, base, level in _choices():
-        ref = " ".join(text.replace("-", " ").split()) if mode == "gpt" else text
-        for alias in _references(base):
-            if not ref.startswith(alias):
+        for alias, full in _references(base, mode):
+            if not text.startswith(alias):
                 continue
-            rest = ref[len(alias):].strip()
+            rest = text[len(alias):].strip()
+            effort = None
             if rest:
                 spec = router._SLASH_EFFORT_SWITCH_RE.fullmatch("/" + mode + " " + rest)
                 if not spec:
                     continue
                 effort = router._normalize_effort_word(spec[2])
-            matches[name] = mode, level
-            break
-    return _select(matches, effort) if matches else None
+            hits.append(((not rest, full, len(alias)), name, mode, level, effort))
+    if not hits:
+        return None
+    best = max(hit[0] for hit in hits)
+    matches = {name: (mode, level) for rank, name, mode, level, _ in hits if rank == best}
+    return _select(matches, next(hit[-1] for hit in hits if hit[0] == best))
 
 
 def parse_channel_switch(text):
@@ -125,14 +150,16 @@ def parse_channel_switch(text):
         return None, None, None
     if not clean or "\n" in clean or router.is_routing_meta_question(clean):
         return ordinary
-    command = router._CUSTOM_STANDALONE_SWITCH_RE.fullmatch(clean) or router._EN_CUSTOM_SWITCH_RE.fullmatch(clean)
+    reference = router.switch_reference(clean)
     legacy = router._STANDALONE_SWITCH_RE.fullmatch(clean) or router._EN_STANDALONE_SWITCH_RE.fullmatch(clean)
-    if not (command or legacy):
-        return ordinary
-    if command:
-        reference = command[1]
+    if not reference and legacy:
+        reference = legacy[1] + (" " + effort if effort else "")
+    if reference:
         if found := resolve_reference(reference):
             return found
+        # An explicit family + version is a constraint, never a family-only request.
+        if model_sync.versioned_family(reference) and not router.has_attached_switch_task(clean):
+            raise UnavailableSelection()
     if legacy and mode == "gemini":
         token = _label(legacy[1])
         if not re.fullmatch(r"gemini(?: \d+(?:\.\d+)*)?|双子座", token):

@@ -39,7 +39,9 @@ class WinterTests(TestCase):
             self.assertTrue(np.array_equal(frame[solid],badge[solid]))
 
     def test_only_pinned_and_in_season(self):
+        from app.hud_orb_play import OrbPlay
         mode = mock.Mock(size="m", _dpi=96, _display_unread=0, dnd=False)
+        mode._play = OrbPlay()
         mode._motion = OrbMotion(0,0,.34,0)
         mode._hover.opacity = 0
         mode.hud._orb_tightness = 1

@@ -65,7 +65,55 @@ def p95(times):
     return round(sorted(times)[math.ceil(0.95 * len(times)) - 1] * 1000, 1)
 
 
-def measure(hud, cycles, idle_seconds):
+def sample_interaction(hud, seconds):
+    """Drive the normal HWND compositor without moving the system pointer."""
+    from app import hud_win32_guard as guard
+
+    mode = hud._orb_mode
+    surface = mode._surface
+    x, y, size = surface._frame
+    center = (x + size // 2, y + size // 2)
+    present = surface.overlay.render_and_blit
+    results = {}
+    stamps = []
+
+    def record(*args, **kwargs):
+        present(*args, **kwargs)
+        stamps.append(time.perf_counter())
+
+    def move():
+        return center[0] + round(size * .17 * math.sin(time.perf_counter() * 4)), center[1]
+
+    outside = (x - 1, y - 1)
+    samples = (("touch", move, False), ("parked", lambda: center, False),
+               ("working", lambda: outside, True), ("recovered", lambda: outside, False))
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(mode.low_power, "enabled", True))
+        stack.enter_context(patch.object(mode.low_power, "poll", lambda: None))
+        stack.enter_context(patch.object(guard, "fullscreen_busy", lambda: False))
+        stack.enter_context(patch.object(guard, "window_at", lambda pos: surface.hwnd))
+        stack.enter_context(patch.object(surface.overlay, "render_and_blit", record))
+        for name, point, working in samples:
+            with patch.object(guard, "cursor_position", point), patch.object(guard, "other_app_in_use", lambda: working):
+                # Let any contact easing or power polling finish before measuring.
+                hud.root.after(950, hud.root.quit)
+                hud.root.mainloop()
+                stamps.clear()
+                wall, cpu = time.perf_counter(), time.process_time()
+                hud.root.after(round(seconds * 1000), hud.root.quit)
+                hud.root.mainloop()
+                duration = time.perf_counter() - wall
+                if len(stamps) < 2:
+                    raise RuntimeError(f"Orb did not paint in {name}")
+                results[name] = {
+                    "fps": round((len(stamps)-1) / (stamps[-1]-stamps[0]), 2),
+                    "p95_frame_ms": p95([b - a for a, b in zip(stamps, stamps[1:])]),
+                    "cpu_one_core_pct": round(100 * (time.process_time()-cpu) / duration, 2),
+                }
+    return results
+
+
+def measure(hud, cycles, idle_seconds, interaction_seconds=0):
     mode = hud._orb_mode
     mode.low_power.enabled = False
     pump_until(hud.root, lambda: hud._visible and hud._orb_overlay is not None and hud._orb_overlay._shown)
@@ -115,7 +163,7 @@ def measure(hud, cycles, idle_seconds):
         else:
             hud.root.after(1000, sample)
 
-    with patch.object(overlay, "render_and_blit", counted_render):
+    with patch.object(overlay, "render_and_blit", counted_render), patch.object(mode._surface, "hovered", lambda pos: False):
         hud.root.after(0, sample)
         hud.root.mainloop()
     cpu = time.process_time() - cpu
@@ -124,6 +172,7 @@ def measure(hud, cycles, idle_seconds):
         raise RuntimeError("Floating orb became hidden during idle sampling")
 
     orb_size = overlay.size
+    interaction = sample_interaction(hud, interaction_seconds) if interaction_seconds else {}
     position = mode.position
     hud_hwnd = hud._get_hwnd()
     for pinned in (True, False):
@@ -147,6 +196,7 @@ def measure(hud, cycles, idle_seconds):
         "p95_transition_frame_ms": p95([b - a for a, b in zip(frame_times, frame_times[1:]) if a and b]),
         "idle_seconds": round(elapsed, 2),
         "idle_fps": round(frames / elapsed, 2),
+        "interaction": interaction,
         "rss_median_mib": round(statistics.median(memory), 2),
         "rss_peak_mib": round(max(memory), 2),
         "cpu_one_core_pct": round(100 * cpu / elapsed, 2),
@@ -158,7 +208,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cycles", type=int, default=20)
     parser.add_argument("--idle-seconds", type=float, default=30)
+    parser.add_argument("--interaction-seconds", type=float, default=0, help="Seconds per simulated input state")
     args = parser.parse_args()
+    if not math.isfinite(args.interaction_seconds) or args.interaction_seconds < 0 or 0 < args.interaction_seconds < 1:
+        parser.error("interaction-seconds must be zero or at least one second")
     if args.cycles < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
         parser.error("cycles and idle-seconds must be positive")
     if sys.platform != "win32":
@@ -186,7 +239,7 @@ def main():
         hud = jarvis_hud.JarvisHUD(jarvis_hud.HudSettings(snip_hotkey=None), start_hidden=True)
         try:
             hud.root.after(0, hud.show_window)
-            print(json.dumps(measure(hud, args.cycles, args.idle_seconds), indent=2))
+            print(json.dumps(measure(hud, args.cycles, args.idle_seconds, args.interaction_seconds), indent=2))
         finally:
             hud.quit_app()
     return 0

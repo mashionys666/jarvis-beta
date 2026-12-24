@@ -70,6 +70,43 @@ class CliCatalogTests(unittest.TestCase):
         self.sdk.write_text("invalid", encoding="utf-8")
         self.assertEqual(model_sync.get_model_tiers()["gpt_deep"], "gpt-6.10-astra")
 
+    def test_selection_tracks_live_catalog_across_renames(self):
+        from app.channel_selection import parse_channel_switch, UnavailableSelection
+
+        old, first, second = "gpt-6.3-astra", "gpt-6.4-orchid", "gpt-6.4-cobalt"
+        self.models(old)
+        with self.assertRaises(UnavailableSelection):
+            parse_channel_switch("切 GPT6.4")
+        self.models(old, first, {"slug": second, "visibility": "hide"})
+        for prompt in ("切 GPT6.4", "切换GPT6.4 Orchid", "切Orchid", "switch to GPT-Orchid"):
+            with self.subTest(prompt=prompt):
+                mode, effort, model = parse_channel_switch(prompt)
+                self.assertEqual((mode, effort, model), ("gpt", "medium", first))
+                route = router.decide_route("下一轮", mode=mode, explicit_effort=effort, selected_model=model)
+                self.assertEqual((route.model, route.tag), (first, "Orchid·M"))
+        self.models(first, second)
+        with self.assertRaises(UnavailableSelection) as rejected:
+            parse_channel_switch("切GPT6.4")
+        self.assertEqual(set(rejected.exception.choices), {first, second})
+        self.assertEqual(parse_channel_switch("切Cobalt")[2], second)
+        self.models(second, "gpt-6.5-cobalt")
+        with self.assertRaises(UnavailableSelection):
+            parse_channel_switch("切Cobalt")
+        self.assertEqual(parse_channel_switch("切 GPT6.4 Cobalt")[2], second)
+        self.assertEqual(model_sync.resolve_cli_model("codex", second, "pinned"), second)
+        self.catalog.write_text(json.dumps({"codex_models": [old, first, second]}), encoding="utf-8")
+        self.models({"slug": second, "disabled": True})
+        self.assertEqual(model_sync.cli_models("codex"), [])
+        with self.assertRaises(UnavailableSelection):
+            parse_channel_switch("切 GPT6.4")
+        self.models("gpt-7-solstice")
+        tiers = model_sync.get_model_tiers()
+        for slot in ("gpt_go", "gpt_deep"):
+            self.assertEqual(tiers[slot], "gpt-7-solstice")
+        self.assertEqual(router.decide_route("你好", mode="gpt", explicit_effort="low").tag, "Solstice·L")
+        self.models("nova-2.0")
+        self.assertEqual(parse_channel_switch("切 OpenAI 的 nova-2.0")[2], "nova-2.0")
+
     def test_refresh_is_nonblocking_single_flight_and_survives_partial_outage(self):
         self.catalog.write_text(json.dumps({"updated_at": 1, "models": ["Gemini 4 Neon (High)"],
                                             "codex_models": ["gpt-6.2-astra"]}))

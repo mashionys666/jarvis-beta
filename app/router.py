@@ -2,7 +2,7 @@
 
 1. 日常询问快答默认：Gemini 4 Hydrogen (Low) —— 极速响应，遇难题自主 [ESCALATE] 升档
 2. 调研 / 多模态 / 常规学术写作：Gemini 4 Carbon (Medium / High) 与 Gemini 4 Neon (High) 灵活接管（保护 Claude 额度）
-3. 业务逻辑编码 / 批量重度耗 Token 苦力：GPT 6.2（gpt-6.2-sol / gpt-6.2-astra）
+3. 业务逻辑编码 / 批量重度耗 Token 苦力：Codex 目录中的日常档或深度档
 4. 顶配王牌（严格限用）：Claude Opus 5.5 —— 仅老板显式点名，或极难终审博弈场景才动用
 5. 断网 / 关机热备：DeepSeek
 """
@@ -254,7 +254,7 @@ _STANDALONE_SWITCH_RE = re.compile(
     r"("
     r"claude\s*sonnet(?:\s*\d+(?:\.\d+)*)?|sonnet(?:\s*\d+(?:\.\d+)*)?|"
     r"claude(?:\s*opus)?(?:\s*\d+(?:\.\d+)*)?|opus(?:\s*\d+(?:\.\d+)*)?|克劳德|"
-    r"gpt(?:[-\s]*[56][\w.]*)?|codex|openai|chatgpt|sol|astra|"
+    r"gpt|codex|openai|chatgpt|"
     r"gemini(?:\s*\d+(?:\.\d+)*)?(?:\s*(?:neon|carbon|hydrogen))?|neon|carbon|hydrogen|双子座|氢|氖|碳|"
     r"deepseek|ds|深度求索|"
     r"orchestra|双脑(?:交响|会诊|推演|模式)?|交响(?:模式|推演)?|"
@@ -276,7 +276,7 @@ _STANDALONE_UNLOCK_AUTO_RE = re.compile(
 _MODEL_ADJACENT_EFFORT_RE = re.compile(
     r"(?:claude(?:\s*(?:opus|sonnet))?|opus|sonnet|克劳德|"
     r"gemini(?:\s*(?:neon|carbon|hydrogen))?|neon|carbon|hydrogen|双子座|氢|氖|碳|"
-    r"gpt(?:[-\s]*[56][\w.]*)?|codex|openai|chatgpt|sol|astra)"
+    r"gpt|codex|openai|chatgpt)"
     r"(?:[\s\-]*\d+(?:\.\d+)*)*"
     r"\s*[·\-(\[（]?\s*("
     + _EFFORT_TOKEN_BODY
@@ -307,7 +307,7 @@ _EN_TAIL = r"(?:[,\s]+please)?[\s.!]*$"
 _EN_MODEL_BODY = (
     r"claude\s*sonnet(?:\s*\d+(?:\.\d+)*)?|sonnet(?:\s*\d+(?:\.\d+)*)?|"
     r"claude(?:\s*opus)?(?:\s*\d+(?:\.\d+)*)?|opus(?:\s*\d+(?:\.\d+)*)?|"
-    r"gpt(?:[-\s]*[56][\w.]*)?|codex|openai|chatgpt|"
+    r"gpt|codex|openai|chatgpt|"
     r"gemini(?:\s*\d+(?:\.\d+)*)?(?:\s*(?:neon|carbon|hydrogen))?|neon|carbon|hydrogen|"
     r"deepseek|orchestra"
 )
@@ -342,7 +342,7 @@ _EN_CUSTOM_SWITCH_RE = re.compile(
     _EN_LEAD
     + r"(?:"
     + _EN_PERSISTENT_VERB_BODY
-    + r"|use)\s+(?:the\s+)?([A-Za-z0-9_.\- ]{2,28}?)(?:\s+(?:model|mode|channel|provider))?"
+    + r"|use)\s+(?:the\s+)?([A-Za-z0-9_.\- ]{2,128}?)(?:\s+(?:model|mode|channel|provider))?"
     + _EN_TAIL,
     re.IGNORECASE,
 )
@@ -395,7 +395,7 @@ def _normalize_switch_token(raw_tok: str) -> str:
         return "sonnet"
     if tok.startswith(("claude", "opus", "克劳德")):
         return "claude"
-    if tok.startswith(("gpt", "codex", "openai", "chatgpt", "sol", "astra")):
+    if tok.startswith(("gpt", "codex", "openai", "chatgpt")):
         return "gpt"
     if tok.startswith(("gemini", "neon", "carbon", "hydrogen", "双子座", "氢", "氖", "碳")):
         return "gemini"
@@ -409,7 +409,7 @@ def _normalize_switch_token(raw_tok: str) -> str:
 _CUSTOM_STANDALONE_SWITCH_RE = re.compile(
     r"^(?:请|麻烦|帮我|先)?(?:把(?:当前)?模型|把通道|把渠道|模型|渠道)?\s*"
     r"(?:切换(?:到|成|为|回)?|切(?:到|成|为|回)?|换(?:成|到|为|回|用)?|改(?:用|成|为|回)?|恢复(?:到|为|成)?|使?用|设为|调(?:成|回))\s*"
-    r"([^\n，,。！!？?~～]{2,28}?)"
+    r"([^\n，,。！!？?~～]{2,128}?)"
     r"\s*(?:模型|模式|通道|渠道|档)?[吧呀呢啦哈噢。！!~～？?]*$",
     re.IGNORECASE,
 )
@@ -470,12 +470,26 @@ def parse_standalone_switch(prompt: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def switch_reference(clean: str) -> str:
+    command = _CUSTOM_STANDALONE_SWITCH_RE.fullmatch(clean) or _EN_CUSTOM_SWITCH_RE.fullmatch(clean)
+    return command[1] if command else ""
+
+
 def parse_standalone_mode_switch(prompt: str) -> str | None:
     """识别纯模型切换短指令（如 `/claude`、`切Claude sonnet 高`、`切到 硅基`、`切回自动`）。
 
     若包含具体任务正文（如 `用 Claude 帮我润色这段话`），返回 None。
     """
-    return parse_standalone_switch(prompt)[0]
+    mode = parse_standalone_switch(prompt)[0]
+    if mode or not prompt:
+        return mode
+    # A relay only reserves a standalone setting. Resolution and mutation
+    # happen on the desktop against the signed-in user's current catalog.
+    clean = strip_address_prefix(_strip_system_wrapper(prompt))
+    reference = switch_reference(clean)
+    if reference and not clean.endswith(("?", "？")) and not has_attached_switch_task(clean):
+        return model_sync.versioned_family(reference)
+    return None
 
 
 def is_route_matching_mode(route: RouteDecision, requested_mode: str) -> bool:
@@ -515,7 +529,7 @@ _EXPLICIT_VERB_PREFIX = (
 )
 EXPLICIT_MODEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(_EXPLICIT_VERB_PREFIX + r"\s*(?:deepseek|ds(?![a-z0-9_])|深度求索)", re.IGNORECASE), "domestic"),
-    (re.compile(_EXPLICIT_VERB_PREFIX + r"\s*(?:gpt|codex|chatgpt|openai|sol(?![a-z0-9_])|astra(?![a-z0-9_]))", re.IGNORECASE), "gpt"),
+    (re.compile(_EXPLICIT_VERB_PREFIX + r"\s*(?:gpt|codex|chatgpt|openai)", re.IGNORECASE), "gpt"),
     (re.compile(_EXPLICIT_VERB_PREFIX + r"\s*(?:claude\s+)?sonnet(?![a-z0-9_])", re.IGNORECASE), "sonnet"),
     (re.compile(_EXPLICIT_VERB_PREFIX + r"\s*(?:claude|opus(?![a-z0-9_])|克劳德)", re.IGNORECASE), "claude"),
     (re.compile(_EXPLICIT_VERB_PREFIX + r"\s*(?:gemini|neon(?![a-z0-9_])|carbon(?![a-z0-9_])|hydrogen(?![a-z0-9_])|氢|氖|碳|双子座)", re.IGNORECASE), "gemini"),
@@ -523,7 +537,7 @@ EXPLICIT_MODEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 _PERSISTENT_MODEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*(?:deepseek|ds(?![a-z0-9_])|深度求索)", re.IGNORECASE), "domestic"),
-    (re.compile(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*(?:gpt|codex|chatgpt|openai|sol(?![a-z0-9_])|astra(?![a-z0-9_]))", re.IGNORECASE), "gpt"),
+    (re.compile(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*(?:gpt|codex|chatgpt|openai)", re.IGNORECASE), "gpt"),
     (re.compile(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*(?:claude\s+)?sonnet(?![a-z0-9_])", re.IGNORECASE), "sonnet"),
     (re.compile(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*(?:claude|opus(?![a-z0-9_])|克劳德)", re.IGNORECASE), "claude"),
     (re.compile(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*(?:gemini|neon(?![a-z0-9_])|carbon(?![a-z0-9_])|hydrogen(?![a-z0-9_])|氢|氖|碳|双子座)", re.IGNORECASE), "gemini"),
@@ -573,7 +587,7 @@ _RESEARCH_GEMINI_RE = re.compile(
 _UPGRADE_HINT_RE = re.compile(
     r"(?:(?:稍微|稍|再|更|往)?(?:高一点|高一档|高档|高阶|高级|高配|强一点|强一档|强力|好一点|好点的|聪明一点|聪明点|厉害一点|厉害点)|"
     r"满血|旗舰|加强版|升档|升级模型|换强|换好点|别用低配|别用极速|认真点|认真做|仔细点|细致|慎重|专业点|高质量|高标准|深度思考|好好想想|"
-    r"\b(?:neon|carbon|high|pro|ultra|max|xhigh|astra|opus|stronger|smarter|better\s*model)\b)",
+    r"\b(?:neon|carbon|high|pro|ultra|max|xhigh|opus|stronger|smarter|better\s*model)\b)",
     re.IGNORECASE,
 )
 # 高门槛交响并发推演探针：仅老板显式要求多视角/双脑会诊/交叉验证/多模型对比权衡/orchestra 时触发，绝不拖慢日常快答
@@ -653,19 +667,28 @@ def is_routing_meta_question(prompt: str) -> bool:
     )
 
 
+_ATTACHED_TASK = re.compile(
+    r"(?:写(?:个|一|代码|稿|封|份)|(?:帮我|给我)(?:写|做|分析|查|看|改|解释|算|整理)|"
+    r"修复|重构|排查|实现|润色|总结|翻译|对比|做(?:个|一|份|ppt)|"
+    r"\b(?:write|draft|summarize|translate|implement|debug|explain|compare|review|generate)\b)",
+    re.IGNORECASE,
+)
+
+
 def switch_clauses(text: str) -> list[str]:
-    return re.split(r"[,，:：;；。]|\b(?:and then|then)\b|然后|顺便", text, flags=re.IGNORECASE)
+    parts = re.split(r"[,，:：;；。]|\b(?:and then|then)\b|然后|顺便", text, flags=re.IGNORECASE)
+    # Use the same task boundary for selection and execution even without punctuation.
+    head = parts[0]
+    task = _ATTACHED_TASK.search(head)
+    if task and task.start() and switch_reference(head[:task.start()].strip()):
+        parts[:1] = [head[:task.start()].strip(), head[task.start():]]
+    return parts
 
 
 def has_attached_switch_task(prompt: str) -> bool:
     """Distinguish a settings-only utterance from an accompanying task or question."""
     text = _strip_system_wrapper(prompt)
-    if re.search(
-        r"(?:写(?:个|一|代码|稿|封|份)|(?:帮我|给我)(?:写|做|分析|查|看|改|解释|算|整理)|"
-        r"修复|重构|排查|实现|润色|总结|翻译|对比|做(?:个|一|份|ppt)|"
-        r"\b(?:write|draft|summarize|translate|implement|debug|explain|compare|review|generate)\b)",
-        text, re.IGNORECASE,
-    ):
+    if _ATTACHED_TASK.search(text):
         return True
     # Bare switches can include a vocative or politeness marker after a comma.
     pieces = switch_clauses(text)
@@ -811,10 +834,10 @@ def build_orchestra_route(
     *,
     tiers: dict[str, str] | None = None,
 ) -> RouteDecision:
-    """构建 Gemini 4 Neon (High) + GPT-6.2 Astra (high) 跨生态双脑并发推演路由与单路降级兜底链。"""
+    """构建 Gemini 与 Codex 跨生态双脑并发推演路由与单路降级兜底链。"""
     t = tiers if tiers is not None else get_model_tiers(force_refresh=False)
     neon_h = t["neon_high"]
-    g_deep = t.get("gpt_deep", "gpt-6.2-astra")
+    g_deep = t.get("gpt_deep", model_sync.DEFAULT_TIERS["gpt_deep"])
     neon_tag = _short_tag(neon_h, "H")
 
     branch_a = OrchestraBranch(
@@ -835,14 +858,14 @@ def build_orchestra_route(
         family="openai",
         model=g_deep,
         effort="high",
-        tag="Astra·H",
+        tag=get_provider_display_tag("codex", g_deep, "high"),
         role_lens=(
             "系统工程、落地可行性与量化成本视角"
             "（重点审视工程实现复杂度、故障恢复韧性、时延/算力/维护成本量化与最小可行路径）"
         ),
     )
     fb_neon_h = RouteDecision("agy", neon_h, "high", neon_tag, f"双脑降级单路兜底：{neon_h}")
-    fb_astra_h = RouteDecision("codex", g_deep, "high", "Astra·H", f"双脑降级单路兜底：{g_deep}(high)")
+    fb_deep_h = RouteDecision("codex", g_deep, "high", get_provider_display_tag("codex", g_deep, "high"), f"双脑降级单路兜底：{g_deep}(high)")
     eff_reason = reason or f"AUTO·双脑交响推演 ({neon_h} + {g_deep})"
     return RouteDecision(
         provider="orchestra",
@@ -850,7 +873,7 @@ def build_orchestra_route(
         effort="high",
         tag="Orchestra·双脑",
         reason=eff_reason,
-        fallbacks=_with_domestic((fb_neon_h, fb_astra_h)),
+        fallbacks=_with_domestic((fb_neon_h, fb_deep_h)),
         branches=(branch_a, branch_b),
     )
 
@@ -995,14 +1018,14 @@ def build_escalated_route(
 ) -> RouteDecision:
     """当 Hydrogen (Low) 自判难度较高输出 [ESCALATE:...] 时升档；若当前锁定了模型家族则优先同族升档。"""
     t = get_model_tiers(force_refresh=False)
-    g_go = t.get("gpt_go", "gpt-6.2-sol")
-    g_deep = t.get("gpt_deep", "gpt-6.2-astra")
+    g_go = t.get("gpt_go", model_sync.DEFAULT_TIERS["gpt_go"])
+    g_deep = t.get("gpt_deep", model_sync.DEFAULT_TIERS["gpt_deep"])
     neon_h = t["neon_high"]
     carbon_h = t["carbon_high"]
     opus_h = t["claude_high"]
     sonnet_h = t.get("sonnet_high") or "Claude Sonnet 5.5 (High)"
 
-    fb_gpt_h = RouteDecision("codex", g_go, "high", "Sol·H", f"兜底：{g_go}(high)")
+    fb_gpt_h = RouteDecision("codex", g_go, "high", get_provider_display_tag("codex", g_go, "high"), f"兜底：{g_go}(high)")
     fb_neon_h = RouteDecision("agy", neon_h, "high", _short_tag(neon_h, "H"), f"兜底：{neon_h}")
 
     key = target.strip().lower()
@@ -1019,7 +1042,7 @@ def build_escalated_route(
         return RouteDecision("agy", carbon_h, "high", _short_tag(carbon_h, "H"), f"Gemini同族升档·{carbon_h}", _with_domestic((fb_gpt_h,)))
     if fam == "gpt":
         eff = "xhigh" if key in ("apex", "deep", "research_deep", "orchestrate", "orchestra") else "high"
-        tag = "Astra·XH" if eff == "xhigh" else "Astra·H"
+        tag = get_provider_display_tag("codex", g_deep, eff)
         return RouteDecision("codex", g_deep, eff, tag, f"GPT同族升档·{g_deep}({eff})", _with_domestic((fb_neon_h,)))
     if fam == "sonnet":
         return RouteDecision("agy", sonnet_h, "high", _short_tag(sonnet_h, "H"), f"Sonnet同族升档·{sonnet_h}", _with_domestic((fb_neon_h, fb_gpt_h)))
@@ -1046,7 +1069,7 @@ def build_escalated_route(
         if mapped_slot == "apex":
             route = RouteDecision("agy", opus_h, "high", _short_tag(opus_h, "H"), f"自主升档·顶配王牌 {opus_h}", _with_domestic((fb_neon_h, fb_gpt_h)))
         elif mapped_slot == "workload":
-            route = RouteDecision("codex", g_deep, "high", "Astra·H", f"自主升档·重度工程 {g_deep}(high)", _with_domestic((fb_neon_h,)))
+            route = RouteDecision("codex", g_deep, "high", get_provider_display_tag("codex", g_deep, "high"), f"自主升档·重度工程 {g_deep}(high)", _with_domestic((fb_neon_h,)))
         elif mapped_slot == "research_deep":
             route = RouteDecision("agy", neon_h, "high", _short_tag(neon_h, "H"), f"自主升档·深度综合 {neon_h}", _with_domestic((fb_gpt_h,)))
         else:
@@ -1180,12 +1203,12 @@ def _decide_non_audio_route(
         return RouteDecision("domestic", dom_model, "medium", label, f"检测到未连海外代理：秒切 {label} 接管")
 
     t = get_model_tiers(force_refresh=False)
-    g_go = t.get("gpt_go", "gpt-6.2-sol")
-    g_deep = t.get("gpt_deep", "gpt-6.2-astra")
+    g_go = t.get("gpt_go", model_sync.DEFAULT_TIERS["gpt_go"])
+    g_deep = t.get("gpt_deep", model_sync.DEFAULT_TIERS["gpt_deep"])
 
-    fb_sol_m = RouteDecision("codex", g_go, "medium", "Sol·M", f"兜底：{g_go}(medium)")
-    fb_sol_h = RouteDecision("codex", g_go, "high", "Sol·H", f"兜底：{g_go}(high)")
-    fb_astra_h = RouteDecision("codex", g_deep, "high", "Astra·H", f"兜底：{g_deep}(high)")
+    fb_go_m = RouteDecision("codex", g_go, "medium", get_provider_display_tag("codex", g_go, "medium"), f"兜底：{g_go}(medium)")
+    fb_go_h = RouteDecision("codex", g_go, "high", get_provider_display_tag("codex", g_go, "high"), f"兜底：{g_go}(high)")
+    fb_deep_h = RouteDecision("codex", g_deep, "high", get_provider_display_tag("codex", g_deep, "high"), f"兜底：{g_deep}(high)")
     fb_carbon_m = RouteDecision("agy", t["carbon_med"], "medium", _short_tag(t["carbon_med"], "M"), f"兜底：{t['carbon_med']}")
     fb_neon_h = RouteDecision("agy", t["neon_high"], "high", _short_tag(t["neon_high"], "H"), f"兜底：{t['neon_high']}")
 
@@ -1226,7 +1249,7 @@ def _decide_non_audio_route(
         provider = "codex" if mode == "gpt" else "agy"
         pinned = _target_to_route_node(dict(provider_id=provider, model=selected_model,
                                            effort=req_effort, model_policy="pinned"), "会话指定")
-        backup = (fb_neon_h if is_deep else fb_carbon_m) if mode == "gpt" else (fb_sol_h if is_deep else fb_sol_m)
+        backup = (fb_neon_h if is_deep else fb_carbon_m) if mode == "gpt" else (fb_go_h if is_deep else fb_go_m)
         return replace(pinned, fallbacks=_with_domestic((backup,)))
     if mode == "sonnet":
         eff_s = req_effort or ("high" if is_deep else "medium")
@@ -1239,7 +1262,7 @@ def _decide_non_audio_route(
         else:
             m = t.get("sonnet_med") or "Claude Sonnet 5.5 (Medium)"
             r_eff, suf = "medium", "M"
-        return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Sonnet·{m}", _with_domestic((fb_neon_h, fb_astra_h)))
+        return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Sonnet·{m}", _with_domestic((fb_neon_h, fb_deep_h)))
     if mode == "claude":
         eff_c = req_effort or ("high" if is_deep else "medium")
         if eff_c == "low":
@@ -1251,7 +1274,7 @@ def _decide_non_audio_route(
         else:
             m = t["claude_med"]
             r_eff, suf = "medium", "M"
-        return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Claude·{m}", _with_domestic((fb_neon_h, fb_astra_h)))
+        return RouteDecision("agy", m, r_eff, _short_tag(m, suf), f"点名Claude·{m}", _with_domestic((fb_neon_h, fb_deep_h)))
     if mode == "gemini":
         has_explicit_hydro = _explicit_gemini_tier(clean_prompt, "hydrogen")
         has_explicit_neon = _explicit_gemini_tier(clean_prompt, "neon")
@@ -1275,30 +1298,29 @@ def _decide_non_audio_route(
                 m = t.get("neon_xhigh") or t["neon_high"]
             else:
                 m = t["neon_high"]
-            fb_g = fb_sol_h if req_effort in ("high", "xhigh") else fb_sol_m
+            fb_g = fb_go_h if req_effort in ("high", "xhigh") else fb_go_m
             return RouteDecision("agy", m, req_effort, _short_tag(m, suf), f"Gemini·{m}", _with_domestic((fb_g,)))
         if cap == "fast" and not is_deep and not has_explicit_neon and not has_explicit_carbon:
             if not has_explicit_hydro:
                 daily = resolve_configured_slot_route("fast", "Gemini·配置舱日常")
                 if daily and daily.provider == "agy" and (daily.model or "").casefold().startswith("gemini "):
                     return daily
-            return RouteDecision("agy", t["fast"], "low", _short_tag(t["fast"], "L"), f"Gemini·极速 {t['fast']}", _with_domestic((fb_carbon_m, fb_sol_m)))
+            return RouteDecision("agy", t["fast"], "low", _short_tag(t["fast"], "L"), f"Gemini·极速 {t['fast']}", _with_domestic((fb_carbon_m, fb_go_m)))
         if has_explicit_carbon and not bool(re.search(r"高一点|强一点|好一点|聪明|满血|旗舰|升档|neon", clean_prompt, re.IGNORECASE)):
             m = t["carbon_med"]
-            return RouteDecision("agy", m, "medium", _short_tag(m, "M"), f"Gemini·{m}", _with_domestic((fb_sol_m,)))
+            return RouteDecision("agy", m, "medium", _short_tag(m, "M"), f"Gemini·{m}", _with_domestic((fb_go_m,)))
         m = t["neon_high"] if is_deep else t["carbon_med"]
         s = "H" if is_deep else "M"
-        return RouteDecision("agy", m, "high" if is_deep else "medium", _short_tag(m, s), f"Gemini·{m}", _with_domestic((fb_sol_h if is_deep else fb_sol_m,)))
+        return RouteDecision("agy", m, "high" if is_deep else "medium", _short_tag(m, s), f"Gemini·{m}", _with_domestic((fb_go_h if is_deep else fb_go_m,)))
     if mode == "gpt":
         if req_effort in ("low", "medium", "high", "xhigh"):
             eff = req_effort
-            gpt_m = g_deep if (is_deep or eff == "xhigh" or "astra" in clean_prompt.lower()) else g_go
+            gpt_m = g_deep if (is_deep or eff == "xhigh") else g_go
         else:
             eff = "xhigh" if is_deep else ("low" if cap == "fast" else "high")
             gpt_m = g_deep if is_deep else g_go
-        lbl = "Astra" if gpt_m == g_deep else "Sol"
-        s = {"low": "L", "medium": "M", "high": "H", "xhigh": "XH"}[eff]
-        return RouteDecision("codex", gpt_m, eff, f"{lbl}·{s}", f"点名GPT·{gpt_m}({eff})", _with_domestic((fb_neon_h if is_deep else fb_carbon_m,)))
+        tag = get_provider_display_tag("codex", gpt_m, eff)
+        return RouteDecision("codex", gpt_m, eff, tag, f"点名GPT·{gpt_m}({eff})", _with_domestic((fb_neon_h if is_deep else fb_carbon_m,)))
 
     # 2. AUTO 五层规范分流（优先命中配置舱 6 档可视化编排，未配置时零损耗走系统默认）
     if cap == "orchestra":
@@ -1312,7 +1334,7 @@ def _decide_non_audio_route(
         if ov is not None:
             return ov
         m = t["claude_high"]
-        return RouteDecision("agy", m, "high", _short_tag(m, "H"), f"AUTO·极难王牌 {m}", _with_domestic((fb_neon_h, fb_astra_h)))
+        return RouteDecision("agy", m, "high", _short_tag(m, "H"), f"AUTO·极难王牌 {m}", _with_domestic((fb_neon_h, fb_deep_h)))
 
     if cap == "workload":
         ov = resolve_configured_slot_route("workload", "AUTO·配置舱编码重活")
@@ -1320,7 +1342,7 @@ def _decide_non_audio_route(
             return ov
         eff = "xhigh" if is_deep else "high"
         gpt_m = g_deep if is_deep else g_go
-        lbl = "Astra·XH" if is_deep else "Sol·H"
+        lbl = get_provider_display_tag("codex", gpt_m, eff)
         return RouteDecision("codex", gpt_m, eff, lbl, f"AUTO·编码/重度吞吐 {gpt_m}({eff})", _with_domestic((fb_neon_h,)))
 
     if cap == "research":
@@ -1330,18 +1352,18 @@ def _decide_non_audio_route(
                 return ov
             # 深度调研/学术撰写优先用 Neon (High) 替代 Claude，省王牌额度且推理扎实
             m = t["neon_high"]
-            return RouteDecision("agy", m, "high", _short_tag(m, "H"), f"AUTO·深度调研/撰写 {m}", _with_domestic((fb_astra_h,)))
+            return RouteDecision("agy", m, "high", _short_tag(m, "H"), f"AUTO·深度调研/撰写 {m}", _with_domestic((fb_deep_h,)))
         ov = resolve_configured_slot_route("research", "AUTO·配置舱调研多模态")
         if ov is not None:
             return ov
         m = t["carbon_med"]
-        return RouteDecision("agy", m, "medium", _short_tag(m, "M"), f"AUTO·调研/多模态 {m}", _with_domestic((fb_sol_m,)))
+        return RouteDecision("agy", m, "medium", _short_tag(m, "M"), f"AUTO·调研/多模态 {m}", _with_domestic((fb_go_m,)))
 
     ov_fast = resolve_configured_slot_route("fast", "AUTO·配置舱日常秒回")
     if ov_fast is not None:
         return ov_fast
     # 默认极速快答：Hydrogen (Medium)
-    return RouteDecision("agy", t["fast"], "medium", _short_tag(t["fast"], "M"), f"AUTO·日常极速 {t['fast']}", _with_domestic((fb_carbon_m, fb_sol_m)))
+    return RouteDecision("agy", t["fast"], "medium", _short_tag(t["fast"], "M"), f"AUTO·日常极速 {t['fast']}", _with_domestic((fb_carbon_m, fb_go_m)))
 
 
 _GENERIC_FOLLOWUP_RE = re.compile(

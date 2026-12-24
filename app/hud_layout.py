@@ -169,11 +169,8 @@ def build_hud_layout(self) -> None:
     btn_bb.pack(side="left")
     self._tip_bb = tooltip(btn_bb, hud_text("tip_bb"))
 
-    btn_hide = tk.Button(action_bar, text=hud_text("act_hide"), command=self.withdraw_hud, **act_cfg)
-    self.btn_hide = btn_hide
-    btn_hide.pack(side="left")
-    self._tip_hide = tooltip(btn_hide, hud_text("tip_hide"))
-
+    self._action_bar = action_bar
+    self._orb_mode.add_controls(action_bar, act_cfg, tooltip)
     btn_quit = tk.Button(
         action_bar,
         text=hud_text("act_quit"),
@@ -183,9 +180,6 @@ def build_hud_layout(self) -> None:
     self.btn_quit = btn_quit
     btn_quit.pack(side="left")
     self._tip_quit = tooltip(btn_quit, hud_text("tip_quit"))
-
-    self._action_bar = action_bar
-    self._orb_mode.add_controls(action_bar, act_cfg, tooltip)
 
     # 3. 星核正下方（优先锚定底部防提示栏挤压）：精简单行状态铭牌 + 折叠控制条开关胶囊「⋯」
     title_bar = tk.Frame(left_col, bg=CHROMA_KEY)

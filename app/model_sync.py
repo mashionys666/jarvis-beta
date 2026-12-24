@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -116,34 +117,40 @@ def codex_home() -> Path:
 
 
 @lru_cache(maxsize=3)
-def _read_codex(path: Path, stamp) -> list[str]:
+def _read_codex(path: Path, stamp) -> list[str] | None:
     # Store only names, never Codex's instructions or auth data.
     rows = _read(path).get("models")
-    if not isinstance(rows, list):
-        return []
+    if not isinstance(rows, list) or len(rows) > 1024:
+        return None
     return _labels([m.get("slug") for m in rows if isinstance(m, dict)
                     and m.get("visibility", "list") not in ("hide", "hidden", "none")
                     and not m.get("disabled") and not m.get("deprecated")], "codex")
 
 
-def _probe_codex_models() -> list[str]:
+def _probe_codex_models(saved: list[str]) -> list[str]:
     global _last_good_codex
     path = codex_home() / "models_cache.json"
     stamp = _stamp(path)
-    rows = _read_codex(path, stamp) if stamp else []
-    if rows:
+    rows = _read_codex(path, stamp) if stamp else None
+    # A valid empty list (including all entries disabled) revokes old choices.
+    if rows is not None:
         _last_good_codex = (path, rows)
+        return list(rows)
     # The CLI can be rewriting its file while a slower AGY refresh is in flight.
     last = _last_good_codex
-    return list(last[1]) if last and last[0] == path else []
+    return list(last[1]) if last and last[0] == path else saved
 
 
-def _pick_best_codex(slugs: list[str], variant: str) -> str | None:
-    cands = [s for s in slugs if re.fullmatch(r"gpt-\d+(?:\.\d+)*-" + re.escape(variant), s)]
-    if cands:
-        cands.sort(key=_version_key, reverse=True)
-        return cands[0]
-    return None
+def _codex_series(slug: str) -> str:
+    """Keep the entire variant, including identifiers with their own digits."""
+    return re.sub(r"^gpt-\d+(?:\.\d+)*(?:-|$)", "", slug, flags=re.I)
+
+
+def codex_display_label(slug: str) -> str:
+    variant = _codex_series(slug)
+    if not variant:
+        return slug.upper().replace("-", " ") or "Codex"
+    return variant.title() if variant.islower() else variant
 
 
 def _derive_tiers(models: list[str], codex_slugs: list[str] | None = None) -> dict[str, str]:
@@ -213,15 +220,15 @@ def _derive_tiers(models: list[str], codex_slugs: list[str] | None = None) -> di
             tiers["opus_high"] = cl_high
             tiers["write_high"] = cl_high
 
-    if codex_slugs:
-        generic = max((slug for slug in codex_slugs if re.fullmatch(r"gpt-\d+(?:\.\d+)*", slug)),
-                      key=_version_key, default=None)
-        g_go = _pick_best_codex(codex_slugs, "sol") or generic
-        g_deep = _pick_best_codex(codex_slugs, "astra") or g_go
-        if g_go or g_deep:
-            tiers["gpt_go"] = g_go or g_deep
-        if g_deep:
-            tiers["gpt_deep"] = g_deep
+    stable = [s for s in codex_slugs or () if _stable(s)]
+    if stable:
+        # Built-in defaults only. Prefer a matching series, then a generic
+        # release, then CLI order. A new name carries no capability ranking.
+        generic = max((s for s in stable if not _codex_series(s)), key=_version_key, default=stable[0])
+        for slot in ("gpt_go", "gpt_deep"):
+            series = _codex_series(tiers[slot])
+            compatible = (s for s in stable if _codex_series(s) == series)
+            tiers[slot] = max(compatible, key=_version_key, default=generic)
     return tiers
 
 
@@ -305,7 +312,7 @@ def _refresh(path: Path, discover_agy: bool):
     try:
         fresh = probe_agy_models() if discover_agy else []
         old, previous_codex, last = _read_catalog(path, _stamp(path))
-        codex = _probe_codex_models() or previous_codex
+        codex = _probe_codex_models(previous_codex)
         if not fresh and codex == previous_codex:
             return False
         models = fresh or old
@@ -337,7 +344,7 @@ def _catalog(force=False, path=None):
     global _last_attempt, _pending_write
     path = path if path is not None else CACHE_FILE
     agy, saved, last = _read_catalog(path, _stamp(path))
-    codex = _probe_codex_models() or saved
+    codex = _probe_codex_models(saved)
     now = time.time()
     stale = not agy or not 0 <= now - last < TTL_SEC
     discover_agy = force or (stale and not 0 <= now - _last_attempt < _RETRY_SEC)
@@ -377,7 +384,7 @@ def refresh_agy_models_sync(path=None) -> list[str]:
     with _refresh_lock:
         try:
             _old, previous_codex, _last = _read_catalog(target, _stamp(target))
-            codex = _probe_codex_models() or previous_codex
+            codex = _probe_codex_models(previous_codex)
             now = time.time()
             _save_catalog(target, fresh, codex, now)
         except (OSError, RuntimeError, ValueError):
@@ -410,7 +417,27 @@ def agy_display_label(model: str) -> str:
     return "AGY"
 
 
-_RELEASE_NUMBER = re.compile(r"(?<!\S)\d{1,2}(?:\.\d{1,3})*(?=\s|$)")
+_RELEASE_NUMBER = re.compile(r"(?<!\S)\d+(?:\.\d+)*(?=\s|$)")
+MODEL_NAMESPACES = {"gemini": "google", "claude": "anthropic", "gpt": "openai"}
+
+
+def reference_key(value: str) -> str:
+    """Normalize identifier separators, preserving exact dotted version components."""
+    text = unicodedata.normalize("NFKC", value).casefold().replace("-", " ").replace("_", " ")
+    return " ".join(re.sub(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])", " ", text).split())
+
+
+def versioned_family(value: str) -> str | None:
+    """Identify a qualified version even on relays without the user's CLI catalog."""
+    key = reference_key(value)
+    for vendor in MODEL_NAMESPACES.values():
+        if key.startswith(vendor):
+            key = key[len(vendor):].strip().removeprefix("的").removeprefix("'s ").strip()
+            break
+    family, _, rest = key.partition(" ")
+    if family in MODEL_NAMESPACES and _RELEASE_NUMBER.match(rest):
+        return family
+    return None
 
 
 def _display_alias(requested, models):

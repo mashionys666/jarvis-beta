@@ -63,6 +63,7 @@ const neuralScene = (() => {
     const s=scene={el,world,index,items,paths,events,scale:el.querySelector('.dm-scale'),positions:new Map(),camera:{x:0,y:0,z:1},
       paused:false,last:null,raf:0,userZoom:null,pan:null};
     const on=(target,name,fn,opt)=>target?.addEventListener?.(name,fn,{...opt,signal:events.signal});
+    const play=window.orbitField?.bind(items.get('@core'),events.signal,()=>s.paused);
     // A fixed high-resolution backing surface keeps the exact overview mesh,
     // star sizes and colour balance. SVG paths and text remain vector sharp.
     const size=900;
@@ -70,7 +71,7 @@ const neuralScene = (() => {
     canvas.width=canvas.height=size*ratio;
     ctx?.setTransform(ratio,0,0,ratio,0,0);
     s.paint=(animate=false,dt=0)=>{
-      if(ctx)drawParticleField(ctx,size,size,animate,dt);
+      if(ctx)drawParticleField(ctx,size,size,animate,dt,false,play);
     };
     const motion=()=>{
       s.last=null;

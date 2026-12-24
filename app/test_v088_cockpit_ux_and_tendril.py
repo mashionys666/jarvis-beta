@@ -8,6 +8,7 @@ import tomllib
 import unittest
 
 from app.brain_config import BRAIN_SLOT_DEFINITIONS
+from app.hud_orbits import cockpit_orbits
 from app.orchestrator_helpers import brain_not_ready_message
 from core import proc as jarvis_proc
 from core.skill_nodes import SKILL_NODES
@@ -131,6 +132,60 @@ class CockpitV088Tests(unittest.TestCase):
                     f'<span class="brand-console-tag" data-ui="topbar.console_tag">{label}</span>', self.html[lang],
                 )
 
+    def test_both_surfaces_load_the_desktop_orbits(self):
+        design = json.dumps(cockpit_orbits(), separators=(",", ":"))
+        for lang, page in self.html.items():
+            with self.subTest(lang=lang):
+                self.assertEqual(page.count(design), 1)
+                self.assertLess(page.index(design), page.index("const overviewPlay"))
+                self.assertIn("orbitField?.bind(document.querySelector('.core-hotspot')", page)
+                self.assertIn("orbitField?.bind(items.get('@core')", page)
+
+    @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")
+    def test_star_core_holds_dont_steal_navigation(self):
+        self.run_js(r"""
+const source = fs.readFileSync('scripts/cockpit_assets/cockpit_orbits.js','utf8');
+evaluate(source.replace('/*__ORB_DESIGN__*/null', JSON.stringify(fixture.orbits)));
+let now = 0;
+context.performance = {now: () => now};
+const key = element(), ev = {button:0, pointerId:1, clientX:10, clientY:10};
+const sample = context.window.orbitField.bind(key);
+function click(detail=1) {
+  let stopped = false;
+  key.events.click({detail, preventDefault:noop, stopImmediatePropagation:() => stopped=true});
+  return stopped;
+}
+for (let i=0; i<=fixture.orbits.shapes.length; i++) {
+  key.events.pointerdown(ev);
+  now += 1000*fixture.orbits.hold + 1;
+  key.events.pointerup(ev);
+  assert.ok(click());
+  now += 1000*fixture.orbits.gather;
+  assert.equal(sample().form, i%fixture.orbits.shapes.length);
+  assert.equal(sample().blend, 1);
+  now += 1000*(fixture.orbits.glow + fixture.orbits.release);
+  assert.equal(sample().blend, 0);
+  key.events.pointerdown(ev);
+  key.events.pointerup(ev);
+  assert.ok(!click());
+}
+key.events.pointerdown(ev);
+key.events.pointermove({...ev, clientX:50});
+now += 1000;
+key.events.pointerup({...ev, clientX:50});
+assert.ok(click());
+key.events.pointerdown(ev);
+key.events.pointercancel(ev);
+now += 2000;
+assert.equal(sample().blend, 0);
+motion.matches = true;
+key.events.pointerdown(ev);
+now += 1000;
+key.events.pointerup(ev);
+assert.ok(!click());
+assert.ok(!click(0));
+""")
+
     def test_six_bilingual_slots_and_model_management(self):
         self.assertEqual(tuple(slot["slot"] for slot in BRAIN_SLOT_DEFINITIONS), SLOTS)
         self.assertEqual(tuple(slot["title"] for slot in BRAIN_SLOT_DEFINITIONS), SLOT_NAMES["zh-CN"])
@@ -163,6 +218,7 @@ class CockpitV088Tests(unittest.TestCase):
         fixture = {
             "ui": {lang: ui["cockpit"] for lang, ui in self.ui.items()},
             "slots": BRAIN_SLOT_DEFINITIONS,
+            "orbits": cockpit_orbits(),
         }
         result = jarvis_proc.run(
             [NODE, "-e", VM_SETUP + source],

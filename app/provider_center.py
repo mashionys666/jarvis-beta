@@ -85,8 +85,8 @@ def enrich(providers, keys, cache_path):
             if pid == "codex":
                 path = model_sync.codex_home() / "models_cache.json"
                 info = model_sync._stamp(path)
-                live = model_sync._read_codex(path, info) if info else []
-                names = live or saved
+                live = model_sync._read_codex(path, info) if info else None
+                names = saved if live is None else live
                 stamp = info[0] / 1e9 if live else 0
             item["catalog_models"] = list(names)
             item["directory"] = {"status": "local" if names else "unknown",

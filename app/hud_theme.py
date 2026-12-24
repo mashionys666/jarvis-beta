@@ -166,13 +166,13 @@ class _HudTheme:
         self.btn_send.configure(bg=t["send_bg"], fg=t["send_text"],
                                 activebackground=t["send_hover"], activeforeground=t["send_text"])
         style_tools(self)
-        for button in (self.btn_new, self.btn_bb, self.btn_hide, self.btn_deck):
+        for button in (self.btn_new, self.btn_bb, self.btn_deck):
             fg = t["primary"] if button is self.btn_deck else self.MUTED
             style(button, self.DOCK_BG, fg, t["pill_active"], t["bright"])
         style(self.btn_quit, self.DOCK_BG, t["danger"], t["danger_bg"], t["danger_hover"])
         for widget in (
             *inputs, self.btn_voice, self.btn_send, self.btn_new,
-            self.btn_bb, self.btn_hide, self.btn_deck, self.btn_quit, self.ctrl_toggle_canvas,
+            self.btn_bb, self.btn_deck, self.btn_quit, self.ctrl_toggle_canvas,
         ):
             tooltip = getattr(widget, "_hud_tooltip", None)
             if tooltip is not None:
