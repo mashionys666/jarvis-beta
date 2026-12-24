@@ -4,7 +4,6 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from functools import lru_cache
-import os
 import sys
 
 WS_EX_NOACTIVATE = 0x08000000
@@ -25,10 +24,6 @@ class _MonitorInfo(ctypes.Structure):
         ("size", wintypes.DWORD), ("monitor", wintypes.RECT),
         ("work", wintypes.RECT), ("flags", wintypes.DWORD),
     ]
-
-
-class _LastInput(ctypes.Structure):
-    _fields_ = [("size", wintypes.UINT), ("stamp", wintypes.DWORD)]
 
 
 @lru_cache(maxsize=1)
@@ -53,9 +48,6 @@ def _user32():
     user.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MonitorInfo)]
     user.GetMonitorInfoW.restype = wintypes.BOOL
     user.GetForegroundWindow.restype = wintypes.HWND
-    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user.GetLastInputInfo.argtypes = [ctypes.POINTER(_LastInput)]
-    user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
@@ -171,8 +163,8 @@ def foreground_is(hwnd: int) -> bool:
     return user is not None and user.GetForegroundWindow() == hwnd
 
 
-def request_interaction_timer():
-    """Request finer scheduling for a short drag, only on per-process Windows."""
+def request_animation_timer():
+    """Use fine scheduling during visible animation on per-process Windows."""
     if sys.platform != "win32" or sys.getwindowsversion().build < 19041:
         return None
     try:
@@ -183,25 +175,6 @@ def request_interaction_timer():
     except (AttributeError, OSError):
         pass
     return None
-
-
-def other_app_in_use() -> bool:
-    """Sample input age and foreground ownership only. No hooks or window titles."""
-    user = _user32()
-    if user is None:
-        return False
-    last = _LastInput(ctypes.sizeof(_LastInput), 0)
-    if not user.GetLastInputInfo(ctypes.byref(last)):
-        return False
-    age = (ctypes.windll.kernel32.GetTickCount() - last.stamp) & 0xffffffff
-    if age >= 5000:
-        return False
-    hwnd, pid = user.GetForegroundWindow(), wintypes.DWORD()
-    if not hwnd or not user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or pid.value == os.getpid():
-        return False
-    name = ctypes.create_unicode_buffer(40)
-    user.GetClassNameW(hwnd, name, len(name))
-    return name.value not in {"Progman", "WorkerW"}
 
 
 def cursor_in_window(hwnd: int) -> bool:

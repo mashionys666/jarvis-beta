@@ -235,7 +235,7 @@ class HudOrbMode:
         self._background_seen: set[str] = set()
         self._motion = None
         self._hover = OrbHover()
-        self._cadence = OrbCadence(win32.request_interaction_timer)
+        self._cadence = OrbCadence(win32.request_animation_timer)
         self.coasting = False
 
     @property
@@ -814,7 +814,8 @@ class HudOrbMode:
             return
         self._next_check = now + 0.2
         fullscreen = win32.fullscreen_busy()
-        self.coasting = not self.suspended and self.low_power.enabled and (fullscreen or win32.other_app_in_use())
+        # Recent input in a different app does not mean the orb is out of sight.
+        self.coasting = not self.suspended and self.low_power.enabled and fullscreen
         if not self.suspended:
             self._sync_voice()
             self.status_voice.tick()

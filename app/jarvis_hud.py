@@ -82,7 +82,6 @@ from app.style.brain_probe import start_background_probe  # noqa: E402
 from app.voice import VoiceController  # noqa: E402
 from app.wake_jarvis import try_wake_running  # noqa: E402
 from core import proc  # noqa: E402
-from core.bootstrap import is_onboarding_needed  # noqa: E402
 from core.daemons import should_start_mobile_gateway  # noqa: E402
 from core.i18n import (  # noqa: E402
     get_lang, normalize_lang, set_lang,
@@ -267,7 +266,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
             self, preview, title=title)
         self._startup_mode = None
         if not self._bubbles and not _is_test_runtime():
-            self._startup_mode = "starters" if self._brain_lit else "welcome"
+            if not self._brain_lit:
+                self._startup_mode = "welcome"
             if os.environ.pop("JARVIS_ONBOARDING_GREETING", "") == "1":
                 self._show_onboarding_greeting()
             elif self._startup_mode == "welcome":
@@ -656,7 +656,7 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
 
     def _add_attachment(self, path: Path, project_dir: Path | None = None) -> None:
         if path.exists() and path not in self._attachments:
-            if self._startup_mode in {"starters", "recover"}:
+            if self._startup_mode == "recover":
                 self._dismiss_startup_actions()
             self._attachments[path] = project_dir
             self._render_attachments()
@@ -734,39 +734,25 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         bar = self._startup_bar
         for child in bar.winfo_children():
             child.destroy()
-        if self._startup_mode is None:
+        recover = self._startup_mode == "recover"
+        connect = not self._brain_lit and (recover or self._startup_mode == "welcome")
+        if not recover and not connect:
             bar.pack_forget()
             return
-        if self._startup_mode == "recover":
-            bar.pack(fill="x", before=self.dock_canvas, padx=DOCK_INSET, pady=(0, 6))
-            pill = _make_startup_pill(bar, hud_text("restore_draft", self._ui_lang),
-                                      lambda: hud_composer.restore(self), self.THEME, stretch=False)
-            pill.grid(row=0, column=0, sticky="w")
-            if not self._brain_lit:
-                connect = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang),
-                                             lambda: self.open_cockpit(connect=True), self.THEME, stretch=False)
-                if pill.winfo_reqwidth() + connect.winfo_reqwidth() + 48 <= self._dock_width:
-                    connect.grid(row=0, column=1, sticky="w", padx=6)
-                else:
-                    connect.grid(row=1, column=0, sticky="w", pady=(4, 0))
-            return
-        starters = self._startup_mode == "starters"
-        gap = 3 if starters else 0
-        bar.pack(fill="x", before=self.dock_canvas, padx=DOCK_INSET - gap, pady=(0, 6))
-        if not starters:
-            pill = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang),
-                                      lambda: self.open_cockpit(connect=True), self.THEME, stretch=False)
-            pill.grid(row=0, column=0, sticky="w")
-            return
-        veteran = self._theme_name == "sovereign" or not is_onboarding_needed()
-        third = ("📅", "starter_deadlines") if veteran else ("👋", "starter_habits")
-        for column, (icon, key) in enumerate((("📋", "starter_priorities"), ("💰", "starter_expense"), third)):
-            text = hud_text(key, self._ui_lang)
-            pill = _make_startup_pill(
-                bar, f"{icon} {text}", lambda prompt=text: self._submit_text(prompt, []), self.THEME, stretch=True,
-            )
-            bar.grid_columnconfigure(column, weight=1, uniform="starter")
-            pill.grid(row=0, column=column, sticky="nsew", padx=gap)
+        bar.pack(fill="x", before=self.dock_canvas, padx=DOCK_INSET, pady=(0, 6))
+        if recover:
+            restore = _make_startup_pill(bar, hud_text("restore_draft", self._ui_lang),
+                                         lambda: hud_composer.restore(self), self.THEME)
+            restore.grid(row=0, column=0, sticky="w")
+        if connect:
+            button = _make_startup_pill(bar, hud_text("connect_brain", self._ui_lang),
+                                        lambda: self.open_cockpit(connect=True), self.THEME)
+            if not recover:
+                button.grid(row=0, column=0, sticky="w")
+            elif restore.winfo_reqwidth() + button.winfo_reqwidth() + 48 <= self._dock_width:
+                button.grid(row=0, column=1, sticky="w", padx=6)
+            else:
+                button.grid(row=1, column=0, sticky="w", pady=(4, 0))
 
     def _dismiss_startup_actions(self) -> None:
         if self._startup_mode:

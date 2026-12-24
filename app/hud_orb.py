@@ -1393,7 +1393,7 @@ class _HudOrbAnimation:
     def _start_anim(self) -> None:
         if self._anim_job is not None or not self._visible or self._orb_dormant:
             return
-        self._orb_clock = OrbCadence(win32.request_interaction_timer)
+        self._orb_clock = OrbCadence(win32.request_animation_timer)
         self._orb_last = time.monotonic()
         self._tick_anim()
 

@@ -87,16 +87,17 @@ class LivingOrbTests(unittest.TestCase):
             self.assertTrue(np.all(buf[..., 1] <= buf[..., 2]))
             self.assertGreater(np.count_nonzero(buf[..., 3]), 500)
 
-    def test_precise_timer_only_during_contact_and_released_on_hide(self):
+    def test_one_timer_while_visible_released_on_fullscreen_or_hide(self):
         request = Mock()
         clock = OrbCadence(request)
         for i, contact in enumerate([False, True, True, False]):
             clock.delay(i, i+.001, interacting=contact, background=False)
-            if contact:
-                request.return_value.assert_not_called()
-        request.assert_called_once_with()
+            self.assertEqual(clock.last_fps, 60)
+            request.assert_called_once_with()
+            request.return_value.assert_not_called()
+        clock.delay(4, 4.001, interacting=False, background=True)
         request.return_value.assert_called_once_with()
-        clock.delay(5, 5.001, interacting=True, background=True)
+        clock.delay(5, 5.001, interacting=False, background=False)
         clock.reset()
         clock.reset()
         self.assertEqual(request.call_count, 2)
@@ -105,12 +106,14 @@ class LivingOrbTests(unittest.TestCase):
     def test_rate_switches_compensate_render_time_without_catchup_bursts(self):
         clock = OrbCadence()
         now = 0.
-        for touch, other_app, target in [(False, False, 30), (False, True, 12),
-                                         (True, True, 60), (False, False, 30)]:
+        for touch, fullscreen, target in [
+            (False, False, 60), (True, False, 60), (False, False, 60),
+            (False, True, 12), (True, True, 60), (False, True, 12), (False, False, 60),
+        ]:
             start = now
             for i in range(120):
                 done = now + (i % 7 + 1) * .001
-                delay = clock.delay(now, done, interacting=touch, background=other_app)
+                delay = clock.delay(now, done, interacting=touch, background=fullscreen)
                 self.assertGreater(delay, 0)
                 now = done + delay / 1000
             self.assertAlmostEqual(120 / (now - start), target, delta=.02)
@@ -134,25 +137,21 @@ class LivingOrbTests(unittest.TestCase):
             surface.track(None, 3.1)
             self.assertFalse(overlay.interacting(3.1))
 
-    def test_foreground_activity_is_local_recent_and_wrap_safe(self):
-        import os
-        from app import hud_win32_guard as guard
-        user = Mock()
-        stamp, owner, name = 0xfffffff0, os.getpid() + 1, "Other"
-        user.GetLastInputInfo.side_effect = lambda p: setattr(p._obj, "stamp", stamp) or 1
-        user.GetWindowThreadProcessId.side_effect = lambda h, p: setattr(p._obj, "value", owner) or 1
-        user.GetClassNameW.side_effect = lambda h, buf, n: setattr(buf, "value", name) or len(name)
-        with patch.object(guard, "_user32", return_value=user), patch.object(guard.ctypes, "windll", create=True) as w:
-            w.kernel32.GetTickCount.return_value = 100
-            self.assertTrue(guard.other_app_in_use())
-            name = "WorkerW"
-            self.assertFalse(guard.other_app_in_use())
-            name, owner = "Other", os.getpid()
-            self.assertFalse(guard.other_app_in_use())
-            owner = os.getpid() + 1
-            w.kernel32.GetTickCount.return_value = 5100
-            self.assertFalse(guard.other_app_in_use())
-            user.GetWindowTextW.assert_not_called()
+    def test_visible_orb_only_coasts_for_fullscreen_with_power_saving(self):
+        mode = object.__new__(HudOrbMode)
+        mode.hud = Mock(_visible=True, _minimizing=False, _busy=False)
+        mode.low_power = Mock(suspended=False)
+        mode._transition = Mock(state="orb")
+        mode._next_background_poll = math.inf
+        mode._sync_voice = mode._sync_alert_visibility = mode._poll_idle = Mock()
+        mode._alerts = mode.status_voice = Mock(enabled=False)
+        with patch("app.hud_orb_mode.win32.fullscreen_busy") as fullscreen:
+            for enabled, busy in ((True, False), (True, True), (False, True), (True, False)):
+                mode._next_check = 0
+                mode.low_power.enabled = enabled
+                fullscreen.return_value = busy
+                mode.tick()
+                self.assertEqual(mode.coasting, enabled and busy)
 
     def test_dust_moves_by_fractions_of_a_pixel(self):
         import numpy as np

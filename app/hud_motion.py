@@ -18,8 +18,7 @@ def lerp(start: float, end: float, progress: float) -> float:
 
 
 ORB_BACKGROUND_FPS = 12
-ORB_IDLE_FPS = 30
-ORB_ACTIVE_FPS = 60
+ORB_VISIBLE_FPS = 60
 ORB_IDLE_PERIOD = 5.5
 ORB_ACTIVE_PERIOD = 2.2
 ORB_IDLE_SPEED = 0.7
@@ -41,13 +40,16 @@ class OrbCadence:
         self.deadline = self.last_fps = None
 
     def delay(self, start, end, *, interacting, background):
-        fps = ORB_ACTIVE_FPS if interacting else ORB_BACKGROUND_FPS if background else ORB_IDLE_FPS
-        if self.deadline is None or fps != self.last_fps:
-            self.reset()
-            if interacting and self._request_timer is not None:
+        # Pointer motion only overrides power saving. Both visible modes share the same cadence.
+        fps = ORB_BACKGROUND_FPS if background and not interacting else ORB_VISIBLE_FPS
+        if fps != self.last_fps:
+            # Keep one timer lease while visible to avoid coarse Windows timer jitter.
+            if fps == ORB_BACKGROUND_FPS:
+                self.reset()
+            elif self._release is None and self._request_timer is not None:
                 self._release = self._request_timer()
             self.deadline = start
-        self.last_fps = fps
+            self.last_fps = fps
         self.deadline += 1 / fps
         # Never spin to catch up after a stalled compositor or a display change.
         if self.deadline <= end:

@@ -77,7 +77,7 @@ class HudOnboardingTests(unittest.TestCase):
                 (data / "memory" / ".peer_settings.json").write_text("{}", encoding="utf-8")
                 hud._reload_hud_config()
 
-            self.assertEqual(hud._startup_mode, "starters")
+            self.assertIsNone(hud._startup_mode)
             self.assertEqual(hud._status_text, "AUTO · 已配置")
             self.assertEqual(hud._bubbles, [])
             self.assertEqual(hud._peer_bridge.notify_settings_changed.call_count, 2)

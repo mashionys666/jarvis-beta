@@ -218,7 +218,7 @@ def _draw_rounded_rect(
 
 
 def _make_startup_pill(
-    parent: tk.Frame, label: str, action: Callable[[], None], theme: dict, *, stretch: bool,
+    parent: tk.Frame, label: str, action: Callable[[], None], theme: dict,
 ) -> tk.Canvas:
     pill = tk.Canvas(parent, bg=parent.cget("bg"), highlightthickness=0, bd=0, cursor="hand2")
     button = tk.Button(
@@ -226,15 +226,11 @@ def _make_startup_pill(
         activebackground=theme["INPUT"], activeforeground=theme["FG"],
         bd=0, padx=0, pady=0, relief="flat", cursor="hand2", font=("Microsoft YaHei UI", 9),
     )
-    pill.configure(width=1 if stretch else button.winfo_reqwidth() + 20, height=button.winfo_reqheight() + 6)
+    pill.configure(width=button.winfo_reqwidth() + 20, height=button.winfo_reqheight() + 6)
     window = pill.create_window(0, 0, window=button)
 
     def resize(event: tk.Event) -> None:
         w, h = event.width, event.height
-        wrap = max(1, w - 20)
-        if stretch and wrap != int(str(button.cget("wraplength"))):
-            button.configure(wraplength=wrap)
-            pill.configure(height=button.winfo_reqheight() + 6)
         pill.delete("pill_bg")
         _draw_rounded_rect(pill, 1, 1, w - 1, h - 1, r=h // 2, fill=theme["BTN"],
                            outline=theme["dim"], tags="pill_bg")
@@ -802,9 +798,10 @@ class _HudChatWidgets(ChatScrolling):
             self._brain_lit = brain_lit
             if not self._busy:
                 self._status_text = self._idle_status_text()
-            if self._startup_mode is not None:
+            if self._startup_mode is not None or (not brain_lit and not self._bubbles):
                 welcome = hud_text("welcome", self._ui_lang)
-                self._startup_mode = "starters" if brain_lit else "welcome"
+                if self._startup_mode != "recover":
+                    self._startup_mode = None if brain_lit else "welcome"
                 if brain_lit and self._bubbles and self._bubbles[0].text == welcome:
                     self._bubbles.pop(0)
                     self._render_bubbles()

@@ -71,10 +71,9 @@ const elements = {
   cfgBody: element(), cfgAccountConnections: element(), cfgNetProbe: probeContainer(true),
   cfgApiKeys: element(), bi_dom_key: element(), responseStyleSelect: element(), tres_codex: element(),
 };
-const inputHandlers = {};
 const document = {
   title: '', hidden: false, documentElement: {dataset: {}},
-  addEventListener(name, fn, options) { if (options?.passive) inputHandlers[name] = fn; },
+  addEventListener: noop,
   getElementById: id => elements[id] || null,
   querySelector: () => null,
   querySelectorAll: selector => ({
@@ -344,29 +343,22 @@ assert.equal(document.documentElement.dataset.theme, 'sovereign');
 """)
 
     @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")
-    def test_idle_frame_pacing_preserves_time_and_wakes_on_next_frame(self):
+    def test_visible_frame_pacing_is_independent_of_input_and_refresh_rate(self):
         self.run_js(r"""
 evaluate('DATA.overview = {any_provider_connected: true}');
 const intervals = [];
 context.drawStage = (animate, dt) => { if (animate) intervals.push(dt); };
-for (const hz of [60, 120, 144]) {
-  evaluate('lastStageTime = null');
+for (const hz of [30, 60, 90, 120, 144, 165, 240]) {
+  evaluate('stageClock.last = null');
   intervals.length = 0;
   for (let tick = 0; tick < 5 * hz; tick++) context.renderFrame(tick * 1000 / hz);
-  const idle = intervals.length - 3 * hz;
-  assert(idle >= 2 * 24 && idle <= 2 * 30, 'idle count ' + idle + ' at ' + hz + 'Hz');
+  assert.equal(intervals.length, 5 * Math.min(60, hz), 'draw count at ' + hz + ' Hz');
   const elapsed = intervals.reduce((sum, dt) => sum + dt, 0);
   assert(Math.abs(elapsed - 5) < .05, 'time advanced ' + elapsed);
-  let now = 5000;
-  for (const event of ['pointerover', 'pointermove', 'pointerdown', 'keydown', 'focusin', 'wheel']) {
-    // Wait for idle again, then require an immediate draw even one vsync after the last.
-    now += 3100;
-    context.renderFrame(now);
-    const count = intervals.length;
-    inputHandlers[event]();
-    context.renderFrame(now + 1000 / hz);
-    assert.equal(intervals.length, count + 1, event);
-  }
+  const count = intervals.length;
+  context.renderFrame(8200);
+  context.renderFrame(8204);
+  assert.equal(intervals.length, count+1);
 }
 """)
 
@@ -397,6 +389,12 @@ assert.equal(requests, 2);
 document.hidden = true;
 sync();
 assert.equal(cancellations, 2);
+document.hidden = false;
+sync();
+motion.matches = true; // No change event from the host.
+context.renderFrame(5000);
+assert.equal(evaluate('animReq'), null);
+assert.equal(evaluate('stageFrameDrawn'), true);
 """)
 
     @unittest.skipUnless(NODE, "Node.js is needed to execute Cockpit JavaScript")
