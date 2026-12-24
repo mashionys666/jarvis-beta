@@ -148,6 +148,38 @@ class ChannelSelectionTests(unittest.TestCase):
             self.assertEqual(calls[-1], "gpt-6.3-astra")
             self.assertEqual(orch._channels[channel].selected_model, "gpt-6.2-sol")
 
+    def test_switch_preserves_unseen_tasks_and_ignores_second_control(self):
+        self.enterContext(mock.patch.object(backends, "is_fullscreen_or_game_active", return_value=(False, "")))
+        self.enterContext(mock.patch.object(backends, "is_agy_auth_tripped", return_value=(False, "")))
+        self.enterContext(mock.patch.object(backends, "append_blackbox"))
+        orch = backends.SessionOrchestrator(HudSettings(mode="auto"), ledger_path=self.config.with_suffix(".db"),
+                                            enable_cloud_sync=False)
+        self.addCleanup(orch.shutdown)
+        orch._safe_memory_guard = mock.AsyncMock(return_value={"alerts": []})
+        prompts = []
+        answers = iter(["结果甲 [SESSION_CTL:auto]", "[SESSION_CTL:mode=gemini]", "Done"])
+        async def answer(prompt, route, *args, **kwargs):
+            prompts.append(prompt)
+            return next(answers)
+        state = orch._channels["desktop"]
+        state.runners["agy"].ask = answer
+        for i, (prefix, task, expected) in enumerate([
+            ("切到Neon，", "甲乙分栏：保留 A，B；然后倒序。谢谢。", "结果甲"),
+            ("切到Neon，", "整理账目", "没有返回任务结果"),
+            ("Use Google Example then ", "Align A: B, C; then reverse.\nPreserve ２０.", "Done"),
+        ], 1):
+            ready, messages, errors = threading.Event(), [], []
+            orch.submit(prefix + task, lambda msg: (messages.append(msg), ready.set()),
+                        lambda err: (errors.append(err), ready.set()), channel="desktop")
+            self.assertTrue(ready.wait(10))
+            self.assertFalse(errors, errors)
+            self.assertEqual(len(prompts), i)
+            self.assertNotIn(prefix.strip(), prompts[-1])
+            self.assertIn(task, prompts[-1])
+            self.assertIn(expected, messages[0])
+            self.assertNotIn("SESSION_CTL", messages[0])
+            self.assertEqual(state.selected_model, "Gemini Neon (Medium)")
+
     def test_real_submit_roundtrip_with_control_receipts(self):
         for key, value in (("is_fullscreen_or_game_active", (False, "")), ("is_agy_auth_tripped", (False, ""))):
             self.enterContext(mock.patch.object(backends, key, return_value=value))

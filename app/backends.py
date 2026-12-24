@@ -84,7 +84,7 @@ from app.router import (  # noqa: E402
     can_route_native_audio,
     decide_route,
     extract_explicit_effort,
-    has_attached_switch_task,
+    switch_task_body,
     format_reset_reply,
     format_switch_reply,
     get_mode_label,
@@ -1117,18 +1117,16 @@ class SessionOrchestrator(_OrchestratorExecution):
                         break
 
                 if intent and intent.action in ("switch_model", "restore_auto"):
-                    force_once_mode = "auto" if intent.action == "restore_auto" else intent.target_mode
-                    force_once_effort = intent.effort
-                    if force_once_mode in ("gemini", "claude", "sonnet", "gpt") and not tainted_turn:
-                        _, level, choice = parse_channel_switch(switch_clauses(control_text)[0])
-                        if choice:
-                            force_once_effort = level
-                    ch.clear_routing_context(keep_dialogue=True)
-                    if force_once_mode == "auto" or intent.persistent_lock:
-                        receipt = await self._commit_switch(ch, force_once_mode, force_once_effort, choice, "intent")
-                        if not attachments and not has_attached_switch_task(user_utterance):
-                            on_done(receipt)
-                            return
+                    force_once_mode, force_once_effort, choice, receipt, body = await self._route_switch(
+                        ch, intent, control_text, user_utterance, tainted_turn,
+                    )
+                    if receipt and not body and not attachments:
+                        return on_done(receipt)
+                    if body or attachments:
+                        if scope_prompt == user_utterance:
+                            scope_prompt = body
+                        user_utterance = body
+                        text = wrapper_prefix + body
 
                 previous_dirs = ch.active_project_dirs
                 if ch.name == "desktop":
@@ -1356,10 +1354,10 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 model_reply = full_reply
                 full_reply, active_ctl = await self._finish_session_proposal(
-                    ch, control_text, full_reply, stop=stop,
+                    ch, control_text, full_reply, stop=stop, routed=force_once_mode is not None,
                     blocked=execution_options["tainted"] or bool(attachments or recordings or diplomatic),
                 )
-                control_receipt = full_reply != model_reply
+                control_receipt = full_reply != model_reply and force_once_mode is None
                 if control_receipt:
                     style_policy = replace(style_policy, may_rewrite=False)
 
@@ -1381,7 +1379,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     )
 
                 host_completed = control_receipt
-                if control_receipt and isinstance(runner := ch.runners.get(actual_route.provider), CodexRunner):
+                if full_reply != model_reply and isinstance(runner := ch.runners.get(actual_route.provider), CodexRunner):
                     runner.record_host_reply(model_reply, full_reply)
                 if actions and not touched_core and not control_receipt:
                     proposal = full_reply
@@ -1500,7 +1498,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                         f"{src_tag} [{route_badge}] ({elapsed:.1f}s)",
                         f"- Intent: {getattr(intent, 'via', 'local')}/{getattr(intent, 'slot', 'direct')} | {metrics}\n"
                         f"- **Channel**: `{ch.name}` | **Route**: `{actual_route.reason}` | 胶囊: `{cards_str}` | Turn: `{ch.turn_count}`\n"
-                        f"- **User**: {text}\n- **Full Reply**:\n\n{logged_reply}",
+                        f"- **User**: {original_user_text if force_once_mode is not None else text}\n- **Full Reply**:\n\n{logged_reply}",
                     )
                 mode_tag = f"AUTO→{route_badge}" if effective_mode == "auto" else route_badge
                 if stop:

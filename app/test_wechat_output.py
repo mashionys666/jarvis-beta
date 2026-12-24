@@ -112,6 +112,43 @@ class OutputTests(unittest.TestCase):
             self.assertNotIn("notify_wechat", tools._api_tool_names())
             self.assertNotIn("notify_wechat", work_manual.cli_index("en"))
 
+    def test_switch_and_task_reaches_wechat_with_one_selection_and_one_image(self):
+        from app import backends, runners
+        from app.test_action_integration import DesktopIntegration
+
+        ctx = DesktopIntegration()
+        self.addCleanup(ctx.doCleanups)
+        ctx.setUp()
+        route = backends.RouteDecision("codex", "fixture", "low", "Fixture", "offline")
+        backends.decide_route.return_value = route
+        finished, prompts, replies, errors = threading.Event(), [], [], []
+        body = "做一个风景图发给我"
+
+        async def answer(runner, prompt, *args, **kwargs):
+            prompts.append(prompt)
+            slot = wechat_output.CURRENT.get()
+            if "切GPT" in prompt:
+                return "[SESSION_CTL:gpt]"
+            picture(get_butler_runtime_dir(ctx.base) / slot)
+            return f"Done\n![view]({slot})\n[SESSION_CTL:gpt]"
+
+        with mock.patch.object(runners.CodexRunner, "ask", answer):
+            submit_tracked(ctx.orch, TurnFeedback(), "【来源：远程移动入口】\n切GPT，然后" + body,
+                           lambda t: (replies.append(t), finished.set()),
+                           lambda e: (errors.append(e), finished.set()), channel="mobile", wechat_reply=True)
+            self.assertTrue(finished.wait(10))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("切GPT", prompts[0])
+        self.assertIn(body, prompts[0])
+        self.assertIn("Reply directly in this WeChat", prompts[0])
+        self.assertEqual(ctx.orch._channels["mobile"].sticky_mode, "gpt")
+        self.assertEqual(len(replies), 1)
+        self.assertNotIn("SESSION_CTL", replies[0])
+        self.assertEqual(len(replies[0].wechat.frozen_images), 1)
+        selections = [c for c in backends.append_blackbox.call_args_list if "applied ·" in str(c)]
+        self.assertEqual(len(selections), 1)
+
     def test_model_input_and_output_keep_turn_scope_across_async_boundary(self):
         from app import backends, runners
         from app.test_action_integration import DesktopIntegration

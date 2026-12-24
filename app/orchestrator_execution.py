@@ -404,7 +404,28 @@ class _OrchestratorExecution:
                               f"- applied · {source} · {mode} · {model or effort or 'default'}")
         return b.format_switch_reply(mode, effort, probe)
 
-    async def _finish_session_proposal(self, ch, header, reply, *, blocked, stop):
+    async def _route_switch(self, ch, intent, header, utterance, tainted):
+        """Apply a channel preference at most once, then dispatch only the remaining work."""
+        from app import backends as b
+
+        mode = "auto" if intent.action == "restore_auto" else intent.target_mode
+        effort, choice = intent.effort, None
+        lead, level, exact = b.parse_channel_switch(b.switch_clauses(header)[0]) if not tainted else (None, None, None)
+        if lead == mode and exact:
+            effort, choice = level, exact
+        body = b.switch_task_body(utterance)
+        if body and lead != mode:
+            # A conversational cue may span multiple clauses. Never discard unrecognized prose.
+            body = utterance
+        if mode == "auto" or intent.persistent_lock:
+            receipt = await self._commit_switch(ch, mode, effort, choice, "intent")
+        else:
+            ch.clear_routing_context(keep_dialogue=True)
+            receipt = None
+            body = body or utterance
+        return mode, effort, choice, receipt, body
+
+    async def _finish_session_proposal(self, ch, header, reply, *, blocked, stop, routed=False):
         """The transport can only propose. Only the host authors the resulting receipt."""
         from app import backends as b
         from app.channel_selection import proposed_selection, UnavailableSelection
@@ -413,6 +434,14 @@ class _OrchestratorExecution:
         text, inline = b.session_ctl.extract_and_strip_session_ctl(reply)
         if not inline:
             return text, None
+        if routed:
+            # A route was already chosen for this task. Never replace a deliverable
+            # with a second settings receipt or replay a potentially side-effecting turn.
+            with suppress(OSError, ValueError):
+                b.append_blackbox(f"会话设置 [{ch.name}]", "- ignored · already routed · " +
+                                  ("task reply retained" if text else "missing task reply"))
+            return text or b._l("模型只返回了切换指令，没有返回任务结果。为避免重复操作，未自动重试。",
+                                "The model returned only a switch request, with no task result. I did not retry."), None
         chosen = None
         if not blocked and not (stop and stop.stopped):
             try:

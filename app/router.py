@@ -675,30 +675,47 @@ _ATTACHED_TASK = re.compile(
 )
 
 
+_SWITCH_SEPARATOR = re.compile(r"[,，:：;；。\r\n]|\b(?:and then|then)\b|然后|顺便", re.IGNORECASE)
+
+
 def switch_clauses(text: str) -> list[str]:
-    parts = re.split(r"[,，:：;；。]|\b(?:and then|then)\b|然后|顺便", text, flags=re.IGNORECASE)
-    # Use the same task boundary for selection and execution even without punctuation.
-    head = parts[0]
+    """Split only the leading control. Preserve the task, including its own separators."""
+    sep = _SWITCH_SEPARATOR.search(text)
+    head = text[:sep.start()] if sep else text
     task = _ATTACHED_TASK.search(head)
     if task and task.start() and switch_reference(head[:task.start()].strip()):
-        parts[:1] = [head[:task.start()].strip(), head[task.start():]]
-    return parts
+        return [head[:task.start()].strip(), text[task.start():]]
+    if not sep:
+        return [text]
+    offset = sep.end()
+    while offset < len(text):
+        if text[offset].isspace():
+            offset += 1
+        elif sep := _SWITCH_SEPARATOR.match(text, offset):
+            offset = sep.end()
+        else:
+            break
+    return [head, text[offset:]]
+
+
+def switch_task_body(prompt: str) -> str:
+    """Consume a resolved switch once. Slice the original, never rebuild task text from tokens."""
+    text = _strip_system_wrapper(prompt)
+    pieces = switch_clauses(text)
+    if len(pieces) == 1:
+        return text if _ATTACHED_TASK.search(text) else ""
+    body = pieces[1]
+    tail = body.strip(" .!?！？，,。")
+    if not tail or re.fullmatch(
+        r"(?:谢谢|辛苦了|麻烦了|拜托了?|请|吧|好了|please|thanks|thank you|sir|boss)",
+        tail, re.IGNORECASE,
+    ) or parse_standalone_mode_switch(tail):
+        return ""
+    return body
 
 
 def has_attached_switch_task(prompt: str) -> bool:
-    """Distinguish a settings-only utterance from an accompanying task or question."""
-    text = _strip_system_wrapper(prompt)
-    if _ATTACHED_TASK.search(text):
-        return True
-    # Bare switches can include a vocative or politeness marker after a comma.
-    pieces = switch_clauses(text)
-    if len(pieces) == 1:
-        return False
-    tail = pieces[-1].strip(" .!?！？，")
-    return bool(tail and not re.fullmatch(
-        r"(?:谢谢|辛苦了|麻烦了|拜托了?|请|吧|好了|please|thanks|thank you|sir|boss)",
-        tail, re.IGNORECASE,
-    ) and not parse_standalone_mode_switch(tail))
+    return bool(switch_task_body(prompt))
 
 
 _CUSTOM_EXPLICIT_HEAD_RE = re.compile(
