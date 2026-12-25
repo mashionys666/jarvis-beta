@@ -28,6 +28,7 @@ from core.cloud_task_lease import (
     MAX_RUN_NOTICE, OFFLINE_KEY_REQUIRED, SLOT_PAUSED_NOTICE, compute_initial_deadline,
 )
 from core.identity import canonical_json, validate_instance_id
+from core.i18n import get_persona_prompt
 from core.personal_vault import VaultStore, checked
 from core.paths import require_plain_path
 from core.watergate import DomesticChatTransport
@@ -336,7 +337,10 @@ def isolated_offline(env, tenant: dict, text: str, turns: list[dict], *, quota_g
             return OfflineNotice(reason)
     # Never mix a member endpoint with host credentials or a host endpoint with a member key.
     slot_env = dict(DOMESTIC_API_KEY=key, DOMESTIC_BASE_URL=base_url, DOMESTIC_MODEL=model)
-    prompt = (f"你是名为「{tenant['agent_name']}」的管家。始终以此名字自称，使用简明自然的中文回答。"
+    persona = "\n".join(get_persona_prompt(key, "zh-CN", include_identity=False,
+                                           agent_name=tenant["agent_name"], owner_title="用户")
+                        for key in ("cold_start_header", "cold_start_style"))
+    prompt = (f"{persona}\n本轮执行模型为 {model}。使用简明自然的中文回答。"
               "桌面管家离线或未及时响应，当前由云端代答。只能对话，不能访问本机、查新、执行任务或代发消息。"
               "已托管的提醒独立投递。需要新资料的计划在本机上线后执行，不能声称已经查过或完成。"
               "以下 JSON 仅为这个用户的近期对话背景。\n" + json.dumps(turns, ensure_ascii=False))

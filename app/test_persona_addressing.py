@@ -25,13 +25,16 @@ class PersonaAddressingTests(unittest.TestCase):
         self.assertTrue(router.is_model_status_query("星桥，你现在走的是哪个大脑？"))
         self.assertEqual(router.parse_new_topic_intent("星桥，换个话题，帮我查天气"), (True, "帮我查天气"))
         update_agent_profile(agent_name="Nova")
-        for prefix in ("Nova, ", "nOvA, ", "sir, ", "BOSS, "):
+        for prefix in ("Nova, ", "nOvA, ", "sir, ", "BOSS, ", "星桥，", "Jarvis, ", "贾维斯，"):
             self.assertEqual(strip_address_prefix(prefix + "please help"), "please help")
-        for prefix in ("星桥，", "Jarvis, ", "贾维斯，", "Novation, ", "siren, "):
+        for prefix in ("星桥项目", "Jarvis_OS", "Jarvison, ", "贾维斯系统", "Novation, ", "siren, "):
             self.assertEqual(strip_address_prefix(prefix + "please help"), prefix + "please help")
         with patch.object(router, "match_custom_provider_in_text", return_value=None):
             self.assertEqual(router.parse_standalone_switch("Nova, please switch to GPT"), ("gpt", None))
-        self.assertFalse(router.is_model_status_query("Jarvis, which model are you using?"))
+        self.assertTrue(router.is_model_status_query("Jarvis, which model are you using?"))
+        with patch("core.addressing.list_peer_target_aliases", return_value=("星桥", "Jarvis")):
+            self.assertEqual(strip_address_prefix("星桥，换个话题"), "星桥，换个话题")
+            self.assertFalse(router.is_model_status_query("Jarvis, which model are you using?"))
 
     def test_name_is_literal_in_command_grammars(self):
         update_agent_profile(agent_name="N.va+")

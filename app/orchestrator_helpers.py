@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -23,7 +24,7 @@ from core.addressing import strip_address_prefix
 from core.i18n import get_lang, normalize_lang
 from core.isolation_guard import ACTION_BOUNDARY_PATHS, Ring0IntegrityGuard
 from core.paths import ROOT_DIR, is_safe_project_workspace as is_safe_project_workspace, safe_project_workspace_dirs
-from core.triage_guard import extract_trusted_project_paths
+from core.triage_guard import extract_trusted_header, extract_trusted_project_paths
 
 
 ESCALATE_INLINE_RE = re.compile(r"\[ESCALATE\s*:\s*[a-z_]+\]", re.IGNORECASE)
@@ -105,11 +106,13 @@ def _active_creator_prompt_block(seal_path: Path | None = None) -> str:
     return ""
 
 
-def _runtime_identity_note(route: RouteDecision, *, seal_path: Path | None = None) -> str:
+def _runtime_identity_note(route: RouteDecision, *, seal_path: Path | None = None, agent_name: str = "") -> str:
     """生成注入动态尾部的大脑真名标识与（校验激活时的）开发者共鸣语态，杜绝虚报身份且不击穿静态缓存。"""
     import app.backends as _b
 
+    name = f"\n[本轮管家名={json.dumps(agent_name, ensure_ascii=False)}]" if agent_name else ""
     base = (
+        f"{name}"
         f"\n[本轮真实执行引擎（代码注入，严禁虚报其他模型）："
         f"model={route.model or route.provider} | tag={route.tag} | 通道={route.reason}]"
     )
@@ -173,7 +176,53 @@ def _prefetch_memory_drawer_context(
 
 
 def extract_project_dirs_from_prompt(trusted_text: str, dropped_dirs: Sequence[str | Path] = ()) -> list[str]:
-    return safe_project_workspace_dirs((*dropped_dirs, *extract_trusted_project_paths(trusted_text)))
+    """A drop is an explicit grant. A path in prose is not a second grant."""
+    return safe_project_workspace_dirs(dropped_dirs or extract_trusted_project_paths(trusted_text))
+
+
+class ProjectSelectionError(ValueError):
+    """An unresolved workspace choice must never execute in the previous directory."""
+
+
+def project_scope_for_turn(text: str, dropped: Sequence[str | Path], current: list[str]) -> list[str]:
+    """Return canonical roots. A reference inside an active project keeps its working directory."""
+    from app.router import project_switch_prefix
+    from app.semantic_router import _NEGATED_SWITCH_RE
+
+    if dropped:
+        requested = extract_project_dirs_from_prompt(text, dropped)
+        if len(requested) != len(set(map(Path, dropped))):
+            raise ProjectSelectionError("无法使用所选项目目录，请检查路径。")
+        return requested
+    parts = text.strip().split(maxsplit=1)
+    command = bool(parts and (parts[0].casefold() == "/project" or (
+        parts[0] == "cd" and len(parts) == 2 and extract_trusted_project_paths(parts[1])
+    )))
+    body = (parts[1] if len(parts) == 2 else "") if command else text
+    paths = extract_trusted_project_paths(body)
+    if paths:
+        # Only the selected root gets a grant. Other paths may describe sample
+        # data, the old project or the destination of a comparison.
+        prefix, _, tail = body.partition(paths[0])
+        prefix = strip_address_prefix(prefix.strip()).rstrip(" \t\n\"'‘“「『«`")
+        requested = safe_project_workspace_dirs(paths[:1])
+        if command or project_switch_prefix(prefix):
+            if not requested:
+                raise ProjectSelectionError("无法切换到该项目，请提供可用的项目目录。")
+            return requested
+        if requested and not _NEGATED_SWITCH_RE.search(prefix):
+            if not prefix:
+                return requested
+            if not tail.strip(" \t\n\"'’”」』»`。.!！"):
+                if not current:
+                    return requested
+                if not any(Path(requested[0]).is_relative_to(root) for root in current):
+                    raise ProjectSelectionError("这个目录在当前项目之外。要切换工作区，请拖入目录或使用 /project 加目录路径。")
+    elif command or (current and project_switch_prefix(extract_trusted_header(body), require_object=True)):
+        raise ProjectSelectionError("请选择项目目录，或使用 /new 开始独立任务。")
+    if current and safe_project_workspace_dirs(current) != current:
+        raise ProjectSelectionError("当前项目目录已不可用，请重新选择项目或开始新话题。")
+    return current
 
 
 PROTECTED_CORE_FILES = (
@@ -478,7 +527,7 @@ def resolve_cloud_sync_endpoint() -> tuple[str, str]:
     return "", tok
 
 
-def restore_checkpoint_into_turn(ch: _ChannelState, checkpoint: dict, attachments: list[Path]) -> tuple[str, str]:
+def restore_checkpoint_into_turn(checkpoint: dict, attachments: list[Path]) -> tuple[str, str, list[str]]:
     from contextlib import suppress
     from core import ContextFirewall
     from core.paths import require_plain_path, safe_project_workspace_dirs
@@ -488,13 +537,15 @@ def restore_checkpoint_into_turn(ch: _ChannelState, checkpoint: dict, attachment
     if isinstance(last_step := checkpoint.get("last_step"), str) and last_step:
         text += "\n\n" + ContextFirewall.wrap_untrusted("中断前的任务进度", last_step, max_chars=160)
     saved_dirs = checkpoint.get("project_dirs")
-    ch.active_project_dirs = safe_project_workspace_dirs(
+    projects = safe_project_workspace_dirs(
         path for path in saved_dirs if isinstance(path, str)
     ) if isinstance(saved_dirs, list) else []
+    if saved_dirs and len(projects) != len(saved_dirs):
+        raise ProjectSelectionError("原项目目录已不可用，请重新选择项目。")
     for stored in (checkpoint.get("attachments") or ()) if isinstance(checkpoint.get("attachments"), list) else ():
         if isinstance(stored, str) and Path(stored).is_absolute():
             with suppress(OSError, ValueError):
                 path = require_plain_path(Path(stored))
                 if path.is_file():
                     attachments.append(path)
-    return scope_prompt, text
+    return scope_prompt, text, projects

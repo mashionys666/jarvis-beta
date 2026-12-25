@@ -11,7 +11,7 @@ from app.style.clarity_check import asks_for_identifiers, prose_only
 from app.tool_budget import strip_leaked_tool_markup
 from core import ContextFirewall
 from core.reply_details import previous_reply, reply_digest
-from core.addressing import persona_pattern, strip_address_prefix
+from core.addressing import addressed_request, persona_pattern
 from core.file_store import file_lock, read_json, write_json
 from core.i18n import get_lang
 from core.paths import get_data_dir, require_plain_path
@@ -196,7 +196,9 @@ def resolve_turn_style_policy(
     supplied_text = user_text.strip()[:4096]
     if background_plan and (requirement := _PLAN_REQUIREMENT.search(supplied_text)):
         supplied_text = requirement[1].strip()
-    text = strip_address_prefix(prose_only(supplied_text), data_dir=data_dir).strip()
+    prose = prose_only(supplied_text)
+    text, former_name = addressed_request(prose, data_dir=data_dir)
+    text = text.strip()
     has_visual_cue = bool(_VISUAL.search(text))
     shape, setup = _shape(text, background_plan=background_plan, data_dir=data_dir, visual=has_visual_cue)
     english = (lang or get_lang(data_dir)) == "en"
@@ -223,6 +225,9 @@ def resolve_turn_style_policy(
     # Keep the current request intact. Add only the requested preferences,
     # an applicable rendering protocol or evidence for a follow-up.
     additions = []
+    if (former_name and may_rewrite and not background_plan and channel in ("desktop", "mobile")
+            and prose == supplied_text):
+        additions.append("The user addressed you by a former name." if english else "用户开头用旧称在叫你。")
     if not background_plan and preference == "concise":
         additions.append("Prefer concise answers while covering the request." if english
                          else "用户偏好简洁，保留回答所需的信息。")

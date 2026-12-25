@@ -87,6 +87,7 @@ from core.i18n import (  # noqa: E402
     get_lang, normalize_lang, set_lang,
     t as _i18n_t,  # noqa: F401
 )
+from core.identity import get_agent_display_name, get_display_identity  # noqa: E402
 from core.ipc_bus import IpcBusServer, get_default_pipe_name  # noqa: E402
 from core.paths import get_blackbox_dir, get_data_dir  # noqa: E402
 from core.theme import resolve_theme  # noqa: E402
@@ -1258,7 +1259,8 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         self._slow_hint_shown = False
         receipt = getattr(text, "action_summary", None)
         badge = getattr(text, "turn_badge", self._last_route_tag)
-        meta = f"{self._now_hm()} · {self.agent_name} · {badge}"
+        # A name change made in this turn can precede the HUD's next poll.
+        meta = f"{self._now_hm()} · {get_agent_display_name()} · {badge}"
         if receipt == "":
             meta += " · " + ("No write receipt" if self._ui_lang == "en" else "无写入回执")
         label = "Action receipts" if getattr(self, "_ui_lang", "") == "en" else "操作回执"
@@ -1284,9 +1286,10 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         else:
             self._orb_mode.note_group_task(q)
         self._dismiss_startup_actions()
-        self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · {self.owner_title}"))
+        name, title, _ = get_display_identity()
+        self._bubbles.append(ChatBubble(role="user", text=q, meta=f"{self._now_hm()} · {title}"))
         badge = getattr(a, "turn_badge", "Mobile" if from_phone else self._last_route_tag)
-        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {self.agent_name} · {badge}",
+        self._bubbles.append(ChatBubble(role="jarvis", text=a, meta=f"{self._now_hm()} · {name} · {badge}",
                                         appeared_at=time.monotonic()))
         if len(self._bubbles) > 12:
             self._bubbles = self._bubbles[-12:]

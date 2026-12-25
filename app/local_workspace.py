@@ -18,7 +18,7 @@ if __name__ == "__main__":
 
 from core.file_store import atomic_write_text
 from core.isolation_guard import RING0_PROTECTED_REL_PATHS
-from core.paths import ROOT_DIR, get_data_dir, installed_state_dir, require_plain_path
+from core.paths import ROOT_DIR, get_data_dir, installed_state_dir, require_plain_path, safe_project_workspace_dirs
 from core.self_evolve import HARD_BLOCKED_RING0_PATHS
 from core.settings import get_setting
 from core.redaction import redact_secrets
@@ -69,8 +69,17 @@ def _confined_path(path: Path, root: Path, *, blocked: frozenset[str], must_exis
 
 def _resolve_workspace_path(
     raw_path: str, *, data_dir: Path | None, must_exist: bool, allow_external: bool = True,
+    projects: tuple[Path, ...] = (),
 ) -> tuple[Path, bool]:
     raw = _path_input(raw_path)
+    if projects:
+        # A project turn has its own working directory, including for list/grep.
+        # Never fall through to another configured workspace on a miss.
+        candidate = raw if raw.is_absolute() else projects[0] / raw
+        for root in projects:
+            if allow_external and candidate.is_relative_to(root):
+                return _confined_path(candidate, root, blocked=_BLOCKED, must_exist=must_exist), True
+        raise ValueError("路径超出当前项目。")
     primary = require_plain_path((Path(data_dir) if data_dir else get_data_dir(auto_bootstrap=False)) / "workspace")
     primary.mkdir(parents=True, exist_ok=True)
     if not raw.is_absolute():
@@ -232,15 +241,30 @@ def _operate(action: str, path: Path, resolve: Callable[[Path], Path], **args) -
     return {"bytes": path.stat().st_size}
 
 
+def _turn_projects(data_dir: Path | None) -> tuple[Path, ...]:
+    from app.desktop_actions import CURRENT
+
+    turn = CURRENT.get()
+    supplied = getattr(turn, "project_dirs", ())
+    if not supplied:
+        return ()
+    base = Path(data_dir) if data_dir is not None else get_data_dir(auto_bootstrap=False)
+    if (turn.closed or not turn.supervised or require_plain_path(base) != require_plain_path(turn.base)
+            or tuple(safe_project_workspace_dirs(supplied)) != supplied):
+        raise ValueError("本轮项目目录已不可用。")
+    return tuple(map(Path, supplied))
+
+
 def run_local_workspace(action: str, *, data_dir: Path | None = None, **kwargs) -> dict:
     if action not in WORKSPACE_ACTIONS:
         raise ValueError("无效的工作区操作。")
+    projects = _turn_projects(data_dir)
     path, external = _resolve_workspace_path(
-        kwargs.pop("path", "."), data_dir=data_dir, must_exist=action not in {"write", "export_doc"},
+        kwargs.pop("path", "."), data_dir=data_dir, must_exist=action not in {"write", "export_doc"}, projects=projects,
     )
 
     def resolve(child: Path) -> Path:
-        return _resolve_workspace_path(str(child), data_dir=data_dir, must_exist=True)[0]
+        return _resolve_workspace_path(str(child), data_dir=data_dir, must_exist=True, projects=projects)[0]
 
     return {"path": str(path), "external": external, **_operate(action, path, resolve, **kwargs)}
 

@@ -20,14 +20,17 @@ if __package__ in {None, ""}:
 
 from app.peer_inbox import accept_envelope, accept_envelope_status
 from core.file_store import file_lock, read_json, write_json
-from core.identity import ensure_agent_identity, get_identity_data_dir, list_peers
+from core.identity import (
+    AmbiguousPeerError, ensure_agent_identity, get_agent_profile, get_identity_data_dir, list_peers, peer_disambiguation,
+    resolve_peer_by_name,
+)
 from core.peer_crypto import open_peer_identity_box
 from core.peer_protocol import (
     CONTROL_KINDS, build_control_envelope, control_aad, make_peer_card, valid_message_id, validate_envelope,
     verify_envelope_signature,
 )
 from core.peer_relay import PeerRelayClient, PeerRelayError
-from core.peer_settings import get_relay_settings
+from core.peer_settings import get_relay_settings, name_sync_state
 
 _LOG = logging.getLogger(__name__)
 
@@ -103,16 +106,16 @@ def probe_peer_status(peer_query: str, *, handshake: bool = True, timeout: float
     if not isinstance(peer_query, str) or type(handshake) is not bool or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("请核对管家名称与握手参数。")
     data_dir = get_identity_data_dir(data_dir)
-    peers = list_peers(data_dir)
-    query = peer_query.strip().casefold()
-    if query:
-        matches = [(peer, [str(peer.get(field, "")).casefold() for field in
-                           ("instance_id", "short_id", "agent_name", "owner_alias")]) for peer in peers]
-        peers = [peer for peer, names in matches if query in names] or [
-            peer for peer, names in matches if any(query in name for name in names)]
-    if len(peers) != 1:
+    if peer_query.strip():
+        try:
+            peer = resolve_peer_by_name(peer_query, data_dir=data_dir)
+        except AmbiguousPeerError as exc:
+            raise ValueError(peer_disambiguation(exc.peers)) from None
+    else:
+        peers = list_peers(data_dir)
+        peer = peers[0] if len(peers) == 1 else None
+    if peer is None:
         raise ValueError("请指定唯一一位已配对的管家。")
-    peer = peers[0]
     peer_id = peer["instance_id"]
     client = PeerRelayClient(data_dir=data_dir, env_path=env_path)
     presence = client.post("/api/diplomat/presence", {"peer_id": peer_id}, timeout=timeout)
@@ -203,13 +206,12 @@ class PeerBridge:
 
     def _run(self) -> None:
         current_url = ""
-        current_card_sig = ""
+        current_card = None
         client = None
         refresh_cards = True
         delay = 1
         while not self._stop.is_set():
-            if self._wake.is_set():
-                client = None
+            reloaded = self._wake.is_set()
             self._wake.clear()
             try:
                 relay_url, tenant_bridge = get_relay_settings(self.data_dir)
@@ -217,22 +219,29 @@ class PeerBridge:
                     continue
                 if not relay_url:
                     current_url = ""
-                    current_card_sig = ""
+                    current_card = None
                     client = None
                     delay = 1
                     self._wake.wait(2)
                     continue
-                card_sig = str(make_peer_card(data_dir=self.data_dir).get("sig") or "")
-                if client is None or current_url != relay_url or current_card_sig != card_sig:
+                # A -> B -> A has the original signature but a new local revision,
+                # even if the reload notification was missed during a long poll.
+                card = make_peer_card(data_dir=self.data_dir)
+                profile = get_agent_profile(self.data_dir)
+                version = (card.get("sig"), profile.get("name_revision"))
+                # The HUD watches .peer_settings.json, including our own receipt.
+                pending = reloaded and name_sync_state(profile, relay_url, data_dir=self.data_dir) == "pending"
+                if client is None or current_url != relay_url or current_card != version or pending:
                     # post() re-reads the pin and seals/signs each request independently.
                     client = PeerRelayClient(relay_url, data_dir=self.data_dir)
                     refresh_cards = True
                     try:
                         client.register_self()
-                        current_card_sig = card_sig
+                        current_card = version
                     except PeerRelayError as exc:
                         if exc.status not in {401, 403}:
                             raise
+                        current_card = None
                     current_url = relay_url
                 if self._stop.is_set() or self._wake.is_set():
                     continue

@@ -255,6 +255,53 @@ class FederationTests(_Sandbox):
             client.post(path, payload)
         self.assertEqual(failure.exception.status, code)
 
+    def test_signed_rename_across_offline_changes_and_late_directory_ack(self):
+        from app.identity_service import identity_status, rename_self
+        self._pair()
+        # Two local edits while offline. Only the final spelling gets registered.
+        for new in ("离线草稿", "清泉"):
+            self.assertEqual(rename_self(new, data_dir=self.b)["sync"], "pending")
+        self.assertEqual(list_peers(self.a)[0]["agent_name"], "星桥")
+        self.cb.register_self()
+        self.assertEqual(identity_status(data_dir=self.b)["sync"], "registered")
+        post = self.ca.post
+        def race(path, payload, **kw):
+            if "received" in payload:
+                self.assertIn(self.right["instance_id"], payload["received_sigs"])
+                rename_self("海风", data_dir=self.b)
+                self.cb.register_self()
+            return post(path, payload, **kw)
+        with mock.patch.object(self.ca, "post", side_effect=race):
+            self.assertEqual(self.ca.sync_paired_cards()[0]["agent_name"], "清泉")
+        self.assertEqual(self.ca.sync_paired_cards()[0]["agent_name"], "海风")
+        self.assertEqual(self.ca.sync_paired_cards(), [])
+        for query in ("星桥", "清泉", "海风"):
+            self.assertEqual(resolve_peer_by_name(query, data_dir=self.a)["instance_id"], self.right["instance_id"])
+        self.assertIsNone(resolve_peer_by_name("离线草稿", data_dir=self.a))
+        rename_self("长夜", data_dir=self.a)
+        self.ca.register_self()
+        self.assertEqual(self.hub.primary_agent_name(), "长夜")
+        from scripts.cloud_vault_runtime import service_display_name
+        with mock.patch.dict(os.environ, JARVIS_CLOUD_DATA_DIR=str(self.cloud),
+                             JARVIS_PRIMARY_INSTANCE_ID=self.left["instance_id"]):
+            self.assertEqual(service_display_name(), "长夜")
+            os.environ["JARVIS_PRIMARY_INSTANCE_ID"] = self.right["instance_id"]
+            self.assertEqual(service_display_name(), "J.A.R.V.I.S.")
+        self.assertEqual(self.cb.sync_paired_cards()[0]["agent_name"], "长夜")
+        self.assertEqual(list_peers(self.b)[0]["owner_alias"], "first owner")
+        self.assertEqual(self.wecom.outbox, [])
+
+    def test_rename_invalidates_only_invitations_with_the_old_name(self):
+        from app.identity_service import rename_self
+        stale = self.ca.pair_create("owner")
+        rename_self("月亮", data_dir=self.a)
+        self.ca.register_self()
+        with self.assertRaises(PeerRelayError):
+            self.cb.pair_claim(stale["code"])
+        fresh = self.ca.pair_create("owner")
+        self.ca.register_self()
+        self.assertEqual(self.cb.pair_claim(fresh["code"])["agent_name"], "月亮")
+
     def test_cross_control_rejected_and_executable_extensions_blocked(self):
         self.assertEqual(self._callback(user="member_a"), 403)
         self.assertEqual(self._callback(agent="101"), 403)

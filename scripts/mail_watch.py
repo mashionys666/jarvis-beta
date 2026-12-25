@@ -40,7 +40,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.identity import get_agent_display_name, get_owner_title
+from core.identity import get_owner_title
+from scripts.cloud_vault_runtime import service_display_name as get_agent_display_name
 from core.paths import get_data_dir, require_plain_path
 from app.config import load_dotenv  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402

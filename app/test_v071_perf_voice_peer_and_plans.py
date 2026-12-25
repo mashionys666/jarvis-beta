@@ -330,7 +330,10 @@ class PlanTests(LocalFixture):
         with mock.patch.object(tools, "is_skill_lit", side_effect=lambda name: name == "core.brain"):
             cli_schema = tools.render_tool_schema("zh-CN")
             api_names = {tool["function"]["name"] for tool in tools.get_api_tool_schemas(data_dir=self.data)}
-            self.assertIn("plan_schedule", cli_schema)
+            if "plan_schedule" not in cli_schema:
+                from app.work_manual import cli_pages
+                self.assertIn("group.desk_schedule", cli_schema)
+                self.assertIn("plan_schedule", cli_pages(["group.desk_schedule"], "zh-CN"))
             self.assertIn("plan_schedule", api_names)
             result = tools.execute_structured_tool("plan_schedule", {
                 "action": "add", "title": "背单词", "schedule": "daily@09:00", "mode": "static_remind",

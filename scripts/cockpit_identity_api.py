@@ -12,14 +12,15 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
+from app.identity_service import notify_hud_identity_changed, save_local_profile
 from app.peer_bridge import PeerRelayClient, PeerRelayError, probe_peer_status
 from core.identity import (
-    ensure_agent_identity, get_identity_data_dir, list_peers, remove_peer, update_agent_profile, validate_display_text,
+    ensure_agent_identity, get_identity_data_dir, list_peers, remove_peer, validate_display_text,
 )
 from core.peer_crypto import seal_for_relay, tenant_credentials_aad, tenant_self_offline_aad
 from core.peer_protocol import tenant_slot_for_instance, valid_tenant_slot
 from core.peer_settings import get_relay_settings, host_handoff_enabled, normalize_relay_url, save_relay_settings, set_host_handoff
-from core.peer_settings import member_timer_grant
+from core.peer_settings import member_timer_grant, name_sync_state
 from scripts.cockpit_vault_api import VAULT_ROUTE, vault_request
 
 _SLOTS_LIST = "/api/identity/slots/list"
@@ -49,19 +50,6 @@ _ROUTES = {
 }
 
 
-def notify_hud_identity_changed(data_dir=None, *, action: str = "RELOAD_IDENTITY", reload_theme: bool = False) -> bool:
-    if os.environ.get("JARVIS_TEST_MODE") == "1" or get_identity_data_dir(data_dir) != get_identity_data_dir():
-        return False
-    try:
-        from core.ipc_bus import IpcBusClient
-
-        request = {"action": action, "reload_theme": True} if reload_theme else {"action": action}
-        reply = IpcBusClient().call("hud.control", request, timeout=0.4)
-        return bool(reply and reply.get("ok"))
-    except Exception:
-        return False
-
-
 def ensure_hud_for_bridge(data_dir=None) -> bool:
     notified = notify_hud_identity_changed(data_dir)
     if (notified or "unittest" in sys.modules or os.environ.get("JARVIS_TEST_MODE") == "1"
@@ -78,8 +66,9 @@ def ensure_hud_for_bridge(data_dir=None) -> bool:
 def identity_state(data_dir, *, env_path=None) -> dict:
     identity = ensure_agent_identity(data_dir)
     relay_url, bridge = get_relay_settings(data_dir, env_path=env_path)
-    fields = ("instance_id", "short_id", "pubkey_hex", "agent_name", "owner_title")
+    fields = ("instance_id", "short_id", "pubkey_hex", "agent_name", "owner_title", "name_revision")
     return {**{key: identity[key] for key in fields}, "relay_url": relay_url, "tenant_bridge_enabled": bridge,
+            "sync": name_sync_state(identity, relay_url, data_dir=data_dir),
             "member_timers": bridge and member_timer_grant(data_dir, relay_url), "peers": list_peers(data_dir)}
 
 
@@ -102,14 +91,10 @@ def _save_identity(body: dict, data_dir, env_path) -> dict:
     profile = {key: validate_display_text(body[key], length) for key, length in (("agent_name", 24), ("owner_title", 16))
                if key in body}
     if profile:
-        update_agent_profile(**profile, data_dir=data_dir)
+        save_local_profile(**profile, data_dir=data_dir, defer_notify=True,
+                           expected_name_revision=body.get("expected_name_revision"))
     if (relay, bridge) != (old_url, old_bridge) or timers is not None:
         save_relay_settings(relay, bridge, data_dir=data_dir, timers=timers)
-    if profile and relay:
-        try:
-            PeerRelayClient(relay, data_dir=data_dir, env_path=env_path).register_self()
-        except PeerRelayError:
-            pass
     notify = ensure_hud_for_bridge if bridge or relay else notify_hud_identity_changed
     return {"state": identity_state(data_dir, env_path=env_path), "hud_notified": notify(data_dir)}
 

@@ -1506,6 +1506,17 @@ _NEW_TOPIC_EN_RE = re.compile(
     r"(?:\s*(?:$|[:：,，.。!?！？\s]\s*(.*)))?$",
     re.IGNORECASE | re.DOTALL,
 )
+_PROJECT_OBJECT = r"(?:[这那一]?个)?(?:工程|项目)"
+
+
+def project_switch_prefix(prefix: str, *, require_object: bool = False) -> bool:
+    """Recognize an explicit scope change using the existing session-control grammar."""
+    lead = switch_clauses(strip_address_prefix(prefix))[0].strip()
+    lead = re.sub(_SWITCH_LEAD, "", re.sub(_EN_LEAD, "", lead, flags=re.I))
+    obj = _PROJECT_OBJECT if require_object else rf"(?:{_PROJECT_OBJECT})?"
+    return bool(re.fullmatch(_PERSISTENT_SWITCH_VERB_PREFIX + r"\s*" + obj, lead, re.I))
+
+
 _NEW_TOPIC_ZH_RE = re.compile(
     r"^(?:(?:咱|咱们|我们)\s*)?(?:先|来|再|帮我|请|麻烦|给我|直接|\s)*"
     r"(?:"
@@ -1514,7 +1525,8 @@ _NEW_TOPIC_ZH_RE = re.compile(
     r"|(?:聊点|说点|问点|谈点)(?:别的|其他的|新的)"
     r"|(?:新话题|新窗口|新对话|新会话|新聊天|另起炉灶|翻个?篇|重新开始|重新来|从头开始|从头来|重来)"
     r"|(?:重置|清空|清掉|清理|清除|刷新)(?:一?下)?(?:当前|这个)?(?:会话|对话|窗口|上下文|聊天记录|记忆)"
-    r"|(?:忘掉|忘记|忽略|别管|不管)(?:刚才|前面|上面|之前|先前)(?:说|聊|提)?的?(?:那些|内容|对话|聊天|话题|事|话)?"
+    r"|(?:忘掉|忘记|忽略|别管|不管)(?:刚才|前面|上面|之前|先前)(?:说|聊|提)?的?"
+    r"(?:那些|内容|对话|聊天|话题|事|话|" + _PROJECT_OBJECT + r")?"
     r"|(?:前面|刚才|上面)(?:说|聊|提)?的?(?:那些|话|内容)?(?:都|全|先)?(?:不算|作废|跳过)"
     r")"
     r"(?:\s*[吧呀呢啦哈噢了])*"

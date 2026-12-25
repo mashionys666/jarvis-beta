@@ -132,7 +132,11 @@ class SpecialDatesTests(unittest.TestCase):
             user_text="查询农历生日", data_dir=self.base,
         )}
         self.assertIn("special_dates", exposed)
-        self.assertIn("special_dates", render_tool_schema(user_text="Save a lunar birthday"))
+        from app.work_manual import cli_pages
+        schema = render_tool_schema(user_text="Save a lunar birthday")
+        if "special_dates" not in schema:
+            self.assertIn("group.desk_schedule", schema)
+            self.assertIn("special_dates", cli_pages(["group.desk_schedule"], "en"))
         result = execute_structured_tool("special_dates", {
             "action": "add", "title": "测试生日", "month": 6, "day": 18,
             "lead_days": [3, 0], "note": "token=synthetic-token",

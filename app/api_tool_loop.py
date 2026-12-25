@@ -18,9 +18,11 @@ from app.desktop_actions import CURRENT, NoAnswer
 from app.turn_control import HTTP_STOP, ORIGIN, TurnHandle as TurnHandle  # public compatibility
 from app.turn_feedback import TURN_EVENT, Phase, ToolReturn
 from app import task_path
-from app.tool_budget import budget_tool_output, micro_compact_messages, model_receipt, strip_leaked_tool_markup
-from app.work_manual import LOOKUP, resolve_lookup
-from app.tools import execute_structured_tool, get_api_tool_schemas, get_tool_display_name
+from app.tool_budget import (
+    READ_RESULT, budget_receipt, micro_compact_messages, model_receipt, read_result_page, strip_leaked_tool_markup,
+)
+from app.work_manual import GROUP, LOOKUP, resolve_lookup
+from app.tools import _api_schema, execute_structured_tool, get_api_tool_schemas, get_tool_display_name
 from core.failover_budget import FailoverDenied, current_budget
 from core.i18n import get_lang
 from core.triage_guard import extract_trusted_header
@@ -280,11 +282,14 @@ async def run_api_tool_loop(
     advertised = set()
     refresh_catalog = True
     lookups = 0
+    browses = 0
+    listed = ()
     responses = protocol == "openai_responses"
     is_gemini = protocol == "gemini"
     messages_field = "input" if responses else ("contents" if is_gemini else "messages")
     messages = list(payload[messages_field])
-    compact = _compact_responses_input if responses else (lambda items: items) if is_gemini else micro_compact_messages
+    compact = _compact_responses_input if responses else micro_compact_messages
+    pages: dict[str, str] = {}
     usage_field = "candidatesTokenCount" if is_gemini else ("output_tokens" if responses or protocol == "anthropic" else "completion_tokens")
     corrected = False
     executed = {}
@@ -304,7 +309,7 @@ async def run_api_tool_loop(
         if tools_available and refresh_catalog:
             schemas = get_api_tool_schemas(
                 lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=retry_round,
-                opened=opened, allow_guides=not tainted,
+                opened=opened, allow_guides=not tainted, listed=listed,
             )
             definitions = {d["name"]: d for d in (schema.get("function", schema) for schema in schemas)}
             allowed = set(definitions)
@@ -318,8 +323,19 @@ async def run_api_tool_loop(
                 request["generationConfig"] = {**request["generationConfig"], "maxOutputTokens": remaining}
             elif limit_field:
                 request[limit_field] = remaining
+        page_keys = list(pages)
         if schemas:
-            request["tools"] = [{"functionDeclarations": schemas}] if is_gemini else schemas
+            active = schemas
+            if page_keys:
+                reader = _api_schema({
+                    "name": READ_RESULT,
+                    "description": "Read a long result from this turn by zero-based character offset. Follow next_offset.",
+                    "parameters": {"type": "object", "required": ["path"], "properties": {
+                        "path": {"type": "string", "enum": page_keys}, "offset": {"type": "integer"},
+                    }},
+                }, protocol)
+                active = [*schemas, reader]
+            request["tools"] = [{"functionDeclarations": active}] if is_gemini else active
         try:
             try:
                 task_path.mark("model")
@@ -372,16 +388,24 @@ async def run_api_tool_loop(
         if any(name == LOOKUP for _, name, _ in details):
             # Discovery and mutation never share a batch. A model cannot use
             # an unopened definition before the host rechecks the current set.
-            if len(details) != 1 or LOOKUP not in allowed or lookups >= 2:
+            ident, _, args = details[0]
+            keys = args.get("ids") if isinstance(args, dict) else None
+            browsing = (isinstance(keys, list) and len(keys) == 1 and isinstance(keys[0], str)
+                        and keys[0].startswith(GROUP) and keys[0] in advertised)
+            if len(details) != 1 or LOOKUP not in allowed or lookups >= 2 or (browsing and browses >= 2):
                 task_path.fault("blocked")
                 if desktop is not None:
                     desktop.hold("blocked")
                 return latest_confirmation or ("Use one separate manual lookup at a time. This batch was not run."
                                                if lang == "en" else "请单独查阅工作手册。这批操作没有执行。")
-            ident, _, args = details[0]
-            lookups += 1
             task_path.mark("manual", force=True)
-            additions, result = resolve_lookup(args, advertised, data_dir, tainted=tainted)
+            additions, result = resolve_lookup(args, advertised, data_dir, tainted=tainted,
+                                               lang=lang, opened_names=allowed)
+            listed = tuple(result.get("items", ()))
+            if browsing and result.get("ok"):
+                browses += 1
+            else:
+                lookups += 1
             task_path.receipt(result)
             opened.update(additions)
             messages.extend(assistant_items)
@@ -416,7 +440,9 @@ async def run_api_tool_loop(
             else:
                 fresh = True
                 task_path.tool(name, args.get("action") if isinstance(args, dict) else "")
-                if name not in allowed or args is None or not isinstance(args.get("action", ""), str):
+                if name == READ_RESULT and args is not None and args.get("path") in page_keys:
+                    result = read_result_page(pages, args)
+                elif name not in allowed or args is None or not isinstance(args.get("action", ""), str):
                     if desktop is not None:
                         desktop.hold("blocked")
                     result = {"ok": False, "status": "blocked", "message": "这项操作当前不可用，或缺少有效信息。"}
@@ -476,9 +502,7 @@ async def run_api_tool_loop(
                         from app.ledger_chat import capture_receipt
                         capture_receipt(desktop, output)
                     result = model_receipt(name, args.get("action", ""), result, data_dir)
-                    output = result.get("output")
-                    if isinstance(output, str):
-                        result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir)}
+                    result = budget_receipt(name, result, data_dir, pages)
                     if result.get("status") == "confirmation_required":
                         if name in {"peer_send", "session_ctl", "skill_forge"} or result.get("confirmation_code"):
                             task_path.receipt(result)
@@ -493,6 +517,7 @@ async def run_api_tool_loop(
                         or (name == "local_workspace" and args.get("action") in {"write", "edit", "export_doc"})
                         or name in {"media_craft", "notify_wechat"}
                         or (name == "persona_customize" and args.get("action") in {"set", "reset"})
+                        or (name == "butler_name" and args.get("action") == "rename")
                     ):
                         confirmed_write = True
                     if result.get("tainted") or (name == "pc_control" and args.get("action") in {"clipboard-get", "clipboard_get"}):

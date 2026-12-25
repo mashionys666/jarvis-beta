@@ -27,7 +27,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from scripts import wecom_voice
-from core.identity import get_agent_display_name, get_owner_title
+from core.identity import DEFAULT_AGENT_NAME, get_agent_display_name, get_owner_title
 from core import vault_control
 from core.i18n import get_persona_prompt
 from app.config import format_wechat_body, load_dotenv  # noqa: E402
@@ -46,7 +46,7 @@ from app.router import (  # noqa: E402
     parse_standalone_mode_switch,
 )
 from core import cloud_standby_brain  # noqa: E402
-from core.addressing import persona_pattern  # noqa: E402
+from core.addressing import persona_pattern, strip_address_prefix  # noqa: E402
 from core.settings import LEGACY_PROXY_NAME  # noqa: E402
 from core.triage_guard import extract_trusted_header  # noqa: E402
 from scripts.blackbox_trim import append_blackbox  # noqa: E402
@@ -97,6 +97,12 @@ _CLOUD_RELAY = None
 
 def _primary_vault():
     return _CLOUD_RELAY.primary_vault() if _CLOUD_RELAY else None
+
+
+def _primary_agent_name() -> str:
+    if _CLOUD_RELAY is None:
+        return get_agent_display_name()
+    return _CLOUD_RELAY.primary_agent_name() or DEFAULT_AGENT_NAME
 
 
 def _append_ecs_turn(user_text, assistant_text, model, *, engine):
@@ -173,7 +179,7 @@ _AUTO_WAKE_HINT = (
 
 
 def _is_full_wake_command(text: str) -> bool:
-    return bool(persona_pattern(_WAKE_FULL).fullmatch(text))
+    return bool(persona_pattern(_WAKE_FULL, agent_name=_primary_agent_name()).fullmatch(text))
 
 
 _SENTINEL = _SentinelHub()
@@ -203,7 +209,7 @@ def _should_auto_wake_desktop(
         return True
     if extract_explicit_mode(q) in _HIGH_DESKTOP_MODES:
         return True
-    return bool(q and persona_pattern(_AUTO_WAKE_HINT).search(q))
+    return bool(q and persona_pattern(_AUTO_WAKE_HINT, agent_name=_primary_agent_name()).search(q))
 
 
 def _reset_wecom_stage_for_test() -> None:
@@ -265,15 +271,16 @@ def _cloud_standby_standalone_switch_reply(target_mode: str, staged_count: int =
     load_dotenv()
     return cloud_standby_brain.standby_switch_hint(
         high_mode=target_mode in _HIGH_DESKTOP_MODES, owner_title=get_owner_title(),
-        agent_name=get_agent_display_name(), staged_count=staged_count,
+        agent_name=_primary_agent_name(), staged_count=staged_count,
     )
 
 
 def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None) -> str:
     """电脑离线时，结合同步上下文由云端顶班模型回复。"""
     raw_query = user_text if raw_user_text is None else raw_user_text
-    probe_text = extract_trusted_header(_strip_system_wrapper(raw_query))
     load_dotenv()
+    agent_name = _primary_agent_name()
+    probe_text = strip_address_prefix(extract_trusted_header(_strip_system_wrapper(raw_query)), agent_name=agent_name)
     cmd = cloud_standby_brain.parse_cloud_brain_command(probe_text)
     if cmd and cmd[0] == "switch":
         try:
@@ -304,17 +311,18 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
     requested_high_mode = explicit_mode if explicit_mode in _HIGH_DESKTOP_MODES else None
     requested_label = MODE_LABELS.get(requested_high_mode, "") if requested_high_mode else ""
 
-    sys_prompt = get_persona_prompt("cold_start_style", include_identity=False)
+    sys_prompt = "\n".join(get_persona_prompt(key, include_identity=False, agent_name=agent_name)
+                           for key in ("cold_start_header", "cold_start_style"))
     sentinel_online = _SENTINEL.is_online()
     if sentinel_online:
         standby_rule = (
             "\n（当前老板家用电脑已开机且 Wake Sentinel 哨兵在线，本机代理客户端与 HUD 尚未启动，你暂时在云端顶班。"
-            f"自然衔接对话，省略【{get_agent_display_name()}】前缀，按电脑已开机的状态回答。如需本机能力，可提示老板发送“启动满血{get_agent_display_name()}”或“拉起满血”。）"
+            f"自然衔接对话，省略署名前缀，按电脑已开机的状态回答。如需本机能力，可提示老板发送“启动满血{agent_name}”或“拉起满血”。）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
     else:
         standby_rule = (
-            f"\n（桌面管家离线或未及时响应，无法判断是否关机。你正在云端代答，禁挂【{get_agent_display_name()}】前缀。"
+            "\n（桌面管家离线或未及时响应，无法判断是否关机。你正在云端代答，省略署名前缀。"
             "已交接的提醒由服务端独立投递。查新计划须等本机上线，不能声称已查新、已操作本机或已安排同步。）"
             "\n【严禁输出 [ESCALATE:...] 升档暗号：当前为云端单节点顶班，无法升档，必须直接完整作答。】"
         )
@@ -716,7 +724,7 @@ def _schedule_stage_ack_locked(user_key: str, basket: _StageBasket) -> None:
                 msg = f"📎 已暂存《{first_name}》等 {len(recent)} 个附件（当前共 {count} 个待处理附件）。请继续发其他文件，或直接打字告诉我怎么处理。"
         if msg:
             try:
-                send_wechat(get_agent_display_name(), msg)
+                send_wechat(_primary_agent_name(), msg)
             except Exception:
                 pass
 
@@ -749,9 +757,9 @@ def _schedule_image_burst_locked(user_key: str, basket: _StageBasket, secret_tok
         try:
             ans = _answer_with_staged_attachments("", burst, secret_token, user_key=user_key)
             if ans:
-                send_wechat(get_agent_display_name(), ans)
+                send_wechat(_primary_agent_name(), ans)
         except Exception as exc:
-            send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的图片时遇到异常：{exc}")
+            send_wechat(_primary_agent_name(), f"抱歉，{get_owner_title()}，处理刚才的图片时遇到异常：{exc}")
 
     t = threading.Timer(min(0.35, IMAGE_BURST_DEBOUNCE_SEC) if live else IMAGE_BURST_DEBOUNCE_SEC, _fire_burst)
     t.daemon = True
@@ -798,7 +806,7 @@ def _receive_media(info, user_key, reservation, secret_token):
         return
     basket, item = reservation
     if item is None:
-        send_wechat(get_agent_display_name(), f"单批最多接收 {STAGE_MAX_FILES} 个附件，超出部分未接收。")
+        send_wechat(_primary_agent_name(), f"单批最多接收 {STAGE_MAX_FILES} 个附件，超出部分未接收。")
         return
     media_id = info["MediaId"].strip()
     try:
@@ -829,7 +837,7 @@ def _receive_media(info, user_key, reservation, secret_token):
             else:
                 _schedule_image_burst_locked(user_key, basket, secret_token)
             return
-    send_wechat(get_agent_display_name(), _MEDIA_RETRY)
+    send_wechat(_primary_agent_name(), _MEDIA_RETRY)
 
 
 def _reserve_control(info, secret_token):
@@ -848,7 +856,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
     if msg_type not in _WECOM_MESSAGE_TYPES:
         return
     if msg_type in _VIDEO_TYPES:
-        send_wechat(get_agent_display_name(), _VIDEO_UNAVAILABLE_REPLY)
+        send_wechat(_primary_agent_name(), _VIDEO_UNAVAILABLE_REPLY)
         return
     user_key = (info.get("FromUserName") or "default").strip() or "default"
 
@@ -861,7 +869,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
     target, control = control_scope or _reserve_control(info, secret_token)
     if is_turn_stop(user_q):
         if ans := _stop_turn(user_key, secret_token, control):
-            send_wechat(get_agent_display_name(), ans)
+            send_wechat(_primary_agent_name(), ans)
         return
     if review_token(user_q):
         # Voice recognition and typed controls share the one-shot owner protocol.
@@ -871,7 +879,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
             body = dict(text=user_q, source="wechat", interactive_chat=chat, control_for=control)
             ack = _try_forward_to_desktop(json.dumps(body).encode(), secret_token, timeout_sec=30, is_wechat=True)
         if not ack or not ack.get("async_handoff"):
-            send_wechat(get_agent_display_name(), "本会话没有匹配的有效授权，未执行操作。" if not control or ack
+            send_wechat(_primary_agent_name(), "本会话没有匹配的有效授权，未执行操作。" if not control or ack
                         else "未收到电脑回执，请核对任务状态。")
         return
 
@@ -881,22 +889,22 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
         control_text = extract_trusted_header(user_q)
         if _is_full_wake_command(control_text):
             if _is_desktop_tunnel_alive():
-                send_wechat(get_agent_display_name(), f"⚡ 电脑端 HUD 已在线，当前可直接走满血主脑，{get_owner_title()}。")
+                send_wechat(_primary_agent_name(), f"⚡ 电脑端 HUD 已在线，当前可直接走满血主脑，{get_owner_title()}。")
                 return
             if not _SENTINEL.is_online():
                 send_wechat(
-                    get_agent_display_name(),
+                    _primary_agent_name(),
                     "⚠ 本机 Wake Sentinel 离线。请用 UU 远程解锁桌面并保持 Sentinel 运行。",
                 )
                 return
-            send_wechat(get_agent_display_name(), "⚡ 正在启动本机代理客户端与 HUD。")
+            send_wechat(_primary_agent_name(), "⚡ 正在启动本机代理客户端与 HUD。")
             res = _wake_desktop_via_sentinel(timeout_sec=35.0, tunnel_wait_sec=10.0)
             if res.get("ok") and res.get("tunnel_ready"):
-                send_wechat(get_agent_display_name(), "✅ 本机隧道已就绪，可以使用高阶模型与本机控制。")
+                send_wechat(_primary_agent_name(), "✅ 本机隧道已就绪，可以使用高阶模型与本机控制。")
             elif res.get("ok"):
-                send_wechat(get_agent_display_name(), "✅ 本机 HUD 已启动，正在建立 SSH 隧道。")
+                send_wechat(_primary_agent_name(), "✅ 本机 HUD 已启动，正在建立 SSH 隧道。")
             else:
-                send_wechat(get_agent_display_name(), f"❌ 远程拉起失败：{res.get('error', 'unknown_error')}")
+                send_wechat(_primary_agent_name(), f"❌ 远程拉起失败：{res.get('error', 'unknown_error')}")
             return
         if _STAGE_HOLD_RE.match(control_text):
             with _STAGE_LOCK:
@@ -914,7 +922,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
                 basket.hold_mode = True
                 basket.updated_at = now
             send_wechat(
-                get_agent_display_name(),
+                _primary_agent_name(),
                 "👌 已开启多文件暂存（10分钟内有效），您尽管把文件和图片一个个发过来，发完后直接打字告诉我怎么处理就行（发「清空」可取消）。",
             )
             return
@@ -924,12 +932,12 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
                 basket = _WECOM_STAGE.get(user_key)
                 if basket is not None:
                     basket.clear_all()
-            send_wechat(get_agent_display_name(), "🗑 已清空暂存的附件。")
+            send_wechat(_primary_agent_name(), "🗑 已清空暂存的附件。")
             return
     else:  # voice
         media_id = (info.get("MediaId") or "").strip()
         if not user_q and not media_id:
-            send_wechat(get_agent_display_name(), wecom_voice.UNREADABLE)
+            send_wechat(_primary_agent_name(), wecom_voice.UNREADABLE)
             return
         if control:
             # A spoken control is separate from any staged file collection.
@@ -937,7 +945,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
         else:
             staged, claimed_basket, generation = _take_staged_attachments(user_key)
         if staged is None:
-            send_wechat(get_agent_display_name(), _MEDIA_RETRY)
+            send_wechat(_primary_agent_name(), _MEDIA_RETRY)
             return
         if media_id and not user_q:
             try:
@@ -953,7 +961,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
                         if staged and basket is not None and basket is claimed_basket and basket.generation == generation and not basket.updated_at:
                             basket.items.extend(staged)
                             basket.updated_at = time.monotonic()
-                    send_wechat(get_agent_display_name(), f"暂时未能读取这条语音，{get_owner_title()}。请重发语音或发文字指令。")
+                    send_wechat(_primary_agent_name(), f"暂时未能读取这条语音，{get_owner_title()}。请重发语音或发文字指令。")
                     return
         if staged:
             ans = _answer_with_staged_attachments(user_q, staged, secret_token, is_voice_recog=bool(user_q), user_key=user_key)
@@ -962,7 +970,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
             payload["display_label"] = f"🎙 {user_q}"
             ans = _answer_payload_unified(payload, user_q, secret_token, user_key=user_key)
         if ans:
-            send_wechat(get_agent_display_name(), ans)
+            send_wechat(_primary_agent_name(), ans)
         return
 
     # 模型管理口令保留暂存附件，供后续任务使用。
@@ -981,12 +989,12 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
         if ans and staged_cnt > 0 and "暂存" not in ans:
             ans = f"{ans}\n（当前暂存的 {staged_cnt} 个附件继续保留，请直接发送处理指令。）"
         if ans:
-            send_wechat(get_agent_display_name(), ans)
+            send_wechat(_primary_agent_name(), ans)
         return
 
     staged, _, _ = _take_staged_attachments(user_key)
     if staged is None:
-        send_wechat(get_agent_display_name(), _MEDIA_RETRY)
+        send_wechat(_primary_agent_name(), _MEDIA_RETRY)
         return
     if staged:
         ans = _answer_with_staged_attachments(user_q, staged, secret_token, user_key=user_key)
@@ -994,7 +1002,7 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
         ans = _answer_payload_unified(_attach_pending_mail_hint(user_q), user_q, secret_token, user_key=user_key)
 
     if ans:
-        send_wechat(get_agent_display_name(), ans)
+        send_wechat(_primary_agent_name(), ans)
 
 
 def _attach_pending_mail_hint(user_text: str) -> dict:
@@ -1173,7 +1181,7 @@ def make_cloud_handler(secret_token: str, guard: _RateGuard, conn_guard: _Connec
                 try:
                     _process_wecom_message(info, secret_token, reservation=reservation, control_scope=control_scope)
                 except Exception as exc:
-                    send_wechat(get_agent_display_name(), f"抱歉，{get_owner_title()}，处理刚才的消息时遇到异常：{exc}")
+                    send_wechat(_primary_agent_name(), f"抱歉，{get_owner_title()}，处理刚才的消息时遇到异常：{exc}")
 
             threading.Thread(target=_bg_reply, daemon=True).start()
 

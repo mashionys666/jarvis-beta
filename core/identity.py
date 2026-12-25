@@ -11,6 +11,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager, suppress
 from functools import lru_cache
@@ -26,6 +27,9 @@ from core.paths import get_data_dir, require_plain_path
 
 DEFAULT_AGENT_NAME = "J.A.R.V.I.S."
 DEFAULT_OWNER_TITLE = "Sir"
+NAME_HISTORY_LIMIT = 8
+NAME_LABELS = ("管家名字", "Butler Name")
+TITLE_LABELS = ("偏好称呼", "Preferred Address")
 _ID_PATTERN = re.compile(r"JV-([A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4})-([A-F0-9]{2})")
 _REPLAY_LOCK = threading.Lock()
 _FILE_LOCK = threading.RLock()
@@ -42,6 +46,27 @@ def persona_aliases(name: str) -> tuple[str, ...]:
     if norm == DEFAULT_AGENT_NAME or norm.strip(".").casefold() in {"jarvis", "j.a.r.v.i.s"} or norm == "贾维斯":
         return tuple(dict.fromkeys((norm, norm.rstrip("."), DEFAULT_AGENT_NAME, "J.A.R.V.I.S", "Jarvis", "贾维斯")))
     return (norm,) if norm else ()
+
+
+def name_key(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).strip().casefold().replace(".", "")
+
+
+def previous_names_after_rename(record: dict, new_name: str) -> list[str]:
+    """Newest unique local spellings. Neither a routing key nor a public claim."""
+    seen = {name_key(new_name), ""}
+    kept = []
+    history = record.get("previous_names")
+    for item in (record.get("agent_name"), *(history if isinstance(history, list) else ())):
+        if not isinstance(item, str) or len(item) > 24 or not item.isprintable():
+            continue
+        key = name_key(item)
+        if key not in seen:
+            seen.add(key)
+            kept.append(item.strip())
+            if len(kept) == NAME_HISTORY_LIMIT:
+                break
+    return kept
 
 
 def get_identity_data_dir(data_dir: Path | str | None = None) -> Path:
@@ -244,7 +269,13 @@ def _public_identity(record: dict) -> dict:
     fields = ("instance_id", "pubkey_hex", "agent_name", "owner_title", "capabilities", "capabilities_sig")
     if not verify_identity_payload(_capability_binding(record), record["capabilities_sig"], record["pubkey_hex"]):
         raise ValueError("Invalid capabilities signature")
-    return {**{field: record[field] for field in fields}, "short_id": record["instance_id"][-7:]}
+    return {**{field: record[field] for field in fields}, "short_id": record["instance_id"][-7:],
+            "name_revision": record.get("name_revision", "")}
+
+
+def _local_profile(record: dict) -> dict:
+    return {**_public_identity(record),
+            "previous_names": previous_names_after_rename(record, record["agent_name"])}
 
 
 def ensure_agent_identity(data_dir=None) -> dict:
@@ -256,26 +287,36 @@ def ensure_agent_identity(data_dir=None) -> dict:
 
 def get_agent_profile(data_dir=None) -> dict:
     record = _read_identity(_identity_path(data_dir))
-    return {"agent_name": DEFAULT_AGENT_NAME, "owner_title": DEFAULT_OWNER_TITLE} if record is None else _public_identity(record)
+    return {"agent_name": DEFAULT_AGENT_NAME, "owner_title": DEFAULT_OWNER_TITLE} if record is None else _local_profile(record)
 
 
 @lru_cache(maxsize=64)
-def _read_display_fields(path: Path, version: tuple[int, int, int]) -> tuple[str, str, str]:
-    # The version is a cache key. Only public display fields survive the read.
+def _read_display_fields(path: Path, version: tuple[int, int, int]) -> tuple[str, str, str, tuple[str, ...]]:
+    # The version is a cache key. Never retain key material in this cache.
     profile = get_agent_profile(path.parent.parent)
     return (validate_display_text(profile["agent_name"], 24),
-            validate_display_text(profile["owner_title"], 16), profile.get("instance_id", ""))
+            validate_display_text(profile["owner_title"], 16), profile.get("instance_id", ""),
+            tuple(profile.get("previous_names", ())))
 
 
-def _display_fields(data_dir=None) -> tuple[str, str, str]:
+def _display_fields(data_dir=None) -> tuple[str, str, str, tuple[str, ...]]:
     try:
         path = _identity_path(data_dir)
         stamp = path.stat()
         return _read_display_fields(path, (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size))
     except FileNotFoundError:
-        return DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE, ""
+        return DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE, "", ()
     except (ImportError, OSError, ValueError, TypeError, KeyError):
-        return "Assistant", DEFAULT_OWNER_TITLE, ""
+        return "Assistant", DEFAULT_OWNER_TITLE, "", ()
+
+
+def get_display_identity(data_dir=None) -> tuple[str, str, str]:
+    return _display_fields(data_dir)[:3]
+
+
+def self_names(data_dir=None) -> tuple[str, ...]:
+    name, _, _, history = _display_fields(data_dir)
+    return (name, *history)
 
 
 def get_agent_display_name(data_dir=None) -> str:
@@ -287,7 +328,8 @@ def get_owner_title(data_dir=None) -> str:
 
 
 def update_agent_profile(*, agent_name: str | None = None, owner_title: str | None = None,
-                         capabilities: list[str] | None = None, data_dir=None) -> dict:
+                         capabilities: list[str] | None = None, data_dir=None,
+                         expected_name_revision: str | None = None) -> dict:
     updates = {field: validate_display_text(value, limit) for field, value, limit in
                (("agent_name", agent_name, 24), ("owner_title", owner_title, 16)) if value is not None}
     if capabilities is not None and not isinstance(capabilities, list):
@@ -295,6 +337,13 @@ def update_agent_profile(*, agent_name: str | None = None, owner_title: str | No
     path = _identity_path(data_dir)
     with private_json_lock(path):
         record, key = _record_and_key(path)
+        if "agent_name" in updates and updates["agent_name"] != record["agent_name"]:
+            if expected_name_revision is not None and expected_name_revision != record.get("name_revision", ""):
+                raise ValueError("管家已在其他会话改名。请重新打开身份设置核对当前名字。")
+            if not name_key(updates["agent_name"]):
+                raise ValueError("Empty name")
+            record["previous_names"] = previous_names_after_rename(record, updates["agent_name"])
+            record["name_revision"] = secrets.token_hex(12)
         record.update(updates)
         if capabilities is not None:
             record["capabilities"] = [validate_display_text(value, 96) for value in capabilities]
@@ -305,7 +354,7 @@ def update_agent_profile(*, agent_name: str | None = None, owner_title: str | No
 
 
 def get_persona_override(data_dir=None) -> str:
-    name, title, instance_id = _display_fields(data_dir)
+    name, title, instance_id = get_display_identity(data_dir)
     if not instance_id or (name, title) == (DEFAULT_AGENT_NAME, DEFAULT_OWNER_TITLE):
         return ""
     # Peer identity belongs to the signed transport, not the conversation.
@@ -394,8 +443,18 @@ class PeerRevokedError(ValueError):
     """A relay card belongs to a peer that was locally removed."""
 
 
-def list_peers(data_dir=None) -> list[dict]:
+def _peer_records(data_dir) -> list[dict]:
     return list(read_private_json(_peers_path(data_dir), {}).values())
+
+
+def _public_peer(record: dict) -> dict:
+    # Previous display names are for local resolution only, never directory
+    # output, tool results, ambiguity candidates, staged mail or relay cards.
+    return {key: value for key, value in record.items() if key != "previous_names"}
+
+
+def list_peers(data_dir=None) -> list[dict]:
+    return [_public_peer(record) for record in _peer_records(data_dir)]
 
 
 def list_peer_agent_names(data_dir=None) -> list[str]:
@@ -428,7 +487,10 @@ def upsert_peer(instance_id: str, pubkey_hex: str, agent_name: str, owner_alias:
             raise ValueError("Existing peer key differs from the supplied key")
         if preserve_empty_alias and prior and not peer["owner_alias"] and prior.get("owner_alias"):
             peer["owner_alias"] = prior["owner_alias"]
-        peers[instance_id] = peer
+        record = peer.copy()
+        if prior and (history := previous_names_after_rename(prior, peer["agent_name"])):
+            record["previous_names"] = history
+        peers[instance_id] = record
         write_private_json(path, peers)
         if clear_revoked and instance_id in revoked:
             state["revoked"] = [peer_id for peer_id in revoked if peer_id != instance_id]
@@ -454,27 +516,67 @@ def remove_peer(instance_id: str, *, data_dir=None) -> bool:
 
 
 def peer_name_aliases(peer: dict) -> tuple[str, ...]:
-
     names = [peer.get(field) for field in ("agent_name", "name", "owner_alias")]
+    if peer.get("previous_names"):
+        names.extend(previous_names_after_rename(peer, peer.get("agent_name", "")))
     aliases = [alias for name in names if isinstance(name, str) and name.strip() for alias in persona_aliases(name.strip())]
     return tuple(dict.fromkeys(alias for name in aliases for alias in (name, name.rstrip("."), name.replace(".", "")) if alias))
 
 
-def resolve_peer_by_name(query: str, *, data_dir=None) -> dict | None:
-    value = query.strip().casefold()
+def list_peer_target_aliases(data_dir=None) -> tuple[str, ...]:
+    """Local routing vocabulary. Do not put the resulting names in prompts or cards."""
+    path = _peers_path(data_dir)
+    try:
+        stamp = path.stat()
+    except FileNotFoundError:
+        return ()
+    return _target_aliases(path, (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size))
+
+
+@lru_cache(maxsize=8)
+def _target_aliases(path: Path, version: tuple[int, int, int]) -> tuple[str, ...]:
+    # Only hints use this snapshot. Delivery always resolves against live records.
+    return tuple(dict.fromkeys(
+        alias for peer in read_private_json(path, {}).values()
+        for alias in (*peer_name_aliases(peer), peer.get("short_id"), peer.get("instance_id")) if alias
+    ))
+
+
+def peer_disambiguation(peers: list[dict]) -> str:
+    duplicates = len({peer["short_id"] for peer in peers}) < len(peers)
+    field, label = ("instance_id", "完整身份 ID") if duplicates else ("short_id", "身份短号")
+    candidates = "、".join(f"{peer['agent_name']}（{peer[field]}）" for peer in peers)
+    reason = "本机和联系人共用此称呼" if len(peers) == 1 else "有多位管家符合此称呼"
+    return f"{reason}，请用{label}指定：{candidates}。"
+
+
+def resolve_peer_by_name(query: str, *, data_dir=None,
+                         consult_names: Mapping[str, list[str]] | None = None) -> dict | None:
+    value = name_key(query)
     if not value:
         return None
-    peers = list_peers(data_dir)
-    for field in ("instance_id", "short_id", None):
-        if field:
-            matches = [peer for peer in peers if peer[field].casefold() == value]
-        else:
-            dotted_value = value.replace(".", "")
-            matches = [peer for peer in peers if any(
-                alias.casefold().replace(".", "") == dotted_value for alias in peer_name_aliases(peer)
-            )]
-        if len(matches) > 1:
-            raise AmbiguousPeerError(matches)
-        if matches:
-            return matches[0]
-    return None
+    # Reserve both ID formats even after removal. A display name or note must
+    # never capture a stale proposal, an unpaired ID or a mistyped checksum.
+    is_full = _ID_PATTERN.fullmatch(value.upper())
+    is_short = re.fullmatch(r"[A-Z2-7]{4}-[A-F0-9]{2}", value.upper())
+    if is_full or is_short:
+        field = "instance_id" if is_full else "short_id"
+        matches = [peer for peer in list_peers(data_dir) if peer.get(field, "").casefold() == query.strip().casefold()]
+    else:
+        matches = []
+        for peer in _peer_records(data_dir):
+            aliases = peer_name_aliases(peer)
+            # A signed consultation can reach the inbox before a renamed card.
+            if consult_names:
+                aliases += tuple(alias for name in consult_names.get(peer["instance_id"], ())
+                                 for alias in persona_aliases(name))
+            if any(name_key(alias) == value for alias in aliases):
+                matches.append(_public_peer(peer))
+        # A factory name is shared by fresh installations. Preserve explicit
+        # delivery to a sole such peer, while guarding custom local names.
+        if matches and value not in {name_key(alias) for alias in persona_aliases(DEFAULT_AGENT_NAME)}:
+            if any(name_key(alias) == value for name in self_names(data_dir) for alias in persona_aliases(name)):
+                raise AmbiguousPeerError(matches)
+    if len(matches) > 1:
+        raise AmbiguousPeerError(matches)
+    return matches[0] if matches else None

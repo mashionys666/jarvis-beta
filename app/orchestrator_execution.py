@@ -22,7 +22,7 @@ from app.hud_attachments import (
     sha256_regular_file,
     stage_attachments_for_scope,
 )
-from app.orchestrator_helpers import _ChannelState, channel_attach_scope_key
+from app.orchestrator_helpers import _ChannelState, channel_attach_scope_key, project_scope_for_turn
 from app.cli_stream import PREVIEW, ReplyPreview, preview_allowed
 from app.turn_control import HTTP_STOP, TurnHandle
 from app.router import OrchestraBranch, RouteDecision, domestic_model_label
@@ -274,6 +274,40 @@ class _OrchestratorExecution:
                 self._cloud_sync_in_flight = False
 
         self._track_bg_task(loop.create_task(_job()))
+
+    async def _reset_topic_state(self, ch, reason, protected, *, restoring=False):
+        """Cut all short-lived references together, keeping the durable transcript."""
+        import app.backends as b
+
+        old_topic, old_nonce = ch.last_topic_key, ch.session_nonce
+        if ch.name == "desktop" and not restoring:
+            base = self._journal_data_dir()
+            with suppress(OSError, ValueError):
+                b.clear_task_checkpoint(data_dir=base)
+            await asyncio.to_thread(desktop_actions.retire_recovery, base)
+        ch.unresolved_action = None
+        ch.last_turn_interrupted = False
+        ch.clear_routing_context()
+        ch.advance_topic()
+        ch.active_project_dirs = []
+        ch.pending_ledger_reset = True
+        for runner in ch.runners.values():
+            await runner.destroy(f"[{ch.name}] {reason}")
+        self._cleanup_scope(ch.name, old_topic, old_nonce, protected_paths=protected)
+        ch.turn_count = 0
+        if ch.pending_evolution is not None:
+            await self._discard_pending_evolution(ch)
+        ch.orchestra_handoff.clear()
+
+    async def _bind_project(self, ch, text, dropped, attachments, *, restored=None, fresh=False):
+        if ch.name != "desktop":
+            return
+        roots = restored if restored is not None else project_scope_for_turn(text, dropped, ch.active_project_dirs)
+        if tuple(map(Path, roots)) == tuple(map(Path, ch.active_project_dirs)):
+            return
+        if not fresh:
+            await self._reset_topic_state(ch, "项目工作区已变更", attachments, restoring=restored is not None)
+        ch.active_project_dirs = roots
 
     async def _local_turn(self, ch, raw, original, header, wrapped, projects, attachments, tainted, audio):
         from app import ledger_chat
@@ -1188,10 +1222,12 @@ class _OrchestratorExecution:
                     if isinstance(runner, _b.OpenAIWatergateRunner) and style_policy:
                         if "max_output_tokens" in inspect.signature(runner.ask).parameters:
                             runner_kwargs["max_output_tokens"] = style_policy.max_output_tokens
-                    if (getattr(ch, "active_project_dirs", ())
-                            and (direct_api or isinstance(runner, _b.OpenAIWatergateRunner))
-                            and "project_mode" in inspect.signature(runner.ask).parameters):
-                        runner_kwargs["project_mode"] = True
+                    if getattr(ch, "active_project_dirs", ()) and (direct_api or isinstance(runner, _b.OpenAIWatergateRunner)):
+                        if "project_mode" in inspect.signature(runner.ask).parameters:
+                            runner_kwargs["project_mode"] = True
+                        call_prompt += _b._format_attachment_prompt([], ch.active_project_dirs)
+                        if direct_api and allow_tools:
+                            call_prompt += "local_workspace 的相对路径从第一个项目目录解析。"
                     if preview_ok and runner_allows_prose_preview(runner):
                         preview = ReplyPreview(on_partial)
                     token = PREVIEW.set(preview)

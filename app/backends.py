@@ -104,7 +104,7 @@ from app.style.policy import is_hint_opt_out, resolve_turn_style_policy, save_hi
 from core import ContextFirewall, OrchestraEngine, TaskResult, lineage  # noqa: E402
 from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
-from core.paths import installed_state_dir, require_plain_path, safe_project_workspace_dirs  # noqa: E402
+from core.paths import installed_state_dir, require_plain_path  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
 from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
@@ -125,7 +125,7 @@ from app.orchestrator_helpers import (  # noqa: E402
     _active_creator_prompt_block, _detect_and_revert_core_changes, _format_attachment_prompt, _is_boss_creator, _l,
     _localize_status, _prefetch_memory_drawer_context, _resolve_active_ring0_guard, _runtime_identity_note,
     _snapshot_core_files, _strip_escalate_tags, brain_not_ready_message,
-    extract_project_dirs_from_prompt, resolve_cloud_sync_endpoint, restore_checkpoint_into_turn,
+    ProjectSelectionError, resolve_cloud_sync_endpoint, restore_checkpoint_into_turn,
 )
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner  # noqa: E402
 
@@ -486,27 +486,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         *,
         protected_attachments: Sequence[Path] = (),
     ) -> None:
-        old_topic_key = getattr(ch, "last_topic_key", "topic:0")
-        old_nonce = getattr(ch, "session_nonce", "")
-        protected: list[Path] = [Path(p) for p in protected_attachments]
-        if ch.name == "desktop":
-            base = self._journal_data_dir()
-            with suppress(OSError, ValueError):
-                clear_task_checkpoint(data_dir=base)
-            await asyncio.to_thread(desktop_actions.retire_recovery, base)
-            ch.unresolved_action = None
-        ch.clear_routing_context()
-        ch.advance_topic()
-        ch.pending_diplomat = None
-        ch.active_project_dirs.clear()
-        ch.pending_ledger_reset = True
-        for r in ch.runners.values():
-            await r.destroy(f"[{ch.name}] {reason}")
-        self._cleanup_scope(ch.name, old_topic_key, old_nonce, protected_paths=protected)
-        ch.turn_count = 0
-        if ch.pending_evolution is not None:
-            await self._discard_pending_evolution(ch)
-        ch.orchestra_handoff.clear()
+        await self._reset_topic_state(ch, reason, protected_attachments)
         game_on, _ = is_fullscreen_or_game_active()
         if game_on:
             # 游戏期间绝对零磁盘清扫：持久化记入 .deferred_maint.json，退游后由 _idle_watchdog 自动补跑
@@ -843,6 +823,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     confirmation = await asyncio.to_thread(tools.confirm_owner_request, original_user_text, self._journal_data_dir())
                     if confirmation is not None:
                         return on_done(confirmation)
+                lexical_reset, reset_remainder = parse_new_topic_intent(control_text)
+                if not lexical_reset and not wrapper_prefix:
+                    await self._bind_project(ch, scope_prompt, project_dirs, attachments)
                 local = await self._local_turn(ch, raw_text, original_user_text, control_text, wrapper_prefix,
                                                project_dirs, attachments, tainted_turn, has_audio_early)
                 if local is not None:
@@ -907,7 +890,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                         return
 
                 # 1. 口语化「新话题 / 重开窗口 / 翻篇」识别（仅重置当前通道对话视野，长期记忆档案与 FTS 历史仍完整保留）
-                lexical_reset, reset_remainder = parse_new_topic_intent(control_text)
                 if not lexical_reset:
                     evolution_reply = await self._maybe_handle_evolution(ch, scope_prompt)
                     if evolution_reply is not None:
@@ -959,7 +941,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                         has_attachments=bool(attachments),
                         attachments=attachments,
                     )
-                is_reset_cmd = intent.action == "reset_topic" if intent else lexical_reset
+                is_reset_cmd = lexical_reset or (intent is not None and intent.action == "reset_topic")
                 if is_reset_cmd:
                     control_text = reset_remainder
                     raw_reset, raw_remainder = parse_new_topic_intent(user_utterance)
@@ -984,6 +966,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                     scope_reset, scope_remainder = parse_new_topic_intent(scope_prompt)
                     if scope_reset:
                         scope_prompt = scope_remainder
+                    if not wrapper_prefix:
+                        await self._bind_project(ch, scope_prompt, project_dirs, attachments, fresh=True)
 
                 # 2A. 纯切换模型短指令（0 Token 即刻持久锁定当前通道 sticky_mode / sticky_effort，杜绝下一条掉回 Hydrogen）
                 if standalone_target is not None:
@@ -1128,16 +1112,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                         user_utterance = body
                         text = wrapper_prefix + body
 
-                previous_dirs = ch.active_project_dirs
-                if ch.name == "desktop":
-                    requested_dirs = extract_project_dirs_from_prompt(scope_prompt, project_dirs)
-                    if requested_dirs:
-                        ch.active_project_dirs = requested_dirs
-
                 # 3. 零 Token 自动记忆自检 + 微信醒来前云端账本增量拉取（全屏游戏期间零文件扫描、零子进程）
                 game_active, game_reason = game_state if game_state is not None else is_fullscreen_or_game_active()
                 if checkpoint is not None:
-                    scope_prompt, text = restore_checkpoint_into_turn(ch, checkpoint, attachments)
+                    scope_prompt, text, restored = restore_checkpoint_into_turn(checkpoint, attachments)
+                    await self._bind_project(ch, scope_prompt, (), attachments, restored=restored)
                     user_utterance = scope_prompt
                 if not game_active:
                     self._flush_pending_ledger_reset(ch)
@@ -1228,6 +1207,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir(), session=ch, may_rewrite=not (tainted_turn or game_active or diplomatic))
                 if ch.name == "desktop":
                     actions = desktop_actions.DesktopTurn(self._journal_data_dir(), supervised=True)
+                    actions.project_dirs = tuple(ch.active_project_dirs)
                     actions.submitted_at = t_submit  # type: ignore[attr-defined]
                     actions.lang = get_lang(actions.base)
                     actions.approve = getattr(self, "approve_owner_push", None)
@@ -1339,7 +1319,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                 except (Exception, asyncio.CancelledError):
                     if stop and stop.stopped:
                         ch.last_turn_interrupted = was_interrupted
-                        ch.active_project_dirs = previous_dirs
                         # A later "send that file" must not select an abandoned attachment.
                         ch.recent_attachments, ch.recent_attachment_meta, ch.last_attachment_outcome = prev_att_state
                     if self._ring0_guard is not None:
@@ -1521,6 +1500,9 @@ class SessionOrchestrator(_OrchestratorExecution):
                     if actions and not actions.uncertain and not ch.last_turn_interrupted and not touched_core:
                         await asyncio.to_thread(actions.returned)
 
+            except ProjectSelectionError as exc:
+                task_path.fault("blocked")
+                on_done(str(exc))
             except UnavailableSelection as exc:
                 task_path.fault("blocked")
                 with suppress(OSError, ValueError):

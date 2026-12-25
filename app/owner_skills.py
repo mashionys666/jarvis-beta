@@ -30,16 +30,15 @@ def allowed(name, action):
 
 def guide(available):
     names = sorted(name for name in available if any(allowed(name, a) for a in tools.TOOL_SPECS[name].actions))
+    if not names:
+        return ""
     lines = [
-        'Use native agent tools directly for ordinary work within scope, including files, code and scripts. '
-        'These optional Jarvis skills are not a task allowlist. For a matching managed operation use its interface. '
-        'For actions listed here return one JSON object directly, without markdown, shell calls or manual lookup. '
-        'The host requests any necessary confirmation.',
-        'Reads: {"jarvis_read":[{"tool":"todo_manage","action":"list"}]}. '
-        'Write: {"jarvis_tool":"timer_remind","arguments":{"action":"add","content":"…","at":"+25m"}}. '
-        'Combine independent reads. Include a fully specified add with them if already known. '
-        'Otherwise read first, then propose the local addition for owner review. '
-        'Timers combined with reads require cloud=false. Never guess missing fields.',
+        'Use native tools for ordinary work in scope, including files, code and scripts. '
+        'For these managed actions return only one JSON object. No shell or lookup needed. Host handles approvals.',
+        'Read {"jarvis_read":[{"tool":"ID","action":"verb"}]} or write '
+        '{"jarvis_tool":"ID","arguments":{"action":"verb","field":"value"}}. '
+        'Combine independent reads, optionally with a fully specified addition (timers require cloud=false). '
+        'If fields depend on evidence, read first and propose the addition for review.',
     ]
     for name in names:
         spec = tools.TOOL_SPECS[name]
@@ -49,13 +48,13 @@ def guide(available):
                 keys = list(op.required) + [s + "?" for s in op.optional if s != "confirmation_code"]
                 entries.append(action + "(" + ",".join(keys) + ")")
         lines.append(f"- {name}: " + " ".join(entries))
+    if "butler_name" in names:
+        lines.append(tools.PURPOSE_EN["butler_name"])
     if "pc_control" in names:
-        lines.append("For an explicit request to open an installed Windows app, use pc_control "
-                     "app-open(alias=app display name). It checks running state itself. For a query only, "
-                     "use app-status in jarvis_read. Never supply paths or commands.")
+        lines.append("Explicit launch: app-open checks running state itself. Query: app-status via jarvis_read. "
+                     "Use installed display names only, never paths or commands.")
     if "memory_drawer" in names:
-        lines.append("Search notes with memory_drawer, historical records with memory_recall. "
-                     "The host handles confirmations.")
+        lines.append("Use memory_drawer for notes and memory_recall for history.")
     if "plan_schedule" in names:
         lines.append("schedule=daily|workday|mon..sun|everyNd followed by @HH:MM. "
                      "every14d@09:00 starts on start_date (YYYY-MM-DD, first due date). "
@@ -301,7 +300,7 @@ async def route(inputs, reply, runner, prompt, route, kwargs):
         if not can_submit(inputs, write, 0):
             return await _review_proposal(inputs, reply, write, 0)
         return reply, write
-    if len(reads) == 1 and not write and reads[0][0] == "pc_control":
+    if len(reads) == 1 and not write and reads[0][0] in {"pc_control", "butler_name"}:
         result = await invoke(inputs, *reads[0])
         return result["message"], None
     inputs.inspecting = True
@@ -397,7 +396,7 @@ async def revised_proposal(inputs, reply, revision):
 async def finish(inputs, write, revision):
     name, args = write
     result = await invoke(inputs, name, args, revision=revision)
-    if name == "pc_control" or not result.get("ok"):
+    if name in {"pc_control", "butler_name"} or not result.get("ok"):
         return result["message"]
     if name == "plan_schedule":
         from core.cron_plans import list_plans

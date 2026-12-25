@@ -62,12 +62,11 @@ def model_receipt(name: str, action: str, result: dict, data_dir: Path | None) -
     return result
 
 
-def budget_tool_output(
-    tool_name: str, raw_output: str, *, data_dir: Path | None = None, limit: int = 6000,
-) -> str:
-    if len(raw_output) <= limit:
-        return raw_output
+READ_RESULT = "read_tool_result"
+_PAGE_CHARS = 6000
 
+
+def _archive_output(tool_name: str, raw_output: str, data_dir: Path | None) -> str:
     folder = (data_dir or get_data_dir(auto_bootstrap=False)) / "tool_results"
     safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", tool_name)[:64]
     path = folder / f"{time.time_ns()}_{safe_name}_{uuid4().hex[:8]}.txt"
@@ -80,11 +79,53 @@ def budget_tool_output(
                     old.unlink()
             except (OSError, ValueError):
                 continue
-        path.write_text(raw_output, encoding="utf-8")
+        path.write_text(raw_output, encoding="utf-8", newline="")
     except (OSError, ValueError):
-        return raw_output[:limit] + "\n[输出超长，已截取]"
-    reference = f"\n[完整输出已存于 tool_results/{path.name}]"
+        return ""
+    return f"tool_results/{path.name}"
+
+
+def budget_tool_output(
+    tool_name: str, raw_output: str, *, data_dir: Path | None = None, limit: int = _PAGE_CHARS,
+    pages: dict[str, str] | None = None, archive: bool = True,
+) -> str:
+    if len(raw_output) <= limit:
+        return raw_output
+    key = _archive_output(tool_name, raw_output, data_dir) if archive else ""
+    if pages is not None:
+        # The key identifies an immutable, already redacted result of this
+        # loop. Never resolve a model-supplied path on the host filesystem.
+        key = key or f"turn-{uuid4().hex}"
+        pages[key] = raw_output
+        offset = max(0, limit - len(key) - 100)
+        return raw_output[:offset] + f'\n[{len(raw_output)} chars. {READ_RESULT} path="{key}" offset={offset}]'
+    reference = f"\n[完整输出已存于 {key}]" if key else "\n[输出超长，已截取]"
     return raw_output[:max(0, limit - len(reference))] + reference
+
+
+def budget_receipt(name: str, result: dict, data_dir: Path | None, pages: dict[str, str]) -> dict:
+    output = result.get("output")
+    if isinstance(output, str) and len(output) > _PAGE_CHARS:
+        result = {**result, "output": budget_tool_output(name, output, data_dir=data_dir, pages=pages)}
+    # Native tools return structured data instead of subprocess stdout. Keep
+    # these records in memory only and preserve the receipt's status and taint.
+    if result.get("data") is not None:
+        raw = json.dumps(result["data"], ensure_ascii=False, separators=(",", ":"))
+        if len(raw) > _PAGE_CHARS:
+            preview = budget_tool_output(name, raw, pages=pages, archive=False)
+            result = {**result, "data": {"json_preview": preview}}
+    return result
+
+
+def read_result_page(pages: dict[str, str], args: dict) -> dict:
+    key, offset = args.get("path"), args.get("offset", 0)
+    if (args.keys() - {"path", "offset"} or not isinstance(key, str) or key not in pages
+            or type(offset) is not int or not 0 <= offset < len(pages[key])):
+        return {"ok": False, "status": "blocked", "message": "Invalid result reference or character offset."}
+    raw = pages[key]
+    end = offset + _PAGE_CHARS
+    return {"ok": True, "output": raw[offset:end], "total_chars": len(raw),
+            "next_offset": end if end < len(raw) else None}
 
 
 def micro_compact_messages(messages: list[dict], *, keep_recent_results: int = 3) -> list[dict]:
@@ -121,5 +162,17 @@ def micro_compact_messages(messages: list[dict], *, keep_recent_results: int = 3
                     name = names.get(block.get("tool_use_id")) or "工具"
                     blocks[i] = {**block, "content": f"[已归档早期工具输出: {name}]"}
             message = {**message, "content": blocks}
+        elif message.get("role") == "user" and isinstance(message.get("parts"), list):
+            parts = list(message["parts"])
+            for i in range(len(parts) - 1, -1, -1):
+                part = parts[i]
+                response = part.get("functionResponse") if isinstance(part, dict) else None
+                if not isinstance(response, dict):
+                    continue
+                if keep:
+                    keep -= 1
+                else:
+                    parts[i] = {**part, "functionResponse": {**response, "response": {"archived": True}}}
+            message = {**message, "parts": parts}
         result.append(message)
     return list(reversed(result))

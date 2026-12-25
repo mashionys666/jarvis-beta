@@ -293,7 +293,10 @@ class TestV1TotalAssemblyIntegration(unittest.TestCase):
     def test_memory_tree_end_to_end_recall_for_day_before_yesterday_ledger(self) -> None:
         # Verify atomic tools schema includes memory_drawer and session_ctl
         schema = render_tool_schema()
-        self.assertIn("memory_drawer", schema)
+        if "memory_drawer" not in schema:
+            from app.work_manual import cli_pages
+            self.assertIn("group.memory_vault", schema)
+            self.assertIn("memory_drawer", cli_pages(["group.memory_vault"], "en"))
         self.assertIn("session_ctl", schema)
 
         tree_eng = MemoryTreeEngine(

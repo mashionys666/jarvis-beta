@@ -62,22 +62,18 @@ def _print(payload) -> int:
 
 
 def _identity(args) -> int:
-    from core.identity import ensure_agent_identity, update_agent_profile
+    from app.identity_service import save_local_profile
+    from core.identity import ensure_agent_identity
+    from core.peer_settings import get_relay_settings, name_sync_state
 
     if args.set_name is None and args.set_title is None:
-        return _print(ensure_agent_identity(args.data_dir))
-    from scripts.cockpit_identity_api import notify_hud_identity_changed
-
-    profile = update_agent_profile(agent_name=args.set_name, owner_title=args.set_title, data_dir=args.data_dir)
-    if args.set_name is not None:
-        from app.peer_bridge import PeerRelayClient, PeerRelayError
-
-        try:
-            PeerRelayClient(data_dir=args.data_dir).register_self()
-        except PeerRelayError:
-            pass
-    notify_hud_identity_changed(args.data_dir)
-    return _print(profile)
+        profile = ensure_agent_identity(args.data_dir)
+    else:
+        profile = save_local_profile(agent_name=args.set_name, owner_title=args.set_title, data_dir=args.data_dir)
+    relay = get_relay_settings(args.data_dir)[0]
+    sync = name_sync_state(profile, relay, data_dir=args.data_dir)
+    fields = ("instance_id", "short_id", "pubkey_hex", "agent_name", "owner_title", "capabilities", "capabilities_sig")
+    return _print({**{key: profile[key] for key in fields}, "sync": sync})
 
 
 def _peer(args) -> int:

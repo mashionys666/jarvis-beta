@@ -6,10 +6,15 @@ import json
 import os
 import re
 import time
-from dataclasses import replace
-from core.api_catalog import FLASH, chat_options, resolve_model
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Lock
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.api_catalog import FLASH, chat_options, resolve_model
 
 _STATE_FILE = "memory/.cloud_standby_brain.json"
 _RELAY_PATH = "/api/diplomat/primary/cloud-brain"
@@ -435,9 +440,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    import sys
-    from pathlib import Path
-
-    if __package__ in (None, ""):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     raise SystemExit(main())
