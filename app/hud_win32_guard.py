@@ -77,12 +77,26 @@ def set_noactivate(hwnd: int) -> None:
             user.SetWindowLongW(hwnd, _GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
 
 
-def fullscreen_busy(*, exclusive_only=False) -> bool:
+def _notification_state() -> int | None:
     if sys.platform != "win32":
-        return False
+        return None
     state = ctypes.c_int()
+    result = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+    return state.value if result == 0 else None
+
+
+def fullscreen_busy(*, exclusive_only=False) -> bool:
     busy_states = {3, 4} if exclusive_only else _BUSY_STATES
-    return ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in busy_states
+    return _notification_state() in busy_states
+
+
+def animation_background() -> bool:
+    """Save painting work while absent, exclusive fullscreen or presenting.
+
+    QUNS_BUSY only suppresses notifications; it does not establish that our
+    visible layered window is hidden. Never use it as a frame-rate signal.
+    """
+    return _notification_state() in {1, 3, 4}
 
 
 def clamp_to_rect(x, y, w, h, workarea):

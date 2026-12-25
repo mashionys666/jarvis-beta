@@ -10,6 +10,7 @@ import ctypes
 from ctypes import wintypes
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import sys
@@ -77,10 +78,15 @@ def sample_interaction(hud, seconds):
     present = overlay.render_and_blit
     results = {}
     stamps = []
+    render_times = []
+    coasting = []
 
     def record(*args, **kwargs):
+        started = time.perf_counter()
         present(*args, **kwargs)
         stamps.append(time.perf_counter())
+        render_times.append(stamps[-1] - started)
+        coasting.append(mode.coasting)
         if not pinned and name == "touch":
             overlay.set_pointer(point(), stamps[-1])
 
@@ -88,25 +94,41 @@ def sample_interaction(hud, seconds):
         return center[0] + round(size * .17 * math.sin(time.perf_counter() * 4)), center[1]
 
     outside = (x - 1, y - 1)
-    samples = (("idle", lambda: outside, False), ("touch", move, False),
-               ("parked", lambda: center, False), ("fullscreen", lambda: outside, True),
-               ("recovered", lambda: outside, False))
+    # Keep real shell observations, then exercise actual notification enum decoding.
+    # QUNS_BUSY (2) must not act like exclusive fullscreen (3). Mocking the guard
+    # itself used to hide this distinction and missed the visible 12 FPS regression.
+    samples = (("live_idle", lambda: outside, None, False),
+               ("live_thinking", lambda: outside, None, True),
+               ("idle", lambda: outside, 2, False), ("touch", move, 2, False),
+               ("parked", lambda: center, 2, False), ("thinking", lambda: outside, 2, True),
+               ("fullscreen", lambda: outside, 3, False), ("recovered", lambda: outside, 5, False))
     with ExitStack() as stack:
         stack.enter_context(patch.object(mode.low_power, "enabled", True))
         stack.enter_context(patch.object(mode.low_power, "poll", lambda: None))
         stack.enter_context(patch.object(mode, "_poll_idle", lambda *_: None))
         stack.enter_context(patch.object(guard, "window_at", lambda pos: overlay._hwnd))
         stack.enter_context(patch.object(overlay, "render_and_blit", record))
-        for name, point, fullscreen in samples:
+        stack.callback(hud._set_busy, hud._busy)
+        for name, point, shell_state, busy in samples:
+            hud._set_busy(busy)
             if not pinned:
                 overlay.set_pointer(None, 0)
-                if name == "touch":
+                if name in ("touch", "parked"):
                     overlay.set_pointer(center, time.monotonic())
-            with patch.object(guard, "cursor_position", point), patch.object(guard, "fullscreen_busy", lambda: fullscreen):
+            with ExitStack() as state:
+                state.enter_context(patch.object(guard, "cursor_position", point))
+                if shell_state is not None:
+                    def notification_state(output):
+                        output._obj.value = shell_state
+                        return 0
+                    state.enter_context(patch.object(ctypes.windll.shell32, "SHQueryUserNotificationState",
+                                                     notification_state))
                 # Let any contact easing or power polling finish before measuring.
                 hud.root.after(950, hud.root.quit)
                 hud.root.mainloop()
                 stamps.clear()
+                render_times.clear()
+                coasting.clear()
                 wall, cpu = time.perf_counter(), time.process_time()
                 hud.root.after(round(seconds * 1000), hud.root.quit)
                 hud.root.mainloop()
@@ -114,9 +136,14 @@ def sample_interaction(hud, seconds):
                 if len(stamps) < 2:
                     raise RuntimeError(f"Orb did not paint in {name}")
                 intervals = [b-a for a, b in zip(stamps, stamps[1:])]
+                observed = ctypes.c_int()
+                ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(observed))
                 results[name] = {
                     "fps": round((len(stamps)-1) / (stamps[-1]-stamps[0]), 2),
                     "p95_frame_ms": p95(intervals),
+                    "p95_render_ms": p95(render_times),
+                    "coasting_fraction": round(sum(coasting) / len(coasting), 3),
+                    "notification_state": observed.value,
                     "jitter_ms": round(statistics.pstdev(intervals)*1000, 2),
                     "over_50ms": sum(dt > .050 for dt in intervals),
                     "cpu_one_core_pct": round(100 * (time.process_time()-cpu) / duration, 2),
@@ -232,18 +259,27 @@ def main():
     if sys.platform != "win32":
         print("Skipped: Windows desktop required")
         return 0
-    from app import hud_orb_mode, jarvis_hud
-
-    jarvis_hud._enable_dpi_awareness()
-    try:
-        probe = tk.Tk()
-        probe.withdraw()
-        probe.destroy()
-    except tk.TclError as exc:
-        print(f"Skipped: no accessible Windows display ({exc})")
-        return 0
-
     with tempfile.TemporaryDirectory(prefix="hud-orb-perf-") as tmp, ExitStack() as setup:
+        # Set paths before importing the app: this is a GUI benchmark, not a second
+        # running instance with the owner's memory, integrations or hotkeys.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("JARVIS_")}
+        if os.environ.get("JARVIS_INSTALLED") == "1":
+            env["JARVIS_INSTALLED"] = "1"
+        env.update(JARVIS_TEST_MODE="1", JARVIS_DATA_DIR=tmp, JARVIS_ENV_FILE=str(Path(tmp)/"settings"),
+                   JARVIS_CONFIG_TOML=str(Path(tmp)/"config.toml"), JARVIS_WORKER_ROOT=str(Path(tmp)/"worker"))
+        (Path(tmp) / "config.toml").write_text("", encoding="utf-8")
+        setup.enter_context(patch.dict(os.environ, env, clear=True))
+        from app import hud_orb_mode, jarvis_hud
+
+        jarvis_hud._enable_dpi_awareness()
+        try:
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except tk.TclError as exc:
+            print(f"Skipped: no accessible Windows display ({exc})")
+            return 0
+
         setup.enter_context(patch.object(hud_orb_mode, "get_data_dir", return_value=Path(tmp)))
         setup.enter_context(patch.object(hud_orb_mode, "_pending_path", return_value=Path(tmp) / "pending.json"))
         setup.enter_context(patch.object(jarvis_hud.LocalWakeServer, "start", return_value=False))
@@ -251,7 +287,7 @@ def main():
         setup.enter_context(patch.object(jarvis_hud, "should_start_mobile_gateway", return_value=False))
         setup.enter_context(patch.object(jarvis_hud, "maybe_trigger_background_radar_check"))
         setup.enter_context(patch.object(jarvis_hud._Win32TrayIcon, "start"))
-        hud = jarvis_hud.JarvisHUD(jarvis_hud.HudSettings(snip_hotkey=None), start_hidden=True)
+        hud = jarvis_hud.JarvisHUD(jarvis_hud.HudSettings(hotkey="", snip_hotkey=None), start_hidden=True)
         try:
             hud.root.after(0, hud.show_window)
             print(json.dumps(measure(hud, args.cycles, args.idle_seconds, args.interaction_seconds), indent=2))

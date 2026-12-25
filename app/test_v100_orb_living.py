@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import sys
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
@@ -137,21 +138,44 @@ class LivingOrbTests(unittest.TestCase):
             surface.track(None, 3.1)
             self.assertFalse(overlay.interacting(3.1))
 
-    def test_visible_orb_only_coasts_for_fullscreen_with_power_saving(self):
+    @unittest.skipUnless(sys.platform == "win32", "Windows notification state")
+    def test_visible_orb_does_not_treat_notification_suppression_as_render_throttling(self):
         mode = object.__new__(HudOrbMode)
         mode.hud = Mock(_visible=True, _minimizing=False, _busy=False)
         mode.low_power = Mock(suspended=False)
         mode._transition = Mock(state="orb")
         mode._next_background_poll = math.inf
-        mode._sync_voice = mode._sync_alert_visibility = mode._poll_idle = Mock()
+        mode._sync_voice, mode._sync_alert_visibility, mode._poll_idle = Mock(), Mock(), Mock()
         mode._alerts = mode.status_voice = Mock(enabled=False)
-        with patch("app.hud_orb_mode.win32.fullscreen_busy") as fullscreen:
-            for enabled, busy in ((True, False), (True, True), (False, True), (True, False)):
-                mode._next_check = 0
-                mode.low_power.enabled = enabled
-                fullscreen.return_value = busy
-                mode.tick()
-                self.assertEqual(mode.coasting, enabled and busy)
+
+        def notification_state(output):
+            output._obj.value = state
+            return 0
+
+        # Exercise the real guard, including QUNS_BUSY, rather than replacing both
+        # notification and exclusive-fullscreen queries with the same boolean.
+        with patch("app.hud_win32_guard.ctypes.windll.shell32.SHQueryUserNotificationState",
+                   side_effect=notification_state):
+            for state in (2, 5, 3, 4, 1, 6, 7, 2):
+                for enabled in (True, False):
+                    for thinking in (False, True):
+                        with self.subTest(state=state, enabled=enabled, thinking=thinking):
+                            mode._next_check = 0
+                            mode.low_power.enabled = enabled
+                            mode.hud._busy = thinking
+                            mode.tick()
+                            self.assertEqual(mode.coasting, enabled and state in (1, 3, 4))
+                            self.assertEqual(mode._sync_alert_visibility.call_args.kwargs["fullscreen"],
+                                             state in (1, 2, 3, 4))
+                            clock = OrbCadence()
+                            for now, touching in ((0., False), (.1, True), (1., False)):
+                                clock.delay(now, now+.004, interacting=touching, background=mode.coasting)
+                                self.assertEqual(clock.last_fps, 12 if mode.coasting and not touching else 60)
+        from app import hud_win32_guard as guard
+        with patch("app.hud_win32_guard.ctypes.windll.shell32.SHQueryUserNotificationState", return_value=-1):
+            self.assertFalse(guard.animation_background())
+            self.assertFalse(guard.fullscreen_busy())
+            self.assertFalse(guard.fullscreen_busy(exclusive_only=True))
 
     def test_dust_moves_by_fractions_of_a_pixel(self):
         import numpy as np
