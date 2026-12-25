@@ -814,8 +814,11 @@ class HudOrbMode:
             return
         self._next_check = now + 0.2
         fullscreen = win32.fullscreen_busy()
-        # Recent input in a different app does not mean the orb is out of sight.
-        self.coasting = not self.suspended and self.low_power.enabled and fullscreen
+        # Notification suppression also covers ordinary foreground windows (QUNS_BUSY).
+        # Absence or exclusive/presentation state may reduce animation cadence;
+        # keep the broader signal below for notifications, not rendering.
+        self.coasting = (not self.suspended and self.low_power.enabled
+                         and win32.animation_background())
         if not self.suspended:
             self._sync_voice()
             self.status_voice.tick()
