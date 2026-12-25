@@ -27,7 +27,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core import agenda, daily_brief
-from core.identity import get_agent_display_name, get_owner_title
+from core.identity import get_owner_title
+from scripts.cloud_vault_runtime import service_display_name as get_agent_display_name
 from core.todo_receipts import marked, safe as safe_todo_path, todo_body, todo_lock, visible  # noqa: E402
 from app.config import load_dotenv  # noqa: E402
 from core.paths import get_dashboard_dir, get_data_dir, get_memory_dir, get_vault_dir  # noqa: E402

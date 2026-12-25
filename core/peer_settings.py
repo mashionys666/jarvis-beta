@@ -6,10 +6,11 @@ import ipaddress
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from core.identity import get_identity_data_dir, private_json_lock, read_private_json, write_private_json
+from core.identity import get_agent_profile, get_identity_data_dir, private_json_lock, read_private_json, write_private_json
 from core.settings import get_cloud_host, get_cloud_port, get_setting
 
 _BOX_PINS = "relay_box_pubkeys"
+_NAME_RECEIPT = "name_registration"
 
 RELAY_URL = "JARVIS_PEER_RELAY_URL"
 TENANT_BRIDGE = "JARVIS_TENANT_BRIDGE"
@@ -86,6 +87,7 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
     with private_json_lock(path):
         saved = read_private_json(path, {})
         if saved.get(RELAY_URL) != relay_url:
+            saved.pop(_NAME_RECEIPT, None)
             saved.pop("host_handoff", None)
             saved.pop("daily_brief", None)
             saved.pop("member_timers", None)
@@ -100,6 +102,37 @@ def save_relay_settings(relay_url: str, tenant_bridge_enabled: bool, *, data_dir
             saved["member_timers"] = [relay_url, pin]
         saved.update({RELAY_URL: relay_url, TENANT_BRIDGE: tenant_bridge_enabled})
         write_private_json(path, saved)
+
+
+def _name_receipt(profile, relay_url, pin):
+    return [relay_url, pin, profile.get("instance_id"), profile.get("name_revision", "")]
+
+
+def name_sync_state(profile: dict, relay_url: str, *, data_dir=None) -> str:
+    if not relay_url:
+        return "local_only"
+    saved = read_private_json(_settings_path(data_dir), {})
+    pin = saved.get(_BOX_PINS, {}).get(relay_url)
+    if pin and profile.get("instance_id") and saved.get(_NAME_RECEIPT) == _name_receipt(profile, relay_url, pin):
+        return "registered"
+    return "pending"
+
+
+def remember_name_registration(profile: dict, relay_url: str, pin: str | None, *, data_dir=None, env_path=None) -> None:
+    """A late response must never replace the receipt for a newer rename or relay."""
+    if not pin:
+        return
+    path = _settings_path(data_dir)
+    with private_json_lock(path):
+        saved = read_private_json(path, {})
+        if saved.get(_BOX_PINS, {}).get(relay_url) != pin:
+            return
+        receipt = _name_receipt(profile, relay_url, pin)
+        if saved.get(_NAME_RECEIPT) == receipt or get_relay_settings(data_dir, env_path=env_path)[0] != relay_url:
+            return
+        if receipt == _name_receipt(get_agent_profile(data_dir), relay_url, pin):
+            saved[_NAME_RECEIPT] = receipt
+            write_private_json(path, saved)
 
 
 def member_timer_grant(data_dir, relay_url):
@@ -189,6 +222,9 @@ def reset_relay_box_pin(relay_url: str, *, data_dir=None) -> bool:
         if relay_url not in pins:
             return False
         del pins[relay_url]
+        receipt = saved.get(_NAME_RECEIPT)
+        if isinstance(receipt, list) and receipt[:1] == [relay_url]:
+            saved.pop(_NAME_RECEIPT)
         if saved.get("member_timers") and saved["member_timers"][0] == relay_url:
             saved.pop("member_timers")
         if saved.get("daily_brief") and saved["daily_brief"][0] == relay_url:

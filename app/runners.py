@@ -28,7 +28,7 @@ from app.game_guard import run_agy_async as _native_run_agy_async
 from app.policy import ButlerPolicy, codex_windows_exec_args
 from app.router import RouteDecision, domestic_model_label
 from app.subscription_signals import FailureSignal, SubscriptionRejected, reject_before_work
-from app.transcript import format_turn
+from app.transcript import ApiConversation, format_turn
 from core.agy_janitor import register_jarvis_agy_session, retire_jarvis_agy_session
 from core.agy_quota import AgyQuotaExhaustedError, is_agy_quota_429
 from core.file_store import atomic_write_text
@@ -136,10 +136,11 @@ def _install_agy_persona(cwd: Path, text: str) -> None:
     atomic_write_text(path, text)
 
 
-def _codex_persona_args(model: str) -> list[str]:
+def _codex_persona_args(model: str, *, text: str | None = None) -> list[str]:
     # JSON string escapes are valid TOML basic-string escapes. Keep non-ASCII
     # characters literal so astral characters never become surrogate escapes.
-    text = compile_persona(model_hint=model).text
+    if text is None:
+        text = compile_persona(model_hint=model).text
     instructions = json.dumps(text, ensure_ascii=False).replace("\x7f", r"\u007f")
     return [
         "-c", 'personality="none"', "-c", 'service_tier="priority"',
@@ -332,7 +333,7 @@ class AgyRunner:
             persona = compile_persona(data_dir)
             key = self._execution_key(
                 route, cwd, [], topic_key=topic_key,
-                attach_scope_dir=attach_scope_dir, staging_enforced=True, persona_hash=persona.sha256,
+                attach_scope_dir=attach_scope_dir, staging_enforced=True, persona_hash=persona.session_hash,
             )
             return exe, cwd, persona, key, self._agent_env(data_dir)
 
@@ -343,7 +344,7 @@ class AgyRunner:
         if not _b._is_test_runtime():
             from app.game_guard import check_agy_ready
             check_agy_ready()
-        _install_agy_persona(cwd, persona.text)
+        _install_agy_persona(cwd, persona.session_text)
         resume_id = self._warm_pool.parked_conversation_id(key) or (
             self._conversation_id if self._conversation_key == key else None
         )
@@ -368,7 +369,7 @@ class AgyRunner:
             repo_access=_needs_agy_repo_access(prompt, paths),
             attach_scope_dir=attach_scope_dir,
             staging_enforced=staging_enforced,
-            persona_hash=compile_persona().sha256,
+            persona_hash=compile_persona().session_hash,
         )
         return self._warm_pool.conversation_id(key)
 
@@ -418,17 +419,24 @@ class AgyRunner:
         persona = compile_persona(data_dir)
         model_hint = route.model or route.provider
         if not allowed_dirs:
-            _install_agy_persona(cwd, persona.text)
+            _install_agy_persona(cwd, persona.session_text)
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
-        tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
+
+        def turn_for(current: RouteDecision) -> str:
+            # Project prompts already include the whole persona. A warm
+            # process gets a fresh name even when it predates the rename.
+            note = _b._runtime_identity_note(current, seal_path=self._lineage_seal_path,
+                                             agent_name="" if allowed_dirs else persona.agent_name)
+            return f"{prompt}{att_block}{note}"
+
         key = self._execution_key(
             route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
             repo_access=_needs_agy_repo_access(current_prompt, access_attachments),
             attach_scope_dir=attach_scope_dir,
             staging_enforced=staging_enforced,
-            persona_hash=persona.sha256,
+            persona_hash=persona.session_hash,
         )
-        turn_prompt = f"{prompt}{tail_block}"
+        turn_prompt = turn_for(route)
         epoch = self._reset_epoch
 
         new_card_hashes: dict[str, str] = {}
@@ -503,14 +511,13 @@ class AgyRunner:
                             route = candidate
                             self.last_effective_route = route
                             model_hint = route.model or route.provider
-                            tail_block = f"{att_block}{_b._runtime_identity_note(route, seal_path=self._lineage_seal_path)}"
-                            turn_prompt = f"{prompt}{tail_block}"
+                            turn_prompt = turn_for(route)
                             key = self._execution_key(
                                 route, cwd, attachments, allowed_dirs or None, topic_key=topic_key,
                                 repo_access=_needs_agy_repo_access(current_prompt, access_attachments),
                                 attach_scope_dir=attach_scope_dir,
                                 staging_enforced=staging_enforced,
-                                persona_hash=persona.sha256,
+                                persona_hash=persona.session_hash,
                             )
                             warm_resume_id = self._conversation_id if self._conversation_key == key else None
                             try:
@@ -799,11 +806,13 @@ class CodexRunner:
         allowed_dirs = safe_project_workspace_dirs(project_dirs)
         cwd = Path(allowed_dirs[0]) if allowed_dirs else ensure_butler_runtime_isolated()
         att_block = _b._format_attachment_prompt(attachments, allowed_dirs)
+        data_dir = get_data_dir(auto_bootstrap=False)
+        persona = compile_persona(data_dir, model_hint=route.model or "codex")
         effort_cfg = f'model_reasoning_effort="{route.effort}"'
         configs = [
             "-c", "analytics.enabled=false", "-c", effort_cfg,
             "-c", 'approval_policy="never"', "-c", 'shell_environment_policy.inherit="all"',
-            *_codex_persona_args(route.model or "codex"),
+            *_codex_persona_args(route.model or "codex", text=persona.text),
         ]
         if not allowed_dirs:
             configs.extend(["-c", "project_doc_max_bytes=0"])
@@ -814,7 +823,6 @@ class CodexRunner:
         if route.model:
             cmd.extend(["-m", route.model])
         extra_dirs: list[str] = []
-        data_dir = get_data_dir(auto_bootstrap=False)
         if not allowed_dirs:
             extra_dirs.extend(str(path) for path in _work_dirs(data_dir) if not path.is_relative_to(cwd))
         scope_resolved = attach_scope_dir.expanduser().resolve() if attach_scope_dir is not None else None
@@ -859,8 +867,12 @@ class CodexRunner:
         updates = CURRENT.get()
         identity_note = _b._runtime_identity_note(route, seal_path=getattr(self, '_lineage_seal_path', None))
         # Do not carry dialogue into a changed execution or approval boundary.
+        # The new invocation sees the current name, but the same private
+        # instance keeps its adjacent conversation and file references.
+        scope_configs = [persona.session_hash if entry.startswith("developer_instructions=") else entry
+                         for entry in configs]
         access = (
-            str(cwd), tuple(sorted(extra_dirs)), hashlib.sha256(repr(configs).encode("utf-8")).digest(), route.model, route.effort,
+            str(cwd), tuple(sorted(extra_dirs)), hashlib.sha256(repr(scope_configs).encode("utf-8")).digest(), route.model, route.effort,
             getattr(ORIGIN.get(), "key", None), str(data_dir),
             bool(updates and updates.inspecting),
             bool(updates and native_work.owner_turn() is updates),
@@ -1064,16 +1076,12 @@ class CodexRunner:
 _DOMESTIC_OUTPUT_LIMIT: ContextVar[int | None] = ContextVar("domestic_output_limit", default=None)
 
 
-class DomesticOpenAIRunner:
+class DomesticOpenAIRunner(ApiConversation):
     """通过标准库 urllib 访问备用推理服务，兼容 DeepSeek / 智谱 / 硅基流动 / 通义千问 / Ollama。"""
 
     def __init__(self, *, seal_path: Path | None = None) -> None:
+        super().__init__()
         self._lineage_seal_path = seal_path
-        self._recent_turns: list[tuple[str, str]] = []
-
-    @property
-    def is_alive(self) -> bool:
-        return bool(self._recent_turns)
 
     def _call_sync(
         self, url: str, api_key: str, model: str, messages: list[dict], *, tools: list[dict] | None = None,
@@ -1159,10 +1167,11 @@ class DomesticOpenAIRunner:
             model_hint=route.model or route.provider,
         )
         messages: list[dict] = [{"role": "system", "content": sys_prompt}]
-        if not recent_handoff:
-            for u, a in self._recent_turns[-3:]:
-                messages.append({"role": "user", "content": u})
-                messages.append({"role": "assistant", "content": a})
+        credential_tag = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+        history = self._history(recent_handoff, project_mode, (url, model, credential_tag))
+        for u, a in history:
+            messages.append({"role": "user", "content": u})
+            messages.append({"role": "assistant", "content": a})
         messages.append({"role": "user", "content": user_turn_msg})
 
         preview = PREVIEW.get()
@@ -1182,33 +1191,24 @@ class DomesticOpenAIRunner:
             payload["max_tokens"] = max_output_tokens
         reply = await run_api_tool_loop(
             send, payload, endpoint=url, model=model,
-            credential_tag=hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12],
+            credential_tag=credential_tag,
             user_text=prompt if user_text is None else user_text,
             tainted=tainted or bool(attachments), on_status=on_progress,
             retry_round=retry_round, allow_tools=allow_tools,
         )
         if not reply or not reply.strip():
             raise desktop_actions.NoAnswer
-        self._recent_turns.append((prompt, reply))
-        if len(self._recent_turns) > 3:
-            self._recent_turns = self._recent_turns[-3:]
+        self._remember(history, prompt, reply)
         return reply
 
-    async def destroy(self, reason: str) -> None:
-        self._recent_turns.clear()
 
-
-class OpenAIWatergateRunner:
+class OpenAIWatergateRunner(ApiConversation):
     """OpenAI $40 API 赠金水闸顶班引擎（平时零消耗待命，仅当 OAuth 订阅滚动配额触顶/429/超时时在切 DeepSeek 前无缝接管）。"""
 
     def __init__(self, policy_getter: Callable[[], ButlerPolicy], *, seal_path: Path | None = None) -> None:
+        super().__init__()
         self._lineage_seal_path = seal_path
         self._policy_getter = policy_getter
-        self._recent_turns: list[tuple[str, str]] = []
-
-    @property
-    def is_alive(self) -> bool:
-        return bool(self._recent_turns)
 
     async def ask(
         self,
@@ -1242,8 +1242,9 @@ class OpenAIWatergateRunner:
                     att_notes.append(f"\n[附件：{p.name}]")
 
         recent_block = ""
-        if not recent_handoff and self._recent_turns:
-            snippets = [format_turn(u[:160], a[:200]) for u, a in self._recent_turns[-3:]]
+        history = self._history(recent_handoff, project_mode, (route.model, id(watergate)))
+        if history:
+            snippets = [format_turn(u[:160], a[:200]) for u, a in history]
             recent_block = "\n--- 本次会话近 3 轮摘要 ---\n" + "\n".join(snippets) + "\n"
 
         sys_prompt, user_turn_msg = _b.build_cold_start_prompt(
@@ -1273,10 +1274,5 @@ class OpenAIWatergateRunner:
         reply = plain_api_reply(wg_resp.text)
         if not reply.strip():
             raise desktop_actions.NoAnswer
-        self._recent_turns.append((prompt, reply))
-        if len(self._recent_turns) > 3:
-            self._recent_turns = self._recent_turns[-3:]
+        self._remember(history, prompt, reply)
         return reply
-
-    async def destroy(self, reason: str) -> None:
-        self._recent_turns.clear()

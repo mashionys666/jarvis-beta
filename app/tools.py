@@ -76,6 +76,11 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
         command='py -3 scripts/theme_ctl.py [--preset pink|light_pink|purple|green|blue|gold|amber|red|default | --color "#RRGGBB"] [--accent "#RRGGBB"]',
     ),
     AtomicTool(
+        name="butler_name",
+        purpose="查看当前管家名字和同步状态。主人指定名字或委托自己取名时可改名，保留身份与配对。",
+        command='app/identity_service.py (host only)',
+    ),
+    AtomicTool(
         name="persona_customize",
         purpose="查询、调整或恢复对话偏好。空值随模型，没有固定档位。仅设明确变更项。",
         command='py -3 core/persona.py [status | reset | set --preset sharp_peer|executive_brief|deep_partner|classic_butler --proactivity low|balanced|high --directness gentle|candid|blunt --warmth crisp|natural|warm --honorific-freq never|occasional|frequent --custom-notes "<偏好>"]',
@@ -187,6 +192,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
 PURPOSE_EN: dict[str, str] = {
     "local_workspace": "List, read, search, write or edit text in Jarvis workspaces. Export TXT, Markdown, DOCX, PDF or XLSX.",
     "media_craft": "Create an animated GIF, spoken WAV, or tone WAV in workspace/media. Use the returned path to attach it.",
+    "butler_name": "Read this butler's name and sync status. Rename only on owner request, including delegated choice. Identity and pairings stay unchanged.",
     "persona_customize": "View, update or reset conversation preferences. Empty traits follow the model and have no fixed level. Set only requested traits.",
     "peer_ping": "Check a paired peer’s presence and optionally verify it with an encrypted handshake.",
     "theme_customize": "Set a preset or hex color and optional accent for the active HUD and Cockpit theme. Use default to reset.",
@@ -390,6 +396,12 @@ TOOL_SPECS = {
          "description": _text("Applicability and exclusions.", limit=180),
          "body": _text("Prerequisites, steps, verification and failure handling. Optional first line @tools followed by up to three space-separated tool IDs.", limit=4000),
          "reason": _text("What was verified.", limit=300)},
+    ),
+    "butler_name": ToolSpec(
+        "app/identity_service.py", ("管家名字", "Butler name"),
+        ("查看本管家名字和同步状态。仅在主人指定新名或委托取名时改名，保留身份与配对。", PURPOSE_EN["butler_name"]),
+        {"status": Action("read", owner="query"), "rename": Action("write", ("name",), owner="ensure")},
+        {"name": _text("New display name for this butler only.", limit=24)},
     ),
     "persona_customize": ToolSpec(
         "core/persona.py", ("对话性格", "Conversation persona"),
@@ -803,15 +815,8 @@ def _api_tool_names(data_dir: Path | str | None = None, *, base_only: bool = Fal
 
 def _paired_peer_aliases(data_dir: Path | str | None = None) -> tuple[str, ...]:
     try:
-        from core.identity import peer_name_aliases
-
-        peers = list_peers(data_dir)
-        return tuple(dict.fromkeys(
-            alias
-            for peer in peers if isinstance(peer, dict)
-            for alias in (*peer_name_aliases(peer), str(peer.get("short_id") or "").strip())
-            if alias
-        ))
+        from core.identity import list_peer_target_aliases
+        return list_peer_target_aliases(data_dir)
     except (AttributeError, OSError, ValueError):
         return ()
 
@@ -832,7 +837,7 @@ def _api_schema(definition: dict, format: str) -> dict:
 def get_api_tool_schemas(
     lang: str | None = None, *, format: str = "openai", data_dir: Path | str | None = None,
     user_text: str = "", retry_round: int = 0,
-    opened: set[str] | None = None, allow_guides: bool = True,
+    opened: set[str] | None = None, allow_guides: bool = True, listed=(),
 ) -> list[dict]:
     """Render deterministic function tool definitions for the selected API."""
     if format not in {"openai", "anthropic", "gemini", "responses", "openai_responses"}:
@@ -850,6 +855,11 @@ def get_api_tool_schemas(
         exposed = set(available) if len(available) <= 4 else available & API_STARTERS
     else:
         exposed = available & hints
+    if not inspect_all:
+        from app.manual_index import PREFETCH_LIMIT
+        if len(exposed) > PREFETCH_LIMIT:
+            # Keep common definitions. Discover the rest by branch, not arbitrary ID order.
+            exposed.intersection_update(API_STARTERS)
     from app.desktop_actions import CURRENT
     turn = CURRENT.get()
     text_only = hints is not None and not hints
@@ -863,7 +873,8 @@ def get_api_tool_schemas(
         from core.work_methods import shared_methods
         methods = shared_methods(data_dir) if allow_guides and "skill_forge" in available else {}
         if available - exposed or methods:
-            schemas.append(_api_schema(lookup_schema(available - exposed, _eff_lang(lang), methods=methods), format))
+            schemas.append(_api_schema(lookup_schema(available - exposed, _eff_lang(lang),
+                                                     methods=methods, listed=listed), format))
     for name in sorted(exposed):
         tool = TOOL_SPECS[name]
         actions = {action.replace("-", "_") if name == "pc_control" else action: op
@@ -1363,6 +1374,30 @@ def _execute(
             private_dirs = (".git", ".agents", ".codex", ".aws", "worker", "worker_sandbox")
             if (_ROOT.is_relative_to(base) and base != _ROOT) or any(base.is_relative_to(_ROOT / part) for part in private_dirs):
                 raise ValueError("数据目录超出允许范围。")
+            if name == "butler_name":
+                from app.identity_service import identity_status, rename_self
+                origin = ORIGIN.get()
+                if not origin or not (origin.key == "desktop" or
+                                      (origin.key.startswith("wechat/") and origin.key[7:])):
+                    return _tool_result("blocked", "请从本人的桌面或已绑定的微信会话管理管家名字。")
+                started = time.monotonic()
+                profile = identity_status(data_dir=base) if read_only else rename_self(args["name"], data_dir=base)
+                current = profile["agent_name"]
+                ok = read_only or current == args["name"].strip()
+                record_tool_call(base, tool=name, tier="read" if read_only else "write",
+                                 duration_ms=round((time.monotonic() - started) * 1000), ok=ok)
+                if not ok:
+                    return _tool_result("error", "本机名字已变更，请重新核对当前名字。")
+                en = _eff_lang(None) == "en"
+                notes = {"pending": ("管家组中继尚未确认，桌面在线时会重试。", "Relay sync pending. The desktop will retry."),
+                         "unavailable": ("请检查本机中继设置。", "Check local relay settings."),
+                         "registered": ("中继已确认接收。", "The relay acknowledged this name.")}
+                note = notes.get(profile["sync"], ("", ""))[en]
+                message = (f"My name is “{current}”. " if en else f"我叫「{current}」。") + note
+                # CLI read continuations consume output, whereas API adapters use data.
+                state = {"agent_name": current, "sync": profile["sync"]}
+                return _tool_result("success", message.strip(), data=state,
+                                    output=json.dumps(state, ensure_ascii=False) if read_only else "")
             if (name, action) == ("memory_drawer", "report"):
                 from app.personal_ledger import tool_report
                 started = time.monotonic()

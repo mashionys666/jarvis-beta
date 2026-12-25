@@ -1,6 +1,7 @@
 const IDENTITY_COPY = {
   'zh-CN': {
     identity:'管家身份', name:'管家名字', owner:'主人称呼', id:'身份号', key:'公钥', relay:'中继地址',
+    local_only:'名字仅在本机使用', pending:'名字已在本机生效，等待管家组中继确认', registered:'管家组中继已接收当前名字',
     tenant:'启用独立企业微信桥接', save:'保存', saved:'已保存身份与互联设置', peers:'可信管家',
     timers:'新建定时提醒由服务器发到我的微信', timerHint:'仅同步提醒内容、时间和重复规则。关闭后只影响新提醒，已托管的可单独取消或收回。',
     groupHint:'输入对方的配对码即可互发消息。无需开通微信、共享模型或提供对方的 Key。',
@@ -11,6 +12,7 @@ const IDENTITY_COPY = {
   },
   en: {
     identity:'Butler identity', name:'Butler name', owner:'Owner title', id:'Instance ID', key:'Public key', relay:'Relay origin',
+    local_only:'Local name only', pending:'Name saved locally, waiting for the relay', registered:'Name acknowledged by the relay',
     tenant:'Enable the dedicated WeCom bridge', save:'Save', saved:'Identity and peer settings saved', peers:'Trusted peers',
     timers:'Send new timers to my WeCom from the server', timerHint:'Only the reminder, time and repeat rule are shared. Turning this off affects new timers. Cancel or reclaim existing ones separately.',
     groupHint:'Pair with a code to exchange messages. No WeCom account or shared model key required.',
@@ -739,6 +741,7 @@ async function renderIdentityTab() {
       <form class="cfg-card" data-peer-profile>
         <h2 class="d-name">${copy.identity}</h2>
         <label class="cfg-lbl">${copy.name}<input class="cfg-inp" name="agent_name" maxlength="24" required value="${esc(state.agent_name)}"></label>
+        <div class="muted" data-name-sync role="status"></div>
         <label class="cfg-lbl">${copy.owner}<input class="cfg-inp" name="user_title" maxlength="16" required value="${esc(state.owner_title)}"></label>
         <label class="cfg-lbl">${copy.relay}<input class="cfg-inp mono" type="text" name="relay_url" placeholder="${esc(copy.relayHint)}" maxlength="240" value="${esc(state.relay_url)}"></label>
         <label class="cfg-lbl"><input type="checkbox" name="tenant_bridge_enabled" ${state.tenant_bridge_enabled ? 'checked' : ''}> ${copy.tenant}</label>
@@ -783,6 +786,31 @@ async function renderIdentityTab() {
   };
   updateIdentityPeers(state.peers);
   const profile = section.querySelector('form[data-peer-profile]');
+  const nameSync = profile.querySelector('[data-name-sync]');
+  let syncCheck;
+  const showNameSync = (sync, delay = 1800) => {
+    clearTimeout(syncCheck);
+    nameSync.textContent = copy[sync] || '';
+    if (sync !== 'pending' || delay > 30000) return;
+    // Read the local registration receipt only, with bounded backoff while visible.
+    const revision = state.name_revision;
+    syncCheck = setTimeout(async () => {
+      if (!section.isConnected || !cfgMask.classList.contains('open') || document.hidden) return;
+      try {
+        const latest = (await identityRequest('state')).state;
+        if (!section.isConnected || revision !== state.name_revision ||
+            latest.instance_id !== state.instance_id || latest.relay_url !== state.relay_url) return;
+        if (latest.name_revision !== revision) {
+          const field = profile.elements.agent_name;
+          if (field.value !== state.agent_name) return;
+          field.value = state.agent_name = latest.agent_name;
+          state.name_revision = latest.name_revision;
+        }
+        showNameSync(latest.sync, delay * 2);
+      } catch (_) { /* A failed status read cannot change a saved name. */ }
+    }, delay);
+  };
+  showNameSync(state.sync);
   const bridge = profile.elements.tenant_bridge_enabled;
   const timers = profile.elements.member_timers;
   const updateTimers = () => {
@@ -808,13 +836,22 @@ async function renderIdentityTab() {
     if (!profile?.isConnected) return;
     const { agent_name, user_title, relay_url, tenant_bridge_enabled } = profile.elements;
     const relayValue = relay_url.value;
+    const name = agent_name.value, title = user_title.value;
     const saved = await identityRequest('', {
       action: 'save_profile',
-      agent_name: agent_name.value, user_title: user_title.value, relay_url: relayValue,
+      ...(name !== state.agent_name ? { agent_name: name, expected_name_revision: state.name_revision } : {}),
+      ...(title !== state.owner_title ? { user_title: title } : {}),
+      relay_url: relayValue,
       tenant_bridge_enabled: tenant_bridge_enabled.checked,
       ...(!timers.disabled ? { member_timers: timers.checked } : {})
     });
     if (relay_url.value === relayValue) relay_url.value = saved.state.relay_url;
+    if (agent_name.value === name) agent_name.value = saved.state.agent_name;
+    if (user_title.value === title) user_title.value = saved.state.owner_title;
+    state.agent_name = saved.state.agent_name;
+    state.owner_title = saved.state.owner_title;
+    state.name_revision = saved.state.name_revision;
+    showNameSync(saved.state.sync);
     const relayChanged = state.relay_url !== saved.state.relay_url;
     const bridgeChanged = state.tenant_bridge_enabled !== saved.state.tenant_bridge_enabled;
     state.relay_url = saved.state.relay_url;

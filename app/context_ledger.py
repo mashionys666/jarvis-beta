@@ -2,7 +2,7 @@
 
 Stores verbatim user/assistant turns in SQLite WAL mode, persists provider
 `conversation_id` + watermark pointers across restarts, builds delta/seed
-contexts strictly on whole-turn token boundaries, and supports FTS5 lookup
+contexts with whole recent turns and labeled excerpts, and supports FTS5 lookup
 plus cloud-edge context snapshot sync.
 """
 from __future__ import annotations
@@ -48,14 +48,13 @@ def _is_test_runtime() -> bool:
     )
 
 
+def _token_tenths(text: str) -> int:
+    return 3 * len(text) + 12 * sum(1 for ch in text if ord(ch) > 127)
+
+
 def estimate_tokens(text: str) -> int:
     """Fast heuristic token estimator (~1.5 tok/non-ASCII char, ~0.30 tok/ASCII char)."""
-    if not text:
-        return 0
-    non_ascii = sum(1 for ch in text if ord(ch) > 127)
-    ascii_cnt = len(text) - non_ascii
-    est = int(non_ascii * 1.5 + ascii_cnt * 0.30)
-    return max(1, est)
+    return max(1, _token_tenths(text) // 10) if text else 0
 
 
 def _format_turn_block(turn: dict) -> str:
@@ -72,6 +71,7 @@ def _format_turn_block(turn: dict) -> str:
 
 
 _CARD_LIMIT = 1600
+_OPENING_TURNS = 5
 _EXCERPTS = "[历史摘录，可能省略中间轮次。改口以最近原文为准。]"
 
 
@@ -98,19 +98,42 @@ def compact_excerpts(previous: str, turns: list[dict]) -> str:
     for turn in turns:
         source = f"#{turn['seq']} {turn['channel']}"
         question = _excerpt(str(turn.get("user_text") or ""), 140)
-        answer = _excerpt(str(turn.get("assistant_text") or ""), 160)
+        answer = _excerpt(str(turn.get("assistant_text") or ""), 40 if len(rows) < _OPENING_TURNS else 160)
         rows.append(f"{source} | {_excerpt(format_turn(question, answer, separator=' → '), 330)}")
     if not rows:
         return ""
-    opening = _excerpt(rows[0], 480)
-    remaining = _CARD_LIMIT - len(_EXCERPTS) - len(opening) - 1
+    # Early corrections and vetoes commonly follow the initial brief. Keep
+    # their order across successive compactions, leaving room for recent work.
+    # Clip the answer first. Re-clipping the middle of an already shortened
+    # question can hide a short correction or the negation of an instruction.
+    opening = [row if len(row) <= 210 else row[:209] + "…" for row in rows[:_OPENING_TURNS]]
+    remaining = _CARD_LIMIT - len(_EXCERPTS) - sum(len(row) + 1 for row in opening)
     tail = []
-    for row in reversed(rows[1:]):
+    for row in reversed(rows[_OPENING_TURNS:]):
         remaining -= len(row) + 1
         if remaining < 0:
             break
         tail.append(row)
-    return "\n".join([_EXCERPTS, opening, *reversed(tail)])
+    return "\n".join([_EXCERPTS, *opening, *reversed(tail)])
+
+
+def _recent_blocks(turns: list[dict], budget: int, prefix: list[str]) -> list[str]:
+    """Charge labels as well as bodies. Preserve a whole suffix whenever it fits."""
+    used = _token_tenths("\n\n".join(prefix))
+    blocks = []
+    for turn in reversed(turns):
+        block = _format_turn_block(turn)
+        cost = _token_tenths("\n\n" + block)
+        if (used + cost) // 10 > budget:
+            if not blocks:
+                # One tool-heavy reply must not overrun the entire model
+                # window. Never silently present an excerpt as a full turn.
+                size = max(96, (budget * 10 - used - 320) // 15)
+                blocks.append("[最近一轮摘录]\n" + _excerpt(block, size))
+            break
+        blocks.append(block)
+        used += cost
+    return list(reversed(blocks))
 
 
 class _CompactionState(NamedTuple):
@@ -625,28 +648,22 @@ class ContextLedger:
                 """
                 SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
                 FROM turns
-                WHERE seq > ?
-                ORDER BY seq ASC
+                WHERE seq > ? AND (? = '' OR session_ref != ?)
+                ORDER BY seq DESC LIMIT 80
                 """,
-                (floor_seq,),
+                (floor_seq, current_session_ref, current_session_ref),
             ).fetchall()
-            turns = [{k: r[k] for k in r.keys()} for r in rows]
-            if current_session_ref:
-                turns = [t for t in turns if t.get("session_ref") != current_session_ref]
+            turns = [dict(r) for r in reversed(rows)]
             if not turns:
                 return "", 0
 
             total_tok = sum(int(t.get("est_tokens") or 0) for t in turns)
             parts: list[str] = ["--- [期间其他通道/兜底引擎的对话增量（请自然衔接，勿当作新认识）] ---"]
-            if total_tok <= max_tokens:
-                chosen = turns
-            else:
+            if total_tok > max_tokens or len(turns) == 80:
                 wm = self.get_working_memory(self._summary_scope(channel, reset_seq))
                 if wm.get("summary_text") and int(wm.get("covered_until_seq") or 0) > floor_seq:
-                    parts.append(f"[阶段工作记忆]\n{wm['summary_text']}")
-                chosen = self._select_whole_turns_within_budget(turns, max_tokens, min_turns=3)
-            for t in chosen:
-                parts.append(_format_turn_block(t))
+                    parts.append(f"[阶段工作记忆]\n{_excerpt(wm['summary_text'], _CARD_LIMIT)}")
+            parts.extend(_recent_blocks(turns, max_tokens, parts))
             text = "\n\n".join(parts).strip()
             return text, estimate_tokens(text)
 
@@ -678,33 +695,28 @@ class ContextLedger:
             else:
                 turn_floor = reset_seq
 
-            tail_rows = self._conn.execute(
-                """
+            recent_sql = """
                 SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
                 FROM turns
                 WHERE seq > ? AND (? IS NULL OR channel = ?)
                 ORDER BY seq DESC
                 LIMIT ?
-                """,
-                (turn_floor, channel if channel_only else None, channel, max(1, int(max_turns))),
+                """
+            scope_channel = channel if channel_only else None
+            tail_rows = self._conn.execute(
+                recent_sql, (turn_floor, scope_channel, channel, max(1, int(max_turns))),
             ).fetchall()
             turns = [{k: r[k] for k in r.keys()} for r in reversed(tail_rows)]
 
             if not turns and wm_cov > reset_seq:
                 # Include the most recent few turns even if covered_until_seq caught up to latest_seq
                 fallback_rows = self._conn.execute(
-                    """
-                    SELECT seq, uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref
-                    FROM turns
-                    WHERE seq > ?
-                    ORDER BY seq DESC
-                    LIMIT ?
-                    """,
-                    (reset_seq, max(4, int(min_fallback_turns))),
+                    recent_sql, (reset_seq, scope_channel, channel, max(4, int(min_fallback_turns))),
                 ).fetchall()
                 turns = [{k: r[k] for k in r.keys()} for r in reversed(fallback_rows)]
 
             adjacent = None
+            cutoff_ts = 0
             if turns and max_age_hours > 0:
                 window = float(max_age_hours) * 3600.0
                 cutoff_ts = time.time() - window
@@ -725,13 +737,31 @@ class ContextLedger:
             if not parts and not turns:
                 return "", 0
 
-            parts_tok = estimate_tokens("\n\n".join(parts)) if parts else 0
-            budget = max(1, max_recent_tokens - parts_tok)
-            chosen = self._select_whole_turns_within_budget(turns, budget, min_turns=1)
-            if chosen:
-                parts.append("[近期完整对话记录]")
-                blocks = [_format_turn_block(t) for t in chosen]
-                if adjacent and len(chosen) == len(turns) and adjacent["est_tokens"] <= budget:
+            header = "[近期对话记录]"
+            blocks = _recent_blocks(turns, max_recent_tokens, [*parts, header])
+            if blocks:
+                # Ephemeral CLI calls have no native conversation to compact.
+                # Only recover opening requests when the recent suffix would
+                # lose them. Never widen an API takeover's channel-only seed.
+                if (resume_adjacent and not parts and not channel_only
+                        and max_turns > _OPENING_TURNS and max_recent_tokens >= 1200
+                        and (len(blocks) < len(turns) or len(tail_rows) == max_turns)):
+                    anchors = self._conn.execute(
+                        """SELECT seq, user_text FROM turns
+                           WHERE seq > ? AND seq < ? AND channel = ? AND ts >= ?
+                           ORDER BY seq LIMIT ?""",
+                        (reset_seq, turns[-1]["seq"], channel, cutoff_ts, _OPENING_TURNS),
+                    ).fetchall()
+                    if anchors and anchors[0]["seq"] < turns[-len(blocks)]["seq"]:
+                        lines = [(r["seq"], f"#{r['seq']} {_excerpt(r['user_text'], min(140, max_recent_tokens // 30))}")
+                                 for r in anchors]
+                        note = "[开头的用户请求摘录，供衔接。改口和否决以较新记录为准。]"
+                        reserved = "\n".join([note, *(line for _, line in lines)])
+                        blocks = _recent_blocks(turns, max_recent_tokens, [reserved, header])
+                        first = turns[-len(blocks)]["seq"]
+                        parts.append("\n".join([note, *(line for seq, line in lines if seq < first)]))
+                parts.append(header)
+                if adjacent and len(blocks) == len(turns) and adjacent["est_tokens"] <= max_recent_tokens:
                     # Charge the rendered labels and dates too. Today's turns always win.
                     extra = _format_turn_block(adjacent)
                     if estimate_tokens("\n\n".join([*parts, extra, *blocks])) <= max_recent_tokens:

@@ -11,11 +11,11 @@ from urllib.parse import urlsplit
 from core import secure_relay
 from core.device_anchor import compute_device_fingerprint_hex
 from core.identity import (
-    PeerRevokedError, get_identity_data_dir, is_peers_synced, list_peers, mark_peers_synced,
+    PeerRevokedError, get_agent_profile, get_identity_data_dir, is_peers_synced, list_peers, mark_peers_synced,
     sign_peer_http_request, upsert_peer,
 )
 from core.peer_protocol import make_peer_card, verify_peer_card
-from core.peer_settings import get_relay_settings, normalize_relay_url, pin_relay_box_key
+from core.peer_settings import get_relay_settings, normalize_relay_url, pin_relay_box_key, remember_name_registration
 
 _RESPONSE_LIMIT = 72 * 1024 * 1024
 _CONNECT_HINT = "无法连接中继服务器，请检查地址端口（如 :18443）与网络连通性。"
@@ -45,6 +45,7 @@ _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 class PeerRelayClient:
     def __init__(self, relay_url: str | None = None, *, data_dir=None, env_path=None):
         self.data_dir = get_identity_data_dir(data_dir)
+        self.env_path = env_path
         self._transport_key = None
         self.url = normalize_relay_url(relay_url) if relay_url is not None else get_relay_settings(data_dir, env_path=env_path)[0]
         if not self.url:
@@ -105,9 +106,15 @@ class PeerRelayClient:
 
     def register_self(self) -> dict:
         card = make_peer_card(data_dir=self.data_dir)
+        profile = get_agent_profile(self.data_dir)
+        if any(card[key] != profile.get(key) for key in ("instance_id", "agent_name")):
+            raise PeerRelayError(0, "本机名片已更新，请重试。")
         result = self.post("/api/diplomat/register-self", {"card": card, "device_fp": compute_device_fingerprint_hex(self.data_dir)}, timeout=10)
+        if not isinstance(result, dict) or result.get("ok") is False or result.get("card") != card:
+            raise PeerRelayError(0, "中继未确认本次名片。")
         if "relay_box_pubkey_hex" in result:
             self.pin_box_key(result["relay_box_pubkey_hex"])
+        remember_name_registration(profile, self.url, self._transport_key, data_dir=self.data_dir, env_path=self.env_path)
         return result
 
     def pin_box_key(self, pubkey_hex: str) -> str:
@@ -151,16 +158,20 @@ class PeerRelayClient:
         body: dict[str, Any] = {"card": card}
         if full_sync:
             body["include_seen"] = True
-        cards = self.post(status_path, body, timeout=10).get("cards", [])
-        saved, received = [], []
+        response = self.post(status_path, body, timeout=10)
+        cards = response.get("cards", [])
+        saved, received = [], {}
         for peer_card in cards:
             try:
                 saved.append(self._save_card(peer_card))
             except PeerRevokedError:
                 pass
-            received.append(peer_card["instance_id"])
+            received[peer_card["instance_id"]] = peer_card["sig"]
         if received:
-            self.post(status_path, {"card": card, "received": received}, timeout=10)
+            ack = {"card": card, "received": list(received)}
+            if response.get("ack_by_card") is True:
+                ack["received_sigs"] = received
+            self.post(status_path, ack, timeout=10)
         mark_peers_synced(self.data_dir)
         return saved
 

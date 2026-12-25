@@ -444,8 +444,12 @@ class DeliveryAndPolicyTests(unittest.TestCase):
                         if not api_mode:
                             for protected in ("AGENTS.md", "memory/rules.md", "memory/profile.md", "dashboard/HEARTBEAT.md"):
                                 self.assertIn(protected, instructions)
-                            self.assertIn("capability_scout", instructions)
-                            self.assertIn("persona_customize", instructions)
+                            from app.work_manual import cli_pages
+                            for key, group in (("capability_scout", "group.evolve_scout"),
+                                               ("persona_customize", "group.system_worker")):
+                                if key not in instructions:
+                                    self.assertIn(group, instructions)
+                                    self.assertIn(key, cli_pages([group], lang))
                         self.assertIn("[ESCALATE:", instructions)
 
     def test_new_modules_have_no_static_persona_addresses(self) -> None:

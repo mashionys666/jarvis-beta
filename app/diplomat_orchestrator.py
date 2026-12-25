@@ -16,7 +16,8 @@ from pathlib import Path
 from app.peer_bridge import PeerRelayClient, PeerRelayError, send_diplomatic_envelope
 from app.peer_inbox import close_consult, find_open_consult
 from core.identity import (
-    AmbiguousPeerError, get_agent_profile, get_identity_data_dir, list_peers, peer_name_aliases, resolve_peer_by_name,
+    AmbiguousPeerError, get_identity_data_dir, get_owner_title, list_peer_target_aliases, list_peers,
+    name_key, peer_disambiguation, persona_aliases, resolve_peer_by_name, self_names,
 )
 from core.paths import require_plain_path
 from core.peer_protocol import (
@@ -108,17 +109,21 @@ def _intent(header: str) -> tuple[str, str, str, bool] | None:
 
 
 def _match_known_peer_prefix(raw_target: str, *, data_dir=None) -> tuple[dict | None, str]:
-    aliases = {alias for peer in list_peers(data_dir) for alias in (*peer_name_aliases(peer), peer.get("short_id", "")) if alias}
+    aliases = {name_key(alias) for alias in list_peer_target_aliases(data_dir)}
+    aliases.update(name_key(alias) for name in self_names(data_dir) for alias in persona_aliases(name))
     raw_target = raw_target.strip()
-    for alias in sorted(aliases, key=len, reverse=True):
-        match = re.match(re.escape(alias), raw_target, re.I)
-        if not match:
+    # Split only after a complete directory entry. A longer known name with
+    # an unrecognised suffix must never fall back to a different, shorter one.
+    if name_key(raw_target) in aliases:
+        return None, ""
+    for end in range(min(len(raw_target) - 1, 64), 0, -1):
+        candidate = raw_target[:end].rstrip()
+        if name_key(candidate) not in aliases:
             continue
-        purpose = raw_target[match.end():].lstrip(" ，,。；;：:\t")
-        if not purpose:
-            break
+        purpose = raw_target[end:].lstrip(" ，,。；;：:\t")
         if _PURPOSE.match(purpose):
-            return _require_peer(match[0], data_dir=data_dir), purpose
+            return _require_peer(candidate, data_dir=data_dir), purpose
+        break
     return None, ""
 
 
@@ -130,8 +135,7 @@ def _require_peer(target: str, *, data_dir=None) -> dict:
     try:
         peer = resolve_peer_by_name(target, data_dir=data_dir)
     except AmbiguousPeerError as exc:
-        candidates = "、".join(f"{peer['agent_name']}（{peer['short_id']}）" for peer in exc.peers)
-        raise ValueError(f"有多位管家符合此称呼，请用身份短号指定：{candidates}。") from exc
+        raise ValueError(peer_disambiguation(exc.peers)) from exc
     if peer is None:
         raise _UnknownPeer("没有找到这位管家。请在后台「身份与互联」使用六位配对码互加。")
     return peer
@@ -140,7 +144,7 @@ def _require_peer(target: str, *, data_dir=None) -> dict:
 def _is_self_target(query: str, *, data_dir=None) -> bool:
     cleaned = re.sub(r"^[\s.。!?！？，,；;：:]+|[\s.。!?！？，,；;：:]+$", "", query)
     try:
-        if resolve_peer_by_name(cleaned, data_dir=data_dir) or _match_known_peer_prefix(cleaned, data_dir=data_dir)[0]:
+        if resolve_peer_by_name(cleaned, data_dir=data_dir):
             return False
     except AmbiguousPeerError:
         return False
@@ -158,9 +162,9 @@ def _is_self_target(query: str, *, data_dir=None) -> bool:
         r"(?:\s+(?:please|now|for\s+review|to\s+see|to\s+check))?", cleaned, re.I,
     ):
         return True
-    profile = get_agent_profile(data_dir)
-    local_names = {str(profile.get(field) or "").strip().casefold() for field in ("owner_title", "agent_name")}
-    return cleaned.casefold() in local_names - {""}
+    local_names = {name_key(alias) for name in self_names(data_dir) for alias in persona_aliases(name)}
+    local_names.add(name_key(get_owner_title(data_dir)))
+    return name_key(cleaned) in local_names - {""}
 
 
 def _is_reparse_stat(info: os.stat_result) -> bool:
@@ -405,6 +409,10 @@ def _file_attachment(
     return encode_attachment(filename, raw)
 
 
+def _envelope_binding(envelope: dict) -> tuple:
+    return envelope.get("msg_id"), envelope.get("to_id"), envelope.get("sig")
+
+
 def _stage(
     session, peer: dict, kind: str, text: str, *, data_dir, relay_url: str,
     file_path: Path | None = None, display_name: str | None = None, expected_sha256: str | None = None,
@@ -418,12 +426,15 @@ def _stage(
         safe_attachment_name(filename)
         attachment = encode_attachment(filename, raw)
     envelope = make_diplomatic_envelope(peer["instance_id"], kind, text, attachment=attachment, data_dir=data_dir)
+    if envelope.get("to_id", peer["instance_id"]) != peer["instance_id"]:
+        raise ValueError("收件管家信息不一致，请重新发起。")
     seq = int(getattr(session, "diplomat_preview_seq", 0) or 0) + 1
     session.diplomat_preview_seq = seq
     preview_id = f"{seq}:{uuid.uuid4().hex[:8]}"
     pending = dict(
         preview_id=preview_id, peer_id=peer["instance_id"],
-        peer=peer, kind=kind, text=text, file_path=file_path, envelope=envelope, relay_url=relay_url,
+        peer=peer, kind=kind, text=text, file_path=file_path, relay_url=relay_url,
+        envelope=envelope, envelope_binding=_envelope_binding(envelope), directory=get_identity_data_dir(data_dir),
         expires=time.monotonic() + 600,
     )
     if file_sha256 is not None:
@@ -463,7 +474,7 @@ def stage_peer_delivery(session, target: str, text: str, *, data_dir=None) -> st
 def build_peer_tool_proposal(target: str, text: str, *, data_dir=None) -> str:
     _validate_peer_text(text)
     peer = _require_peer(target, data_dir=data_dir)
-    payload = json.dumps({"target": peer["short_id"], "text": text}, ensure_ascii=False, separators=(",", ":"))
+    payload = json.dumps({"target": peer["instance_id"], "text": text}, ensure_ascii=False, separators=(",", ":"))
     return f"{_PROPOSAL_PREFIX}{payload}]"
 
 
@@ -471,6 +482,14 @@ _FOOTER_SIG_RE = re.compile(r"^(?:——|--|—)\s*\S.*$")
 _INLINE_PROPOSAL_RE = re.compile(r"\[PEER_SEND:(\{[^\r\n]*?\})\]")
 _CONFIRM_MARKER = "[PEER_CONFIRM]"
 _CANCEL_MARKER = "[PEER_CANCEL]"
+
+
+def _current_recipient(peer: dict, *, data_dir) -> dict | None:
+    """Refresh display fields only if both parts of the original binding remain valid."""
+    current = resolve_peer_by_name(peer["instance_id"], data_dir=data_dir)
+    if current and current["instance_id"] == peer["instance_id"] and current["pubkey_hex"] == peer["pubkey_hex"]:
+        return current
+    return None
 
 
 def format_pending_diplomat_hint(session) -> str:
@@ -484,7 +503,13 @@ def format_pending_diplomat_hint(session) -> str:
     if preview_id is not None and preview_id != getattr(session, "active_diplomat_preview_id", None):
         _revoke_pending_confirmation(session)
         return ""
-    peer = pending.get("peer") or {}
+    try:
+        peer = _current_recipient(pending["peer"], data_dir=pending["directory"])
+    except (KeyError, OSError, ValueError):
+        return ""
+    if peer is None:
+        _revoke_pending_confirmation(session)
+        return ""
     att = pending.get("file_path")
     att_label = pending.get("display_name") or (Path(att).name if att else "")
     att_note = f"，附件：《{att_label}》" if att else ""
@@ -492,7 +517,8 @@ def format_pending_diplomat_hint(session) -> str:
     return (
         f"[当前会话待发管家草稿：收件管家「{peer.get('agent_name', '')} ({peer.get('short_id', '')})」{att_note}{body_note}。\n"
         "若用户本轮表达确认发出（如“发给它/发过去/好/确认”），请调用 peer_send confirm（或在回复末行保留 [PEER_CONFIRM]）；"
-        "若要求修改内容，请按新内容调用 peer_send stage 更新草稿；若放弃发送则调用 peer_send cancel（保留 [PEER_CANCEL]）。]"
+        f"若仅修改内容，调用 peer_send stage 时沿用收件 ID {pending.get('peer_id', '')}；"
+        "若放弃发送则调用 peer_send cancel（保留 [PEER_CANCEL]）。]"
     )
 
 
@@ -508,17 +534,20 @@ def confirm_pending_diplomat_sync(session, *, data_dir=None) -> str:
         _revoke_pending_confirmation(session)
         return "待发件已过期，请重新发起。"
     peer = pending["peer"]
-    if pending.get("peer_id") and pending["peer_id"] != peer.get("instance_id"):
+    envelope = pending.get("envelope")
+    peer_id = pending.get("peer_id")
+    if (not peer_id or peer_id != peer.get("instance_id") or not isinstance(envelope, dict)
+            or pending.get("envelope_binding") != _envelope_binding(envelope)
+            or envelope.get("to_id", peer_id) != peer_id):
         _revoke_pending_confirmation(session)
         return "收件管家信息不一致，已取消本次草稿，请重新发起。"
-    current = resolve_peer_by_name(peer["instance_id"], data_dir=data_dir)
-    if current is None or current["pubkey_hex"] != peer["pubkey_hex"]:
+    current = _current_recipient(peer, data_dir=data_dir)
+    if current is None:
         _revoke_pending_confirmation(session)
         return "收件管家已移除，请重新配对。"
     file_path = pending.get("file_path")
     expected_sha256 = pending.get("file_sha256")
-    envelope = pending.get("envelope")
-    if expected_sha256 and isinstance(envelope, dict) and isinstance(envelope.get("attachment"), dict):
+    if expected_sha256 and isinstance(envelope.get("attachment"), dict):
         if envelope["attachment"].get("sha256") != str(expected_sha256):
             _revoke_pending_confirmation(session)
             return "待发附件内容已变化或不可用，已取消本次草稿，请重新附上确认。"
@@ -533,11 +562,11 @@ def confirm_pending_diplomat_sync(session, *, data_dir=None) -> str:
         if client.url != pending["relay_url"]:
             _revoke_pending_confirmation(session)
             return "中继地址已变更，请重新预览待发件。"
-        result = send_diplomatic_envelope(pending["envelope"], data_dir=data_dir, relay_url=client.url)
+        result = send_diplomatic_envelope(envelope, data_dir=data_dir, relay_url=client.url)
     except PeerRelayError as exc:
         return f"待发件仍保留，发送未确认：{exc}"
     _revoke_pending_confirmation(session)
-    destination = f"「{peer['agent_name']} · {peer['short_id']}」"
+    destination = f"「{current['agent_name']} · {current['short_id']}」"
     if result.get("wecom_delivered") is True:
         return f"已通过加密专线发往{destination}。对方微信已送达，桌面端上线后同步。"
     return f"已通过加密专线发往{destination}的桌面收件箱。"
@@ -621,12 +650,15 @@ def _generation_plan(peer: dict, text: str, data_dir: Path, relay_url: str, *, p
 def finish_generation(session, plan: GenerationPlan, output: str, *, data_dir=None) -> str:
     candidates = [path for path in plan.outbox.iterdir() if path.suffix.lower() in (plan.suffixes or ATTACHMENT_TYPES.keys())]
     try:
+        peer = _current_recipient(plan.peer, data_dir=data_dir)
+        if peer is None:
+            return "收件管家已移除，请重新配对。"
         lead = f"处理要求：{plan.delivery_purpose}" if plan.delivery_purpose else ""
         if len(candidates) == 1:
-            return _stage(session, plan.peer, "DELIVER", lead, data_dir=data_dir, relay_url=plan.relay_url, file_path=candidates[0])
+            return _stage(session, peer, "DELIVER", lead, data_dir=data_dir, relay_url=plan.relay_url, file_path=candidates[0])
         if not candidates and not plan.suffixes and output.strip():
             text = "\n\n".join(filter(None, (lead, output.strip())))[:TEXT_LIMIT]
-            return _stage(session, plan.peer, "DELIVER", text, data_dir=data_dir, relay_url=plan.relay_url)
+            return _stage(session, peer, "DELIVER", text, data_dir=data_dir, relay_url=plan.relay_url)
     except (OSError, ValueError) as exc:
         return f"交付物暂未加入待发件：{exc}"
     return f"{output}\n请选定一份生成的附件再加入待发件。".strip()

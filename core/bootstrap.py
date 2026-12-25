@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 from pathlib import Path
 
-from core.identity import get_agent_profile, update_agent_profile, validate_display_text
+from core.identity import NAME_LABELS, TITLE_LABELS, get_agent_profile, update_agent_profile, validate_display_text
 from core.instance_seed import _norm_lang, seed_instance
 from core.paths import ROOT_DIR, get_data_dir
 
@@ -131,8 +131,8 @@ def save_icebreaker_answers(answers: Mapping[str, Any], *, data_dir: Path | None
 
     if title or name or focus or style:
         _save_profile_fields(target / "memory/profile.md", (
-            (title, "偏好称呼", "Preferred Address"),
-            (name, "管家名字", "Butler Name"),
+            (title, *TITLE_LABELS),
+            (name, *NAME_LABELS),
             (focus, "角色 / 当前重心", "Role / Current Focus"),
             (style, "工作风格", "Working Style"),
         ), lang)

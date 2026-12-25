@@ -230,7 +230,12 @@ class TurnUpdates:
         self.keep_native_session = True
         try:
             reply = await runner.ask(prompt, route, cards, alerts, **kwargs)
-            from app import owner_skills
+            from app import owner_skills, work_manual
+            if isinstance(reply, str) and "jarvis_manual" in reply:
+                try:
+                    reply = await work_manual.follow_cli(self, reply, runner, prompt, route, kwargs)
+                except work_manual.ManualRequestError:
+                    reply = "这次手册查询未完成，请核对可用的能力。"
             reply, write = await owner_skills.route(self, reply, runner, prompt, route, kwargs)
             revision = 0
             while True:

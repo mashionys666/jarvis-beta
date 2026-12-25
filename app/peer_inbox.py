@@ -10,10 +10,11 @@ from pathlib import Path
 
 from core.file_store import sha256_file
 from core.identity import (
-    ensure_agent_identity, get_identity_data_dir, list_peers, private_json_lock, read_private_json, write_private_json,
+    AmbiguousPeerError, ensure_agent_identity, get_identity_data_dir, list_peers, peer_disambiguation,
+    private_json_lock, read_private_json, resolve_peer_by_name, write_private_json,
 )
 from core.paths import require_plain_path
-from core.peer_protocol import ENVELOPE_TTL, diplomatic_badge, matches_diplomatic_target, validate_envelope, verify_envelope_signature
+from core.peer_protocol import ENVELOPE_TTL, diplomatic_badge, validate_envelope, verify_envelope_signature
 
 
 def _save_attachment(directory: Path, envelope: dict, raw: bytes) -> Path:
@@ -71,18 +72,23 @@ def _record_consult(envelope: dict, data_dir) -> None:
 
 def find_open_consult(target: str | None, *, data_dir=None) -> dict | None:
     consults = _consults(read_private_json(_consults_path(data_dir), {}))
-    peers = {peer["instance_id"]: peer for peer in list_peers(data_dir)}
-    matches = []
-    for entry in consults.values():
-        peer = peers.get(entry["from_id"])
-        if peer is None or entry.get("closed"):
-            continue
-        names = (entry["from_name"], peer["agent_name"], peer["instance_id"], peer["short_id"], peer["owner_alias"])
-        if target is None or matches_diplomatic_target(target, *names):
-            matches.append(entry)
-    if target is not None and len({entry["from_id"] for entry in matches}) > 1:
-        raise ValueError("有多位同名管家，请在回复时指定身份短号。")
-    return max(matches, key=lambda item: (item["ts"], item["msg_id"]), default=None)
+    pending = [entry for entry in consults.values() if not entry.get("closed")]
+    if target is None:
+        peers = {peer["instance_id"]: peer for peer in list_peers(data_dir)}
+    else:
+        # Resolve against all contacts before narrowing to open threads. A
+        # namesake without a pending consultation is still a possible target.
+        names: dict[str, list[str]] = {}
+        for entry in pending:
+            names.setdefault(entry["from_id"], []).append(entry["from_name"])
+        try:
+            peer = resolve_peer_by_name(target, data_dir=data_dir, consult_names=names)
+        except AmbiguousPeerError as exc:
+            raise ValueError(peer_disambiguation(exc.peers)) from exc
+        peers = {peer["instance_id"]: peer} if peer else {}
+    matches = (entry for entry in pending if entry["from_id"] in peers)
+    latest = max(matches, key=lambda item: (item["ts"], item["msg_id"]), default=None)
+    return {**latest, "from_name": peers[latest["from_id"]]["agent_name"]} if latest else None
 
 
 def close_consult(msg_id: str, *, data_dir=None) -> None:

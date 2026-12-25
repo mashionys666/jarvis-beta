@@ -451,6 +451,11 @@ class PeerHub:
     @staticmethod
     def _save_card(conn, card: dict) -> bool:
         raw_card = canonical_json(card).decode("utf-8")
+        # An unclaimed invitation embeds the signed name and optional alias.
+        # A later registration cannot silently re-sign that alias on the user's behalf.
+        invite = conn.execute("SELECT card FROM invites WHERE issuer=?", (card["instance_id"],)).fetchone()
+        if invite and json.loads(invite["card"]).get("agent_name") != card["agent_name"]:
+            conn.execute("DELETE FROM invites WHERE issuer=?", (card["instance_id"],))
         conn.execute("INSERT OR REPLACE INTO cards(id, card) VALUES (?, ?)", (card["instance_id"], raw_card))
         changed = False
         for row in conn.execute("SELECT owner, card FROM pairs WHERE peer=?", (card["instance_id"],)).fetchall():
@@ -789,6 +794,14 @@ class PeerHub:
                 raise _Rejected(400, str(exc)) from None
         raise _Rejected(400, "invalid_request")
 
+    def primary_agent_name(self) -> str:
+        """Resolve the signed primary name without reading a member's profile or vault."""
+        primary = self._primary()
+        if not primary or any(t["instance_id"] == primary for t in list_tenants(self.data_dir)):
+            return ""
+        card = self._card(primary)
+        return card["agent_name"] if verify_peer_card(card) and card["instance_id"] == primary else ""
+
     def primary_vault(self, instance_id=None):
         primary = self._primary()
         if (not primary or (instance_id is not None and instance_id != primary)
@@ -832,14 +845,28 @@ class PeerHub:
         if route == "pair/status":
             received = data.get("received", [])
             include_seen = data.get("include_seen", False)
+            signatures = data.get("received_sigs")
             if (not isinstance(received, list) or len(received) > 256
                     or not all(map(validate_instance_id, received)) or type(include_seen) is not bool):
                 raise _Rejected(400, "invalid_received_cards")
+            if "received_sigs" in data and (not isinstance(signatures, dict)
+                    or signatures.keys() != set(received)
+                    or not all(isinstance(sig, str) and len(sig) == 128 for sig in signatures.values())):
+                raise _Rejected(400, "invalid_received_cards")
             with self._db(write=True) as conn:
-                conn.executemany("UPDATE pairs SET seen=1 WHERE owner=? AND peer=?", [(instance_id, peer) for peer in received])
+                if signatures is None:
+                    conn.executemany("UPDATE pairs SET seen=1 WHERE owner=? AND peer=?", [(instance_id, peer) for peer in received])
+                else:
+                    # Mark only the version seen by this owner. A newer card
+                    # remains outstanding for the next normal poll.
+                    for peer, signature in signatures.items():
+                        key = (instance_id, peer)
+                        row = conn.execute("SELECT card FROM pairs WHERE owner=? AND peer=?", key).fetchone()
+                        if row and json.loads(row["card"]).get("sig") == signature:
+                            conn.execute("UPDATE pairs SET seen=1 WHERE owner=? AND peer=?", key)
                 query = "SELECT card FROM pairs WHERE owner=?" + ("" if include_seen else " AND seen=0")
                 rows = conn.execute(query, (instance_id,))
-                return {"cards": [json.loads(row["card"]) for row in rows]}
+                return {"cards": [json.loads(row["card"]) for row in rows], "ack_by_card": True}
         device_fp = data.get("device_fp")
         if route == "pair/create":
             with self._db(write=True) as conn:

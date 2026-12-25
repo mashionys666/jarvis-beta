@@ -27,6 +27,7 @@ from app.api_tool_loop import _extract_output_text_from_items, plain_api_reply, 
 from app.turn_control import check_http_stop, instrument_opener, watch_response
 from app.config import ENV_FILE
 from app.cli_stream import PREVIEW
+from app.transcript import ApiConversation
 
 
 _REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
@@ -806,17 +807,13 @@ def _encode_image_attachment(path: Path) -> tuple[str, str] | None:
     return mime, base64.b64encode(raw).decode("ascii")
 
 
-class CustomApiRunner:
+class CustomApiRunner(ApiConversation):
     """支持多协议 HTTP、原图与文档提取的通用 API 运行器。"""
 
     def __init__(self, provider_id: str, *, config_path: Path | None = None) -> None:
+        super().__init__()
         self.provider_id = provider_id
         self._config_path = config_path
-        self._recent_turns: list[tuple[str, str]] = []
-
-    @property
-    def is_alive(self) -> bool:
-        return bool(self._recent_turns)
 
     def _resolve_runtime_spec(self, requested_model: str | None) -> dict[str, str]:
         import app.brain_config as _bc
@@ -944,14 +941,16 @@ class CustomApiRunner:
             split_layout=True,
             api_mode=True, project_mode=project_mode,
         )
-        history = () if recent_handoff or budget else tuple(self._recent_turns[-3:])
+        credential_tag = hashlib.sha256(spec["api_key"].encode("utf-8")).hexdigest()[:12]
+        target = (spec["protocol"], spec["base_url"], spec["model"], credential_tag)
+        history = [] if budget else self._history(recent_handoff, project_mode, target)
         inference = dict(
             protocol=spec["protocol"],
             base_url=spec["base_url"],
             api_key=spec["api_key"],
             model=spec["model"],
             system_prompt=sys_prompt,
-            history=history,
+            history=tuple(history),
             user_text=user_turn_msg,
             image_parts=image_parts,
             use_proxy=spec["use_proxy"],
@@ -977,7 +976,7 @@ class CustomApiRunner:
 
                 return await run_api_tool_loop(
                     send, payload, endpoint=url, protocol=active_proto, model=spec["model"],
-                    credential_tag=hashlib.sha256(spec["api_key"].encode("utf-8")).hexdigest()[:12],
+                    credential_tag=credential_tag,
                     user_text=prompt if user_text is None else user_text,
                     tainted=tainted or bool(attachments), on_status=on_progress,
                     retry_round=retry_round, allow_tools=allow_tools,
@@ -1003,13 +1002,8 @@ class CustomApiRunner:
             clean_reply = plain_api_reply(str(reply))
         if budget:
             return clean_reply
-        self._recent_turns.append((prompt, clean_reply))
-        if len(self._recent_turns) > 3:
-            self._recent_turns = self._recent_turns[-3:]
+        self._remember(history, prompt, clean_reply)
         return clean_reply
-
-    async def destroy(self, reason: str) -> None:
-        self._recent_turns.clear()
 
 
 def _resolve_api_credentials_for_spec(

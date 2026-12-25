@@ -114,13 +114,28 @@ def supplement(hud):
     return "break"
 
 
+def _changes_scope(target, draft):
+    from app.orchestrator_helpers import ProjectSelectionError, project_scope_for_turn
+    from app.router import parse_new_topic_intent
+    from core.triage_guard import extract_trusted_header
+
+    if any(project for _, project in draft.files) or parse_new_topic_intent(extract_trusted_header(draft.text))[0]:
+        return True
+    roots = getattr(getattr(target.updates, "channel", None), "active_project_dirs", None)
+    current = list(roots) if isinstance(roots, (tuple, list)) else []
+    try:
+        return project_scope_for_turn(draft.text, (), current) != current
+    except ProjectSelectionError:
+        return True
+
+
 def offer_input(hud, target, draft):
     from app.turn_updates import Addition
 
     en = hud._ui_lang == "en"
     message = ""
-    if any(project for _, project in draft.files):
-        message = "Send a workspace as a new task." if en else "切换工作目录请单独发送。"
+    if _changes_scope(target, draft):
+        message = "Send a workspace or topic change as a new task." if en else "切换工作目录或话题请单独发送。"
     else:
         files = tuple(p for p, _ in draft.files)
         text = "\n".join([*(hint for _, hint in draft.captions), draft.text]).strip()

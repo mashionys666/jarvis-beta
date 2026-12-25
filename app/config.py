@@ -21,7 +21,7 @@ from app.tool_budget import strip_cli_command_examples, strip_leaked_tool_markup
 from app.transcript import format_turn  # noqa: E402
 from core.contracts import COLD_MEMORY_LINES, MEMORY_LINES, PromptLayout  # noqa: E402
 from core.i18n import get_lang, get_persona_prompt  # noqa: E402
-from core.identity import get_agent_display_name
+from core.identity import NAME_LABELS, TITLE_LABELS, get_agent_display_name, get_display_identity
 from core.persona import compile_persona  # noqa: E402
 from core.paths import (  # noqa: E402
     get_blackbox_dir,
@@ -235,6 +235,12 @@ def _assemble_cold_start(
     append_memory(memory_dir / "rules.md", "", rules)
     if not project_mode:
         profile = _read_text_safe(memory_dir / "profile.md", MEMORY_LINES["core_l2a"] - len(rules.splitlines()))
+        # Onboarding mirrors two fields in Markdown. After a rename only the
+        # live identity is authoritative. Leave the user's file and notes intact.
+        if profile and get_display_identity(data_dir)[2]:
+            profile = "\n".join(line for line in profile.splitlines() if not (
+                line.startswith("- ") and line[2:].replace("：", ":", 1).partition(":")[0].strip()
+                in (*NAME_LABELS, *TITLE_LABELS)))
         today = _read_text_safe(dash_dir / "TODAY.md", MEMORY_LINES["today"])
         index = _read_text_safe(vault_dir / "INDEX.md", MEMORY_LINES["vault_index"])
         slack = COLD_MEMORY_LINES - sum(len(s.splitlines()) for s in (rules, profile, today, index))
