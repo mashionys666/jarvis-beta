@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import json
+import hashlib
 import time
 
 from app import desktop_actions, native_work
@@ -18,7 +19,7 @@ from core.proc import win_subprocess_kwargs
 
 _ITEMS = {
     "agentMessage": "agent_message", "commandExecution": "command_execution",
-    "webSearch": "web_search", "mcpToolCall": "mcp_tool_call",
+    "webSearch": "web_search", "mcpToolCall": "mcp_tool_call", "fileChange": "file_change",
 }
 
 
@@ -37,6 +38,7 @@ class Session:
         self.thread = self.turn = ""
         self.active = desktop_actions.CURRENT.get()
         self.result = CliResult("codex")
+        self.native_activity = False
         self.policy = "on-request" if native_work.owner_turn() is updates else "never"
 
     async def write(self, message):
@@ -95,17 +97,24 @@ class Session:
         item = params["item"]
         if item["type"] == "userMessage":
             return
+        if method == "item/completed" and item["type"] in _ITEMS and item["type"] != "agentMessage":
+            self.native_activity = True
         # Reuse the exec protocol's final-answer, progress and side-effect checks.
         public = {k: item[k] for k in ("phase", "text", "status", "tool_calls", "function_call") if k in item}
         public.update(type=_ITEMS.get(item["type"], item["type"]), exit_code=item.get("exitCode"))
         self.result.feed((json.dumps({"type": method.replace("/", "."), "item": public}) + "\n").encode())
 
     async def drive(self, payload, files, route, writable_dirs):
+        # Each inference has its own turn and result. The thread retains native
+        # tool evidence for a host read continuation within this owner request.
+        self.turn = ""
+        self.result = CliResult("codex")
+        self.native_activity = False
         if self.active and self.active.supervised:
             await asyncio.to_thread(self.active.arm_cli)
         start = await self.request("turn/start", {
             "threadId": self.thread, "input": _input(payload, files), "effort": route.effort or None,
-            "approvalPolicy": self.policy,
+            "approvalPolicy": "never" if self.updates.inspecting else self.policy,
             "sandboxPolicy": ({"type": "readOnly", "networkAccess": False} if self.updates.inspecting else
                               {"type": "workspaceWrite", "writableRoots": writable_dirs, "networkAccess": False}),
         })
@@ -153,6 +162,8 @@ class Session:
                             if self.active and self.active.supervised:
                                 self.active.cli_routing_only = self.result.routing_only
                             self.updates.routing_only = self.result.routing_only
+                            if self.native_activity:
+                                self.updates.native_activity = True
                             return self.result.answer.strip()
                         if self.turn and p.get("turnId") == self.turn:
                             self.observe(method, p)
@@ -186,48 +197,75 @@ class Session:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def close(updates):
+    connection, updates.codex_connection = getattr(updates, "codex_connection", None), None
+    if connection is None:
+        return
+    _, session, guard, runner = connection
+    proc = session.proc
+    runner._active_proc = None
+    try:
+        proc.stdin.close()
+        drain = asyncio.create_task(proc.communicate())
+        try:
+            await asyncio.wait_for(asyncio.shield(drain), 0.5)
+        except (TimeoutError, OSError):
+            guard.terminate_and_close()
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(drain, 2)
+    finally:
+        guard.terminate_and_close()
+
+
 async def ask(runner, updates, base, configs, payload, files, cwd, writable, env, route):
-    """Return None only before any model input, for clients lacking app-server support."""
+    """Keep one native thread only until the current owner request ends."""
+    from app.turn_control import ORIGIN
     started = time.monotonic()
-    with WinJobProcessGuard() as guard:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *base, "app-server", *configs, "-c", 'web_search="live"', cwd=str(cwd), env=env,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                limit=8 * 1024 * 1024, **win_subprocess_kwargs(below_normal=True),
-            )
-        except OSError:
-            return None
-        runner._active_proc = proc
-        session = Session(proc, updates)
-        try:
+    key = (tuple(base), tuple(configs), str(cwd), tuple(writable), route.model, route.effort,
+           getattr(ORIGIN.get(), "key", None), str(updates.data_dir),
+           hashlib.sha256(json.dumps(env, sort_keys=True).encode()).digest())
+    connection = getattr(updates, "codex_connection", None)
+    if connection and (connection[0] != key or connection[3] is not runner):
+        await close(updates)
+        connection = None
+    keep = False
+    try:
+        if connection is None:
+            guard = WinJobProcessGuard()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *base, "app-server", *configs, "-c", 'web_search="live"', cwd=str(cwd), env=env,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    limit=8 * 1024 * 1024, **win_subprocess_kwargs(below_normal=True),
+                )
+            except OSError:
+                guard.terminate_and_close()
+                return None
+            except BaseException:
+                guard.terminate_and_close()
+                raise
+            session = Session(proc, updates)
+            updates.codex_connection = (key, session, guard, runner)
+            runner._active_proc = proc
             guard.assign_pid(proc.pid)
             try:
                 await asyncio.wait_for(session.setup(cwd, route), 8)
             except (OSError, EOFError, ValueError, KeyError, TypeError, TimeoutError):
                 return None
-            try:
-                reply = await asyncio.wait_for(session.drive(payload, files, route, writable), CLI_WALL_TIMEOUT_SEC)
-            except (OSError, EOFError, ValueError, KeyError, TypeError, TimeoutError, AttributeError) as exc:
-                # Never fall through to exec after delivery may have occurred.
-                raise desktop_actions.NoAnswer from exc
-            if session.active and session.active.supervised:
-                session.active.cli_timings.append(
-                    f"codex native total={time.monotonic()-started:.2f}s commands={session.result.command_count} "
-                    f"failed={session.result.command_failures}")
-            return reply
-        finally:
-            runner._active_proc = None
-            proc.stdin.close()
-            # Drain the final server notifications too. Waiting on the child alone
-            # can leave a live Proactor pipe (or block on a full stdout buffer).
-            drain = asyncio.create_task(proc.communicate())
-            try:
-                await asyncio.wait_for(asyncio.shield(drain), 0.5)
-            except (TimeoutError, OSError):
-                if proc.returncode is None:
-                    guard.terminate_and_close()
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                with suppress(TimeoutError, OSError):
-                    await asyncio.wait_for(drain, 2)
+        else:
+            session = connection[1]
+        try:
+            reply = await asyncio.wait_for(session.drive(payload, files, route, writable), CLI_WALL_TIMEOUT_SEC)
+        except (OSError, EOFError, ValueError, KeyError, TypeError, TimeoutError, AttributeError) as exc:
+            raise desktop_actions.NoAnswer from exc
+        if session.active and session.active.supervised:
+            session.active.cli_timings.append(
+                f"codex native total={time.monotonic()-started:.2f}s commands={session.result.command_count} "
+                f"failed={session.result.command_failures}")
+        keep = bool(getattr(updates, "keep_native_session", False) and updates.accepting)
+        return reply
+    finally:
+        if not keep:
+            await close(updates)

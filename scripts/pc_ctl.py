@@ -572,7 +572,7 @@ def prepare_high_risk(
         "kill-proc": f"强制结束进程 {safe_target}",
     }
     if pending_path is None:
-        append_blackbox("高危本机操作待二次确认", f"- code: `{code}` | action: `{act}` | target: `{safe_target}` | delay: `{safe_delay}s`")
+        append_blackbox("高危本机操作待二次确认", f"- action: `{act}` | target: `{safe_target}` | delay: `{safe_delay}s`")
     if notify:
         try:
             send_wechat(get_agent_display_name(), f"⚠️ **高危本机操作待您拍板**\n动作：{desc_map[act]}\n5 分钟内回复 `确认 {code}` 立即执行，回复其他取消。")
@@ -633,7 +633,7 @@ def confirm_high_risk(
             raise ValueError(f"未知待执行动作：{act}")
 
     if pending_path is None:
-        append_blackbox("高危本机操作已确认执行", f"- code: `{expected}` | action: `{act}` | ok: `{result['ok']}`")
+        append_blackbox("高危本机操作已确认执行", f"- action: `{act}` | ok: `{result['ok']}`")
     return result
 
 

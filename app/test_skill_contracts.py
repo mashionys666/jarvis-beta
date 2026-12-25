@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from graphlib import TopologicalSorter
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -15,6 +16,52 @@ from core.tool_tree import prefetch_for_turn
 
 
 class ContractTests(unittest.TestCase):
+    def test_all_owner_queries_work_in_both_request_forms_without_expanding_access(self):
+        from app import owner_skills, turn_control
+        origin = turn_control.ORIGIN.set(turn_control.Origin("desktop"))
+        self.addCleanup(turn_control.ORIGIN.reset, origin)
+        with patch.object(tools, "_api_tool_names", return_value=set(tools.TOOL_SPECS)):
+            for name, spec in tools.TOOL_SPECS.items():
+                for action, op in spec.actions.items():
+                    with self.subTest(tool=name, action=action):
+                        if op.effect != "read":
+                            self.assertNotIn(action, owner_skills.READS.get(name, ()))
+                            continue
+                        args = dict(action=action, **{field: "example" for field in op.required})
+                        forms = (dict(jarvis_read=[dict(tool=name, **args)]),
+                                 dict(jarvis_tool=name, arguments=args))
+                        for form in forms:
+                            if op.owner == "query":
+                                self.assertEqual(owner_skills.parse(json.dumps(form), None), ([(name, args)], None))
+                            else:
+                                with self.assertRaises(ValueError):
+                                    owner_skills.parse(json.dumps(form), None)
+
+    def test_native_activity_cannot_silently_grant_any_registered_write(self):
+        from app import owner_skills, turn_control, turn_updates
+        origin = turn_control.ORIGIN.set(turn_control.Origin("desktop"))
+        self.addCleanup(turn_control.ORIGIN.reset, origin)
+        turn = turn_updates.TurnUpdates()
+        turn.prepared = SimpleNamespace(staged=())
+        turn.native_activity = True
+        # Even a clean second inference does not erase earlier activity.
+        for turn.routing_only in (False, True):
+            for name, spec in tools.TOOL_SPECS.items():
+                for action, op in spec.actions.items():
+                    with self.subTest(tool=name, action=action):
+                        proposal = name, dict(action=action)
+                        gated = tools.prepares_pc_review(name, action) or tools.requires_approval(name, action, {})
+                        self.assertEqual(owner_skills.can_submit(turn, proposal, 0), gated)
+                        self.assertFalse(owner_skills.can_submit(turn, proposal, 1))
+                        turn.prepared.staged = ("untrusted",)
+                        self.assertFalse(owner_skills.can_submit(turn, proposal, 0))
+                        turn.prepared.staged = ()
+        for cloud in (True, False):
+            proposal = "timer_remind", dict(action="add", content="test", at="+15m", cloud=cloud)
+            self.assertEqual(owner_skills.can_submit(turn, proposal, 0), cloud)
+            proposal[1]["confirmation_code"] = "A123"
+            self.assertFalse(owner_skills.can_submit(turn, proposal, 0))
+
     def test_registry_matches_executables_and_manual(self):
         keys = set(catalog.CATALOG)
         self.assertEqual(keys, set(tools.TOOL_SPECS))

@@ -286,10 +286,14 @@ class Action:
     effect: str
     required: tuple[str, ...] = ()
     optional: tuple[str, ...] = ()
+    owner: str = ""  # Explicit opt-in for the interactive CLI bridge.
 
     def __post_init__(self):
         if self.effect not in {"read", "write", "confirm"}:
             raise ValueError("Missing tool action policy")
+        if self.owner not in {"read": ("", "query"), "write": ("", "add", "ensure"),
+                               "confirm": ("", "add")}[self.effect]:
+            raise ValueError("Owner action does not match its effect")
         if "confirmation_code" in self.required or (self.effect == "confirm") != ("confirmation_code" in self.optional):
             raise ValueError("Confirmation policy and arguments disagree")
 
@@ -327,6 +331,19 @@ _CODE = _text("The matching confirmation code from the current user message.", p
 _PC_APPS = ("uu", "gameviewer", "chrome", "edge", "wechat", "feishu", "vscode", "android-studio")
 _PC_DIRS = ("explorer", "desktop", "downloads", "thesis", "jarvis")
 _PC_HIGH_RISK = frozenset({"shutdown", "reboot", "sleep", "kill-proc"})
+
+
+def prepares_pc_review(name, action):
+    """The first dispatch only stages a request. Never includes confirm or direct operations."""
+    return name == "pc_control" and (action == "prepare" or action in _PC_HIGH_RISK)
+
+
+def requires_approval(name, action, args):
+    """Use the same effective policy when admitting and dispatching a request."""
+    return TOOL_SPECS[name].actions[action].effect == "confirm" and (
+        (name, action) != ("timer_remind", "add") or args.get("cloud") is True
+    )
+
 
 TOOL_SPECS = {
     "local_workspace": ToolSpec(
@@ -418,8 +435,8 @@ TOOL_SPECS = {
         ("新增、查询或调整本地待办及提醒规则，或确认指定邮件的本地跟进。",
          "Manage local to-dos and reminder rules, or acknowledge a specific local mail follow-up."),
         {
-            "list": Action("read"),
-            "add": Action("write", ("content",), ("date", "tier")),
+            "list": Action("read", owner="query"),
+            "add": Action("write", ("content",), ("date", "tier"), owner="add"),
             "ack": Action("write", ("keyword",)),
             "mute": Action("write", ("keyword",)),
             "snooze": Action("write", ("keyword", "date")),
@@ -436,7 +453,7 @@ TOOL_SPECS = {
             "add": Action("write", ("title", "month", "day"),
                           ("calendar", "kind", "relation", "year", "leap_month", "lead_days", "note")),
             "list": Action("read"),
-            "upcoming": Action("read", optional=("days",)),
+            "upcoming": Action("read", optional=("days",), owner="query"),
             "ack": Action("write", ("target",)),
             "remove": Action("write", ("target",)),
             "mute_holiday": Action("write", ("holiday",), ("muted",)),
@@ -462,8 +479,8 @@ TOOL_SPECS = {
         ("长期周期计划", "Recurring plans"),
         (_PLAN_PURPOSE, _PLAN_PURPOSE_EN),
         {
-            "add": Action("write", ("title", "schedule", "mode", "prompt"), ("start_date", "progress", "source")),
-            "list": Action("read"),
+            "add": Action("write", ("title", "schedule", "mode", "prompt"), ("start_date", "progress", "source"), owner="add"),
+            "list": Action("read", owner="query"),
             "defer": Action("write", ("target",), ("days",)),
             "pause": Action("write", ("target",)),
             "resume": Action("write", ("target",)),
@@ -497,8 +514,8 @@ TOOL_SPECS = {
         ("定时提醒", "Timers"),
         ("明确要求的定时提醒，默认沿用本机托管设置。仅 cloud_held 表示已接管。", "Explicit timers follow local preferences. Only cloud_held confirms handoff."),
         {
-            "add": Action("confirm", ("content", "at"), ("cloud", "confirmation_code")),
-            "list": Action("read", optional=("all",)),
+            "add": Action("confirm", ("content", "at"), ("cloud", "confirmation_code"), owner="add"),
+            "list": Action("read", optional=("all",), owner="query"),
             "cancel": Action("write", ("target",)),
             "local": Action("write", ("target",)),
         },
@@ -514,7 +531,7 @@ TOOL_SPECS = {
         {
             "record": Action("write", ("text",), ("drawer", "direction", "date", "amount", "category",
                                                   "currency", "item", "concept", "purpose", "suggested_category")),
-            "query": Action("read", ("query",), ("drawer", "start", "end", "limit")),
+            "query": Action("read", ("query",), ("drawer", "start", "end", "limit"), owner="query"),
             "list": Action("read"),
             "report": Action("read", ("period",), ("currency", "breakdown")),
         },
@@ -538,7 +555,7 @@ TOOL_SPECS = {
         "scripts/memory_index.py",
         ("历史回溯", "Memory recall"),
         ("按用户指定的关键词检索既往记录。", "Find past records using the user's search terms."),
-        {"query": Action("read", ("query",), ("limit",))},
+        {"query": Action("read", ("query",), ("limit",), owner="query")},
         {"query": _text("Keywords for a specific past record.", limit=500), "limit": _int("Maximum number of matches.", 1, 12)},
     ),
     "capability_scout": ToolSpec(
@@ -561,8 +578,8 @@ TOOL_SPECS = {
             "screen": Action("write"),
             "proxy": Action("write", ("value",)),
             "uu": Action("write", ("value",)),
-            "app-open": Action("write", ("alias",)),
-            "app-status": Action("read", ("alias",)),
+            "app-open": Action("write", ("alias",), owner="ensure"),
+            "app-status": Action("read", ("alias",), owner="query"),
             "app-close": Action("write", ("alias",)),
             "media": Action("write", ("value",)),
             "lock": Action("write"),
@@ -1097,7 +1114,7 @@ def _tool_argv(name: str, action: str, args: dict, base: Path, env: dict) -> tup
 def _pc_argv(action: str, args: dict, base: Path) -> list[str]:
     if action in _PC_HIGH_RISK or action in {"prepare", "confirm", "cancel-pending"}:
         _data_path(base, "memory/.pc_ctl_pending.json")
-    if action in _PC_HIGH_RISK or action == "prepare":
+    if prepares_pc_review("pc_control", action):
         operation = args.get("operation", action)
         if (operation == "kill-proc") != ("target" in args) or ("delay" in args and operation not in {"shutdown", "reboot"}):
             raise ValueError("高危操作的进程名或延时参数无效。")
@@ -1235,13 +1252,13 @@ def _process_output(name: str, action: str, process: subprocess.CompletedProcess
         elif output.startswith("Traceback (most recent call last):"):
             output = output.rsplit("\n", 1)[-1]
         return _tool_result("error", "工具执行失败。", output=output, returncode=process.returncode, tainted=read_only)
-    if name == "pc_control" and action in _PC_HIGH_RISK | {"prepare"}:
+    if prepares_pc_review(name, action):
         code = data.get("code") if data else ""
         if not isinstance(code, str) or not re.fullmatch(r"[0-9A-F]{4}", code):
             return _tool_result("error", "电脑操作没有返回有效的确认码。")
         summary = str(data.get("summary") or "")
         return _tool_result(
-            "confirmation_required", f"{summary}。5 分钟内回复「确认 {code}」。",
+            "confirmation_required", f"待确认 · {summary}。\n请在 5 分钟内回复「确认 {code}」，未确认不会执行。",
             confirmation_required=True, confirmation_code=code, pending=True, summary=summary,
         )
     if name == "peer_send" and action in {"stage", "confirm", "cancel"}:
@@ -1427,9 +1444,7 @@ def _execute(
                 from app.ledger_chat import bind_observation
                 bind_observation(args, user_text, env)
             argv, files = _tool_argv(name, action, args, base, env)
-            needs_confirmation = TOOL_SPECS[name].actions[action].effect == "confirm" and (
-                (name, action) != ("timer_remind", "add") or args.get("cloud") is True
-            )
+            needs_confirmation = requires_approval(name, action, args)
             if needs_confirmation:
                 gate = _approval(name, action, args, base, env, argv, files, user_text)
                 if gate is not None:

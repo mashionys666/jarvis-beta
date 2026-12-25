@@ -61,7 +61,11 @@ class TurnUpdates:
         self.owner_chat = ""
         self.review = None
         self.review_draft = None
-        self.routing_only = self.inspecting = self.used_host = False
+        self.reviewed = None
+        self.codex_connection = None
+        self.keep_native_session = False
+        self.routing_only = None  # No completed, structured CLI response yet.
+        self.native_activity = self.inspecting = self.used_host = False
         self.admission = Event()
         self.media = False
         self._count = self._size = 0
@@ -222,7 +226,8 @@ class TurnUpdates:
         """Native steering consumes additions in the runner. Other CLIs continue at a result boundary."""
         self._open(ch, data_dir, prepared, stage)
         self.owner_text = owner_text
-        self.routing_only = False
+        self.routing_only = None
+        self.keep_native_session = True
         try:
             reply = await runner.ask(prompt, route, cards, alerts, **kwargs)
             from app import owner_skills
@@ -252,19 +257,19 @@ class TurnUpdates:
                 self.boundaries += 1
                 task_path.model(route)
                 revision = self.review_revision
-                self.routing_only = False
+                self.routing_only = None
                 self.inspecting = self.review_draft is not None
                 try:
                     instruction = ("The previous proposal was cancelled. Do not perform native actions. "
-                                   "Return the revised local addition for fresh review, or answer in plain text.\n"
+                                   "Return the revised operation with the same tool and action for fresh review, or answer in plain text.\n"
                                    if self.inspecting else "")
                     reply = await runner.ask(instruction + delta.text, route, [], [], **kwargs)
                 finally:
                     self.inspecting = False
                 reply, write = await owner_skills.revised_proposal(self, reply, revision)
-            if write and owner_skills.safe(self, revision):
+            if write and owner_skills.can_submit(self, write, revision):
                 try:
-                    reply = await owner_skills.finish(self, write)
+                    reply = await owner_skills.finish(self, write, revision)
                 except Exception as exc:
                     raise desktop_actions.NoAnswer from exc
             elif write:
@@ -283,6 +288,10 @@ class TurnUpdates:
             raise
         finally:
             self.close()
+            self.keep_native_session = False
+            if self.codex_connection is not None:
+                from app import codex_live
+                await codex_live.close(self)
 
 
 class WeChatTurns:
