@@ -296,6 +296,8 @@ class Session:
             self.routing_only &= not self.denied
             if updates:
                 updates.routing_only = self.routing_only
+                if tools and not self.denied:
+                    updates.native_activity = True
             self.timing = {"calls": len(tools), "llm_s": time.monotonic() - started,
                            "ttft_s": first - started if first else None}
             if notify:

@@ -410,7 +410,7 @@ class DesktopTurn:
         self.rows.append({"name": "", "status": status})
         return {"ok": False, "status": "blocked", "message": _LABELS[status][self.lang == "en"]}
 
-    def invoke(self, execute, batch, name, args, *, host_transfer=False, **options):
+    def invoke(self, execute, batch, name, args, *, host_transfer=None, **options):
         try:
             action, fields = _call_arguments(name, args)
         except (KeyError, TypeError, ValueError):
@@ -440,10 +440,10 @@ class DesktopTurn:
             with _lock(path):
                 data = _load(path)
                 turns = data["turns"]
-                # Convert only this request's still-live, action-free CLI claim.
-                # Persist the tool claim and retire the CLI marker in one write.
-                transfer = ((execute is None or (host_transfer and execute is execute_structured_tool))
-                            and self.cli_pending and self.cli_routing_only
+                # Recheck the host's decision under the journal lock. The older
+                # notification path still requires an entirely action-free CLI.
+                host = execute is execute_structured_tool and callable(host_transfer) and host_transfer()
+                transfer = ((host or (execute is None and self.cli_routing_only)) and self.cli_pending
                             and data.get("cli_pending") == self.key and not self.rows)
                 if self.path is not None and self.key not in turns and not transfer:
                     # Storage loss or eviction must never reopen an active claim.

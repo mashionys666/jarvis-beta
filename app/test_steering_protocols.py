@@ -126,6 +126,140 @@ class Transport(IsolatedAsyncioTestCase):
         self.updates.owner_chat = "fixture"
         self.addCleanup(ORIGIN.reset, ORIGIN.set(Origin("wechat/fixture")))
 
+    async def test_codex_host_followup_keeps_native_evidence_in_one_thread(self):
+        self.verified_owner()
+        self.updates.keep_native_session = True
+        self.proc.pid = 123
+        self.proc.stdin.close = mock.Mock()
+        self.proc.communicate = mock.AsyncMock(return_value=(b"", b""))
+        runner = SimpleNamespace()
+        starts = []
+        async def setup(session, cwd, route):
+            session.thread = "thread"
+        def respond(msg):
+            self.assertEqual(msg["method"], "turn/start")
+            starts.append(msg["params"])
+            ident = "one" if len(starts) == 1 else "two"
+            self.emit(id=msg["id"], result={"turn": {"id": ident}})
+            if ident == "one":
+                self.emit(method="item/completed", params=dict(turnId=ident, threadId="thread",
+                    item=dict(type="fileChange", status="completed")))
+            self.codex_event(ident, turn=ident)
+            self.emit(method="turn/completed", params=dict(threadId="thread", turn=dict(id=ident,status="completed")))
+        self.respond = respond
+        with mock.patch.object(codex_live.asyncio, "create_subprocess_exec", return_value=self.proc) as start, \
+             mock.patch.object(codex_live, "WinJobProcessGuard") as guard, \
+             mock.patch.object(codex_live.Session, "setup", setup):
+            args = (runner,self.updates,["synthetic"],[],"test",[],self.root,[],{},self.route)
+            try:
+                self.assertEqual(await codex_live.ask(*args), "one")
+                self.assertTrue(self.updates.native_activity)
+                self.updates.inspecting = True
+                self.assertEqual(await codex_live.ask(*args), "two")
+                self.assertTrue(self.updates.native_activity)
+                start.assert_awaited_once()
+                self.proc.stdin.close.assert_not_called()
+                self.assertEqual([p["threadId"] for p in starts], ["thread", "thread"])
+                self.assertEqual(starts[1]["approvalPolicy"], "never")
+                self.assertEqual(starts[1]["sandboxPolicy"]["type"], "readOnly")
+            finally:
+                await codex_live.close(self.updates)
+            self.assertIsNone(self.updates.codex_connection)
+            self.assertIsNone(runner._active_proc)
+            self.proc.stdin.close.assert_called_once()
+            guard.return_value.terminate_and_close.assert_called()
+
+    async def test_codex_cancel_during_start_closes_guard_without_a_connection(self):
+        with mock.patch.object(codex_live.asyncio, "create_subprocess_exec", side_effect=asyncio.CancelledError), \
+             mock.patch.object(codex_live, "WinJobProcessGuard") as guard:
+            with self.assertRaises(asyncio.CancelledError):
+                await codex_live.ask(SimpleNamespace(),self.updates,["synthetic"],[],"test",[],self.root,[],{},self.route)
+            self.assertIsNone(self.updates.codex_connection)
+            guard.return_value.terminate_and_close.assert_called_once()
+
+    async def test_both_native_protocols_can_continue_with_a_scoped_read(self):
+        from app import owner_skills
+        self.verified_owner()
+        query = json.dumps(dict(jarvis_read=[dict(tool="todo_manage", action="list")]))
+
+        def respond(msg):
+            if msg["method"] == "session/prompt":
+                event = dict(sessionUpdate="tool_call", toolCallId="lookup")
+                self.emit(method="session/update", params=dict(sessionId="shared", update=event))
+                self.acp_event(query)
+                self.emit(id=msg["id"], result=dict(stopReason="end_turn"))
+            else:
+                self.emit(id=msg["id"], result=dict(turn=dict(id="one")))
+                item = dict(type=item_type, exitCode=0, status="completed")
+                self.emit(method="item/completed", params=dict(turnId="one", threadId="thread", item=item))
+                self.codex_event(query)
+                self.codex_done()
+
+        self.respond = respond
+        for provider, item_type in (("agy", None), ("codex", "commandExecution"), ("codex", "fileChange")):
+            with self.subTest(provider=provider, item_type=item_type):
+                self.updates.native_activity = False
+                self.updates.routing_only = None
+                self.route.provider = provider
+                if provider == "agy":
+                    client = agy_live.Session(self.proc)
+                    client.session = "shared"
+                    reply = await client.prompt("fixture", 2)
+                else:
+                    client = codex_live.Session(self.proc, self.updates)
+                    client.thread = "thread"
+                    reply = await asyncio.wait_for(client.drive("fixture", [], self.route, []), 3)
+                self.assertTrue(self.updates.native_activity)
+                self.assertFalse(self.updates.routing_only)
+                self.assertTrue(owner_skills.safe(self.updates))
+                self.assertEqual(reply, query)
+                self.assertFalse(owner_skills.can_submit(self.updates, (
+                    "todo_manage", dict(action="add", content="unreviewed")), 0))
+                async def explain(payload, *args, **kwargs):
+                    self.assertTrue(self.updates.inspecting)
+                    self.assertIn("agenda-marker", payload)
+                    self.updates.routing_only = True
+                    return "answer"
+
+                with mock.patch.object(owner_skills.tools, "_api_tool_names", return_value={"todo_manage"}), \
+                     mock.patch.object(owner_skills, "invoke", return_value=dict(ok=True, output="agenda-marker")) as read:
+                    result = await owner_skills.route(self.updates, reply, SimpleNamespace(ask=explain),
+                                                      "fixture", self.route, {})
+                    self.assertEqual(result, ("answer", None))
+                    read.assert_awaited_once()
+                    self.assertFalse(owner_skills.can_submit(self.updates, (
+                        "todo_manage", dict(action="add", content="unreviewed")), 0))
+
+    async def test_incomplete_or_unknown_codex_activity_cannot_enable_host_handoff(self):
+        from app import owner_skills
+        self.verified_owner()
+        self.route.provider = "codex"
+        query = json.dumps(dict(jarvis_read=[dict(tool="todo_manage", action="list")]))
+
+        def respond(msg):
+            self.emit(id=msg["id"], result=dict(turn=dict(id="one")))
+            self.emit(method=method, params=dict(turnId="one", threadId="thread", item=dict(type=item_type)))
+            self.codex_event(query)
+            self.codex_done()
+
+        self.respond = respond
+        for method, item_type in (("item/started", "fileChange"), ("item/completed", "futureAction")):
+            with self.subTest(method=method, item_type=item_type):
+                self.updates.native_activity = False
+                self.updates.routing_only = None
+                client = codex_live.Session(self.proc, self.updates)
+                client.thread = "thread"
+                reply = await asyncio.wait_for(client.drive("fixture", [], self.route, []), 3)
+                self.assertEqual(reply, query)
+                self.assertFalse(self.updates.native_activity)
+                self.assertFalse(self.updates.routing_only)
+                with mock.patch.object(owner_skills.tools, "_api_tool_names", return_value={"todo_manage"}), \
+                     mock.patch.object(owner_skills, "invoke") as read:
+                    answer, proposal = await owner_skills.route(self.updates, reply, None, "fixture", self.route, {})
+                self.assertIn("没有执行", answer)
+                self.assertIsNone(proposal)
+                read.assert_not_called()
+
     async def test_native_mode_selected_per_request_on_a_warm_session(self):
         self.verified_owner()
         self.respond = self.acp

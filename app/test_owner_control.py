@@ -88,11 +88,15 @@ class Channels(TestCase):
 
         async def ask(runner, prompt, route, cards, alerts, **kw):
             self.calls.append(prompt)
-            turn_updates.CURRENT.get().routing_only = getattr(self, "routing_only", True)
+            turn = turn_updates.CURRENT.get()
+            turn.routing_only = getattr(self, "routing_only", True)
+            if getattr(self, "native_activity", False) and not turn.inspecting:
+                turn.native_activity, turn.routing_only = True, False
             if active := desktop_actions.CURRENT.get():
                 active.arm_cli()
                 active.cli_routing_only = turn_updates.CURRENT.get().routing_only
-            return json.dumps(self.answers.pop(0), ensure_ascii=False)
+            answer = self.answers.pop(0)
+            return answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         self.enterContext(mock.patch.object(runners.AgyRunner, "ask", ask))
 
     def desktop(self, question):
@@ -334,6 +338,198 @@ class Channels(TestCase):
         self.routing_only = False
         self.assertIn("没有执行", self.desktop(QUESTION))
         self.assertFalse(cron_plans.list_plans(self.base))
+
+    def test_native_lookup_then_host_queries_need_no_dialog(self):
+        self.native_activity = True
+        self.seed()
+        self.answers = [dict(jarvis_read=REQUEST["jarvis_read"]), {"jarvis_read": [
+            {"tool": "plan_schedule", "action": "list"}]}, "verified"]
+        self.assertIn("verified", self.desktop(QUESTION))
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn("T-33", self.calls[-1])
+        self.assertIn("D-81", self.calls[-1])
+        self.approve.assert_not_called()
+        self.assertFalse(cron_plans.list_plans(self.base))
+
+    def test_evidence_followup_cannot_clear_prior_native_work(self):
+        self.native_activity = True
+        self.seed()
+        self.approve.return_value = False
+        self.assertIn("没有执行", self.desktop(QUESTION))
+        self.approve.assert_called_once()
+        self.assertIn(PLAN["title"], self.approve.call_args.args[0])
+        self.assertFalse(cron_plans.list_plans(self.base))
+
+    def test_native_then_local_write_requires_one_exact_review(self):
+        self.native_activity = True
+        self.answers = [dict(jarvis_tool="plan_schedule", arguments=PLAN)]
+        self.assertIn(PLAN["title"], self.desktop(QUESTION))
+        self.approve.assert_called_once()
+        self.assertIn(PLAN["prompt"], self.approve.call_args.args[0])
+        self.assertEqual(len(cron_plans.list_plans(self.base)), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_wechat_mixed_request_gets_one_review_on_phone(self):
+        from app import mobile_gateway
+        self.base = self.gateway().base
+        self.native_activity = True
+        alias = "Example " + self.base.name[-6:]
+        self.answers = [dict(jarvis_tool="pc_control", arguments=dict(action="app-open", alias=alias))]
+        requested, messages = threading.Event(), []
+        def send(title, body):
+            messages.append(body)
+            requested.set()
+            return True, "ok"
+
+        response = dict(ok=True, alias=alias, running=True, already_running=True)
+        with mock.patch.object(mobile_gateway, "send_wechat", side_effect=send), \
+             mock.patch.object(tools.jarvis_proc, "run", return_value=mock.Mock(
+                 stdout=json.dumps(response), returncode=0)) as run:
+            worker = threading.Thread(target=self.message, args=("先看说明，再打开选中的应用",), daemon=True)
+            worker.start()
+            self.assertTrue(requested.wait(6))
+            self.assertIn(alias, messages[0])
+            run.assert_not_called()
+            self.message("授权 " + messages[0].split("授权 ")[1].split("」")[0])
+            worker.join(7)
+            self.assertFalse(worker.is_alive())
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-2:], ["app-open", alias])
+            self.assertEqual(len(messages), 1)
+            self.approve.assert_not_called()
+            self.assertEqual(len(self.calls), 1)
+
+    def test_mixed_app_revision_needs_fresh_exact_approval_and_executes_only_new_alias(self):
+        from app import owner_skills
+        self.native_activity = True
+        before = dict(action="app-open", alias="Example First")
+        after = dict(action="app-open", alias="Example Second")
+        for approved in (True, False):
+            with self.subTest(approved=approved):
+                self.calls.clear()
+                self.approve.reset_mock()
+                self.answers = [dict(jarvis_tool="pc_control", arguments=args) for args in (before, after)]
+                previews = []
+
+                def review(text):
+                    inputs = turn_updates.CURRENT.get()
+                    previews.append(text)
+                    if len(previews) == 1:
+                        self.assertIn(before["alias"], text)
+                        self.assertTrue(inputs.offer(turn_updates.Addition("改为打开第二个应用", (), "改为打开第二个应用")))
+                        return True  # The stale dialog must not authorize either operation.
+                    self.assertIn(after["alias"], text)
+                    self.assertNotIn(before["alias"], text)
+                    self.assertEqual(inputs.review_revision, 1)
+                    self.assertFalse(owner_skills.can_submit(inputs, ("pc_control", after), 1))
+                    return approved
+
+                self.approve.side_effect = review
+                response = dict(ok=True, alias=after["alias"], running=True, already_running=True)
+                with mock.patch.object(tools.jarvis_proc, "run", return_value=mock.Mock(
+                        stdout=json.dumps(response), returncode=0)) as run:
+                    reply = self.desktop("先看说明，然后打开第一个应用")
+                self.assertEqual(self.approve.call_count, 2)
+                self.assertEqual(len(self.calls), 2)
+                if approved:
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0][-2:], ["app-open", after["alias"]])
+                    self.assertIn(after["alias"], reply)
+                else:
+                    run.assert_not_called()
+                    self.assertIn("没有执行", reply)
+
+    def test_mixed_app_revision_cannot_change_tool_or_operation(self):
+        self.native_activity = True
+        for name, args in (("pc_control", dict(action="prepare", operation="shutdown")),
+                           ("todo_manage", dict(action="add", content="replacement"))):
+            with self.subTest(tool=name, action=args["action"]):
+                self.calls.clear()
+                self.approve.reset_mock()
+                self.answers = [dict(jarvis_tool="pc_control", arguments=dict(action="app-open", alias="Example")),
+                                dict(jarvis_tool=name, arguments=args)]
+
+                def review(_):
+                    self.assertTrue(turn_updates.CURRENT.get().offer(turn_updates.Addition("修改请求", (), "修改请求")))
+                    return True
+
+                self.approve.side_effect = review
+                with mock.patch.object(tools.jarvis_proc, "run") as run:
+                    reply = self.desktop("先看说明，然后打开应用")
+                self.assertIn("原提案已取消", reply)
+                self.approve.assert_called_once()
+                run.assert_not_called()
+                self.assertEqual(len(self.calls), 2)
+
+    def test_wechat_after_native_lookup_can_only_prepare_then_owner_confirms_once(self):
+        import re
+        from scripts import pc_ctl
+
+        self.base = self.gateway().base
+        self.native_activity = True
+        self.enterContext(mock.patch.dict(tools._PENDING_APPROVALS, {}, clear=True))
+        pending = self.base / "memory/.pc_ctl_pending.json"
+        tokens = self.enterContext(mock.patch.object(pc_ctl, "secrets"))
+        tokens.token_hex.side_effect = ["a10f", "c20d"]
+        self.answers = [
+            dict(jarvis_tool="pc_control", arguments={"action": "shutdown"}),
+            dict(jarvis_tool="pc_control", arguments={"action": "prepare", "operation": "shutdown"}),
+        ]
+        def simulate(argv, **kw):
+            self.assertEqual(kw["env"]["JARVIS_DATA_DIR"], str(self.base))
+            if argv[-2:] == ["prepare", "shutdown"]:
+                reply = pc_ctl.prepare_high_risk("shutdown", pending_path=pending)
+            else:
+                self.assertEqual(argv[-2], "confirm")
+                reply = pc_ctl.confirm_high_risk(argv[-1], pending_path=pending, dry_run=True)
+            return mock.Mock(returncode=0, stdout=json.dumps(reply))
+
+        with mock.patch.object(tools.jarvis_proc, "run", side_effect=simulate) as run, \
+                mock.patch.object(pc_ctl, "_run_hidden", side_effect=AssertionError("no OS calls")):
+            confirmations = []
+            for question in ("电脑关机", "把我电脑关机"):
+                self.message(question)
+                text = self.outbound.call_args.args[-1]
+                self.assertIn("待确认 · 60 秒后关闭电脑", text)
+                self.assertIn("未确认不会执行", text)
+                confirmations.append(re.search(r"确认 [0-9A-F]{4}", text)[0])
+            self.assertEqual(run.call_count, 2)
+            stale, confirmation = confirmations
+            self.message(stale)
+            self.assertIn("未执行", self.outbound.call_args.args[-1])
+            self.assertIn("未执行", self.desktop(confirmation))
+            self.assertEqual(run.call_count, 2)
+            self.message(confirmation)
+            self.assertFalse(pending.exists())
+            self.message(confirmation)
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual(len(self.calls), 2)
+            self.approve.assert_not_called()
+
+    def test_desktop_after_native_lookup_can_request_review_but_not_execute_on_denial(self):
+        self.native_activity = True
+        self.answers = [dict(jarvis_tool="pc_control", arguments={"action": "reboot", "delay": 90})]
+        self.approve.return_value = False
+        pending = self.base / "memory/.pc_ctl_pending.json"
+        pending.parent.mkdir(exist_ok=True)
+        def prepare(argv, **kw):
+            self.assertIn("prepare", argv)
+            pending.write_text("fixture", encoding="utf-8")
+            return mock.Mock(returncode=0, stdout=json.dumps(dict(ok=True, code="AB12", summary="重启")))
+        with mock.patch.object(tools.jarvis_proc, "run", side_effect=prepare) as run:
+            self.desktop("请重启测试机")
+            self.approve.assert_called_once_with("重启")
+            run.assert_called_once()
+
+    def test_native_activity_never_authorizes_direct_actions_or_model_confirmation(self):
+        self.routing_only = False
+        with mock.patch.object(tools.jarvis_proc, "run") as run:
+            for args in ({"action": "app-open", "alias": "Example"}, {"action": "confirm", "code": "AB12"},
+                         {"action": "prepare", "operation": "confirm"}, {"action": "shutdown", "code": "AB12"}):
+                self.answers = [dict(jarvis_tool="pc_control", arguments=args)]
+                self.assertIn("没有执行", self.desktop("检查一下"))
+            run.assert_not_called()
+            self.approve.assert_not_called()
 
     def test_local_power_approval_cannot_be_retargeted_while_dialog_is_open(self):
         self.enterContext(mock.patch.dict(tools._PENDING_APPROVALS, {}, clear=True))
