@@ -318,6 +318,11 @@ def isolated_offline(env, tenant: dict, text: str, turns: list[dict], *, quota_g
         return OfflineNotice(SLOT_PAUSED_NOTICE)
     if tenant.get("standby_enabled", True) is not True:
         return OfflineNotice("桌面管家未响应，云端代答已关闭。请在本机上线后重发。")
+    from app.router import access_reference, switch_clauses
+    from core.addressing import strip_address_prefix
+    lead = switch_clauses(strip_address_prefix(text, agent_name=tenant.get("agent_name")))[0]
+    if access_reference(lead):
+        return OfflineNotice("电脑端暂时不在线，无法切换它的订阅或 API。请等电脑端上线后再试。")
     key = tenant.get("offline_api_key", "").strip()
     if key:
         base_url = offline_endpoint(tenant.get("offline_base_url", "").strip())

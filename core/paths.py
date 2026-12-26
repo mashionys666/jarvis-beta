@@ -56,6 +56,10 @@ _WINDOWS_SYSTEM_ENV_VARS = (
 )
 
 
+class ProjectSelectionError(ValueError):
+    """An unresolved workspace choice must never execute in the previous directory."""
+
+
 def resolve_project_workspace(path: str | Path) -> Path | None:
     """Return an existing local project directory eligible for an explicit CLI grant."""
     try:

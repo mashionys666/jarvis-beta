@@ -55,10 +55,11 @@ if (DATA.liveServer && location.protocol.startsWith('http')) {
 
 function refreshLiveActivity() {
   void apiCall('/api/overview?activity=1').then(({ ok, data }) => {
-    if (!ok) return;
+    if (!ok) return setAgendaActivity(null);
+    setAgendaActivity(data.overview?.activity ?? null);
     setToolActivity(data.overview?.recent_tool_calls);
     syncOverviewTheme(data.overview);
-  }).catch(() => {});
+  }).catch(() => setAgendaActivity(null));
 }
 
 async function hydrateLiveOverview(quotaOnly = false) {
@@ -98,6 +99,7 @@ function applyOverviewSnapshot(ov) {
   }
   if (typeof ov.scanned_at === 'string') DATA.scannedAt = ov.scanned_at;
   if (ov.next_reminder === null || typeof ov.next_reminder === 'string') DATA.nextReminder = ov.next_reminder;
+  setAgendaActivity(ov.activity);
   if (Array.isArray(ov.recent_tool_calls)) setToolActivity(ov.recent_tool_calls);
   refreshStageOverview();
   window.syncStageAnimation?.();

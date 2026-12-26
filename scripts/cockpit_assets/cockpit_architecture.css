@@ -77,6 +77,13 @@
   .sk-guide-content { overflow-y: auto; padding: 14px clamp(12px, 3vw, 24px); font-size: 13px; line-height: 1.55; }
   .sk-guide-content h3 { margin: 0; font-size: 18px; }
   .sk-guide-content p { margin: 6px 0 10px; }
+  #mcpDialog .mcp-intro { padding: 10px 22px 0; }
+  #mcpDialog .sk-card { margin-bottom: 12px; }
+  #mcpDialog .sk-body { border: none; }
+  #mcpDialog details { margin: 8px 0; color: var(--mut); font-size: 12px; overflow-wrap: anywhere; }
+  #mcpDialog summary { cursor: pointer; }
+  #mcpDialog .sk-lbl:has(input[type="checkbox"]) { display: inline-flex; align-items: center; margin-right: 16px; }
+  #mcpDialog input[type="checkbox"] { accent-color: var(--pri); }
   .sk-guide-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; color: var(--mut); }
   .sk-guide-meta a { color: var(--pri); }
   .sk-guide-steps { display: grid; gap: 12px; padding-left: 24px; }

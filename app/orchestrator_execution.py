@@ -32,8 +32,8 @@ from app.style.policy import TurnStylePolicy, resolve_turn_style_policy
 from core.agy_quota import mark_agy_bucket_exhausted_429
 from core.identity import get_owner_title
 from core.orchestra import AgentTask
-from core.task_journal import save_task_checkpoint
-from app import desktop_actions
+from core.task_journal import clear_channel_checkpoints, save_task_checkpoint
+from app import desktop_actions, task_recovery, turn_control
 from app import turn_feedback, task_path
 from app.subscription_fallback import HandoffBlocked, SubscriptionAttempt, check_handoff_scope
 from app.subscription_signals import vendor_of
@@ -136,7 +136,7 @@ def _timed_reply(handle, done):
         if not isinstance(reply, ChannelReply):
             reply = ChannelReply(reply)
         reply.turn_badge = f"{handle.route_label} ({time.monotonic() - started:.1f}s)"
-        done(reply)
+        return done(reply)
 
     return deliver
 
@@ -277,14 +277,20 @@ class _OrchestratorExecution:
 
     async def _reset_topic_state(self, ch, reason, protected, *, restoring=False):
         """Cut all short-lived references together, keeping the durable transcript."""
-        import app.backends as b
-
         old_topic, old_nonce = ch.last_topic_key, ch.session_nonce
-        if ch.name == "desktop" and not restoring:
+        owner = task_recovery.owner_for(ch.name, turn_control.ORIGIN.get())
+        if ch.name == "mobile" and owner is None:
+            from app.turn_updates import RESET_CHAT
+            if reset_chat := RESET_CHAT.get():
+                owner = task_recovery.owner_for(ch.name, turn_control.Origin("wechat/" + reset_chat))
+        if owner is not None and not restoring:
             base = self._journal_data_dir()
             with suppress(OSError, ValueError):
-                b.clear_task_checkpoint(data_dir=base)
-            await asyncio.to_thread(desktop_actions.retire_recovery, base)
+                await asyncio.to_thread(clear_channel_checkpoints,
+                                        channel=ch.name, data_dir=base, owner=owner)
+            if ch.name == "desktop":
+                await asyncio.to_thread(desktop_actions.retire_recovery, base)
+        ch.resume_menu = ch.paused_revision = None
         ch.unresolved_action = None
         ch.last_turn_interrupted = False
         ch.clear_routing_context()
@@ -298,6 +304,25 @@ class _OrchestratorExecution:
         if ch.pending_evolution is not None:
             await self._discard_pending_evolution(ch)
         ch.orchestra_handoff.clear()
+
+    async def _restore_request(self, ch, checkpoint, attachments, wrapper, selection):
+        from app.orchestrator_helpers import restore_checkpoint_into_turn, ProjectSelectionError
+
+        scope, text, roots = restore_checkpoint_into_turn(checkpoint, attachments)
+        if len(attachments) != len(checkpoint.get("attachments") or ()):
+            raise ProjectSelectionError("原附件已不可用，请重新提供。")
+        if selection[2]:
+            scope = task_recovery.revised(scope, [selection[2]])
+            text = task_recovery.revised(text, [selection[2]])
+        # A retry of the immediately preceding unanswered request still needs
+        # the conversation behind “that one”. A different task must start clean.
+        immediate = bool(ch.paused_revision and ch.last_turn_interrupted and not selection[1]
+                         and ch.paused_revision == checkpoint.get("revision")
+                         and list(ch.active_project_dirs) == roots)
+        if not immediate:
+            await self._reset_topic_state(ch, "恢复选定任务", attachments, restoring=True)
+            await self._bind_project(ch, scope, (), attachments, restored=roots, fresh=True)
+        return scope, wrapper + text, immediate
 
     async def _bind_project(self, ch, text, dropped, attachments, *, restored=None, fresh=False):
         if ch.name != "desktop":
@@ -413,6 +438,20 @@ class _OrchestratorExecution:
                 import logging
                 logging.getLogger(__name__).debug("Skipping desktop prewarm (%s)", type(exc).__name__)
 
+    async def _access_switch(self, ch, selection):
+        """Only the trusted user command can set the payment path, never a model proposal."""
+        from app import backends as b
+        route = selection.route
+        if selection.persistent:
+            await self._apply_inner_session_ctl(ch, dict(action="set_mode", mode=selection.mode,
+                                                       effort=route.effort, model=route.model))
+            ch.access_route = route
+            ch.last_active = time.monotonic()
+            self._emit_status(f"在线 · {route.tag}", channel=ch.name)
+        with suppress(OSError, ValueError):
+            b.append_blackbox(f"会话设置 [{ch.name}]",
+                              f"- {'locked' if selection.persistent else 'once'} · {route.provider} · {route.model}")
+
     async def _commit_switch(self, ch, mode, effort, model, source):
         """A selection receipt describes the saved choice, never a successful inference."""
         from app import backends as b
@@ -459,27 +498,47 @@ class _OrchestratorExecution:
             body = body or utterance
         return mode, effort, choice, receipt, body
 
-    async def _finish_session_proposal(self, ch, header, reply, *, blocked, stop, routed=False):
+    async def _finish_session_proposal(self, ch, header, reply, *, blocked, stop, routed=False, actual=None):
         """The transport can only propose. Only the host authors the resulting receipt."""
         from app import backends as b
         from app.channel_selection import proposed_selection, UnavailableSelection
         from app.semantic_router import _NEGATED_SWITCH_RE, select_authorized_session_control
+        from app import brain_access, turn_updates
 
         text, inline = b.session_ctl.extract_and_strip_session_ctl(reply)
         if not inline:
             return text, None
+        updates = turn_updates.CURRENT.get()
+        companion = getattr(updates, "conversation_reply", "") if not blocked else ""
+        # Text returned alongside an operation is never processed as another proposal.
+        if not companion and inline["action"] in {"effort", "set_mode", "pick"} and (
+                inline["action"] == "effort" or b.switch_task_body(header)):
+            companion = text
+
+        def with_answer(receipt):
+            return f"{receipt}\n{companion}" if companion else receipt
+
         if routed:
             # A route was already chosen for this task. Never replace a deliverable
             # with a second settings receipt or replay a potentially side-effecting turn.
             with suppress(OSError, ValueError):
                 b.append_blackbox(f"会话设置 [{ch.name}]", "- ignored · already routed · " +
                                   ("task reply retained" if text else "missing task reply"))
-            return text or b._l("模型只返回了切换指令，没有返回任务结果。为避免重复操作，未自动重试。",
+            return text or companion or b._l("模型只返回了切换指令，没有返回任务结果。为避免重复操作，未自动重试。",
                                 "The model returned only a switch request, with no task result. I did not retry."), None
         chosen = None
         if not blocked and not (stop and stop.stopped):
             try:
                 chosen = select_authorized_session_control(header, inline)
+                if not chosen and (inline["action"] == "effort" or inline.get("mode") == "auto"):
+                    selection = brain_access.relative_access(header, inline, actual)
+                    if selection and not (stop and stop.stopped):
+                        await self._access_switch(ch, selection)
+                        target = selection.route
+                        label = f"{target.model} · {target.effort}"
+                        if (target.model, target.effort) == (actual.model, actual.effort):
+                            return with_answer(b._l(f"当前已是 {label}。", f"Already using {label}.")), inline
+                        return with_answer(b._l(f"接下来用 {label}。", f"Next replies will use {label}.")), inline
                 if chosen and chosen.get("action") == "set_mode":
                     mode, level, exact = b.parse_channel_switch(b.switch_clauses(header)[0])
                     if exact and mode == chosen["mode"]:
@@ -496,8 +555,8 @@ class _OrchestratorExecution:
                             if ok and not (stop and stop.stopped):
                                 chosen = request
                         elif ch.name == "mobile":
-                            return b._l(f"当前模型未变。如需切换，请发送「切到 {name}」。",
-                                        f"Model unchanged. Send “switch to {name}” to confirm."), None
+                            return with_answer(b._l(f"当前模型未变。如需切换，请发送「切到 {name}」。",
+                                        f"Model unchanged. Send “switch to {name}” to confirm.")), None
             except UnavailableSelection:
                 chosen = None
         if chosen and chosen["action"] == "reset_topic":
@@ -505,11 +564,13 @@ class _OrchestratorExecution:
             return b.format_reset_reply(), chosen
         if chosen:
             result = await self._commit_switch(ch, chosen["mode"], chosen.get("effort"), chosen.get("model"), "proposal")
-            return result, chosen
+            return with_answer(result), chosen
         with suppress(OSError, ValueError):
             b.append_blackbox(f"会话设置 [{ch.name}]", "- unchanged · proposal not confirmed")
-        return b._l("当前会话设置未变。发送 /status 可查看实际模型。",
-                    "Session unchanged. Send /status to see the active model."), None
+        if inline["action"] == "effort" and actual:
+            return with_answer(b._l(f"当前渠道没有确认可用的目标档位，仍用 {actual.model}。",
+                                    f"No verified tier on this connection. Still using {actual.model}.")), None
+        return with_answer(b._l("这次没能切换，先沿用当前模型。", "Still using the current model.")), None
 
     async def _apply_inner_session_ctl(self, ch: _ChannelState, ctl: dict[str, str | None]) -> None:
         """执行内层大脑通过 `session_ctl` 或 `[SESSION_CTL:...]` 提交的受控状态切换。"""
@@ -520,6 +581,7 @@ class _OrchestratorExecution:
 
         if act == "set_mode":
             ch.clear_routing_context(keep_dialogue=True)
+            ch.access_route = None
             ch.selected_model = ctl.get("model")
             target_m = str(ctl.get("mode") or "auto").strip().lower()
             target_e = ctl.get("effort")
@@ -812,6 +874,14 @@ class _OrchestratorExecution:
         """Only use existing policy routes. An API key alone is never takeover consent."""
         import app.backends as _b
 
+        if primary.access_binding:
+            from app.brain_access import AccessError, check_login, is_api
+            if not is_api(primary):
+                if game_active:
+                    raise AccessError("全屏期间已暂停订阅进程，未改用 API。退出全屏后可重试。",
+                                      "Subscription paused during fullscreen. No API was used.")
+                check_login(primary.provider)
+            return (primary,)
         if game_active:
             fb_slot = _b.resolve_configured_slot_route("fallback", f"全屏游戏零打扰 ({game_reason})")
             if fb_slot is not None:
@@ -887,6 +957,7 @@ class _OrchestratorExecution:
         user_text: str | None = None,
         tainted: bool = False,
         checkpoint_allowed: bool = True,
+        checkpoint: dict | None = None,
         include_history: bool = True,
         style_policy: TurnStylePolicy | None = None,
         retry_round: int = 0,
@@ -915,7 +986,7 @@ class _OrchestratorExecution:
         # Only owner-initiated desktop/mobile turns can create a paid handoff.
         if primary.subscription_origin:
             raise HandoffBlocked("备用通道已处理过本轮请求，未重复提交。")
-        takeover = None if game_active or owner_scope or not include_history else (
+        takeover = None if primary.access_binding or game_active or owner_scope or checkpoint or not include_history else (
             SubscriptionAttempt.create(self, primary, interactive_task)
         )
         chain = [primary] if takeover else self._build_execution_chain(
@@ -938,6 +1009,15 @@ class _OrchestratorExecution:
             )
         else:
             prepared = PreparedAttachments(None, (), (), (), ())
+        if checkpoint:
+            task_recovery.validate(checkpoint, prepared)
+
+        def begin_attempt():
+            if stop and stop.stopped:
+                raise asyncio.CancelledError
+            if checkpoint and not checkpoint.get("action_turn"):
+                task_recovery.claim(checkpoint, interactive_task, ch.name, self._journal_data_dir(), scope_prompt, prepared)
+
         if recordings is None and attachments and hasattr(ch, "record_attachment_outcome"):
             ch.record_attachment_outcome(prepared)
         if attachments and not prepared.staged:
@@ -1027,17 +1107,33 @@ class _OrchestratorExecution:
                 if ch.name == "desktop" and hasattr(self, "_emit_progress"):
                     self._emit_progress(hint)
 
-        def save_progress() -> bool:
+        def save_progress(held="") -> bool:
             task_prompt = scope_prompt or prompt
-            if ch.name != "desktop" or game_active or not checkpoint_allowed or not task_prompt.strip():
+            owner = task_recovery.owner_for(ch.name, turn_control.ORIGIN.get())
+            updates = turn_updates.CURRENT.get()
+            active = desktop_actions.CURRENT.get()
+            if (owner is None or game_active or not checkpoint_allowed or not task_prompt.strip()
+                    or (stop and stop.stopped) or (active and (active.rows or active.cli_pending) and not held)
+                    or (held and not interactive_task) or prepared.rejected
+                    or (not held and not task_recovery.can_save(ch.name, updates))):
                 return False
+            files = prepared
+            if updates and updates.received and updates.matches_revision(len(updates.history)):
+                task_prompt = task_recovery.revised(task_prompt, updates.history)
+                files = updates.prepared
+            prior = checkpoint or {}
             try:
-                active = desktop_actions.CURRENT.get()
-                save_task_checkpoint(
-                    task_prompt, last_step=last_step, attachments=list(prepared.authorized_sources),
-                    action_turn=active.key if active and active.rows else None,
+                saved = save_task_checkpoint(
+                    task_prompt, last_step=last_step, attachments=files.authorized_sources,
+                    digests=[r["sha256"] for r in files.accepted_records],
+                    task_id=prior.get("task_id") or interactive_task or None, channel=ch.name, owner=owner,
+                    action_turn=interactive_task if held else None, outcome=held,
+                    expected_revision=prior.get("revision") if prior.get("task_id") else None,
                     project_dirs=getattr(ch, "active_project_dirs", ()), data_dir=self._journal_data_dir(),
                 )
+                ch.paused_revision = saved["revision"]
+                if prior and not prior.get("task_id"):
+                    task_recovery.retire(prior, ch.name, self._journal_data_dir())
             except (OSError, ValueError) as exc:
                 _b.append_blackbox("中断检查点写入失败", f"- error: `{type(exc).__name__}`")
                 return False
@@ -1050,6 +1146,12 @@ class _OrchestratorExecution:
             if active and active.supervised and not active.rows and not active.cli_pending:
                 if not save_progress():
                     active.keep_receipt = True
+            elif ch.name == "mobile" and (pending := turn_updates.CURRENT.get()):
+                if pending.write_started:
+                    pending.incomplete_write = pending.incomplete_write or "unknown"
+                    save_progress(pending.incomplete_write)
+                else:
+                    save_progress()
 
         if takeover:
             chain[0] = takeover.plan()
@@ -1122,6 +1224,7 @@ class _OrchestratorExecution:
                             route_handoff = seed_txt
                         except Exception:
                             route_handoff = ""
+                    begin_attempt()
                     task_path.mark("model", provider="orchestra")
                     reply = await self._run_orchestra_turn(
                         ch,
@@ -1142,7 +1245,9 @@ class _OrchestratorExecution:
                         await warm.park()
                     # Bind an ephemeral HTTP runner. An OpenAI primary can otherwise
                     # resolve to a different transport with a different credential.
-                    runner = _b.CustomApiRunner(route.provider) if via_api else ch.get_runner(route.provider)
+                    from app.brain_access import is_api
+                    manual_api = is_api(route)
+                    runner = _b.CustomApiRunner(route.provider) if via_api or manual_api else ch.get_runner(route.provider)
                     route_handoff = handoff_ctx
                     runner_kwargs: dict[str, object] = {}
                     safe_game_checked = bool(game_checked and not game_active)
@@ -1185,7 +1290,7 @@ class _OrchestratorExecution:
                                     runner_kwargs["warm_handoff"] = warm_handoff
                             except Exception:
                                 pass
-                    elif via_api and can_load_history:
+                    elif (via_api or manual_api) and can_load_history:
                         try:
                             seed, _ = self._ensure_ledger().build_seed_context(
                                 ch.name, max_recent_tokens=4000, channel_only=True,
@@ -1207,6 +1312,8 @@ class _OrchestratorExecution:
                         check_handoff_scope(call_prompt, route_handoff)
                     direct_api = isinstance(runner, (_b.DomesticOpenAIRunner, _b.CustomApiRunner))
                     if direct_api:
+                        if manual_api:
+                            runner_kwargs["manual_policy"] = self.policy
                         params = inspect.signature(runner.ask).parameters
                         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
                         for k, v in (
@@ -1235,14 +1342,26 @@ class _OrchestratorExecution:
                     stop_token = HTTP_STOP.set(stop if direct_api and not retry_round else None)
                     final = ""
                     try:
+                        from app.turn_harness import bind
                         with (takeover.meter(self.policy, runner) if via_api else nullcontext(),
+                              bind(self, ch, route, interactive_task, user_text or scope_prompt, stop, prepared,
+                                   allow_tools and (direct_api or cli_attempt) and not (
+                                       tainted or owner_scope or recordings or game_active or retry_round
+                                       or (is_fallback_hop and not via_api))) as host,
                               stop.cli_wait() if stop and cli_attempt and interactive_task else nullcontext()):
+                            begin_attempt()
                             task_path.model(route)
                             updates = turn_updates.CURRENT.get()
+                            if updates and cli_attempt:
+                                updates.native_attempted = True
+                            if updates and via_api:
+                                updates.api_handoff()
                             runner_kwargs.update(attachments=call_attachments, recent_handoff=route_handoff)
                             if (updates is not None and cli_attempt and not (owner_scope or tainted or via_api)
                                     and interactive_task and not prepared.rejected and not recordings
                                     and ch.name in ("desktop", "mobile") and not updates.received and not is_fallback_hop):
+                                if host:
+                                    call_prompt += host.guide()
                                 reply = await updates.run(
                                     ch, self._journal_data_dir(), prepared, prepare_turn_attachments, runner,
                                     call_prompt, route, vault_cards, guard_alerts, owner_text=user_text or scope_prompt, **runner_kwargs,
@@ -1307,8 +1426,18 @@ class _OrchestratorExecution:
                 raise
             except turn_updates.UpdateFailed:
                 task_path.fault("unknown")
+                updates = turn_updates.CURRENT.get()
+                if updates and updates.received and updates.matches_revision(len(updates.history)):
+                    active = desktop_actions.CURRENT.get()
+                    if (updates.native_activity or updates.used_host or updates.write_started
+                            or (active and (active.rows or active.cli_pending)) or ch.name == "mobile"):
+                        save_progress("unknown")
+                    else:
+                        interrupted()
                 if takeover:
                     takeover.health.finish(takeover.lease)
+                raise
+            except (_b.UnavailableSelection, _b.ProjectSelectionError):
                 raise
             except desktop_actions.NoAnswer:
                 task_path.fault("unknown")
@@ -1317,12 +1446,18 @@ class _OrchestratorExecution:
             except Exception as exc:
                 task_path.fault("unknown" if getattr(exc, "work_uncertain", False) else "failed")
                 active = desktop_actions.CURRENT.get()
-                if getattr(exc, "work_uncertain", False) and takeover:
-                    interrupted()
-                    if active and active.supervised:
+                if ch.name == "mobile" and (inputs := turn_updates.CURRENT.get()) and inputs.api_started:
+                    if inputs.write_started or getattr(exc, "work_uncertain", False):
+                        if inputs.write_started:
+                            interrupted()
                         raise desktop_actions.NoAnswer from exc
-                    raise HandoffBlocked("尚未查到本次操作的结果，已暂停重试以免重复执行。") from exc
-                if getattr(exc, "work_uncertain", False) and not (active and active.supervised):
+                    if isinstance(exc, TimeoutError):
+                        interrupted()
+                        raise desktop_actions.NoAnswer from exc
+                if getattr(exc, "work_uncertain", False):
+                    save_progress("unknown")
+                    if takeover and not (active and active.supervised):
+                        raise HandoffBlocked("尚未查到本次操作的结果，已暂停重试以免重复执行。") from exc
                     raise desktop_actions.NoAnswer from exc
                 if active and active.supervised and (active.rows or active.cli_pending or isinstance(exc, TimeoutError)):
                     # Startup can time out before the CLI receives anything. Reuse only a
@@ -1369,9 +1504,13 @@ class _OrchestratorExecution:
                         f"- node: `{route.tag}` | elapsed: {duration:.1f}s | error: `{type(exc).__name__}`",
                     )
                     note = f"当前任务执行中断（已运行约 {minutes} 分钟），已生成的文件仍保留在原目录。"
-                    if saved or cli_interrupted:
+                    if saved:
                         note += " 回我一句「继续」即可接着往下做。"
                     return note, route
+                if route.access_binding:
+                    from app.brain_access import AccessError
+                    raise AccessError(f"{route.tag} 本次请求失败，未切换其他渠道。请检查登录、连接和额度。",
+                                      f"{route.tag} failed. Check login, connection and quota. No fallback.") from exc
                 if isinstance(exc, _b.AgyOfflineError):
                     agy_offline_seen = True
                 elif (

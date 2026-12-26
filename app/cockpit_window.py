@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jarvis OS — 总览桌面窗口统一启动壳（优先原生 WebView2，回退独立无地址栏 App 窗口）。"""
+"""Jarvis OS — 总览桌面窗口统一启动壳（Windows 后台用 WebView2，浏览器修复需主动选择）。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import webbrowser
 from collections.abc import Iterable
 from pathlib import Path
@@ -106,18 +107,6 @@ def is_server_ready(port: int = DEFAULT_COCKPIT_PORT, timeout: float = 0.4) -> b
         return False
 
 
-def _notify_window_closed(url: str) -> None:
-    """原生窗口关闭后温和通知本机守护服务进入休眠倒计时。"""
-    try:
-        base = url.rstrip("/")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        req = urllib.request.Request(f"{base}/api/window-closed", method="POST", data=b"1")
-        with opener.open(req, timeout=0.6):
-            pass
-    except Exception:
-        pass
-
-
 def ensure_cockpit_server(port: int = DEFAULT_COCKPIT_PORT, wait_sec: float = 8.0) -> bool:
     """确保本机 `127.0.0.1:<port>` 总览守护服务在线；未运行时以无黑框后台进程静默拉起。"""
     if is_server_ready(port):
@@ -159,12 +148,6 @@ def _run_pywebview_blocking(
         min_size=(960, 640),
         background_color="#070d19",
     )
-    if not url.startswith("file:"):
-        try:
-            win.events.closed += lambda: _notify_window_closed(url)
-        except Exception:
-            pass
-
     start_kwargs: dict[str, Any] = {}
     if ICON_PATH.is_file():
         start_kwargs["icon"] = str(ICON_PATH)
@@ -186,20 +169,32 @@ def open_cockpit(
     block_webview: bool = False,
     connect: bool = False,
 ) -> dict[str, Any]:
-    """统一打开 Jarvis 总览桌面窗口：
-    1. 自动确保 `127.0.0.1:47295` 本机服务在线；
-    2. 若安装了 `pywebview` 则以原生 WebView2 桌面窗口打开；
-    3. 否则自动寻找 Edge / Chrome 以 `--app=http://127.0.0.1:47295` 无地址栏独立应用窗平滑拉起。
-    """
+    """Windows 后台只连接本机。离线阅读器与用户明确选择的浏览器修复分开处理。"""
     target_url = (url or f"http://{DEFAULT_COCKPIT_HOST}:{int(port)}").strip()
-    if connect and url is None:
-        target_url += "/#connect"
-    if ensure_server and url is None and not ensure_cockpit_server(port):
-        return {"ok": False, "url": target_url, "server_ready": False, "error": "总览舱本机服务未能启动，请检查端口或重试。"}
+    offline = target_url.startswith("file:")
+    if not offline:
+        try:
+            parts = urlsplit(target_url)
+            port = parts.port
+            if (not port or parts.scheme != "http" or parts.netloc != f"{DEFAULT_COCKPIT_HOST}:{port}"
+                    or parts.path not in {"", "/"} or parts.query or parts.fragment not in {"", "connect"}):
+                raise ValueError
+        except ValueError:
+            return {"ok": False, "server_ready": False, "error": "无效的本机后台地址。"}
+        connect = connect or parts.fragment == "connect"
+        if connect:
+            target_url = f"http://{DEFAULT_COCKPIT_HOST}:{port}/#connect"
+        if ensure_server and not ensure_cockpit_server(port):
+            return {"ok": False, "url": target_url, "server_ready": False, "error": "后台服务未能启动，请检查端口或重试。"}
+        if prefer_webview and sys.platform == "win32":
+            from app.cockpit_native import launch
 
-    if prefer_webview and has_pywebview():
+            result = launch(port, title or f"{get_agent_display_name()} 后台", width, height, connect=connect)
+            return {**result, "url": target_url, "server_ready": True, "icon": str(ICON_PATH)}
+
+    if offline and prefer_webview and has_pywebview():
         if title is None:
-            title = f"{get_agent_display_name()} 后台"
+            title = get_agent_display_name()
         if block_webview:
             _run_pywebview_blocking(target_url, title=title, width=width, height=height)
             return {
@@ -272,6 +267,24 @@ def open_cockpit(
     }
 
 
+def request_browser_repair(result: dict, parent=None) -> bool:
+    """Called only on a UI thread, and only after native startup failed."""
+    if not result.get("repairable"):
+        return False
+    import ctypes
+
+    hwnd = ctypes.c_void_p(parent.winfo_id()) if parent is not None else None
+    message = result["error"] + "\n\n需要仅这一次用浏览器打开后台吗？"
+    return ctypes.windll.user32.MessageBoxW(hwnd, message, "Jarvis · 后台", 0x134) == 6
+
+
+def open_from_launcher(**options) -> dict:
+    result = open_cockpit(**options)
+    if sys.stderr is None and request_browser_repair(result):
+        return open_cockpit(**{**options, "prefer_webview": False})
+    return result
+
+
 def open_study_reader(title: str, raw_markdown: str, images: Iterable[Path | str]) -> dict[str, Any]:
     """Open an offline reply reader in the desktop window shell."""
     from core.render.study_reader import open_study_reader as open_reader
@@ -287,20 +300,27 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=DEFAULT_WINDOW_WIDTH, help="窗口宽度")
     parser.add_argument("--height", type=int, default=DEFAULT_WINDOW_HEIGHT, help="窗口高度")
     parser.add_argument("--webview-runner", action="store_true", help="内部参数：以阻塞主线程模式承载 pywebview")
+    parser.add_argument("--browser", action="store_true", help="仅本次使用浏览器修复入口")
     args = parser.parse_args()
 
     if args.webview_runner:
-        target = args.url or f"http://{DEFAULT_COCKPIT_HOST}:{int(args.port)}"
+        if not args.url.startswith("file:"):
+            parser.error("离线阅读器只接受本机文档")
+        target = args.url
         _run_pywebview_blocking(target, title=args.title, width=args.width, height=args.height)
         return 0
 
-    open_cockpit(
+    result = open_cockpit(
+        prefer_webview=not args.browser,
         port=args.port,
         url=args.url or None,
         title=args.title,
         width=args.width,
         height=args.height,
     )
+    if not result["ok"]:
+        print(result["error"], file=sys.stderr)
+        return 1
     return 0
 
 

@@ -354,10 +354,10 @@ def _cmd_hud(args: argparse.Namespace) -> int:
         from core.bootstrap import is_onboarding_needed
 
         if is_onboarding_needed():
-            from app.cockpit_window import open_cockpit
+            from app.cockpit_window import open_from_launcher
 
             try:
-                info = open_cockpit()
+                info = open_from_launcher()
             except OSError:
                 info = {"ok": False, "error": "无法打开初次配置窗口。"}
             if args.json:
@@ -497,9 +497,9 @@ def _cmd_cockpit(args: argparse.Namespace) -> int:
         finally:
             sys.argv = orig_argv
 
-    from app.cockpit_window import open_cockpit
+    from app.cockpit_window import open_from_launcher
 
-    info = open_cockpit(port=args.port, prefer_webview=False)
+    info = open_from_launcher(port=args.port, prefer_webview=not getattr(args, "browser", False))
     if args.json:
         print(json.dumps(info, ensure_ascii=False))
     elif not info["ok"]:
@@ -871,6 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 2. cockpit
     p_ck = sub.add_parser("cockpit", help="拉起原生感无地址栏全息总览桌面窗口")
+    p_ck.add_argument("--browser", action="store_true", help="仅本次使用浏览器修复后台")
     p_ck.add_argument("--port", type=int, default=47295, help="本机守护服务端口（默认 47295）")
     p_ck.add_argument("--serve-only", action="store_true", help="仅后台运行本机守护服务不弹窗")
     p_ck.add_argument("--rebuild", action="store_true", help="同步刷新静态预览 HTML")

@@ -172,6 +172,8 @@ def parse_channel_switch(text):
 
 def probe_selection(channel, mode, decide):
     """Use one ordinary-turn forecast for prewarm, status, and switch receipts."""
+    if getattr(channel, "access_route", None):
+        return channel.access_route
     return decide(
         "", mode=mode, selected_model=channel.selected_model,
         force_deep=channel.sticky_high_tier,

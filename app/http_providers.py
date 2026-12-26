@@ -902,6 +902,7 @@ class CustomApiRunner(ApiConversation):
         retry_round: int = 0,
         allow_tools: bool = True,
         project_mode: bool = False,
+        manual_policy=None,
     ) -> str:
         import app.brain_config as _bc
 
@@ -909,6 +910,9 @@ class CustomApiRunner(ApiConversation):
         if budget and (attachments or self.provider_id != f"watergate_{budget.provider}"):
             raise FailoverDenied("自动接管仅支持已授权的官方文字通道，不会忽略附件。")
         spec = self._resolve_runtime_spec(getattr(route, "model", None))
+        if getattr(route, "access_binding", ""):
+            from app.brain_access import check_api
+            check_api(route, spec)
         image_parts: list[tuple[str, str]] = []
         att_notes: list[str] = []
 
@@ -972,7 +976,12 @@ class CustomApiRunner(ApiConversation):
                     if budget is not current_budget():
                         raise FailoverDenied("自动接管授权已失效。")
                     kwargs = preview.http_options(request, spec["api_key"]) if preview else {}
-                    return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request), **kwargs)[0]
+                    def dispatch():
+                        return _bc.execute_protocol_call_sync(**proto_inf, tool_request=(url, headers, request), **kwargs)[0]
+                    if getattr(route, "access_binding", ""):
+                        from app.brain_access import manual_send
+                        return manual_send(route, spec, manual_policy, request, inference["max_tokens"], dispatch)
+                    return dispatch()
 
                 return await run_api_tool_loop(
                     send, payload, endpoint=url, protocol=active_proto, model=spec["model"],

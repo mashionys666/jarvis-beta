@@ -681,6 +681,88 @@ function pendingTaskCount() {
   return (DATA.today?.todos || []).filter(task => !task.done).length;
 }
 
+function setAgendaActivity(snapshot) {
+  if (snapshot === undefined) return; // Partial configuration and legacy responses.
+  if (snapshot?.as_of < DATA.agendaActivity?.as_of) return;
+  DATA.agendaActivity = snapshot || { live: null };
+  renderAgendaActivity();
+}
+
+function renderAgendaActivity() {
+  const en = CUR_LANG === 'en';
+  const snapshot = DATA.agendaActivity;
+  const live = snapshot?.live;
+  const state = {
+    queued: en ? 'Queued' : '排队中', running: en ? 'In progress' : '处理中',
+    waiting: en ? 'Waiting for a reply' : '等待回复', stopping: en ? 'Stopping' : '正在停止'
+  };
+  const phase = live && Object.hasOwn(state, live.state) ? state[live.state] : '';
+  const focus = live?.approvals ? (en ? 'Needs approval' : '等你确认') :
+    phase || (snapshot?.review ? (en ? 'Check result' : '待核对') :
+      snapshot?.paused ? (en ? 'Paused' : '已中断') : '');
+  const pending = overviewText('pending', { count: pendingTaskCount() });
+  setOverviewText('nodeAgendaMetric', focus ? focus + ' · ' + pending : pending);
+
+  const panel = document.getElementById('agendaActivity');
+  if (!panel || !snapshot) return;
+  panel.hidden = false;
+  const time = panel.querySelector('time');
+  time.textContent = Number.isSafeInteger(snapshot.as_of) ?
+    (en ? 'Checked ' : '更新于 ') + new Date(snapshot.as_of).toLocaleTimeString(CUR_LANG) : '';
+  const rows = [];
+  function row(label, detail, tone = 'blue') {
+    rows.push('<li><span class="tag ' + tone + '">' + esc(label) + '</span><span>' + esc(detail) + '</span></li>');
+  }
+  if (!live) {
+    row(en ? 'Desktop' : '桌面对话', en ? 'Live status unavailable.' : '暂时无法读取当前状态。');
+  } else {
+    if (live.approvals) {
+      row(en ? 'Your decision' : '等你确认', en ? 'Review pending requests on the desktop (' + live.approvals + ').' :
+        '请回到桌面对话核对 ' + live.approvals + ' 项操作。', 'warn');
+    }
+    if (phase) {
+      const controls = [];
+      if (live.can_add) controls.push(en ? 'add details' : '补充要求');
+      if (live.can_stop) controls.push(en ? 'stop waiting' : '停止等待');
+      const help = controls.length ? (en ? 'In desktop chat you can ' + controls.join(' or ') + '.' :
+        '可在桌面对话中' + controls.join('或') + '。') : (en ? 'Desktop chat' : '桌面对话');
+      row(phase, help);
+    }
+  }
+  if (snapshot.review) {
+    row(en ? 'Check result' : '待核对', en ? 'Check the original chat before resubmitting (' + snapshot.review + ').' :
+      snapshot.review + ' 项操作的结果待核对。请查看原对话，先别重复提交。', 'warn');
+  }
+  if (snapshot.paused) {
+    row(en ? 'Paused' : '已中断', en ? 'Reply “resume” in desktop chat to continue (' + snapshot.paused + ').' :
+      snapshot.paused + ' 件事可以接着办。在桌面对话中回复「继续」。');
+  }
+  if (snapshot.unavailable) {
+    row(en ? 'Local records' : '本机记录', en ? 'Some records are unavailable.' : '部分记录暂时无法读取。', 'warn');
+  }
+  if (!rows.length) row(en ? 'Desktop' : '桌面对话', en ? 'No active request.' : '暂无正在处理的请求。');
+
+  const outcomes = [];
+  for (const [key, label] of [
+    ['unknown', en ? 'Outcome unconfirmed' : '结果待核对'],
+    ['blocked', en ? 'Not executed' : '未执行'],
+    ['requested', en ? 'Confirmation requested' : '曾请求确认'],
+    ['reported', en ? 'Reported successful, unverified' : '工具报告成功，尚未核实'],
+    ['verified', en ? 'To-do write verified' : '已核实待办写入']
+  ]) {
+    const count = snapshot.receipts?.[key];
+    if (Number.isSafeInteger(count) && count > 0) outcomes.push(label + ' × ' + count);
+  }
+  if (outcomes.length) {
+    row(en ? 'Latest receipts' : '最近操作回执', outcomes.join(' · ') +
+      (en ? '. Enter /receipts in desktop chat.' : '。在桌面对话中输入 /receipts 查看。'),
+      snapshot.receipts.unknown ? 'warn' : 'blue');
+  }
+  const list = panel.querySelector('ul');
+  const html = rows.join('');
+  if (html !== list.innerHTML) list.innerHTML = html;
+}
+
 function refreshStageOverview() {
   const model = DATA.overview?.model_short;
   const label = model || overviewText('no_model');
@@ -698,7 +780,7 @@ function refreshStageOverview() {
   setOverviewText('nodeBrainMetric', label);
   setOverviewText('nodeBrainSub', !showBudget ? overviewText(model ? 'provider_settings' : 'choose_provider') :
     overviewText('remaining_quota', { amount: `$${Math.max(0, oaiCap - oaiUsed).toFixed(2)}` }));
-  setOverviewText('nodeAgendaMetric', overviewText('pending', { count: pending }));
+  renderAgendaActivity();
   setOverviewText('nodeAgendaSub', DATA.nextReminder === null ? overviewText('reminder_unavailable') :
     DATA.nextReminder ? overviewText('next_reminder', { time: DATA.nextReminder }) : overviewText('no_reminder'));
   setOverviewText('nodeLinksMetric', overviewText('online', { on: DATA.onlineChannels, total: DATA.totalChannels }));
@@ -901,7 +983,12 @@ function agendaList(rows, milestone) {
 }
 
 function agendaDrawerContent() {
-  return drawerHeading('milestones') + agendaList(DATA.today?.deadlines || [], true) +
+  return '<section id="agendaActivity" hidden><div class="d-row"><h2 class="sec-title">' +
+    (CUR_LANG === 'en' ? 'Desktop activity' : '在办事项') + '</h2><time></time>' +
+    '<button class="chip-btn" type="button" onclick="wakeDesktopHud()">' +
+    esc(overviewText('open_hud')) + ' →</button></div>' +
+    '<ul class="d-card" aria-live="polite"></ul></section>' +
+    drawerHeading('milestones') + agendaList(DATA.today?.deadlines || [], true) +
     drawerHeading('tasks') + agendaList(DATA.today?.todos || [], false) +
     drawerHeading('memory') + '<div class="d-card" id="memoryTreeExtraBox"></div>';
 }
@@ -981,7 +1068,10 @@ function openDrawer(kind, cardEl) {
     renderRouterDrawerBody();
     if (isLive()) void hydrateLiveOverview(true);
   }
-  if (inDrawer('memory')) renderMemoryTreeExtra(DATA.memoryTree);
+  if (inDrawer('memory')) {
+    renderAgendaActivity();
+    renderMemoryTreeExtra(DATA.memoryTree);
+  }
   if (inDrawer('skills')) {
     renderSkillsDrawer();
     void refreshSkills();

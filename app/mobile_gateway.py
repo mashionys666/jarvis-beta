@@ -430,7 +430,7 @@ class MobileGatewayServer:
 
                 text = str(body.get("text") or "").strip()
                 source = str(body.get("source") or "shortcut").strip().lower()
-                from app.turn_updates import Addition, wechat_chat
+                from app.turn_updates import Addition, wechat_chat, wechat_owner, RESET_CHAT
                 chat = wechat_chat(body, source, text)
                 turns = gateway._wechat_turns
                 # Pin before decoding media or starting speech recognition.
@@ -634,6 +634,7 @@ class MobileGatewayServer:
                 ) else {}
                 from app.turn_feedback import TurnFeedback, submit_tracked
                 feedback = TurnFeedback()
+                reset_scope = RESET_CHAT.set(wechat_owner(body, source))
                 try:
                     if updates is not None:
                         from app.turn_updates import stopped_message
@@ -648,6 +649,8 @@ class MobileGatewayServer:
                     )
                 except Exception:
                     _complete("本机暂时无法接收这次请求。", False)
+                finally:
+                    RESET_CHAT.reset(reset_scope)
                 wait_limit = WECHAT_SYNC_WAIT_SEC if source == "wechat" else MOBILE_SYNC_WAIT_SEC
                 notice_not_sent = threading.Event()
                 first, deadline = wechat_notice_schedule() if source == "wechat" else (0.0, 0.0)

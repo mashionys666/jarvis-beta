@@ -721,6 +721,7 @@ class CockpitHttpServer(ThreadingHTTPServer):
         self._shutdown_triggered = False
         self.restart_on_update = False
         self.restart_requested = False
+        self.server_instance = secrets.token_hex(16)
         self.onboarding_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._html_lock = threading.Lock()
@@ -1004,10 +1005,14 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ping":
-            if not self._check_host_and_origin(require_csrf_header=False):
+            restart_probe = parsed.query == "restart=1"
+            if not self._check_host_and_origin(require_csrf_header=restart_probe):
                 return
             self.server.touch_activity(clear_window_closed=True)
-            self._send_json(200, {"ok": True, "app": "jarvis_cockpit"})
+            payload = {"ok": True, "app": "jarvis_cockpit"}
+            if restart_probe:
+                payload["server_instance"] = self.server.server_instance
+            self._send_json(200, payload)
             return
 
         if path == "/api/update/check":
@@ -1018,11 +1023,15 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/overview":
             if not self._check_host_and_origin(require_csrf_header=True):
                 return
+            from scripts.cockpit_activity import public_activity
+
             if parsed.query in {"quota=1", "activity=1"}:
                 overview = build_public_overview_payload(
                     data_dir=self.server.effective_data_dir,
                     quota_only=parsed.query == "quota=1", activity_only=parsed.query == "activity=1",
                 )
+                if parsed.query == "activity=1":
+                    overview["activity"] = public_activity(self.server.effective_data_dir)
                 self._send_json(200, {"ok": True, "overview": overview})
                 return
             self.server.touch_activity(clear_window_closed=True)
@@ -1031,6 +1040,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                 config_path=self.server.config_path,
                 env_path=self.server.env_path,
             )
+            overview["activity"] = public_activity(self.server.effective_data_dir)
             self._send_json(200, {"ok": True, "overview": overview})
             return
 
@@ -1144,6 +1154,17 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
+        if path == "/api/mcp":
+            if not self._require_unlocked():
+                return
+            if parsed.query:
+                self._send_json(400, {"ok": False, "error": "MCP 请求不接受查询参数"})
+                return
+            from scripts.cockpit_mcp_api import handle_mcp
+
+            self._send_json(*handle_mcp(self.server.effective_data_dir, body))
+            return
+
         if path in ("/api/onboarding/complete", "/api/onboarding/skip"):
             data = self.server.effective_data_dir
             with self.server.onboarding_lock:
@@ -1168,8 +1189,11 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             if self.server.auth.is_initialized() and not self._require_unlocked():
                 return
             result = apply_update(ROOT_DIR, expected_sha=body.get("remote_sha") or "")
+            updated = result["ok"] and result.get("status") == "updated"
+            if updated:
+                result = {**result, "server_instance": self.server.server_instance}
             self._send_json(200 if result["ok"] else 409, result)
-            if result["ok"] and result.get("status") == "updated":
+            if updated:
                 self.server.schedule_update_restart()
             return
         if handle_hud_action(self, path, body):

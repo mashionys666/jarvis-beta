@@ -51,6 +51,10 @@ def _entry(tool, en, py, *, supervised=False):
 
 def cli_index(lang: str, *, project=False) -> str:
     from app.desktop_actions import CURRENT
+    from app.turn_updates import CURRENT as INPUT
+    inputs = INPUT.get()
+    if getattr(inputs, "answer_only", False):
+        return ""
     en = lang == "en"
     py = _python()
     available = tools._api_tool_names()
@@ -59,10 +63,8 @@ def cli_index(lang: str, *, project=False) -> str:
     prompt += ("Use the index only when needed. Read details by ID (up to four, space separated)."
                if en else "工作手册按需查阅。用下列命令加工具 ID 查看用法，空格分隔，最多四项。")
     command = f'{py} "{Path(__file__).resolve()}"'
-    from app.turn_updates import CURRENT as INPUT
     from app.turn_control import ORIGIN
     from app import owner_skills
-    inputs = INPUT.get()
     hosted = not project and ORIGIN.get() and inputs and inputs.accepting and not inputs.prepared.staged
     lines = [prompt, command + " <id>", host_boundary(en)]
     direct = set()
@@ -94,6 +96,8 @@ def cli_index(lang: str, *, project=False) -> str:
     if tools.is_skill_lit("cloud.relay"):
         lines.append("Remote relay restarts must be deferred with systemd-run --on-active=6s."
                      if en else "远程会话中重启中继须用 systemd-run --on-active=6s 延后执行。")
+    lines.insert(0, "Answer conversation and adapt to feedback directly. Use tools only for actual operations."
+                 if en else "聊天和表达反馈直接回应，能在对话里调整的当场调整。只有实际操作才需要工具。")
     return "\n".join(lines)
 
 

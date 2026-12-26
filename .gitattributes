@@ -4,6 +4,7 @@
 *.vbs text eol=crlf
 *.ps1 text eol=crlf
 *.ico binary
+launchers/windows/cockpit-x64.zip binary
 *.png binary
 RELEASE_MANIFEST.sig binary
 RELEASE_MANIFEST.json.sig binary

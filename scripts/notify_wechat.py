@@ -328,7 +328,7 @@ def send_pushplus(
             "https://www.pushplus.plus/send",
             payload={
                 "token": token,
-                "title": title[:80],
+                "title": (title or "Jarvis")[:80],
                 "content": _render_wechat_html(body, image_url=img_url, file_url=f_url, file_name=f_name),
                 "template": "html",
             },
@@ -532,7 +532,9 @@ def send_chat_reply(title: str, body: str, *, sender=None) -> tuple[bool, str]:
     status = "unconfirmed"
     for attempt in (1, 2):
         try:
-            ok, detail = (sender or send_wechat)(title, body, single_recipient=True)
+            # The chat already identifies its sender. Desktop and relay aliases can
+            # differ during a rename. Never turn either name into a message title.
+            ok, detail = (sender or send_wechat)("", body, single_recipient=True)
         except Exception:
             ok, detail = False, "unconfirmed"
         if ok:

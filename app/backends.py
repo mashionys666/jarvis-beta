@@ -106,7 +106,7 @@ from core.i18n import get_lang, normalize_lang  # noqa: E402
 from core.identity import get_agent_display_name, get_owner_title  # noqa: E402
 from core.paths import installed_state_dir, require_plain_path  # noqa: E402
 from core.skill_registry import is_skill_lit  # noqa: E402
-from core.task_journal import clear_task_checkpoint, load_task_checkpoint  # noqa: E402
+from app import task_recovery  # noqa: E402
 from core.theme import is_creator_active  # noqa: E402
 from core.triage_guard import _normalize as _triage_norm, extract_trusted_header, extract_unpasted_text  # noqa: E402
 from app.diplomat_orchestrator import GenerationPlan, finish_generation, finish_peer_tool_proposal, format_pending_diplomat_hint, handle_diplomatic_turn  # noqa: E402
@@ -125,7 +125,7 @@ from app.orchestrator_helpers import (  # noqa: E402
     _active_creator_prompt_block, _detect_and_revert_core_changes, _format_attachment_prompt, _is_boss_creator, _l,
     _localize_status, _prefetch_memory_drawer_context, _resolve_active_ring0_guard, _runtime_identity_note,
     _snapshot_core_files, _strip_escalate_tags, brain_not_ready_message,
-    ProjectSelectionError, resolve_cloud_sync_endpoint, restore_checkpoint_into_turn,
+    ProjectSelectionError, resolve_cloud_sync_endpoint,
 )
 from app.runners import AgyRunner, CodexRunner, DomesticOpenAIRunner, OpenAIWatergateRunner  # noqa: E402
 
@@ -732,6 +732,7 @@ class SessionOrchestrator(_OrchestratorExecution):
         self._mode = mode
         self._channels["desktop"].clear_routing_context(keep_dialogue=True)
         self._channels["desktop"].selected_model = None
+        self._channels["desktop"].access_route = None
         self._channels["desktop"].sticky_mode = None if mode == "auto" else mode
         self._channels["desktop"].sticky_high_tier = False
         self._channels["desktop"].sticky_effort = None
@@ -798,9 +799,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                 wrapper_prefix = text[: len(text) - len(user_utterance)] if user_utterance and text.endswith(user_utterance) else ""
                 has_audio_early = any(p.suffix.lower() in AUDIO_EXTS for p in attachments)
                 allow_unconfigured_audio = has_audio_early and not is_skill_lit("core.brain")
-                transcribe = has_audio_early and not (allow_unconfigured_audio or can_route_native_audio(channel_mode(ch, self._mode)))
+                transcribe = has_audio_early and (bool(ch.access_route)
+                    or not (allow_unconfigured_audio or can_route_native_audio(channel_mode(ch, self._mode))))
                 # Only the mobile voice protocol can supply a spoken instruction.
-                if transcribe and ch.name == "mobile" and voice_without_transcript is not None:
+                if has_audio_early and ch.name == "mobile" and voice_without_transcript is not None:
                     from app.voice_stt import transcribe_turn_audio
                     voice = [p for p in attachments if p.suffix.lower() in AUDIO_EXTS]
                     if len(voice) == 1 and not voice_without_transcript and user_utterance.strip():
@@ -809,16 +811,19 @@ class SessionOrchestrator(_OrchestratorExecution):
                     elif voice_without_transcript and len(voice) == 1:
                         from core.turn_feedback import is_turn_stop, review_token
                         parts = await transcribe_turn_audio(voice)
-                        if not parts[0]:
+                        if not parts[0] and transcribe:
                             return on_done("暂时无法转写这条语音。\n请在微信中转成文字后重发，或右键点击电脑端麦克风检查语音组件。")
                         if is_turn_stop(parts[0]) or review_token(parts[0]):
                             return on_done("这条语音没有对应的进行中任务，未执行操作。")
-                        attachments.remove(voice[0])
-                        text, user_utterance, scope_prompt = wrapper_prefix + parts[0], parts[0], parts[0]
-                        transcribe = has_audio_early = False
+                        if parts[0]:
+                            attachments.remove(voice[0])
+                            text, user_utterance, scope_prompt = wrapper_prefix + parts[0], parts[0], parts[0]
+                            transcribe = has_audio_early = False
                 original_user_text = scope_prompt
                 control_text = extract_trusted_header(user_utterance)
                 tainted_turn = transcribe or ("云端待闭环重要邮件上下文" in wrapper_prefix) or extract_unpasted_text(original_user_text).strip() != _triage_norm(original_user_text).strip()
+                recovery = task_recovery.request(ch, user_utterance, origin, not (
+                    tainted_turn or attachments or project_dirs or voice_without_transcript or (wrapper_prefix and ch.name != "mobile")))
                 if origin and not (tainted_turn or attachments or voice_without_transcript or project_dirs):
                     confirmation = await asyncio.to_thread(tools.confirm_owner_request, original_user_text, self._journal_data_dir())
                     if confirmation is not None:
@@ -847,7 +852,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                     user_utterance = diplomatic.prompt
                     text = wrapper_prefix + user_utterance
 
-                # 0. 开发者身份校验双因素门禁（0 Token 拦截纯口头声明，绝不放行给大模型）
                 if not attachments:
                     lineage_trigger = lineage.parse_natural_lineage_trigger(user_utterance)
                     if lineage_trigger is not None:
@@ -889,7 +893,6 @@ class SessionOrchestrator(_OrchestratorExecution):
                             on_done(f"身份校验未通过：{msg_lin}")
                         return
 
-                # 1. 口语化「新话题 / 重开窗口 / 翻篇」识别（仅重置当前通道对话视野，长期记忆档案与 FTS 历史仍完整保留）
                 if not lexical_reset:
                     evolution_reply = await self._maybe_handle_evolution(ch, scope_prompt)
                     if evolution_reply is not None:
@@ -899,22 +902,26 @@ class SessionOrchestrator(_OrchestratorExecution):
                         on_done(evolution_reply)
                         return
                 checkpoint = game_state = None
-                if (
-                    ch.name == "desktop" and not attachments and not project_dirs and not tainted_turn
-                    and re.fullmatch(r"(?:继续|接着做|continue|resume)[。！.!]?", user_utterance, re.IGNORECASE)
-                ):
+                if recovery and not diplomatic:
                     base = self._journal_data_dir()
-                    saved = load_task_checkpoint(data_dir=base)
-                    receipt = await asyncio.to_thread(
-                        desktop_actions.resume, base, get_lang(base), ch.unresolved_action, saved, not ch.turn_count,
-                    )
+                    checkpoint, receipt = await asyncio.to_thread(task_recovery.select, ch, base, get_lang(base), recovery)
                     if receipt:
-                        return on_done(receipt)
+                        return await task_recovery.deliver_selection(ch, receipt, on_done, ch)
                     game_state = is_fullscreen_or_game_active()
-                    if not game_state[0]:
-                        checkpoint = saved
+                    if game_state[0] and checkpoint:
+                        return on_done(_l("全屏期间任务保持暂停。", "Task paused during full-screen use."))
+                from app.brain_access import describe_access, requested_access
+                access = None if tainted_turn or diplomatic or checkpoint or lexical_reset else requested_access(
+                    control_text, user_utterance, ch, self._mode, decide_route)
+                if access:
+                    await self._access_switch(ch, access)
+                    if not access.body and not attachments:
+                        task_path.mark("control")
+                        return on_done(access.receipt(_l))
+                    scope_prompt = user_utterance = access.body
+                    text, control_text = wrapper_prefix + access.body, ""
                 standalone_target, standalone_eff, choice = (
-                    parse_channel_switch(control_text) if not attachments and not tainted_turn else (None, None, None)
+                    parse_channel_switch(control_text) if not access and not attachments and not tainted_turn else (None, None, None)
                 )
                 slash = re.match(r"^/(\w+)\b", control_text, re.IGNORECASE)
                 deterministic_slash = slash and slash[1].lower() in {
@@ -925,7 +932,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                 intent = None
                 locked = ch.sticky_mode is not None or ch.sticky_effort == "low"
                 untranscribed_audio = has_audio_early and (voice_without_transcript or not user_utterance or not raw_text.strip())
-                if checkpoint is None and standalone_target is None and not deterministic_slash and not untranscribed_audio:
+                if not access and checkpoint is None and standalone_target is None and not deterministic_slash and not untranscribed_audio:
                     previous = ch.last_route
                     intent = await asyncio.to_thread(
                         classify_turn_intent, user_utterance,
@@ -984,7 +991,11 @@ class SessionOrchestrator(_OrchestratorExecution):
                     eff_now = channel_mode(ch, self._mode)
                     probe = probe_selection(ch, eff_now, decide_route)
                     en_ui = get_lang() == "en"
-                    if game_active_now:
+                    if probe.access_binding:
+                        paused = game_active_now and probe.provider in ("agy", "codex")
+                        run_env = _l("全屏暂停", "Paused during fullscreen") if paused else _l("本机指定渠道", "Selected connection")
+                        next_brain = f"{probe.model} ({probe.tag})"
+                    elif game_active_now:
                         dom_m = os.environ.get("DOMESTIC_MODEL", "deepseek-chat").strip() or "deepseek-chat"
                         label = domestic_model_label(dom_m)
                         run_env = (
@@ -1002,7 +1013,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                         )
                         next_brain = f"{probe.model or probe.provider} ({probe.tag})"
                     else:
-                        run_env = "Local, directly online" if en_ui else "本机在线直连"
+                        run_env = ("Local, directly online" if en_ui else "本机在线直连") + " · " + describe_access(probe, en_ui)
                         next_brain = f"{probe.model or probe.provider} ({probe.tag})"
                         from app.subscription_fallback import forecast
                         next_brain = forecast(self, probe, next_brain, en_ui)
@@ -1053,7 +1064,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     on_done(status_reply)
                     return
 
-                force_once_mode: str | None = None
+                force_once_mode: str | None = access.mode if access else None
                 force_once_effort: str | None = None
                 for prefix, mname in (
                     ("/orchestra", "orchestra"),
@@ -1071,6 +1082,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     if control_text.lower() == prefix or control_text.lower().startswith(prefix + " "):
                         ch.clear_routing_context(keep_dialogue=True)
                         if mname == "auto":
+                            ch.access_route = None
                             ch.selected_model = None
                             ch.sticky_mode = None
                             ch.sticky_high_tier = False
@@ -1091,6 +1103,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 on_done(format_switch_reply("auto"))
                             else:
                                 ch.sticky_mode = mname
+                                ch.access_route = None
                                 ch.selected_model = None
                                 ch.sticky_high_tier = False
                                 ch.sticky_effort = None
@@ -1112,11 +1125,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                         user_utterance = body
                         text = wrapper_prefix + body
 
-                # 3. 零 Token 自动记忆自检 + 微信醒来前云端账本增量拉取（全屏游戏期间零文件扫描、零子进程）
                 game_active, game_reason = game_state if game_state is not None else is_fullscreen_or_game_active()
                 if checkpoint is not None:
-                    scope_prompt, text, restored = restore_checkpoint_into_turn(checkpoint, attachments)
-                    await self._bind_project(ch, scope_prompt, (), attachments, restored=restored)
+                    scope_prompt, text, immediate = await self._restore_request(
+                        ch, checkpoint, attachments, wrapper_prefix, recovery)
                     user_utterance = scope_prompt
                 if not game_active:
                     self._flush_pending_ledger_reset(ch)
@@ -1147,7 +1159,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                         else intent is not None and intent.action == "continue_prev"
                     )
                 )
-                reuse_previous = follow_up and (checkpoint is not None or (
+                pinned = access.route if access else ch.access_route if force_once_mode is None else None
+                reuse_previous = follow_up and not ch.last_route.access_binding and (checkpoint is not None or (
                     revision == ch.route_config_revision and
                     (not ch.selected_model or ch.last_route.model == ch.selected_model)
                 ))
@@ -1162,14 +1175,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                 )
                 if follow_up and not reuse_previous:
                     eff_pre_slot = ch.last_slot
-                route = reuse_route_for_quota(
+                route = pinned or (reuse_route_for_quota(
                     ch.last_route, effective_mode, ch.last_slot, ch, allow_quota_shift=not (game_active or has_image),
                 ) if reuse_previous else decide_route(
                     "" if getattr(intent, "via", "") == "daily" else text, mode=effective_mode, has_attachments=bool(attachments), has_audio=has_audio,
                     force_deep=force_deep, explicit_effort=effective_effort, preclassified_slot=eff_pre_slot,
                     selected_model=ch.selected_model if force_once_mode is None else choice,
                     session=ch, has_image=has_image, allow_quota_shift=not game_active, allow_unconfigured_audio=allow_unconfigured_audio,
-                )
+                ))
                 if intent and intent.action == "route" and not reuse_previous and ch.last_route and not ch.sticky_mode:
                     if time.monotonic() - ch.last_active > 600:
                         old_topic_key = getattr(ch, "last_topic_key", "topic:0")
@@ -1201,7 +1214,7 @@ class SessionOrchestrator(_OrchestratorExecution):
 
                 t0 = time.monotonic()
                 initial_tag = ""
-                was_interrupted = ch.last_turn_interrupted
+                was_interrupted, ch.paused_revision = ch.last_turn_interrupted, None
                 ch.last_turn_interrupted = False
                 prev_att_state = (list(ch.recent_attachments), dict(ch.recent_attachment_meta), ch.last_attachment_outcome)
                 style_policy = resolve_turn_style_policy(control_text, channel=ch.name, data_dir=self._journal_data_dir(), session=ch, may_rewrite=not (tainted_turn or game_active or diplomatic))
@@ -1225,11 +1238,13 @@ class SessionOrchestrator(_OrchestratorExecution):
                     "game_checked": True,
                     "user_text": original_user_text,
                     "tainted": tainted_turn or checkpoint is not None or isinstance(diplomatic, GenerationPlan),
-                    "checkpoint_allowed": not isinstance(diplomatic, GenerationPlan),
+                    "checkpoint_allowed": not (tainted_turn or voice_without_transcript or diplomatic),
                 }
                 if recordings is not None:
                     execution_options.update(recordings=recordings, checkpoint_allowed=False)
-                if stop and not (diplomatic or checkpoint):
+                if checkpoint:
+                    execution_options.update(checkpoint=checkpoint, include_history=immediate)
+                if stop and not diplomatic:
                     execution_options["stop"] = stop
                 if on_partial and not (diplomatic or checkpoint or voice_without_transcript):
                     execution_options["on_partial"] = on_partial
@@ -1259,7 +1274,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     # 若极速模型自判难度超标输出 [ESCALATE:...]，跨模式通用拦截并同族无感升档重算
                     esc_m = ESCALATE_RE.search(full_reply) if (
                         not (updates and (updates.received or updates.used_host)) and not game_active
-                        and not actual_route.subscription_origin and actual_route.provider != "domestic"
+                        and not actual_route.access_binding and not actual_route.subscription_origin and actual_route.provider != "domestic"
                         and (not actions or actions.can_escalate(actual_route.provider, full_reply))
                     ) else None
                     if esc_m and len(full_reply.strip()) < 100:
@@ -1298,6 +1313,8 @@ class SessionOrchestrator(_OrchestratorExecution):
                     # 零裸漏兜底：严禁任何 [ESCALATE:...] 内部暗号暴露给用户
                     if ESCALATE_INLINE_RE.search(full_reply):
                         cleaned_reply = desktop_actions.require_cli_reply(actions, _strip_escalate_tags(full_reply))
+                        if not cleaned_reply and actual_route.access_binding and not (actions and actions.rows):
+                            raise desktop_actions.NoAnswer
                         if cleaned_reply or (actions and actions.rows):
                             full_reply = cleaned_reply or actions.summary()
                         else:
@@ -1328,12 +1345,12 @@ class SessionOrchestrator(_OrchestratorExecution):
                             pass
                     raise
                 elapsed = time.monotonic() - t0
-                if actual_route.subscription_origin:
+                if actual_route.subscription_origin or actual_route.access_binding:
                     style_policy = replace(style_policy, may_rewrite=False)
 
                 model_reply = full_reply
                 full_reply, active_ctl = await self._finish_session_proposal(
-                    ch, control_text, full_reply, stop=stop, routed=force_once_mode is not None,
+                    ch, control_text, full_reply, stop=stop, routed=force_once_mode is not None, actual=actual_route,
                     blocked=execution_options["tainted"] or bool(attachments or recordings or diplomatic),
                 )
                 control_receipt = full_reply != model_reply and force_once_mode is None
@@ -1357,16 +1374,16 @@ class SessionOrchestrator(_OrchestratorExecution):
                         "请在本机桌面用 /evolve 描述修改，审计通过后即可确认合入。"
                     )
 
-                host_completed = control_receipt
+                host_completed = control_receipt or bool(updates and updates.used_host)
                 if full_reply != model_reply and isinstance(runner := ch.runners.get(actual_route.provider), CodexRunner):
                     runner.record_host_reply(model_reply, full_reply)
-                if actions and not touched_core and not control_receipt:
+                if actions and not touched_core and not host_completed:
                     proposal = full_reply
                     full_reply = await asyncio.to_thread(actions.cli_proposal, full_reply, actual_route.provider, execution_options["tainted"])
                     host_completed = full_reply != proposal
                     if host_completed and isinstance(runner := ch.runners.get(actual_route.provider), CodexRunner):
                         runner.record_host_reply(proposal, full_reply)
-                if not (tainted_turn or touched_core or diplomatic) and (staged := await asyncio.to_thread(finish_peer_tool_proposal, ch, full_reply)):
+                if not (execution_options["tainted"] or touched_core or diplomatic or control_receipt) and (staged := await asyncio.to_thread(finish_peer_tool_proposal, ch, full_reply)):
                     full_reply = staged
                 ch.last_turn_had_action = bool(
                     getattr(ch, "last_turn_had_action", False)
@@ -1381,7 +1398,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                     from app.wechat_output import protect_media_reply
                     full_reply = protect_media_reply(full_reply)
                 disclosure_line = ""
-                if explicit_requested_mode and not is_route_matching_mode(actual_route, explicit_requested_mode):
+                if explicit_requested_mode and not pinned and not is_route_matching_mode(actual_route, explicit_requested_mode):
                     requested_label = get_mode_label(explicit_requested_mode)
                     if ch.last_fallback_reason:
                         fb_reason = ch.last_fallback_reason
@@ -1393,12 +1410,15 @@ class SessionOrchestrator(_OrchestratorExecution):
                         fb_reason = "目标通道自动降级"
                     disclosure_line = f"（实况说明：您指定了 {requested_label}，因{fb_reason}，本条实际由 {actual_route.tag} 代答。）"
 
+                if updates and updates.local_menu == full_reply:
+                    return await task_recovery.deliver_selection(ch, full_reply, on_done, updates, actions)
                 ch.turn_count += 1
                 if active_ctl is None:
                     ch.last_route = actual_route.subscription_origin or actual_route
                     ch.route_config_revision = revision
                     if not follow_up:
                         ch.last_slot = intent.slot if intent else "fast"
+                if not active_ctl or active_ctl.get("action") != "reset_topic":
                     ch.recent_dialogue.append((scope_prompt, full_reply))
                     del ch.recent_dialogue[:-3]
                 ch.last_active = time.monotonic()
@@ -1420,7 +1440,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                             model=str(actual_route.model or actual_route.provider),
                             user_text=scope_prompt,
                             assistant_text=full_reply,
-                            # The CLI only saw its proposal. Include the desktop outcome in its next delta.
+                            recall_scope=task_recovery.recall_scope(ch, origin) if execution_options["checkpoint_allowed"] and not attachments else "",
                             session_ref="" if host_completed else sess_ref,
                         )
                         if actual_route.provider == "agy" and sess_ref:
@@ -1432,8 +1452,7 @@ class SessionOrchestrator(_OrchestratorExecution):
                                 else 2500
                             )
                             new_est = base_tok + estimate_tokens(scope_prompt) + estimate_tokens(full_reply)
-                            # Other channels can finish after prompt assembly but before our reply.
-                            # The next delta already skips this CLI's own turn by session_ref.
+                            # Keep other channels and host-only replies visible to the next delta.
                             seen = agy_runner.handoff_seq
                             if seen is None or seen == new_seq - 1:
                                 seen = new_seq - int(host_completed)
@@ -1460,16 +1479,14 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if self._any_alive() and self._has_session_event is not None:
                     self._has_session_event.set()
 
-                provenance_line = format_model_signature(actual_route.model, actual_route.tag)
-
-                logged_reply = (
-                    f"{full_reply}\n{disclosure_line}"
-                    if disclosure_line
-                    else (f"{full_reply}\n{provenance_line}" if ch.name == "mobile" else full_reply)
-                )
+                provenance_line = format_model_signature(actual_route.model, actual_route.tag) if ch.name == "mobile" else ""
+                logged_reply = "\n".join(filter(None, (full_reply, disclosure_line or provenance_line)))
+                if actual_route.subscription_origin and not disclosure_line:
+                    disclosure_line = _l(f"本轮由 {actual_route.model} API 接管。", f"Answered via {actual_route.model} API.")
                 cards_str = ", ".join(f for f, _ in vault_cards) if vault_cards else "无"
                 src_tag = "iPhone" if ch.name == "mobile" else "HUD"
                 metrics = " | ".join(getattr(actions, "cli_timings", ()))
+                metrics += getattr(updates, "delegation_metrics", "")
                 if updates and updates.received:
                     metrics += f" additions={len(updates.history)} followups={updates.boundaries}"
                 with suppress(OSError, ValueError):
@@ -1483,22 +1500,24 @@ class SessionOrchestrator(_OrchestratorExecution):
                 if stop:
                     stop.route_label = mode_tag
                 self._emit_status(f"{ch_prefix}在线 · {mode_tag} ({elapsed:.1f}s)", channel=ch.name)
-                if checkpoint is not None and not ch.last_turn_interrupted and not touched_core:
-                    with suppress(OSError, ValueError):
-                        clear_task_checkpoint(checkpoint, data_dir=self._journal_data_dir())
                 if isinstance(diplomatic, GenerationPlan):
                     on_done(finish_generation(ch, diplomatic, full_reply))
                 else:
                     delivered = desktop_actions.deliver(
                         actions, full_reply, finalize_channel_delivery,
                         style_policy=style_policy, channel=ch.name, data_dir=self._journal_data_dir(),
-                        disclosure=disclosure_line, provenance=provenance_line if ch.name == "mobile" else "",
+                        disclosure=disclosure_line, provenance=provenance_line if force_once_mode and not disclosure_line else "",
                     )
                     if ch.name == "mobile" and hasattr(delivered, "wechat"):
                         delivered.turn_badge = f"{mode_tag} ({elapsed:.1f}s)"
-                    on_done(delivered)
-                    if actions and not actions.uncertain and not ch.last_turn_interrupted and not touched_core:
-                        await asyncio.to_thread(actions.returned)
+                    accepted = on_done(delivered) is not False
+                    if accepted and not (ch.last_turn_interrupted or touched_core or (actions and actions.uncertain)
+                                         or (stop and stop.stopped)):
+                        if actions:
+                            await asyncio.to_thread(actions.returned)
+                        if checkpoint:
+                            with suppress(OSError, ValueError):
+                                task_recovery.retire(checkpoint, ch.name, self._journal_data_dir())
 
             except ProjectSelectionError as exc:
                 task_path.fault("blocked")
@@ -1532,7 +1551,10 @@ class SessionOrchestrator(_OrchestratorExecution):
                         await asyncio.to_thread(actions.interrupted)
                     return on_done(_l("没能确认补充内容已完整处理。已停在这里，请先核对之前的操作，避免重复执行。",
                                       "I couldn't verify the update. Check any prior actions before retrying."))
-                # Mobile uses the same CLI stream but has no desktop receipt object.
+                if ch.name == "mobile" and (pending := turn_updates.CURRENT.get()) and pending.incomplete_write:
+                    return on_done(task_recovery.held_reply(pending.incomplete_write, get_lang() == "en"))
+                if ch.name == "mobile" and ch.paused_revision:
+                    return on_done(_l("未收到完整答复，回复「继续」即可接上。", "No final reply. Reply “resume” to continue."))
                 on_done(await asyncio.to_thread(actions.interrupted) if actions else _l(
                     "还没有完整答复。请先核对执行结果，避免重复操作。",
                     "No final reply. Check the outcome before resubmitting."))

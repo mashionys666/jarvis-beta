@@ -39,6 +39,12 @@ def control_marker(action, args):
             return ""
         return f"[SESSION_CTL:pick={value}]"
     mode, effort = args["mode"], args.get("effort")
+    if args.get("request"):
+        quote = args["request"].strip()
+        if (mode != "auto" or effort not in ALLOWED_EFFORTS or not quote
+                or len(quote) > 96 or re.search(r"[\[\]\r\n]", quote)):
+            return ""
+        return f"[SESSION_CTL:effort={effort}|{quote}]"
     if (mode not in ALLOWED_MODES and not re.fullmatch(r"custom:[\w.-]{1,50}", mode)
             or effort and effort not in ALLOWED_EFFORTS):
         return ""
@@ -52,6 +58,11 @@ def normalize_ctl_spec(raw_spec: str) -> dict[str, str | None] | None:
         return None
 
     low = spec.lower().strip()
+    if low.startswith("effort="):
+        value, sep, quote = spec[7:].partition("|")
+        if value.lower() in ALLOWED_EFFORTS and (not sep or quote.strip()):
+            return {"action": "effort", "effort": value.lower(), "request": quote.strip()}
+        return None
     if low.startswith("pick="):
         return {"action": "pick", "pick": spec[5:].strip()}
     if low in ("reset_topic", "reset", "new_topic", "new"):
@@ -101,8 +112,8 @@ def normalize_ctl_spec(raw_spec: str) -> dict[str, str | None] | None:
         return None
     if effort_val is not None and effort_val not in ALLOWED_EFFORTS:
         effort_val = None
-    if mode_val == "auto":
-        effort_val = None
+    if mode_val == "auto" and effort_val:
+        return {"action": "effort", "effort": effort_val}
 
     return {"action": "set_mode", "mode": mode_val, "effort": effort_val}
 

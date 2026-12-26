@@ -13,6 +13,8 @@ from app.doc_extract import AUDIO_EXTS
 
 
 CURRENT: ContextVar[TurnUpdates | None] = ContextVar("active_owner_input", default=None)
+# Reset is deliberately not steerable. It still owns the correct paused work.
+RESET_CHAT: ContextVar[str] = ContextVar("reset_chat", default="")
 
 
 def stopped_message(lang="zh-CN", handle=None):
@@ -66,6 +68,10 @@ class TurnUpdates:
         self.keep_native_session = False
         self.routing_only = None  # No completed, structured CLI response yet.
         self.native_activity = self.inspecting = self.used_host = False
+        self.api_started = self.write_started = self.native_attempted = False
+        self.incomplete_write = ""
+        self.answer_only = False
+        self.conversation_reply = ""
         self.admission = Event()
         self.media = False
         self._count = self._size = 0
@@ -74,6 +80,25 @@ class TurnUpdates:
         self.history = []
         self.boundaries = 0
         self._closed = False
+        self.superseded = False
+        self.delegation_metrics = ""
+        self.local_menu = None
+        self.resume_menu = None
+        self._text_only = False
+
+    def open_analysis(self, channel, data_dir, prepared):
+        """Accept text corrections during a tool-free API batch, never new file grants."""
+        self._text_only = True
+        self._open(channel, data_dir, prepared, None)
+
+    def api_handoff(self):
+        """Only after a rejected subscription attempt. Never reopen native steering."""
+        with self._lock:
+            if (self._count or self.native_activity or self.write_started or self.used_host
+                    or self.superseded or getattr(self.handle, "stopped", False)):
+                return
+            self._loop = None
+            self._closed = False
 
     @property
     def accepting(self):
@@ -105,7 +130,7 @@ class TurnUpdates:
             revoke()
 
     def offer(self, item: Addition) -> bool:
-        if not item.text.strip() and not item.attachments:
+        if (not item.text.strip() and not item.attachments) or (self._text_only and (item.attachments or item.voice_message)):
             return False
         with self._lock:
             if (self._loop is None or self._closed or self._count >= 16
@@ -230,13 +255,30 @@ class TurnUpdates:
         self.keep_native_session = True
         try:
             reply = await runner.ask(prompt, route, cards, alerts, **kwargs)
-            from app import owner_skills, work_manual
-            if isinstance(reply, str) and "jarvis_manual" in reply:
+            from app import owner_skills, work_manual, turn_harness
+            host = turn_harness.CURRENT.get()
+            terminal = await host.native(reply, runner, kwargs) if host else None
+            if terminal is None and isinstance(reply, str) and "jarvis_manual" in reply:
                 try:
                     reply = await work_manual.follow_cli(self, reply, runner, prompt, route, kwargs)
                 except work_manual.ManualRequestError:
                     reply = "这次手册查询未完成，请核对可用的能力。"
-            reply, write = await owner_skills.route(self, reply, runner, prompt, route, kwargs)
+            if terminal is not None:
+                if (not self.local_menu and hasattr(runner, "record_host_reply")
+                        and isinstance(terminal, str) and not self.received):
+                    runner.record_host_reply(reply, terminal)
+                self.used_host = self.answer_only = True
+                reply, write = terminal, None
+            else:
+                reply, write = await owner_skills.route(self, reply, runner, prompt, route, kwargs)
+            if not write and not self.used_host and isinstance(reply, str) and "SESSION_CTL" in reply.upper():
+                from app import router, session_ctl
+                body, proposal = session_ctl.extract_and_strip_session_ctl(reply)
+                # Older clients could return only a marker, dropping a second conversational intent.
+                # Preserve the original proposal; this extra answer cannot replace it or execute anything.
+                if (proposal and not body and proposal["action"] in {"effort", "set_mode", "pick"}
+                        and router.switch_task_body(owner_text)):
+                    self.conversation_reply = await owner_skills.conversation(self, runner, route, kwargs, settings=True)
             revision = 0
             while True:
                 prior = list(self.history)
@@ -346,6 +388,7 @@ class WeChatTurns:
             # API calls cannot accept in-flight steering. A new owner message
             # must not queue behind a superseded two-minute approval prompt.
             if queue and not queue[0][1].accepting:
+                queue[0][1].superseded = True
                 queue[0][1].revoke_review()
             queue.append((uuid4().hex, updates))
         return updates
@@ -377,13 +420,19 @@ class WeChatTurns:
                     del self._active[chat]
 
 
-def wechat_chat(body, source, text):
-    from app.router import parse_new_topic_intent
-
+def wechat_owner(body, source):
     key = body.get("interactive_chat")
     if (source != "wechat" or not isinstance(key, str) or len(key) != 32
-            or not key.isascii() or not key.isalnum()
-            or (text.lstrip().startswith("/") and text.strip().casefold() != "/stop")
-            or parse_new_topic_intent(text)[0]):
+            or not key.isascii() or not key.isalnum()):
+        return ""
+    return key
+
+
+def wechat_chat(body, source, text):
+    from app.router import access_reference, parse_new_topic_intent, switch_clauses
+
+    key = wechat_owner(body, source)
+    if (not key or (text.lstrip().startswith("/") and text.strip().casefold() != "/stop")
+            or parse_new_topic_intent(text)[0] or access_reference(switch_clauses(text)[0])):
         return ""
     return key

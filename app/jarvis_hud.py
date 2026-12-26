@@ -1318,12 +1318,23 @@ class JarvisHUD(_HudTheme, _HudOrbAnimation, _HudChatWidgets, PeerHud):
         )
 
     def open_cockpit(self, *, connect=False) -> None:
-        """直接调用原生感桌面总览窗口启动壳打开总览页。"""
-        def _bg_open() -> None:
+        """启动与窗口就绪等待均不占用 Tk 事件循环。"""
+        def _repair(result) -> None:
+            from app.cockpit_window import request_browser_repair
+
+            if not self._quitting and request_browser_repair(result, self.root):
+                threading.Thread(target=_bg_open, args=(True,), name="JarvisCockpitRepair", daemon=True).start()
+
+        def _bg_open(browser=False) -> None:
             try:
                 from app.cockpit_window import open_cockpit
 
-                result = open_cockpit(connect=True) if connect else open_cockpit()
+                result = open_cockpit(connect=connect, prefer_webview=not browser)
+                if result.get("cancelled"):
+                    return
+                if not browser and result.get("repairable"):
+                    self._post_ui(_repair, result)
+                    return
                 if result.get("ok") is False:
                     raise RuntimeError(result.get("error") or hud_text("act_deck", self._ui_lang))
             except Exception as exc:

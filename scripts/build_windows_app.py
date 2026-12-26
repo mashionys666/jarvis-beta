@@ -79,6 +79,9 @@ def _stage_engine(target: Path) -> int:
             or scan.get("profile", "public") != "public"):
         locations = [(f["file"], f["line"], f["rule"]) for f in scan.get("blocking_findings", [])]
         raise ValueError(f"Public export failed: {report.get('error', '')} {locations[:10]}")
+    from app.cockpit_native import validate_bundle
+
+    validate_bundle(target)
     requirements = (target / "requirements.txt").read_text(encoding="utf-8").encode("utf-8")
     if hashlib.sha256(requirements).hexdigest() != REQUIREMENTS_SHA256:
         raise ValueError("requirements.txt changed. Review scripts/windows-runtime.lock.txt first.")
@@ -169,7 +172,7 @@ def build(version: str, *, offline: bool = False, signed_source: Path | None = N
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.4.5", help="numeric major.minor.patch")
+    parser.add_argument("--version", default="1.5.0", help="numeric major.minor.patch")
     parser.add_argument("--offline", action="store_true", help="only use verified files from build/windows-cache")
     parser.add_argument("--signed-source", type=Path, help="public export with the matching signed release inventory")
     args = parser.parse_args()
