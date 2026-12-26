@@ -482,22 +482,21 @@ class TestCockpitStarCoreRealSlotsAndHidden2FA(unittest.TestCase):
             self.assertEqual(flows["codex"]["status"], "done")
 
         with (
-            mock.patch.object(cockpit_window, "has_pywebview", return_value=True),
-            mock.patch.object(cockpit_window.jarvis_proc, "popen") as mock_wv_popen,
+            mock.patch.object(cockpit_window.sys, "platform", "win32"),
+            mock.patch("app.cockpit_native.launch", return_value={"ok": True, "mode": "webview2"}) as native,
+            mock.patch.object(cockpit_window, "get_agent_display_name", return_value="Test"),
         ):
-            w_res = cockpit_window.open_cockpit(port=47295, ensure_server=False, prefer_webview=True)
+            w_res = cockpit_window.open_cockpit(port=47295, ensure_server=False)
             self.assertTrue(w_res["ok"])
-            self.assertEqual(w_res["mode"], "webview")
+            self.assertEqual(w_res["mode"], "webview2")
             self.assertEqual(w_res["url"], "http://127.0.0.1:47295")
-            wv_cmd = mock_wv_popen.call_args[0][0]
-            self.assertIn("--webview-runner", wv_cmd)
+            native.assert_called_once_with(47295, "Test 后台", 1320, 860, connect=False)
 
         with (
-            mock.patch.object(cockpit_window, "has_pywebview", return_value=False),
             mock.patch.object(cockpit_window, "find_chromium_browser", return_value=r"C:\Edge\msedge.exe"),
             mock.patch.object(cockpit_window.jarvis_proc, "popen") as mock_app_popen,
         ):
-            a_res = cockpit_window.open_cockpit(port=47295, ensure_server=False)
+            a_res = cockpit_window.open_cockpit(port=47295, ensure_server=False, prefer_webview=False)
             self.assertTrue(a_res["ok"])
             self.assertEqual(a_res["mode"], "app_window")
             app_cmd = mock_app_popen.call_args[0][0]

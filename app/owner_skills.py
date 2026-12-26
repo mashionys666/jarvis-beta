@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import unicodedata
 from uuid import uuid4
 
@@ -34,7 +35,7 @@ def guide(available):
         return ""
     lines = [
         'Use native tools for ordinary work in scope, including files, code and scripts. '
-        'For these managed actions return only one JSON object. No shell or lookup needed. Host handles approvals.',
+        'Only for the managed actions below, return one JSON object. Host handles approvals.',
         'Read {"jarvis_read":[{"tool":"ID","action":"verb"}]} or write '
         '{"jarvis_tool":"ID","arguments":{"action":"verb","field":"value"}}. '
         'Combine independent reads, optionally with a fully specified addition (timers require cloud=false). '
@@ -75,6 +76,8 @@ def parse(reply, base):
     try:
         obj = json.loads(reply, object_pairs_hook=_unique)
     except (ValueError, RecursionError):
+        if re.match(r'^\s*\{\s*"jarvis_(?:read|tool|commit)"\s*:', reply):
+            raise ValueError("invalid host frame") from None
         return None
     if not isinstance(obj, dict) or not {"jarvis_read", "jarvis_tool", "jarvis_commit"}.intersection(obj):
         return None
@@ -276,13 +279,54 @@ async def inspect(inputs, reads):
     return evidence
 
 
+async def conversation(inputs, runner, route, kwargs, *, settings=False):
+    """Ask for prose once, without replaying a failed operation or granting another tool turn."""
+    from app.native_work import owner_turn
+    from app.tool_budget import strip_leaked_tool_markup
+    from app.cli_stream import safe_recovery_text
+
+    def eligible():
+        return (inputs.accepting and not inputs.native_activity and not inputs.review_draft
+                and inputs.routing_only and safe(inputs))
+
+    if (not runner or not eligible() or owner_turn() is not inputs
+            or not inputs.owner_text or route.provider not in {"agy", "codex"}):
+        return ""
+    context = ("The host handles model selection separately. Answer the rest of the user's message. "
+               "Omit any statement about switching." if settings else
+               "The proposed tool request was not accepted. Nothing was executed or saved. "
+               "Respond to the person directly. Apply conversational feedback now. "
+               "For a real operation explain what remains undone without claiming success.")
+    payload = (context + " Plain reply only. No tools, actions or control markers.\n"
+               + json.dumps({"user": inputs.owner_text}, ensure_ascii=False))
+    options = dict(kwargs, attachments=[], game_checked=False)
+    inputs.answer_only = inputs.inspecting = True
+    inputs.routing_only = None
+    try:
+        task_path.model(route)
+        answer = await runner.ask(payload, route, [], [], **options)
+        if eligible() and isinstance(answer, str):
+            answer = answer.strip()
+            if safe_recovery_text(answer) and strip_leaked_tool_markup(answer) == answer:
+                return answer
+    except desktop_actions.PermissionBlocked:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        # A failed explanation is never a reason to retry the entire user request.
+        pass
+    finally:
+        inputs.answer_only = inputs.inspecting = False
+    return ""
+
+
 async def route(inputs, reply, runner, prompt, route, kwargs):
     """Continue with evidence. A new write requires a separate, concrete owner decision."""
-    blocked = "没有执行这项操作。工具请求格式有误，或对应技能未启用。"
+    blocked = "这次没有执行操作，也没能核实结果。"
     try:
         request = parse(reply, inputs.data_dir)
     except (KeyError, TypeError, ValueError):
-        return blocked, None
+        inputs.used_host = True
+        return await conversation(inputs, runner, route, kwargs) or blocked, None
     if request is None:
         return reply, None
     inputs.used_host = True

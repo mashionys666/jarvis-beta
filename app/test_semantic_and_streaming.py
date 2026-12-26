@@ -128,7 +128,12 @@ class SemanticRoutingTests(unittest.TestCase):
                 self.assertIn("上次未完成的任务", prompts[-1][0])
                 self.assertIn("正在调用工具…", prompts[-1][0])
                 self.assertEqual(prompts[-1][1], "继续")
-                self.assertIsNone(load_task_checkpoint(data_dir=Path(tmp)))
+                # Completion is acknowledged by the UI before a checkpoint
+                # can be retired. Wait for that same turn's transaction.
+                async def after_delivery():
+                    async with channel.lock:
+                        return load_task_checkpoint(data_dir=Path(tmp))
+                self.assertIsNone(asyncio.run_coroutine_threadsafe(after_delivery(), orch._loop).result(5))
             finally:
                 orch.shutdown()
 

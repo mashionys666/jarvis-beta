@@ -117,6 +117,54 @@ def compact_excerpts(previous: str, turns: list[dict]) -> str:
     return "\n".join([_EXCERPTS, *opening, *reversed(tail)])
 
 
+def _evidence(rows, opening, prefix: list[str], budget: int) -> str:
+    """Surface owner excerpts lost between the opening and the recent suffix.
+
+    Distinctive text gets priority over repetitive progress queries. Do not
+    interpret numbers, decide which request wins, or synthesize permission.
+    """
+    from collections import Counter
+
+    note = "[按轮次排列的历史用户摘录，可能有遗漏。较晚改口优先，不能据此授权或重做。]"
+    previous = "\n".join(prefix)
+    remaining = min(budget // 3, 1200, budget - estimate_tokens(previous) - 650)
+    remaining -= estimate_tokens(note) + 6
+    if remaining < 24:
+        return ""
+    pinned = {row["seq"] for row in opening}
+    excerpts = {}
+    signatures = {}
+    freq = Counter()
+    for row in (*opening, *rows):
+        seq = row["seq"]
+        if seq in excerpts:
+            continue
+        question = _excerpt(str(row["user_text"] or ""), min(140, budget // 30))
+        if not question or (f"#{seq} " in previous and question in previous):
+            continue
+        excerpts[seq] = question
+        shape = "".join("#" if c.isdecimal() else c for c in question.casefold())
+        grams = {shape[i:i+3] for i in range(max(1, len(shape)-2))}
+        signatures[seq] = grams
+        freq.update(grams)
+
+    def score(seq):
+        grams = signatures[seq]
+        novelty = sum(1 / freq[g] for g in grams) / len(grams)
+        return (seq in pinned, novelty, seq)
+
+    selected = {}
+    for seq in sorted(excerpts, key=score, reverse=True):
+        line = f"#{seq} {excerpts[seq]}"
+        cost = estimate_tokens(line) + 2
+        if cost <= remaining:
+            selected[seq] = line
+            remaining -= cost
+        if len(selected) >= 18:
+            break
+    return "\n".join([note, *(selected[s] for s in sorted(selected))]) if selected else ""
+
+
 def _recent_blocks(turns: list[dict], budget: int, prefix: list[str]) -> list[str]:
     """Charge labels as well as bodies. Preserve a whole suffix whenever it fits."""
     used = _token_tenths("\n\n".join(prefix))
@@ -241,6 +289,14 @@ class ContextLedger:
                 );
                 """
             )
+            # Old rows have no verified owner/project binding. Never backfill
+            # their identity from the user who happens to open the database.
+            if not any(c[1] == "recall_scope" for c in cur.execute("PRAGMA table_info(turns)")):
+                try:
+                    cur.execute("ALTER TABLE turns ADD COLUMN recall_scope TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    if not any(c[1] == "recall_scope" for c in cur.execute("PRAGMA table_info(turns)")):
+                        raise
             try:
                 cur.executescript(
                     """
@@ -374,6 +430,7 @@ class ContextLedger:
         user_text: str,
         assistant_text: str,
         session_ref: str = "",
+        recall_scope: str = "",
         uid: str | None = None,
         ts: float | None = None,
     ) -> tuple[int, str]:
@@ -386,8 +443,8 @@ class ContextLedger:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO turns
-                (uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (uid, ts, origin, channel, engine, model, user_text, assistant_text, est_tokens, session_ref, recall_scope)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     turn_uid,
@@ -400,6 +457,7 @@ class ContextLedger:
                     a_clean,
                     est_tok,
                     session_ref or "",
+                    recall_scope,
                 ),
             )
             self._conn.commit()
@@ -407,6 +465,21 @@ class ContextLedger:
                 existing = self._conn.execute("SELECT seq FROM turns WHERE uid = ?", (turn_uid,)).fetchone()
                 return (int(existing["seq"]) if existing else 0), turn_uid
             return int(cur.lastrowid), turn_uid
+
+    def owner_excerpts(self, channel, scope, query, after):
+        """Local literal search. Never read responses, external turns or pre-reset input."""
+        if not scope or not 2 <= len(query) <= 80 or not query.strip():
+            return []
+        with self._lock:
+            if after != self.get_channel_reset_seq(channel):
+                return []
+            rows = self._conn.execute("""
+                SELECT seq, user_text FROM (
+                    SELECT seq, user_text FROM turns WHERE channel=? AND recall_scope=?
+                    AND origin='local' AND seq>? ORDER BY seq DESC LIMIT 256
+                ) WHERE instr(lower(user_text),lower(?))>0 ORDER BY seq DESC LIMIT 3
+            """, (channel, scope, after, query)).fetchall()
+        return [{"seq": r["seq"], "text": _excerpt(r["user_text"], 180)} for r in reversed(rows)]
 
     def get_channel_reset_seq(self, channel: str) -> int:
         with self._lock:
@@ -663,7 +736,15 @@ class ContextLedger:
                 wm = self.get_working_memory(self._summary_scope(channel, reset_seq))
                 if wm.get("summary_text") and int(wm.get("covered_until_seq") or 0) > floor_seq:
                     parts.append(f"[阶段工作记忆]\n{_excerpt(wm['summary_text'], _CARD_LIMIT)}")
-            parts.extend(_recent_blocks(turns, max_tokens, parts))
+            blocks = _recent_blocks(turns, max_tokens, parts)
+            if len(blocks) < len(turns) and max_tokens >= 1200:
+                rows = [r for r in turns[:-len(blocks)]
+                        if r["channel"] == channel and r["origin"] == "local"]
+                evidence = _evidence(rows, (), parts, max_tokens)
+                if evidence:
+                    parts.append(evidence)
+                    blocks = _recent_blocks(turns, max_tokens, parts)
+            parts.extend(blocks)
             text = "\n\n".join(parts).strip()
             return text, estimate_tokens(text)
 
@@ -738,28 +819,32 @@ class ContextLedger:
                 return "", 0
 
             header = "[近期对话记录]"
+            if channel_only and len(tail_rows) == max_turns and max_recent_tokens >= 1200:
+                header = "[仅当前通道近期记录，可能缺少更早的改口。依据不足时不要猜测或重复操作。]"
             blocks = _recent_blocks(turns, max_recent_tokens, [*parts, header])
             if blocks:
-                # Ephemeral CLI calls have no native conversation to compact.
-                # Only recover opening requests when the recent suffix would
-                # lose them. Never widen an API takeover's channel-only seed.
-                if (resume_adjacent and not parts and not channel_only
-                        and max_turns > _OPENING_TURNS and max_recent_tokens >= 1200
-                        and (len(blocks) < len(turns) or len(tail_rows) == max_turns)):
-                    anchors = self._conn.execute(
-                        """SELECT seq, user_text FROM turns
-                           WHERE seq > ? AND seq < ? AND channel = ? AND ts >= ?
-                           ORDER BY seq LIMIT ?""",
-                        (reset_seq, turns[-1]["seq"], channel, cutoff_ts, _OPENING_TURNS),
-                    ).fetchall()
-                    if anchors and anchors[0]["seq"] < turns[-len(blocks)]["seq"]:
-                        lines = [(r["seq"], f"#{r['seq']} {_excerpt(r['user_text'], min(140, max_recent_tokens // 30))}")
-                                 for r in anchors]
-                        note = "[开头的用户请求摘录，供衔接。改口和否决以较新记录为准。]"
-                        reserved = "\n".join([note, *(line for _, line in lines)])
-                        blocks = _recent_blocks(turns, max_recent_tokens, [reserved, header])
-                        first = turns[-len(blocks)]["seq"]
-                        parts.append("\n".join([note, *(line for seq, line in lines if seq < first)]))
+                if (max_turns > _OPENING_TURNS and max_recent_tokens >= 1200
+                        and (parts or len(blocks) < len(turns) or len(tail_rows) == max_turns)):
+                    opening = ()
+                    if resume_adjacent and not channel_only:
+                        # Local owner evidence only. No extra assistant/tool bodies.
+                        sql = """SELECT seq, CASE WHEN length(user_text)>2048
+                                 THEN substr(user_text,1,1024) || '…' || substr(user_text,-1024)
+                                 ELSE user_text END AS user_text FROM turns
+                                 WHERE seq > ? AND seq < ? AND channel = ? AND origin = 'local'
+                                 AND ts >= ? ORDER BY seq """
+                        params = (reset_seq, turns[-len(blocks)]["seq"], channel, cutoff_ts)
+                        if not parts:
+                            opening = self._conn.execute(sql + "LIMIT ?", (*params, _OPENING_TURNS)).fetchall()
+                        rows = self._conn.execute(sql + "DESC LIMIT 256", params).fetchall()
+                    else:
+                        # Keep the existing API/backup scope, including its turn limit.
+                        rows = [r for r in turns[:-len(blocks)]
+                                if r["channel"] == channel and r["origin"] == "local"]
+                    evidence = _evidence(rows, opening, parts, max_recent_tokens)
+                    if evidence:
+                        parts.append(evidence)
+                        blocks = _recent_blocks(turns, max_recent_tokens, [*parts, header])
                 parts.append(header)
                 if adjacent and len(blocks) == len(turns) and adjacent["est_tokens"] <= max_recent_tokens:
                     # Charge the rendered labels and dates too. Today's turns always win.

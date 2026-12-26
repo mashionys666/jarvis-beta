@@ -9,6 +9,9 @@ const TOUR_I18N = {
     updating_msg:'正在下载并校验官方签名包，检查本地定制并备份程序文件…',
     restarting_title:'升级完成，正在重连…',
     restarting_msg:'新版本写入完成，正在等待后台服务重启并自动刷新页面…',
+    restart_failed:'更新已安装，尚未连上后台',
+    restart_timeout:'请重试连接，或关闭总览后重新打开。无需再次安装更新。',
+    reconnect:'重试连接',
     retry_apply:'重试更新'
   },
   en: {
@@ -21,6 +24,9 @@ const TOUR_I18N = {
     updating_msg:'Downloading and verifying signed package. Memory and keys stay untouched (5–15s)…',
     restarting_title:'Update complete, reconnecting…',
     restarting_msg:'New version installed. Waiting for console restart to reload automatically…',
+    restart_failed:'Update installed, waiting for the console',
+    restart_timeout:'Retry the connection or reopen the console. The update is already installed.',
+    reconnect:'Reconnect',
     retry_apply:'Retry update'
   }
 };
@@ -375,6 +381,11 @@ function updateDescription(data) {
 async function showUpdate(){
   const t=tourCopy(), dialog=document.getElementById('releaseDialog');
   if (!dialog || updateApplying) return;
+  if (updateStage === 'restart-error') {
+    updateBubbleDismissed = false;
+    renderUpdateBubble(pendingUpdateInfo);
+    return;
+  }
   dialog.replaceChildren();tourElement('h3',dialog,t.update);
   const version = tourElement('p', dialog, '', 'release-version');
   const display = remote => {
@@ -406,35 +417,57 @@ async function showUpdate(){
 
 let pendingUpdateInfo = null, updateBubbleDismissed = false, updateApplying = false;
 let updateStage = 'idle', updateLastError = '', updateChecking = false, lastUpdateCheck = 0;
+let previousCockpitInstance = '';
 
-async function waitForRestartAndReload() {
-  await new Promise(resolve => setTimeout(resolve, 900));
-  for (let attempt = 0; attempt < 10; attempt++) {
+async function waitForRestartAndReload(previous) {
+  // The old server still answers while its delayed shutdown is pending.
+  if (typeof previous !== 'string' || !previous) throw new Error(tourCopy().restart_timeout);
+  for (let attempt = 0; attempt < 16; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, attempt ? 600 : 900));
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1200);
     try {
-      await fetch('/api/update/check', { cache: 'no-store' });
-      break;
+      const response = await fetch('/api/ping?restart=1', {
+        headers: { 'X-Cockpit-Req': '1' }, cache: 'no-store', credentials: 'same-origin',
+        redirect: 'error', signal: controller.signal
+      });
+      if (!response.ok) continue;
+      const reply = await response.json();
+      if (reply?.ok !== true || reply.app !== 'jarvis_cockpit' ||
+          typeof reply.server_instance !== 'string' || !reply.server_instance ||
+          reply.server_instance === previous) continue;
     } catch (_) {
-      if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 600));
+      continue;
+    } finally {
+      clearTimeout(timeout);
     }
+    location.reload();
+    return;
   }
-  location.reload();
+  throw new Error(tourCopy().restart_timeout);
 }
 
 async function applyCockpitUpdate(infoOverride) {
   if (updateApplying) return;
+  const reconnect = updateStage === 'restart-error';
   pendingUpdateInfo = infoOverride || pendingUpdateInfo || { update_available: true };
   updateBubbleDismissed = false;
   updateApplying = true;
-  updateStage = 'downloading';
+  updateStage = reconnect ? 'restarting' : 'downloading';
   updateLastError = '';
   renderUpdateBubble(pendingUpdateInfo);
   let restart;
   try {
-    await tourPost('/api/update/apply', {remote_sha: pendingUpdateInfo.remote_sha}, () => {
+    if (reconnect) {
+      await waitForRestartAndReload(previousCockpitInstance);
+      return;
+    }
+    await tourPost('/api/update/apply', {remote_sha: pendingUpdateInfo.remote_sha}, data => {
       updateStage = 'restarting';
       renderUpdateBubble(pendingUpdateInfo);
       showCfgToast(tourCopy().applied);
-      restart = waitForRestartAndReload();
+      previousCockpitInstance = data.server_instance;
+      restart = waitForRestartAndReload(previousCockpitInstance);
     }, async () => {
       updateApplying = false;
       updateStage = 'idle';
@@ -444,7 +477,7 @@ async function applyCockpitUpdate(infoOverride) {
     if (restart) await restart;
   } catch (err) {
     updateApplying = false;
-    updateStage = 'error';
+    updateStage = updateStage === 'restarting' ? 'restart-error' : 'error';
     updateLastError = String(err?.message || err);
     renderUpdateBubble(pendingUpdateInfo);
     showCfgToast(updateLastError, false);
@@ -464,7 +497,8 @@ function renderUpdateBubble(data) {
   }
   const restarting = updateStage === 'restarting';
   const active = updateStage === 'downloading' || restarting;
-  const failed = updateStage === 'error';
+  const reconnect = updateStage === 'restart-error';
+  const failed = updateStage === 'error' || reconnect;
   box.classList.toggle('is-updating', active);
   box.classList.toggle('is-done', restarting);
   box.replaceChildren();
@@ -478,13 +512,13 @@ function renderUpdateBubble(data) {
     message = restarting ? t.restarting_msg : t.updating_msg;
     label = restarting ? t.applied : t.updating;
   } else {
-    tourElement('span', titleWrap, t.new_ver);
+    tourElement('span', titleWrap, reconnect ? t.restart_failed : t.new_ver);
     tourButton(hd, '×', () => { updateBubbleDismissed = true; box.remove(); }, 'tour-close')
       .setAttribute('aria-label', t.close);
     const firstLine = String(updateDescription(data)).split(/\r?\n/)[0].trim();
     const summary = firstLine.length > 76 ? firstLine.slice(0, 75) + '…' : firstLine;
     message = failed ? updateLastError : summary || t.protect;
-    label = failed ? t.retry_apply : t.apply;
+    label = reconnect ? t.reconnect : failed ? t.retry_apply : t.apply;
   }
   const verTag = data.remote_version ? versionChange(data.remote_version) : (data.remote_short_sha ? ('#' + data.remote_short_sha) : '');
   if (verTag) tourElement('span', titleWrap, verTag, 'update-bubble-ver mono');
@@ -495,7 +529,7 @@ function renderUpdateBubble(data) {
     tourElement('div', progress, '', 'update-progress-bar');
   }
   const actions = tourElement('div', box, '', 'update-bubble-act');
-  tourButton(actions, t.detail, showUpdate, 'cbtn').disabled = active;
+  if (!reconnect) tourButton(actions, t.detail, showUpdate, 'cbtn').disabled = active;
   tourButton(actions, label, () => applyCockpitUpdate(), 'cbtn pri').disabled = active;
 }
 

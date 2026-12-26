@@ -86,6 +86,7 @@ CRITICAL_CHARTER_PATHS: frozenset[str] = frozenset(
         "app/subscription_signals.py",
         "app/subscription_fallback.py",
         "app/subscription_settings.py",
+        "app/brain_access.py",
         "app/turn_feedback.py",
         "core/turn_feedback.py",
         "core/failover_budget.py",

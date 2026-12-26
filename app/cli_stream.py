@@ -64,14 +64,24 @@ _PRIVATE_CORE = (
     r"\b(?:python(?:3|\.exe)?|py\s+-3|powershell|pwsh|cmd\.exe|bash|sh)\s+[-/]|"
     r"系统提示|内部指令|思考过程"
 )
-_PRIVATE = re.compile(
-    _PRIVATE_CORE + "|"
+_CLAIM = (
     r"(?<![未不没请先可将])(?<!点击)(?<!点按)(?<!看到)(?<!显示)已(?:经)?\s*(?:(?:为|帮)(?:你|您))?\s*(?:成功\s*)?"
     r"(?:设置|设好|添加|创建|删除|修改|更新|写入|保存|发送|发出|完成|重启|关闭|取消|预订|预约|安排|记下|记录|执行|搞定|办妥)|"
     r"\b(?:I've|I have)\s+(?:added|set|created|deleted|updated|saved|sent|scheduled|booked|cancelled|canceled|completed|written|executed)\b|"
-    r"\bsuccessfully\s+(?:sent|saved|created|deleted|updated|scheduled|executed|completed|added|removed|cancelled|canceled)\b",
-    re.IGNORECASE,
+    r"\bsuccessfully\s+(?:sent|saved|created|deleted|updated|scheduled|executed|completed|added|removed|cancelled|canceled)\b"
 )
+_PRIVATE = re.compile(_PRIVATE_CORE + "|" + _CLAIM, re.IGNORECASE)
+_RECOVERY_FRAME = re.compile(
+    r'^\s*[\[{]|"(?:jarvis_\w+|tool_calls?|function_call)"\s*:|\[/?[A-Z_]{2,}(?:\s*:|\])|'
+    r"</?(?:think|thinking|tool_call|function_call|system|antml)\b|" + _CLAIM, re.IGNORECASE,
+)
+
+
+def safe_recovery_text(answer: str) -> bool:
+    """The recovery channel carries prose only, never a control frame or an action receipt."""
+    return bool(answer and not _RECOVERY_FRAME.search(answer))
+
+
 _PRIVATE_INPUT = re.compile(_PRIVATE_CORE, re.IGNORECASE)
 
 

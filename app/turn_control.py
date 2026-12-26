@@ -194,6 +194,25 @@ HTTP_STOP: ContextVar[TurnHandle | None] = ContextVar("http_stop", default=None)
 _TRANSMITTING: ContextVar[TurnHandle | None] = ContextVar("transmitting", default=None)
 
 
+async def branch_request(send, request):
+    """Each isolated request owns its socket, even when the parent has two children."""
+    handle = TurnHandle()
+
+    def transmit():
+        token = _TRANSMITTING.set(handle)
+        try:
+            check_http_stop()
+            return send(request)
+        finally:
+            _TRANSMITTING.reset(token)
+
+    try:
+        return await asyncio.to_thread(transmit)
+    except asyncio.CancelledError:
+        handle.cancel()
+        raise
+
+
 def instrument_opener(opener):
     """Bind the requesting worker to its own socket, including the wait for headers."""
     import http.client

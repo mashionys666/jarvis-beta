@@ -17,6 +17,16 @@ const X_I18N = {
     sk_guide: '三步点亮', sk_inputs: '配置项', sk_dep: '需先点亮', sk_running: '自检中…',
     sk_saved: '配置已保存', sk_total: '总耗时', sk_empty: '暂无能力数据', sk_masked: '已保存，留空或保持脱敏值即不修改',
     sk_locked: '请先验证本机管理密码', arch_stats: '{l} 层 · {c} 组件 · {sl}/{st} 技能',
+    mcp_title: '管理 MCP 服务', mcp_close: '关闭', mcp_empty: '暂无已登记的 MCP 服务',
+    mcp_enabled: '启用服务', mcp_mobile: '授权微信调用', mcp_proxy: '使用本机回环 HTTPS 代理',
+    mcp_ready: '配置就绪', mcp_pending: '配置未就绪', mcp_save: '保存授权', mcp_probe: '检测服务',
+    mcp_wait: '正在处理…', mcp_failed: '操作失败，请重新打开列表并检查配置。',
+    mcp_tools: '工具', mcp_resources: '资源', mcp_prompts: '提示词',
+    mcp_token: 'Bearer 令牌', mcp_stored: '已保存，留空沿用', mcp_revoke: '停用服务会清除本机保存的令牌。',
+    mcp_scope: '查看服务地址与许可范围', mcp_intro: '按需连接，调用前在发起端确认。后台任务不会继承权限。',
+    mcp_credentials: '服务拒绝了授权，请核对令牌和访问范围。', mcp_missing: '本机组件未就绪',
+    mcp_install: '需单独安装 Node.js、Playwright MCP 和配套无头浏览器。不会使用你的浏览器登录状态。',
+    mcp_changed: '原授权已失效。请停用并保存，再核对新配置。',
     arch_items: '{n} 项', arch_path: '路径', arch_kind: '类型', arch_status: '状态', arch_empty: '暂无架构数据',
     arch_failed: '架构数据生成失败：{error}', arch_loading: '正在扫描…'
   },
@@ -24,6 +34,16 @@ const X_I18N = {
     sk_guide: 'Three steps', sk_inputs: 'Settings', sk_dep: 'Unlock first', sk_running: 'Verifying…',
     sk_saved: 'Saved', sk_total: 'Total', sk_empty: 'No capability data', sk_masked: 'Saved. Leave blank or keep the masked value to keep it',
     sk_locked: 'Please verify the local admin password first', arch_stats: '{l} layers · {c} components · {sl}/{st} skills',
+    mcp_title: 'Manage MCP services', mcp_close: 'Close', mcp_empty: 'No registered MCP services',
+    mcp_enabled: 'Enable service', mcp_mobile: 'Allow WeChat access', mcp_proxy: 'Use local loopback HTTPS proxy',
+    mcp_ready: 'Configured', mcp_pending: 'Configuration incomplete', mcp_save: 'Save permissions', mcp_probe: 'Test service',
+    mcp_wait: 'Working…', mcp_failed: 'Request failed. Reopen the list and check the configuration.',
+    mcp_tools: 'Tools', mcp_resources: 'Resources', mcp_prompts: 'Prompts',
+    mcp_token: 'Bearer token', mcp_stored: 'Saved. Leave blank to keep it.', mcp_revoke: 'Disabling this service clears its saved token.',
+    mcp_scope: 'Endpoint and permissions', mcp_intro: 'Connect on demand. Confirm each operation on the originating device. Background jobs have no access.',
+    mcp_credentials: 'Access denied. Check the token and its scope.', mcp_missing: 'Local component unavailable',
+    mcp_install: 'Requires Node.js, Playwright MCP and its headless browser. Your browser login stays separate.',
+    mcp_changed: 'Previous grant inactive. Disable and save before reviewing the new configuration.',
     arch_items: '{n} items', arch_path: 'Path', arch_kind: 'Kind', arch_status: 'Status', arch_empty: 'No architecture data',
     arch_failed: 'Architecture graph failed: {error}', arch_loading: 'Scanning…'
   }
@@ -248,15 +268,141 @@ function focusSkillConfiguration(id) {
   card?.querySelector('.sk-inp')?.focus();
 }
 
+function renderMcpServices(dialog, services) {
+  const list = dialog.querySelector('.sk-guide-content');
+  list.innerHTML = services.map(row => `
+    <form class="sk-card">
+      <div class="sk-guide-header">
+        <h2>${esc(row.label)} · ${esc(row.transport)}</h2>
+        <span class="sk-sub">${esc(tx(!row.ready ? (row.enabled ? 'mcp_changed' : 'mcp_missing') : row.credential && !row.stored ? 'mcp_pending' : 'mcp_ready'))}</span>
+      </div>
+      <div class="sk-body">
+        ${row.server === 'playwright' && !row.ready ? `<p>${esc(tx('mcp_install'))}</p>` : ''}
+        <details ${row.transport === 'stdio' && row.server !== 'playwright' ? 'open' : ''}>
+          <summary>${esc(tx('mcp_scope'))}</summary><p>${esc(row.detail)}</p>
+        </details>
+        <label class="sk-lbl"><input type="checkbox" name="enabled" ${row.enabled ? 'checked' : ''}> ${esc(tx('mcp_enabled'))}</label>
+        <label class="sk-lbl"><input type="checkbox" name="mobile" ${row.mobile ? 'checked' : ''}> ${esc(tx('mcp_mobile'))}</label>
+        ${row.transport === 'https' ? `<label class="sk-lbl"><input type="checkbox" name="proxy" ${row.proxy ? 'checked' : ''}> ${esc(tx('mcp_proxy'))}</label>` : ''}
+        ${row.credential ? `<label class="sk-lbl">${esc(tx('mcp_token'))}
+          <input type="password" class="sk-inp" name="token" autocomplete="off" spellcheck="false"
+            placeholder="${row.stored ? esc(tx('mcp_stored')) : ''}">
+        </label>` : ''}
+        ${row.stored ? `<div class="sk-sub">${esc(tx('mcp_revoke'))}</div>` : ''}
+        <div class="sk-actions">
+          <button type="submit" class="sk-btn pri">${esc(tx('mcp_save'))}</button>
+          <button type="button" class="sk-btn">${esc(tx('mcp_probe'))}</button>
+        </div>
+      </div>
+    </form>`).join('') || esc(tx('mcp_empty'));
+  list.querySelectorAll('form').forEach((form, index) => {
+    const { server, revision, enabled, mobile, proxy, ready } = services[index];
+    const fields = form.elements;
+    const save = form.querySelector('[type="submit"]');
+    const probe = form.querySelector('[type="button"]');
+    fields.enabled.disabled = !ready && !enabled;
+    if (fields.token) fields.token.required = !services[index].stored;
+    function update() {
+      for (const input of [fields.mobile, fields.proxy, fields.token]) {
+        if (!input) continue;
+        input.disabled = !fields.enabled.checked;
+        if (input.disabled) {
+          if (input.type === 'password') input.value = '';
+          else input.checked = false;
+        }
+      }
+      save.disabled = fields.enabled.checked === enabled && fields.mobile.checked === mobile
+        && Boolean(fields.proxy?.checked) === proxy && !fields.token?.value;
+      probe.disabled = !enabled || !ready || !save.disabled;
+    }
+    form.onchange = update;
+    if (fields.token) fields.token.oninput = update;
+    update();
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      const body = {
+        action: 'set', server, revision, enabled: fields.enabled.checked,
+        mobile: fields.mobile.checked, proxy: Boolean(fields.proxy?.checked)
+      };
+      if (fields.token?.value) {
+        body.token = fields.token.value;
+        fields.token.value = '';
+        update();
+      }
+      void requestMcp(dialog, body);
+    };
+    probe.onclick = () => requestMcp(dialog, { action: 'probe', server });
+  });
+}
+
+async function requestMcp(dialog, body) {
+  const status = dialog.querySelector('[role="status"]');
+  const list = dialog.querySelector('.sk-guide-content');
+  if (list.inert) return;
+  list.inert = true;
+  status.textContent = tx('mcp_wait');
+  try {
+    const { ok, data, status: code } = await apiCall('/api/mcp', 'POST', body);
+    if (!dialog.open) return;
+    if (code === 401) {
+      dialog.close();
+      await openMcpServices();
+      return;
+    }
+    if (!ok && code === 403 && data.reason === 'service_auth') {
+      status.textContent = tx('mcp_credentials');
+      return;
+    }
+    if (!ok) throw new Error();
+    if (body.action === 'probe') {
+      status.textContent = Object.entries(data.counts).map(([key, count]) => `${tx('mcp_' + key)} ${count}`).join(' · ');
+    } else {
+      renderMcpServices(dialog, data.servers);
+      status.textContent = body.action === 'set' ? tx('sk_saved') : '';
+    }
+  } catch (_) {
+    status.textContent = tx('mcp_failed');
+  } finally {
+    list.inert = false;
+  }
+}
+
+async function openMcpServices() {
+  await ensureUnlockedThen(async () => {
+    if (!inDrawer('skills') || document.getElementById('mcpDialog')) return;
+    const dialog = document.createElement('dialog');
+    dialog.id = 'mcpDialog';
+    dialog.className = 'sk-guide-modal';
+    dialog.setAttribute('aria-labelledby', 'mcpTitle');
+    dialog.innerHTML = `
+      <header class="sk-guide-header">
+        <h2 id="mcpTitle">${esc(tx('mcp_title'))}</h2>
+        <form method="dialog"><button type="submit" class="drawer-close" aria-label="${esc(tx('mcp_close'))}">×</button></form>
+      </header>
+      <div class="sk-sub mcp-intro">${esc(tx('mcp_intro'))}</div>
+      <div class="sk-guide-content"></div>
+      <footer class="sk-guide-footer" role="status"></footer>`;
+    dialog.onclose = () => {
+      dialog.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; });
+      dialog.remove();
+    };
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    await requestMcp(dialog, { action: 'list' });
+  });
+}
+
 function renderSkillsDrawer() {
   const container = document.getElementById('skillsDrawerBody');
   if (!container || !drawerBody) return;
   const sm = DATA.skillMatrix || [];
   const keepScroll = drawerBody.scrollTop;
-  if (!sm.length) { container.textContent = tx('sk_empty'); return; }
-  container.innerHTML = [0, 1, 2].map(t =>
+  const mcp = isLive() ? `<button type="button" class="sk-btn" onclick="openMcpServices()">${esc(tx('mcp_title'))}</button>` : '';
+  const cards = sm.length ? [0, 1, 2].map(t =>
     `<div class="sec-title">${esc(uiT('skills.tier' + t))}</div>` + sm.filter(s => Number(s.tier) === t).map(skillCardHtml).join('')
-  ).join('');
+  ).join('') : esc(tx('sk_empty'));
+  container.innerHTML = mcp + cards;
   if (skFocus) {
     const el = document.getElementById('skCard_' + skFocus);
     if (el) el.scrollIntoView({ block: 'center' });

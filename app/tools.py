@@ -182,7 +182,7 @@ ATOMIC_TOOLS: tuple[AtomicTool, ...] = (
     ),
     AtomicTool(
         name="session_ctl",
-        purpose="会话设置由宿主执行。明确要求切换时仅返回 [SESSION_CTL:pick=用户点名的型号] 或 [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic] 中的一项。只提议，不查源码、不运行命令、不宣告成功。",
+        purpose="先正常回答其余内容。仅应用户明确要求在末尾附一项提议。按速度或深度选档用 [SESSION_CTL:effort=low|用户要求选档的原文片段]（low/medium/high/xhigh），点名用 [SESSION_CTL:pick=型号原文]，或 [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic]。切换结果由宿主报告。",
         command='py -3 -m app.session_ctl [set-mode <auto|sonnet|claude|gpt|gemini|domestic|orchestra> [--effort low|medium|high|xhigh] | reset-topic]',
     ),
 )
@@ -212,7 +212,7 @@ PURPOSE_EN: dict[str, str] = {
     "skill_forge": "Propose a verified, reusable method for review. Include scope, prerequisites, steps, verification and failure handling. Omit private data.",
     "pc_control": "Whitelisted local PC control: only send a screenshot with explicit authorization. Routine actions include status / local screenshot / proxy and remote toggles / open and close apps / volume and media / lock / clipboard / cancel shutdown. Risky ones (shutdown / reboot / sleep / kill-proc) must be prepared first to get a confirmation code, then confirmed by the boss",
     "memory_drawer": "Record a ledger entry, note or idea. Search by date or keyword and summarize monthly or annual spending. Clarify ambiguous splits or refunds.",
-    "session_ctl": "For an explicit session change return only [SESSION_CTL:pick=exact model words from user] or one [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic]. Host verifies and applies. Do not inspect source, run commands or report success.",
+    "session_ctl": "Answer the rest normally. Only for explicit changes append one proposal. Speed/depth: [SESSION_CTL:effort=low|quote the request] (low/medium/high/xhigh). Named: [SESSION_CTL:pick=exact user words] or [SESSION_CTL:auto|sonnet|claude|gpt|gemini|reset_topic]. Host reports the result."
 }
 
 _HINT_PATTERNS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
@@ -617,11 +617,12 @@ TOOL_SPECS = {
     "session_ctl": ToolSpec(
         "app/session_ctl.py",
         ("会话控制", "Session controls"),
-        ("仅提议切换会话模型或新话题。具体型号用 pick 原样引用，宿主核验并回执。",
-         "Propose a session change only. Quote an exact name in pick. The host decides and reports the result."),
-        {"set-mode": Action("write", ("mode",), ("effort", "pick")), "reset-topic": Action("write")},
+        ("仅应用户要求提议切换。速度或深度用 auto 和 effort，指定型号用 pick。其余内容照常回答，切换结果由宿主报告。",
+         "Only for requested changes. For speed/depth use auto with effort. Quote named models in pick. Answer the rest normally, host reports the result."),
+        {"set-mode": Action("write", ("mode",), ("effort", "pick", "request")), "reset-topic": Action("write")},
         {"mode": _enum("Target model family or automatic routing.", "auto", "sonnet", "claude", "gpt", "gemini", "domestic", "orchestra"),
          "effort": _enum("Reasoning effort.", "low", "medium", "high", "xhigh"),
+         "request": _text("Quote the user's request for speed/depth when using auto with effort.", limit=96),
          "pick": _text("Exact model words from this user message.", limit=64)},
     ),
     "notify_wechat": ToolSpec(
@@ -713,6 +714,14 @@ class _Pending:
 
 
 _PENDING_APPROVALS: dict[str, _Pending] = {}
+
+
+def pending_approval_count(base: Path, origin: str) -> int:
+    """An observation only. Never wait on tool execution or consume an approval."""
+    snapshot = _PENDING_APPROVALS.copy()
+    now = time.monotonic()
+    return sum(item.expires > now and item.origin == origin and item.base == base
+               for item in snapshot.values())
 
 
 def _prune(now):

@@ -312,13 +312,23 @@ function setup(failedPolls = 1) {
       return new Promise((resolve, reject) => requests.push({ resolve, reject }));
     },
     fetch: async (path, options) => {
-      assert.equal(path, '/api/update/check');
+      assert.equal(path, '/api/ping?restart=1');
       assert.equal(options.cache, 'no-store');
+      assert.equal(options.headers['X-Cockpit-Req'], '1');
       polls.push(path);
       if (polls.length <= failedPolls) throw new Error('server restarting');
-      return { status: 403 };
+      return { ok: true, json: async () => ({ok:true, app:'jarvis_cockpit', server_instance:'new'}) };
     },
-    setTimeout: (callback, delay) => timers.push([callback, delay]),
+    AbortController,
+    setTimeout: (callback, delay) => {
+      const timer = [callback, delay];
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: timer => {
+      const i = timers.indexOf(timer);
+      if (i !== -1) timers.splice(i, 1);
+    },
     location: { reload: () => reloads++ },
   });
   vm.runInContext(source, context);
@@ -373,7 +383,7 @@ async function main() {
   assert.equal(ui.button('Updating…').disabled, true);
   await Promise.all([applyButton.onclick(), ui.run('applyCockpitUpdate()')]);
   assert.equal(ui.requests.length, 1);
-  ui.requests[0].resolve({ ok: true, data: {} });
+  ui.requests[0].resolve({ ok: true, data: {server_instance:'old'} });
   await tick();
   assertProgress(ui);
   assert.ok(ui.getElementById('updateToastBubble').classList.contains('is-done'));
@@ -386,7 +396,7 @@ async function main() {
   assert.equal(ui.polls.length, 2);
   assert.equal(ui.reloads, 1);
 
-  const retry = setup(10);
+  const retry = setup(16);
   const failed = retry.run('applyCockpitUpdate()');
   const duplicate = retry.run('applyCockpitUpdate()');
   assertProgress(retry);
@@ -399,16 +409,25 @@ async function main() {
   const retried = retry.button('Retry update').onclick();
   assertProgress(retry);
   assert.equal(retry.requests.length, 2);
-  retry.requests[1].resolve({ ok: true, data: {} });
+  retry.requests[1].resolve({ ok: true, data: {server_instance:'old'} });
   await tick();
   await retry.advance(900);
-  for (let attempt = 1; attempt < 10; attempt++) {
+  for (let attempt = 1; attempt < 16; attempt++) {
     assert.equal(retry.reloads, 0);
     await retry.advance(600);
   }
   await retried;
-  assert.equal(retry.polls.length, 10);
+  assert.equal(retry.polls.length, 16);
   assert.equal(retry.timers.length, 0);
+  assert.equal(retry.reloads, 0);
+  assert.match(retry.byClass('update-bubble-msg').textContent, /already installed/);
+  await retry.button('×').onclick();
+  await retry.run('showUpdate()');
+  assert.equal(retry.checks, 0);
+  const reconnect = retry.button('Reconnect').onclick();
+  await retry.advance(900);
+  await reconnect;
+  assert.equal(retry.requests.length, 2);
   assert.equal(retry.reloads, 1);
 }
 
@@ -417,20 +436,15 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
 
 
 class CockpitUpdateTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.page = (ROOT / "dashboard" / "jarvis_cockpit.html").read_text(encoding="utf-8")
-
     def test_compiled_dashboard_includes_update_states(self):
+        page = (ROOT / "dashboard" / "jarvis_cockpit.html").read_text(encoding="utf-8")
         for token in (".update-spinner", ".update-progress-bar", ".update-bubble.is-done",
                       "updating_msg", "restarting_msg", "waitForRestartAndReload"):
-            self.assertIn(token, self.page)
+            self.assertIn(token, page)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the Cockpit DOM harness")
     def test_dialog_handoff_double_click_retry_and_reconnect(self):
-        start = self.page.index("const TOUR_I18N = ")
-        end = self.page.index("setTimeout(autoCheckCockpitUpdate, 900);", start)
-        source = self.page[start:end] + "setTimeout(autoCheckCockpitUpdate, 900);"
+        source = (ROOT / "scripts/cockpit_tour.js").read_text(encoding="utf-8")
         script = "const source = " + json.dumps(source) + ";\n" + _COCKPIT_HARNESS
         result = jarvis_proc.run([shutil.which("node"), "-"], input=script, capture_output=True, encoding="utf-8", timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

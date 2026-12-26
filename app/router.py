@@ -135,6 +135,8 @@ class RouteDecision:
     unshifted_route: RouteDecision | None = field(default=None, compare=False, repr=False)
     model_policy: str | None = None
     subscription_origin: RouteDecision | None = field(default=None, compare=False, repr=False)
+    # Nonempty only for an owner-selected transport. Never contains credentials.
+    access_binding: str = field(default="", repr=False)
 
 
 class _QuotaShiftSession(Protocol):
@@ -475,11 +477,46 @@ def switch_reference(clean: str) -> str:
     return command[1] if command else ""
 
 
+def access_reference(lead: str) -> tuple[str, str, bool] | None:
+    """Read a transport qualifier only in the trusted switch command, never in task prose."""
+    import unicodedata
+    clean = strip_address_prefix(_strip_system_wrapper(lead)).strip()
+    if not clean or len(clean) > 160 or clean.endswith(("?", "？")) or is_routing_meta_question(clean):
+        return None
+    clean = unicodedata.normalize("NFKC", clean).casefold()
+    command = re.sub(r"^(?:这一?[轮次]|本[轮次]|just this turn)\s*", "", clean)
+    ref = switch_reference(command).strip()
+    if not ref:
+        return None
+    # ASR can split acronyms and emit full-width punctuation.
+    ref = re.sub(r"(?<![a-z])g\s*p\s*t(?![a-z])", "gpt", ref)
+    digits = "零一二三四五六七八九"
+    ref = re.sub(rf"[{digits}\d]+(?:\s*[.点]\s*[{digits}\d]+)+",
+                 lambda m: m[0].translate(str.maketrans(digits, "0123456789")), ref)
+    ref = re.sub(r"(?<=\d)\s*[.点]\s*(?=\d)", ".", ref)
+    marker = r"(a\s*p\s*i|订阅|subscription)(?:\s*(?:大脑|账号|渠道|通道|模式))?"
+    suffix = re.search(r"(?:\s*的\s*)?" + marker + "$", ref)
+    prefix = re.match(marker + r"(?:\s+|的|(?=" + "|".join(model_sync.MODEL_NAMESPACES) + r"))", ref)
+    if suffix:
+        name = ref[:suffix.start()].strip()
+    elif prefix:
+        name = ref[prefix.end():].strip()
+    else:
+        return None
+    # A task like "用 Python 写一个 API" does not select an account.
+    if (name and re.match(r"^(?:(?:请|先|帮我)\s*)?(?:使?用|use\s)", command)
+            and re.search(r"[\u4e00-\u9fff]", name) and not re.search(r"[a-z0-9_.-]$", name)):
+        return None
+    return ("api" if (suffix or prefix)[1].startswith("a") else "subscription", name, command != clean)
+
+
 def parse_standalone_mode_switch(prompt: str) -> str | None:
     """识别纯模型切换短指令（如 `/claude`、`切Claude sonnet 高`、`切到 硅基`、`切回自动`）。
 
     若包含具体任务正文（如 `用 Claude 帮我润色这段话`），返回 None。
     """
+    if prompt and access_reference(prompt):
+        return "access"
     mode = parse_standalone_switch(prompt)[0]
     if mode or not prompt:
         return mode
@@ -548,7 +585,7 @@ _MODEL_STATUS_SLASH = {"/status", "/model", "/whoami", "/brain"}
 _MODEL_STATUS_QUERY_RE = re.compile(
     r"^(?:请问|问一下|查一下|看看|告诉我)?(?:你)?(?:现在|当前|目前|此刻)?"
     r"(?:走的是|走的|用的是|用的|在用|是|跑的是|挂的是)?"
-    r"(?:哪个|什么|哪款|啥|哪种)?(?:大脑|模型|引擎|通道|路由|模式)"
+    r"(?:哪个|什么|哪款|啥|哪种)?(?:大脑|模型|引擎|通道|路由|模式|订阅还是\s*api|api\s*还是订阅)"
     r"(?:状态|情况|啊|呢|呀|吗|嘛)?[？?。！!~～]*$",
     re.IGNORECASE,
 )

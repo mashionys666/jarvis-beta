@@ -341,6 +341,11 @@ class WeChatMultiFileStagingTests(unittest.TestCase):
             self.assertEqual(sent_wechat[-1], "三张图片综合分析完成。")
 
     def test_cloud_offline_extracts_docx_and_txt_and_prevents_fake_model_switch(self) -> None:
+        from core import settings
+        # Keep both the live dotenv refresh and standby state local to this fixture.
+        instance = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env_file = instance / ".env"
+        env_file.write_text("DOMESTIC_API_KEY=sk-test-dummy\n", encoding="utf-8")
         docx_bytes = _make_docx_bytes(["实验结论：模型准确率提升 4.2%。"])
         txt_bytes = "补充说明：推理延迟降低 18ms。".encode("utf-8")
         media_map = {"f_docx": docx_bytes, "f_txt": txt_bytes}
@@ -366,7 +371,9 @@ class WeChatMultiFileStagingTests(unittest.TestCase):
             return _FakeResp("结论很清晰：准确率提升 4.2%，延迟下降 18ms。")
 
         with (
-            mock.patch.dict("os.environ", {"DOMESTIC_API_KEY": "sk-test-dummy"}, clear=False),
+            mock.patch.dict("os.environ", {"DOMESTIC_API_KEY": "sk-test-dummy", "CLOUD_GLM_API_KEY": "",
+                                           "JARVIS_DATA_DIR": str(instance), "JARVIS_ENV_FILE": str(env_file)}),
+            mock.patch.object(settings, "_DOTENV_MANAGED_KEYS", {}),
             mock.patch.object(cloud_node, "_wecom_fetch_media", side_effect=lambda mid: media_map[mid]),
             mock.patch.object(cloud_node, "_try_forward_to_desktop", return_value=None),  # PC is OFF!
             mock.patch.object(cloud_node._DIRECT, "open", side_effect=_fake_open),
@@ -885,7 +892,8 @@ class ColloquialUpgradeAndZeroLeakEscalateTests(unittest.TestCase):
                 # Follow-up short message MUST stay on gemini-4-neon (no drop back to Hydrogen!)
                 r2 = _call_sync("【来源：远程移动入口】\n这是补充背景")
                 self.assertEqual(routes_seen[-1], "gemini-4-neon")
-                self.assertTrue(r2.endswith("\n——gemini-4-neon"))
+                self.assertNotIn("\n——", r2)
+                self.assertEqual(orch._channels["mobile"].last_actual_model, "gemini-4-neon")
         finally:
             orch.shutdown()
 

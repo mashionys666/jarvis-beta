@@ -193,25 +193,32 @@ class SubscriptionAttempt:
         )
 
     def meter(self, policy, runner):
-        from app.subscription_settings import authorized_saved as authorized
-        from core.failover_budget import metered_failover
+        return account_meter(policy, runner, self.vendor, self.task_id, self.settings, self.api_route().effort)[0]
 
-        settings = preference(self.vendor)
-        model = self.settings["accepted_model"]
-        spec = runner._resolve_runtime_spec(model)
-        if self.settings != settings or not authorized(settings, self.vendor, spec):
-            raise HandoffBlocked("备用 API 连接或授权已变化，请在「我的模型」重新确认。")
-        visible = api_catalog.available(spec["base_url"], spec["api_key"], spec["protocol"])
-        if visible and model not in visible:
-            raise HandoffBlocked("备用型号已不在该账号的可用列表，请在「我的模型」重新选择。")
-        return metered_failover(
-            ledger=policy.ledger, provider=self.vendor, model=model,
-            task_id=self.task_id, effort=self.api_route().effort,
-            monthly_usd=min(settings["monthly_usd"], policy.watergate.get_monthly_cap_usd(self.vendor)),
-            task_usd=settings["task_usd"], input_per_million=settings["input_per_million"],
-            output_per_million=settings["output_per_million"],
-            credential_tag=hashlib.sha256(spec["api_key"].encode()).hexdigest()[:12],
-            revalidate=lambda: preference(self.vendor) == settings and authorized(
-                settings, self.vendor, runner._resolve_runtime_spec(model),
-            ),
-        )
+
+def account_meter(policy, runner, vendor, task_id, grant, effort, *, live=lambda: True):
+    """One task and monthly ledger across parent, children and synthesis."""
+    from app.subscription_settings import authorized_saved as authorized
+    from core.failover_budget import metered_failover
+
+    settings = dict(preference(vendor))
+    model = grant["accepted_model"]
+    spec = runner._resolve_runtime_spec(model)
+    if grant != settings or not authorized(settings, vendor, spec):
+        raise HandoffBlocked("备用 API 连接或授权已变化，请在「我的模型」重新确认。")
+    visible = api_catalog.available(spec["base_url"], spec["api_key"], spec["protocol"])
+    if visible and model not in visible:
+        raise HandoffBlocked("备用型号已不在该账号的可用列表，请在「我的模型」重新选择。")
+    cap = min(settings["monthly_usd"], policy.watergate.get_monthly_cap_usd(vendor))
+
+    def current():
+        return (live() and preference(vendor) == settings and policy.watergate.get_monthly_cap_usd(vendor) >= cap
+                and authorized(settings, vendor, runner._resolve_runtime_spec(model)))
+
+    return metered_failover(
+        ledger=policy.ledger, provider=vendor, model=model, task_id=task_id, effort=effort,
+        monthly_usd=cap, task_usd=settings["task_usd"], input_per_million=settings["input_per_million"],
+        output_per_million=settings["output_per_million"],
+        credential_tag=hashlib.sha256(spec["api_key"].encode()).hexdigest()[:12],
+        revalidate=current,
+    ), spec

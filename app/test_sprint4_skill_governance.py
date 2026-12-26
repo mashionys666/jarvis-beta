@@ -84,8 +84,12 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
         parent = self.top / "with-dotfiles"
         parent.mkdir()
         git = shutil.which("git")
+        # On Windows patch.dict can drop empty values from the native process
+        # environment while retaining them in os.environ. Pass all Git settings
+        # intact to both children, including empty GIT_CONFIG_VALUE_n entries.
+        env = os.environ.copy()
         if git:
-            jarvis_proc.run([git, "init", "--quiet", str(parent)], check=True, capture_output=True)
+            jarvis_proc.run([git, "init", "--quiet", str(parent)], check=True, capture_output=True, env=env)
         data = parent / "fixture"
         runtime = skills.ensure_butler_runtime_isolated(data)
         self.assertEqual(runtime, (data / "butler_runtime").resolve())
@@ -96,7 +100,8 @@ class TestSkillGovernance(SkillSandbox, unittest.TestCase):
         self.assertTrue((runtime / ".git" / "refs" / "heads").is_dir())
         self.assertEqual(skills.ensure_butler_runtime_isolated(data), runtime)
         if git:
-            top = jarvis_proc.check_output([git, "-C", str(runtime), "rev-parse", "--show-toplevel"], encoding="utf-8")
+            top = jarvis_proc.check_output([git, "-C", str(runtime), "rev-parse", "--show-toplevel"],
+                                           encoding="utf-8", env=env)
             self.assertEqual(Path(top.strip()).resolve(), runtime)
         with mock.patch.dict(os.environ, {"JARVIS_BUTLER_RUNTIME_DIR": str(paths.ROOT_DIR / "inside-repo")}):
             with self.assertRaises(ValueError):

@@ -22,6 +22,7 @@ _PHASES = frozenset(("queue", "prepare", "route", "context", "model", "manual", 
                      "command", "compose", "native", "control", "receipts", "agenda"))
 _PROVIDERS = frozenset(("agy", "codex", "orchestra", "api", "local", "gemini_api", "openai_api"))
 _OUTCOMES = frozenset(("returned", "failed", "blocked", "pending", "unknown", "cancelled"))
+DESKTOP_STATES = ("idle", "queued", "running", "waiting", "stopping")
 _CLI = {Phase.ATTACHMENT: "attachment", Phase.TOOL: "native", Phase.COMMAND: "command",
         Phase.SEARCH: "search", Phase.COMPOSE: "compose", Phase.PROCESSING: "model", Phase.WAIT: "model"}
 
@@ -153,6 +154,31 @@ def bind_hud(hud, bus):
         return  # Control and capture endpoints can start independently.
     book = TaskPaths(enabled=lambda: getattr(hud, "_theme_name", "") == "sovereign")
     hud.orchestrator._task_paths = book
+
+    def activity(params):
+        # The public summary sees the desktop conversation only. The developer
+        # timeline stays disabled on ordinary installations.
+        base = get_data_dir(auto_bootstrap=False)
+        if getattr(hud, "_quitting", False) or params != {"instance": instance_key(base)}:
+            return None
+        from app.tools import pending_approval_count
+
+        stream = getattr(hud, "_reply_stream", None)
+        phase = stream.phase if stream else "idle"
+        if phase == "closing":
+            phase = "stopping"
+        if phase == "done":
+            phase = "idle"
+        if phase not in DESKTOP_STATES:
+            return None
+        return {
+            "state": phase,
+            "approvals": pending_approval_count(base, "desktop"),
+            "can_stop": phase in ("queued", "waiting") and stream.cancellable is True,
+            "can_add": phase in ("queued", "waiting", "running") and stream.updates.accepting is True,
+        }
+
+    bus.register("hud.activity", activity)
 
     def read(params):
         if not book.enabled() or not theme.is_creator_active() or getattr(hud, "_quitting", False):

@@ -37,13 +37,9 @@ from app.doc_extract import (  # noqa: E402
     sniff_extension_from_bytes,
 )
 from app.router import (  # noqa: E402
-    AUDIO_EXTS,
-    MODE_LABELS,
-    _strip_system_wrapper,
-    extract_explicit_mode,
-    is_model_status_query,
-    parse_new_topic_intent,
-    parse_standalone_mode_switch,
+    AUDIO_EXTS, MODE_LABELS, _strip_system_wrapper,
+    access_reference, switch_clauses, extract_explicit_mode,
+    is_model_status_query, parse_new_topic_intent, parse_standalone_mode_switch,
 )
 from core import cloud_standby_brain  # noqa: E402
 from core.addressing import persona_pattern, strip_address_prefix  # noqa: E402
@@ -205,7 +201,7 @@ def _should_auto_wake_desktop(
         return True
     if _SLASH_HIGH_MODE_RE.match(q):
         return True
-    if parse_standalone_mode_switch(q) in _HIGH_DESKTOP_MODES:
+    if access_reference(switch_clauses(q)[0]) or parse_standalone_mode_switch(q) in _HIGH_DESKTOP_MODES:
         return True
     if extract_explicit_mode(q) in _HIGH_DESKTOP_MODES:
         return True
@@ -268,6 +264,8 @@ def _parse_content_disposition_filename(disp: str) -> str:
 
 
 def _cloud_standby_standalone_switch_reply(target_mode: str, staged_count: int = 0) -> str:
+    if target_mode == "access":
+        return "电脑端暂时不在线，无法切换它的订阅或 API。请等电脑端上线后再试。"
     load_dotenv()
     return cloud_standby_brain.standby_switch_hint(
         high_mode=target_mode in _HIGH_DESKTOP_MODES, owner_title=get_owner_title(),
@@ -281,6 +279,8 @@ def _cloud_deepseek_fallback(user_text: str, *, raw_user_text: str | None = None
     load_dotenv()
     agent_name = _primary_agent_name()
     probe_text = strip_address_prefix(extract_trusted_header(_strip_system_wrapper(raw_query)), agent_name=agent_name)
+    if access_reference(switch_clauses(probe_text)[0]):
+        return _cloud_standby_standalone_switch_reply("access")
     cmd = cloud_standby_brain.parse_cloud_brain_command(probe_text)
     if cmd and cmd[0] == "switch":
         try:
@@ -354,6 +354,8 @@ def _cloud_offline_attachments_fallback(user_text: str, staged_items: list[dict]
     """电脑未开机时，在云端直接解析多份纯文本/代码/BibTeX/Word(.docx)（及可选PDF）交云端模型分析；纯图片/不可读二进制据实说明。"""
     clean_q = (user_text or "").strip()
     probe_text = extract_trusted_header(_strip_system_wrapper(clean_q))
+    if access_reference(switch_clauses(probe_text)[0]):
+        return _cloud_standby_standalone_switch_reply("access")
     if cloud_standby_brain.parse_cloud_brain_command(probe_text):
         return _cloud_deepseek_fallback(clean_q)
     standalone_switch = parse_standalone_mode_switch(probe_text)
@@ -883,7 +885,8 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
                         else "未收到电脑回执，请核对任务状态。")
         return
 
-    if msg_type == "text":
+    # Recognized account commands never take ownership of a pending image/file batch.
+    if msg_type == "text" or (user_q and access_reference(extract_trusted_header(user_q))):
         if not user_q:
             return
         control_text = extract_trusted_header(user_q)
@@ -985,7 +988,8 @@ def _process_wecom_message(info: dict, secret_token: str, *, reservation=None, c
                 staged_cnt = len(basket.items) + len(basket.burst_images)
                 if staged_cnt > 0:
                     basket.updated_at = now
-        ans = _answer_payload_unified(_attach_pending_mail_hint(user_q), user_q, secret_token, require_desktop=False)
+        payload = {"text": user_q} if access_reference(control_text) else _attach_pending_mail_hint(user_q)
+        ans = _answer_payload_unified(payload, user_q, secret_token, require_desktop=False)
         if ans and staged_cnt > 0 and "暂存" not in ans:
             ans = f"{ans}\n（当前暂存的 {staged_cnt} 个附件继续保留，请直接发送处理指令。）"
         if ans:

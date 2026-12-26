@@ -164,7 +164,7 @@ def _reconcile_route_with_catalog(
     route: RouteDecision,
     available: Sequence[str] | None = None,
 ) -> RouteDecision:
-    if route.provider not in ("agy", "codex") or not route.model:
+    if route.access_binding or route.provider not in ("agy", "codex") or not route.model:
         return route
     catalog = list(available) if available is not None else model_sync.get_catalog_models(route.provider)
     if not catalog:

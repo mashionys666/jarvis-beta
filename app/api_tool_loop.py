@@ -252,12 +252,23 @@ async def run_api_tool_loop(
         if tools_available:
             _tools_unavailable_until.pop(key, None)
     desktop = CURRENT.get()
+    from app.turn_updates import CURRENT as INPUT
+    inputs = INPUT.get()
+    from app import turn_harness
+    host = None if tainted or retry_round else turn_harness.CURRENT.get()
+    if inputs is not None:
+        inputs.api_started = True
     lang = get_lang(data_dir)
     if desktop is not None:
         desktop.api = True
         desktop.lang = lang
 
     writes_started = False
+
+    def transmit(request):
+        if host and host.used and not host.live():
+            raise PermissionError
+        return send(request)
 
     async def infer(request):
         stop = HTTP_STOP.get()
@@ -266,8 +277,8 @@ async def run_api_tool_loop(
             # No tool runs concurrently with infer(). Once its receipt has been
             # stored, cancelling the summary is safe and cannot replay the tool.
             stop.has_receipt |= writes_started
-            return await stop.wait_for_response(send, request)
-        return await asyncio.to_thread(send, request)
+            return await stop.wait_for_response(transmit, request)
+        return await asyncio.to_thread(transmit, request)
 
     scope = extract_trusted_header(user_text) if tainted else user_text
     metered = current_budget() is not None
@@ -311,6 +322,8 @@ async def run_api_tool_loop(
                 lang, format=protocol, data_dir=data_dir, user_text=scope, retry_round=retry_round,
                 opened=opened, allow_guides=not tainted, listed=listed,
             )
+            if host and not round_index:
+                schemas = [*schemas, *(_api_schema(d, protocol) for d in host.definitions())]
             definitions = {d["name"]: d for d in (schema.get("function", schema) for schema in schemas)}
             allowed = set(definitions)
             manual = definitions.get(LOOKUP, {})
@@ -352,7 +365,11 @@ async def run_api_tool_loop(
                 allowed.clear()
                 fallback_request = {key: value for key, value in request.items() if key != "tools"}
                 response = await infer(fallback_request)
+            if host and host.used and not host.live():
+                return turn_harness.WITHDRAWN
             assistant, calls, reply = _assistant(response, protocol)
+            if host and host.used and calls and not host.selecting:
+                return turn_harness.BLOCKED
             if remaining is not None and isinstance(response, Mapping):
                 usage = response.get("usageMetadata") if is_gemini else response.get("usage")
                 if isinstance(usage, Mapping):
@@ -360,9 +377,16 @@ async def run_api_tool_loop(
                     if type(used) is int and used > 0:
                         remaining -= used
         except Exception:
+            if host and host.used:
+                return turn_harness.BLOCKED
             if not executed:
                 raise
             task_path.fault("unknown")
+            if inputs is not None and inputs.owner_chat and not latest_confirmation:
+                if not writes_started:
+                    raise NoAnswer
+                inputs.incomplete_write = "acknowledged" if confirmed_write else "unknown"
+                raise NoAnswer
             break
         assistant_items = assistant.get("output", [assistant]) if responses else [assistant]
         clean = strip_leaked_tool_markup(reply)
@@ -381,10 +405,27 @@ async def run_api_tool_loop(
             return clean or latest_confirmation or _NO_REPLY
 
         details = [_call_details(call, protocol) for call in calls]
+        if host and host.selecting and (len(details) != 1 or details[0][1] != "jarvis_mcp"):
+            return turn_harness.BLOCKED
         ids = [ident for ident, _, _ in details]
         if len(ids) > 16 or any(not ident for ident in ids) or len(set(ids)) != len(ids):
             task_path.fault("blocked")
             break
+        if any(name in turn_harness.RESERVED for _, name, _ in details):
+            ident, name, args = details[0]
+            if len(details) != 1 or not host or (round_index and not host.selecting) or name not in allowed:
+                task_path.fault("blocked")
+                return turn_harness.BLOCKED
+            result = await host.api(name, args)
+            if isinstance(result, str):
+                return result
+            # Explicitly approved history is evidence for one answer, never a new tool grant.
+            messages.extend(assistant_items)
+            _with_tool_results(messages, [(ident, result)], protocol, call_names={ident: name})
+            schemas = [_api_schema(host.external.definition(), protocol)] if host.selecting else []
+            tools_available = False
+            allowed = {"jarvis_mcp"} if host.selecting else set()
+            continue
         if any(name == LOOKUP for _, name, _ in details):
             # Discovery and mutation never share a batch. A model cannot use
             # an unopened definition before the host rechecks the current set.
@@ -461,6 +502,8 @@ async def run_api_tool_loop(
                                 return ("No approval received. Nothing was added." if lang == "en"
                                         else "未取得本次确认，没有执行新增操作。")
                         writes_started = True
+                        if inputs is not None:
+                            inputs.write_started = True
                     now = time.monotonic()
                     tracked = TURN_EVENT.get()
                     if tracked:
@@ -506,6 +549,8 @@ async def run_api_tool_loop(
                     if result.get("status") == "confirmation_required":
                         if name in {"peer_send", "session_ctl", "skill_forge"} or result.get("confirmation_code"):
                             task_path.receipt(result)
+                            if name == "session_ctl" and clean and result["message"].startswith("[SESSION_CTL:"):
+                                return clean + "\n" + result["message"]
                             return result["message"]
                         latest_confirmation = str(result.get("message") or result.get("output") or "")
                     elif result.get("ok") and (

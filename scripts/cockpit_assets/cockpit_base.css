@@ -327,6 +327,16 @@
   .tool-activity-row + .tool-activity-row { border-top: 1px solid var(--bd); }
   .tool-activity-name { overflow-wrap: anywhere; }
   .tool-activity-meta { color: var(--mut); }
+  #agendaActivity .d-row { flex-wrap: wrap; gap: 4px 10px; margin-bottom: 8px; }
+  #agendaActivity .sec-title { margin: 0; }
+  #agendaActivity time { color: var(--mut); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #agendaActivity button { margin-inline-start: auto; }
+  #agendaActivity li {
+    display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: baseline;
+    margin-block: 3px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere;
+  }
+  #agendaActivity li + li { border-top: 1px solid var(--bd); margin-top: 9px; padding-top: 9px; }
+  #agendaActivity li > :last-child { flex: 1 1 200px; }
   .todo-list { list-style: none; }
   .todo-row {
     display: flex; justify-content: space-between; align-items: flex-start;

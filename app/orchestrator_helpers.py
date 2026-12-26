@@ -23,6 +23,7 @@ from core import lineage
 from core.addressing import strip_address_prefix
 from core.i18n import get_lang, normalize_lang
 from core.isolation_guard import ACTION_BOUNDARY_PATHS, Ring0IntegrityGuard
+from core.paths import ProjectSelectionError as ProjectSelectionError
 from core.paths import ROOT_DIR, is_safe_project_workspace as is_safe_project_workspace, safe_project_workspace_dirs
 from core.triage_guard import extract_trusted_header, extract_trusted_project_paths
 
@@ -180,10 +181,6 @@ def extract_project_dirs_from_prompt(trusted_text: str, dropped_dirs: Sequence[s
     return safe_project_workspace_dirs(dropped_dirs or extract_trusted_project_paths(trusted_text))
 
 
-class ProjectSelectionError(ValueError):
-    """An unresolved workspace choice must never execute in the previous directory."""
-
-
 def project_scope_for_turn(text: str, dropped: Sequence[str | Path], current: list[str]) -> list[str]:
     """Return canonical roots. A reference inside an active project keeps its working directory."""
     from app.router import project_switch_prefix
@@ -320,6 +317,7 @@ class _ChannelState:
         self.orchestra_handoff: list[tuple[str, str]] = []
         self.sticky_mode: str | None = None
         self.selected_model: str | None = None
+        self.access_route: RouteDecision | None = None
         self.route_config_revision = None
         self.sticky_high_tier: bool = False
         self.sticky_effort: str | None = None
@@ -330,6 +328,7 @@ class _ChannelState:
         self.last_actual_reason: str = ""
         self.last_route: RouteDecision | None = None
         self.last_turn_interrupted = False
+        self.resume_menu = self.paused_revision = None
         self.last_turn_had_action = False
         self.unresolved_action: str | None = None
         self.last_slot = "fast"
